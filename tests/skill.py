@@ -87,7 +87,7 @@ def claims():
 
 
 def files():
-    """The Blood sample is the example that the build tests, and the addresses are those of the index."""
+    """The Blood sample is the example that the build tests, and the versions are those of the index."""
     example = ROOT / "examples/blood"
     if not example.exists():
         example = ROOT.parent / "examples/blood"
@@ -95,9 +95,8 @@ def files():
     assert package == (example / "package.blood").read_text().replace("monodons_demo", "app").replace('"../.."', '"../monodons"')
     assert main == (example / "src/main.blood").read_text().replace("monodons_demo", "app")
     index = json.loads((ROOT / "docs/index.json").read_text())
-    address = re.search(r"https://\S+PLATFORM\.whl", TEXT)[0]
-    platforms = re.findall(r"^\| .+ \| `(m\w+)` \|$", TEXT, re.M)
-    assert {address.replace("PLATFORM", p) for p in platforms} == set(index["wheels"].values())
+    assert all(f"/v{index['version']}/monodons-{index['version']}-" in address for address in index["wheels"].values())
+    assert "pip install monodons\n" in TEXT and f"`monodons=={index['version']}`" in TEXT
     assert f"version {index['version']}," in TEXT and f'toolchain: "{index["blood"]}"' in TEXT and f"--branch v{index['version']} " in TEXT
 
 

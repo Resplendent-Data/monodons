@@ -120,14 +120,14 @@ db.close()?</span></code></pre>
       <section id="start">
         <div class="text">
           <h2>Install</h2>
-          <p>Monodons 0.3.0 is a developer preview. For Python, install a ready-made wheel from the <a href="https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.0">release page</a>, or build it from a checkout.</p>
+          <p>Monodons 0.3.0 is a developer preview. For Python, install the ready-made wheel from <a href="https://pypi.org/project/monodons/">PyPI</a>. To embed it in a Blood program, build it from a checkout.</p>
           <p>The <a href="https://github.com/Resplendent-Data/monodons/blob/main/skills/monodons/SKILL.md">agent skill</a> is one file with everything a coding agent needs: installation, queries, embedding in Blood and the differences from DuckDB.</p>
-          <p>To build, you need a C toolchain and Blood 0.0.26, which the install script puts into <code>~/.blood</code>.</p>
+          <p>To build, you also need a C toolchain and Blood 0.0.26, which the install script puts into <code>~/.blood</code>.</p>
           <dl>
             <dt>macOS 15+</dt>
-            <dd>Apple silicon, with the Xcode command line tools.</dd>
+            <dd>Apple silicon. To build, install the Xcode command line tools.</dd>
             <dt>Linux</dt>
-            <dd>glibc 2.36+ on arm64 or x86-64-v3 (AVX2). On Debian 12, install <code>clang-19</code>, <code>lld-19</code>, <code>libcurl4-openssl-dev</code>, <code>git</code>, <code>curl</code> and <code>tzdata</code>, and put <code>/usr/lib/llvm-19/bin</code> first on <code>PATH</code>.</dd>
+            <dd>glibc 2.36+, such as Debian 12 or Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). To build on Debian 12, install <code>clang-19</code>, <code>lld-19</code>, <code>libcurl4-openssl-dev</code>, <code>git</code>, <code>curl</code> and <code>tzdata</code>, and put <code>/usr/lib/llvm-19/bin</code> first on <code>PATH</code>.</dd>
           </dl>
         </div>
         <div class="side">
@@ -139,18 +139,19 @@ db.close()?</span></code></pre>
                 <label><input type="radio" name="target" value="blood">Native Blood</label>
               </fieldset>
             </div>
-            <pre><code>git clone https://github.com/Resplendent-Data/monodons
+            <pre><code><span class="python-only">python3 -m venv .venv
+.venv/bin/python -m pip install monodons
+.venv/bin/python -c \
+  "import monodons; print(monodons.__version__)"</span><span class="blood-only">git clone https://github.com/Resplendent-Data/monodons
 cd monodons
 curl -fsSL https://blood-lang.org/install.sh |
   sh -s -- --version 0.0.26
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch
-<span class="python-only">python3 -m venv .venv
-.venv/bin/python -m pip install .
-.venv/bin/python -I tests/preview.py</span><span class="blood-only">mkdir -p build
+mkdir -p build
 blood build monodons_demo.main -o build/demo
 ./build/demo</span></code></pre>
-            <div class="output"><span>Prints</span> <code class="python-only">Monodons preview OK: 0.3.0</code><code class="blood-only">0, 1 and 2, one per line</code></div>
+            <div class="output"><span>Prints</span> <code class="python-only">0.3.0</code><code class="blood-only">0, 1 and 2, one per line</code></div>
           </div>
         </div>
       </section>
@@ -322,7 +323,7 @@ config = {"threads": "2", "memory_limit": "512MB"}
       <section id="reproduce">
         <div class="text">
           <h2>Reproduce</h2>
-          <p>Run this from a built checkout on a quiet machine. Each report records hashes of the inputs, the script and the library. A timeout, error or wrong answer stays in the file and makes the command fail.</p>
+          <p>Run this on a quiet machine from a checkout, <a href="https://github.com/Resplendent-Data/monodons#python-from-source">built for Python</a>. Each report records hashes of the inputs, the script and the library. A timeout, error or wrong answer stays in the file and makes the command fail.</p>
           <p class="downloads">Raw trials (JSON): <a href="10000.json" download>10K rows</a> <a href="250000.json" download>250K</a> <a href="1000000.json" download>1M</a></p>
         </div>
         <div class="side">

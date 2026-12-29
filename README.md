@@ -22,15 +22,15 @@ The [skill](skills/monodons/SKILL.md) is one file. It covers installation, queri
 npx skills add Resplendent-Data/monodons
 ```
 
-## Install a wheel
+## Install for Python
 
-The [0.3.0 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.0) has a wheel for each supported platform, and their checksums in `SHA256SUMS`. On Apple silicon with macOS 15 or newer, in a virtual environment with Python 3.12 or newer:
+In a virtual environment with Python 3.12 or newer:
 
 ```sh
-python -m pip install https://github.com/Resplendent-Data/monodons/releases/download/v0.3.0/monodons-0.3.0-py3-none-macosx_15_0_arm64.whl
+python -m pip install monodons
 ```
 
-On Linux with glibc 2.36 or newer, end the address with `manylinux_2_36_aarch64.whl` for arm64 or `manylinux_2_36_x86_64.whl` for x86-64-v3 (AVX2). Monodons is not on PyPI, so use the full address. `import monodons` works directly, and `import duckdb` stays DuckDB.
+There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.0 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.0) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
 
 ## Python from source
 

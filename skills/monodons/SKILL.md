@@ -11,20 +11,19 @@ This skill describes version 0.3.0, a developer preview. Use it with SQL and dat
 
 ## Install for Python
 
-You need Python 3.12 or newer. Install the wheel by its full address. **Monodons is not on PyPI: do not run `pip install monodons`**, because a package of that name would be someone else's.
-
 ```sh
-python -m pip install https://github.com/Resplendent-Data/monodons/releases/download/v0.3.0/monodons-0.3.0-py3-none-PLATFORM.whl
+python -m pip install monodons
 python -c "import monodons; print(monodons.__version__)"
 ```
 
-| Machine | `PLATFORM` |
-|---|---|
-| macOS 15+, Apple silicon | `macosx_15_0_arm64` |
-| Linux arm64, glibc 2.36+ | `manylinux_2_36_aarch64` |
-| Linux x86-64 with AVX2, glibc 2.36+ | `manylinux_2_36_x86_64` |
+The second command prints `0.3.0`. The minor version may change the API, so pin `monodons==0.3.0` in a requirements file.
 
-The second command prints `0.3.0`. In a requirements file, write `monodons @ ADDRESS`. Debian 12 and Ubuntu 24.04 are new enough. Ubuntu 22.04, Alpine, Windows and Intel Macs are not supported, also not from source: say so instead of trying.
+You need Python 3.12 or newer on one of these machines:
+
+- macOS 15 or newer on Apple silicon
+- Linux with glibc 2.36 or newer, such as Debian 12 or Ubuntu 24.04, on arm64 or on x86-64 with AVX2
+
+On other systems pip answers `No matching distribution found`. It does not check for AVX2. Ubuntu 22.04, Alpine, Windows and Intel Macs are not supported, also not from source: say so instead of trying.
 
 ## Query from Python
 
