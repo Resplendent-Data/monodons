@@ -1,0 +1,205 @@
+namespace monodons
+
+// Rows in the order of their places, each of which is another row of the source. Marking all places in one long row of bits
+// tells how many come before each, which is the row's number in the answer: nothing has to be sorted. The answer is then made
+// a range at a time, for which every chunk has a few rows that follow each other.
+
+struct Laid {
+    chunks: Vec<Chunk>
+    /// Each row's number in the answer.
+    rank: Vec<Vec<u32>>
+    /// The rows of a chunk range by range, unless they are in order, and where each range begins.
+    by: Vec<Vec<u32>>
+    starts: Vec<Vec<u32>>
+    types: Vec<Type>
+    n: u64
+    each: u64
+    /// How many rows a range has.
+    span: u64 = LAY
+}
+/// How many rows are put in place at a time: few enough for a column of them to stay in the cache.
+const LAY: u64 = 65536
+
+/// Puts chunks in order whose rows have the places `at`. Nothing when the places lie too far apart, or two are the same. Or when the query was told
+/// to stop, which is for the caller to ask: what is given then is not right.
+fn laid_out(cs: Vec<Chunk>, at: [u64], threads: u64, env: Env) -> Option<Vec<(Vec<u32>, Vec<u32>, Vec<u32>)>> needs { std.tasks.Tasks } {
+    // Where the bits of each morsel begin.
+    let last: Vec<u64> = []
+    for x in at {
+        let m = x >> 32
+        if m >= last.len() {
+            if m > at.len + 65536 { return .None }
+            while last.len() <= m { last.push(0) }
+        }
+        last[m] = last[m].max_with((x & 0xFFFFFFFF) + 1)
+    }
+    let heard: u64 = 0
+    if env.quits(mut heard) { return .None }
+    let base: Vec<u64> = []
+    let bits: u64 = 0
+    for k in last {
+        base.push(bits)
+        bits += k
+    }
+    if bits > at.len * 64 { return .None }
+    let words = bits / 64 + 1
+    let set: Vec<u64> = Vec.filled(words, 0)
+    {
+        let to = set.slice_mut(0, words)
+        for x in at {
+            let p = base[x >> 32] + (x & 0xFFFFFFFF)
+            to[p >> 6] = to[p >> 6] | (1u64 << (p & 63))
+        }
+    }
+    if env.quits(mut heard) { return .None }
+    let before: Vec<u32> = Vec.filled(words, 0)
+    let sum: u64 = 0
+    for w in 0..words {
+        before[w] = sum.to_u32()
+        sum += set[w].popcount()
+    }
+    if sum != at.len { return .None }
+    let from: Vec<u64> = [0]
+    for c in cs { from.push(from[from.len() - 1] + c.n) }
+    let ranges = up_to(at.len, LAY)
+    .Some(unlace(par_map(lanes(threads, cs.len()), { ks =>
+        at_work()
+        let out: Vec<(Vec<u32>, Vec<u32>, Vec<u32>)> = []
+        let heard: u64 = 0
+        for k in ks {
+            if env.quits(mut heard) {
+                out.push(([], [], []))
+                continue
+            }
+            let n = cs[k].n
+            let rank: Vec<u32> = Vec.filled(n, 0)
+            let many: Vec<u32> = Vec.filled(ranges + 1, 0)
+            let up = true
+            {
+                let to = rank.slice_mut(0, n)
+                let was: u32 = 0
+                let mine = at[from[k]..from[k + 1]]
+                for i in 0..n {
+                    let p = base[mine[i] >> 32] + (mine[i] & 0xFFFFFFFF)
+                    let q = before[p >> 6] + (set[p >> 6] & ((1u64 << (p & 63)) - 1)).popcount().to_u32()
+                    to[i] = q
+                    if q < was { up = false }
+                    was = q
+                    many[q.to_u64() / LAY + 1] += 1
+                }
+            }
+            for m in 0..ranges { many[m + 1] += many[m] }
+            let by: Vec<u32> = []
+            if !up {
+                by = Vec.filled(n, 0)
+                let next = many.clone()
+                for i in 0..n {
+                    let m = rank[i].to_u64() / LAY
+                    by[next[m].to_u64()] = i.to_u32()
+                    next[m] += 1
+                }
+            }
+            out.push((move rank, move by, move many))
+        }
+        out
+    })))
+}
+fn Laid.ranges(w: Laid) -> u64 { up_to(w.n, w.span) }
+fn Laid.part_rows(w: Laid, m: u64) -> u64 { (w.n - m * w.span).min_with(w.span) }
+
+/// Puts the values of one chunk's rows where they belong in a range that begins with row `lo`.
+@inline(always)
+fn lay_down<T: Copy>(xs: [T], rank: [u32], by: [u32], a: u64, b: u64, lo: u32, mut to: [T]) {
+    if by.len == 0 { for i in a..b { to[(rank[i] - lo).to_u64()] = xs[i] } } else { for i in by[a..b] { to[(rank[i.to_u64()] - lo).to_u64()] = xs[i.to_u64()] } }
+}
+/// Puts how long each text is behind its place.
+fn lay_ends(off: [u32], rank: [u32], by: [u32], a: u64, b: u64, lo: u32, mut to: [u32]) {
+    for q in a..b {
+        let i = if by.len > 0 { by[q].to_u64() } else { q }
+        to[(rank[i] - lo).to_u64() + 1] = off[i + 1] - off[i]
+    }
+}
+/// Puts texts at their places, which `at` has. Not a byte past any may be written, as the next one can be there already.
+@overflow(wrap)
+fn lay_text(xs: [u8], off: [u32], rank: [u32], by: [u32], a: u64, b: u64, lo: u32, at: [u32], mut to: [u8]) {
+    for q in a..b {
+        let i = if by.len > 0 { by[q].to_u64() } else { q }
+        let from = off[i].to_u64()
+        let len = off[i + 1].to_u64() - from
+        let p = at[(rank[i] - lo).to_u64()].to_u64()
+        if len >= 8 && len <= 16 {
+            std.bytes.store_u64_le_slice(mut to, p, std.bytes.load_u64_le(xs, from))
+            std.bytes.store_u64_le_slice(mut to, p + len - 8, std.bytes.load_u64_le(xs, from + len - 8))
+        } else if len < 8 { for z in 0..len { to[p + z] = xs[from + z] } } else { let _ = std.slice.copy_bytes(mut to[p..p + len], xs[from..from + len]) }
+    }
+}
+/// The rows of range `m`.
+fn Laid.part(w: Laid, m: u64) -> Chunk {
+    let n = w.part_rows(m)
+    let lo = (m * w.span).to_u32()
+    let out = Chunk { n, cols: Vec.with_capacity(w.types.len()) }
+    // The chunk and row that each row of the range comes from, once a column needs it.
+    let whence: Vec<(u32, u32)> = []
+    for z in 0..w.types.len() {
+        let c = Col { ty: w.types[z].clone(), n }
+        let p = c.ty.phys()
+        let (plain, nulls) = (p != .L && p != .T, false)
+        for x in w.chunks { if x.n > 0 {
+            if x.cols[z].konst || x.cols[z].dict || x.cols[z].kids.len() > 0 { plain = false }
+            if x.cols[z].ok.len() > 0 { nulls = true }
+        } }
+        if !plain && whence.len() == 0 {
+            whence = Vec.filled(n, (0, 0))
+            for k in 0..w.chunks.len() { for q in w.starts[k][m]..w.starts[k][m + 1] {
+                let i = if w.by[k].len() > 0 { w.by[k][q.to_u64()] } else { q }
+                whence[(w.rank[k][i.to_u64()] - lo).to_u64()] = (k.to_u32(), i)
+            } }
+        }
+        if !plain {
+            c = Col.new(w.types[z])
+            for (k, i) in whence { Col.push_from(mut c, w.chunks[k.to_u64()].cols[z], i.to_u64()) }
+            out.cols.push(move c)
+            continue
+        }
+        if nulls { c.ok = Vec.filled(n, 1) }
+        if p == .S {
+            // How long each is says where it begins.
+            c.off = Vec.filled(n + 1, 0)
+            for k in 0..w.chunks.len() {
+                let (a, b) = (w.starts[k][m].to_u64(), w.starts[k][m + 1].to_u64())
+                if a < b { lay_ends(w.chunks[k].cols[z].off, w.rank[k], w.by[k], a, b, lo, mut c.off) }
+            }
+            let size: u64 = 0
+            for j in 0..n + 1 {
+                size += c.off[j].to_u64()
+                c.off[j] = size.to_u32()
+            }
+            let _ = place(size)
+            c.b = Vec.filled(size, 0)
+        } else {
+            match p {
+                .B => { c.b = Vec.filled(n, 0) }
+                .F => { c.f = Vec.filled(n, 0.0) }
+                _ => { c.i = Vec.filled(n, 0) }
+            }
+            if p == .H || p == .V { c.hi = Vec.filled(n, 0) }
+        }
+        for k in 0..w.chunks.len() {
+            let (a, b) = (w.starts[k][m].to_u64(), w.starts[k][m + 1].to_u64())
+            if a == b { continue }
+            let x = w.chunks[k].cols[z]
+            if x.ok.len() > 0 { lay_down(x.ok, w.rank[k], w.by[k], a, b, lo, mut c.ok) }
+            match p {
+                .S => { lay_text(x.b, x.off, w.rank[k], w.by[k], a, b, lo, c.off, mut c.b) }
+                .B => { lay_down(x.b, w.rank[k], w.by[k], a, b, lo, mut c.b) }
+                .F => { lay_down(x.f, w.rank[k], w.by[k], a, b, lo, mut c.f) }
+                _ => {
+                    lay_down(x.i, w.rank[k], w.by[k], a, b, lo, mut c.i)
+                    if p == .H || p == .V { lay_down(x.hi, w.rank[k], w.by[k], a, b, lo, mut c.hi) }
+                }
+            }
+        }
+        out.cols.push(move c)
+    }
+    out
+}

@@ -1,0 +1,86 @@
+namespace monodons
+
+// read_text and read_blob: whole files, one row for each.
+
+const TEXT_OPTIONS: str = " allow_empty "
+
+fn bind_read_text(mut cx: Cx, c: Expr) -> Plan needs { Store } fails { Err } {
+    if c.kids.len() == 0 || c.kids[0].k == .Named { fail no_match(c.name, [])  }
+    for i in 1..c.kids.len() {
+        let e = c.kids[i]
+        let key = if e.k == .Named { low(e.name) } else if e.k == .Func && e.name == "=" && e.kids[0].k == .Col { low(e.kids[0].path[0]) } else { "" }
+        if key == "" { fail no_match(c.name, [e_str(""), e_str("")]) }
+        if !TEXT_OPTIONS.contains(" $key ") { fail bind_err("Invalid named parameter \"$key\" for function ${c.name}") }
+        let _ = said_bool(eval_const(bind_over(mut cx, [], e.kids[e.kids.len() - 1])?)?, key)?
+    }
+    let body = if c.name == "read_blob" { t_k(.Blob) } else { t_str() }
+    let all = [Field { name: "filename", ty: t_str() }, Field { name: "content", ty: body }, Field { name: "size", ty: t_big() }, Field { name: "last_modified", ty: t_k(.TsTz) }].to_vec()
+    let row = t_k(.Struct)
+    for f in all {
+        row.names.push(f.name.clone())
+        row.kids.push(f.ty.clone())
+    }
+    let parts: Vec<FilePart> = []
+    let none = c.kids[0].k == .Func && c.kids[0].name == "list_value" && c.kids[0].kids.len() == 0
+    if !none { for p in given_paths(mut cx, c.name, c.kids[0])? { for f in glob_files(if Store.far(p) { p.clone() } else { near_path(p) })? { parts.push(FilePart { path: f.clone(), at: 0, says: partitions(f) }) } } }
+    if parts.len() == 0 { return Plan { k: .Values, fields: move all } }
+    let ask = Asked { csv: true }
+    let said = said_fields(ask, parts)?
+    if said.len() > 0 { ask.hive = .Some(true) }
+    let plans: Vec<Plan> = []
+    for i in 0..parts.len() {
+        let u = plan_1(.Unnest, Plan { k: .Single })
+        u.fields.push(anon(row))
+        let asks = Col.new(t_list(t_bool()))
+        for _ in 0..4 { asks.kids[0].push_b(true) }
+        asks.end_list()
+        u.exprs.push(call("file_rows", [e_str(parts[i].path), e_const(move asks)], t_list(row.clone())))
+        let q = plan_1(.Project, move u)
+        q.fields = all.clone()
+        for k in 0..4 {
+            let e = call("field", [e_ref(0, row)], all[k].ty.clone())
+            e.idx = k
+            q.exprs.push(move e)
+        }
+        plans.push(file_columns(move q, 4, parts, i, ask, all, said)?)
+    }
+    union_of(move plans)
+}
+/// Whether a plan reads a whole file.
+fn reads_file(p: Plan) -> bool { p.k == .Unnest && p.exprs.len() == 1 && p.exprs[0].k == .Func && p.exprs[0].name == "file_rows" && p.kids[0].k == .Single && !p.outer }
+/// Leaves out the columns nobody asks for in `es`.
+fn file_only(mut e: Expr, es: Vec<Expr>) {
+    let used: Vec<bool> = Vec.filled(4, false)
+    for x in es { if !csv_uses(x, mut used) { return } }
+    let c = Col.new(t_list(t_bool()))
+    for b in used { c.kids[0].push_b(b) }
+    c.end_list()
+    e.kids[1] = e_const(move c)
+}
+/// The row of one file.
+fn whole_file(e: Expr) -> Chunk needs { Store } fails { Err } {
+    let path = e.kids[0].lit[0].text(0)
+    let asks = e.kids[1].lit[0].kids[0]
+    let row = e.ty.kids[0]
+    let r = Col.new(row)
+    let known: Option<(i64, Option<i64>)> = .None
+    if asks.b[2] != 0 || asks.b[3] != 0 {
+        known = Store.facts(path)?
+        // It went away since it was listed.
+        if known is .None { return Chunk { n: 0, cols: [move r] } }
+    }
+    r.kids[0].push_s(bare(path))
+    if asks.b[1] != 0 {
+        let size = Store.tail(path, 0)?.size
+        if size >= 1u64 << 32 { fail bad_input("File '${bare(path)}' size ($size bytes) exceeds maximum allowed file (4.0 GiB)") }
+        let all: Vec<u8> = []
+        if size > 0 { all = Store.read(path, 0, size)? }
+        if row.kids[1].k == .Str && !std.bytes.is_valid_utf8(all) { fail bad_input("read_text: could not read content of file '${bare(path)}' as valid UTF-8 encoded text. You may want to use read_blob instead.") }
+        r.kids[1].push_s(all)
+    } else { r.kids[1].push_null() }
+    let (size, at) = known ?? (0, .None)
+    r.kids[2].push_i(size)
+    if at is .Some(t) { r.kids[3].push_i(t) } else { r.kids[3].push_null() }
+    r.end_struct()
+    Chunk { n: 1, cols: [move r] }
+}

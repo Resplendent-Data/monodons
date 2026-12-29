@@ -1,0 +1,151 @@
+namespace monodons
+
+// `random()` and `uuid()` after `setseed`. They give DuckDB's numbers: a connection has a generator (PCG32), of which each call in a statement takes a
+// seed for one of its own, and that goes on from row to row. So such a statement runs on one thread, and says the same however many there may be.
+// Without `setseed` every thread throws the dice for itself, see `throw`.
+
+struct Rolls {
+    /// Whether anybody said where to begin.
+    on: bool = false
+    own: u64 = 0
+    /// Where the calls of the running statement are. Each has its place in here as an argument.
+    calls: Vec<u64> = []
+}
+priv const ROLLS: std.hot.BoxKey<Rolls> = std.hot.box_key<Rolls>()
+fn rolls_new() -> u64 { std.hot.try_box_new_shared_with_key<Rolls>(Rolls {}, ROLLS).ok() ?? 0 }
+/// Hands the box to `f`, and nothing where there is none.
+fn with_rolls(id: u64, f: |mut Rolls|) { if id != 0 { loop { match std.hot.try_box_ticket<Rolls>(id, ROLLS) {
+    .Claimed(t) => {
+        let (lease, r) = std.hot.box_open<Rolls>(move t)
+        f(mut r)
+        std.hot.box_restore(move lease, move r)
+        return
+    }
+    .Busy => {}
+    .Invalid => return,
+} } } }
+fn rolls_drop(id: u64) { if id != 0 { loop { match std.hot.try_box_ticket<Rolls>(id, ROLLS) {
+    .Claimed(t) => {
+        let (lease, _) = std.hot.box_open<Rolls>(move t)
+        std.hot.box_retire(move lease)
+        return
+    }
+    .Busy => {}
+    .Invalid => return,
+} } } }
+
+const PCG_STEP: u64 = 6364136223846793005
+const PCG_ADD: u64 = 1442695040888963407
+@overflow(wrap)
+fn pcg_from(seed: u64) -> u64 { (seed + PCG_ADD) * PCG_STEP + PCG_ADD }
+/// The next 32 bits.
+@overflow(wrap)
+fn pcg_next(mut s: u64) -> u64 {
+    let o = s
+    s = o * PCG_STEP + PCG_ADD
+    let x = (((o >> 18) ^ o) >> 27) & 0xFFFFFFFF
+    let by = o >> 59
+    ((x >> by) | (x << (32 - by))) & 0xFFFFFFFF
+}
+fn pcg_long(mut s: u64) -> u64 {
+    let high = pcg_next(mut s)
+    high << 32 | pcg_next(mut s)
+}
+
+/// What `random()` or `uuid()` says for `n` rows if `setseed` said where to begin.
+fn Env.rolled(env: Env, e: Expr, n: u64) -> Option<Col> {
+    let out: Option<Col> = .None
+    with_rolls(env.rolls, { mut r =>
+        if !r.on { return }
+        let at = if e.kids.len() > 0 { e.kids[0].lit[0].i[0].to_u64() } else { r.calls.len() }
+        // A call that no plan has, such as one in VALUES, begins here.
+        let s = if at < r.calls.len() { r.calls[at] } else { pcg_from(pcg_long(mut r.own)) }
+        let c = Col.new(e.ty)
+        for _ in 0..n {
+            if e.name == "random" { c.push_f(pcg_long(mut s).to_f64() / 18446744073709551616.0) } else {
+                let b: Vec<u8> = []
+                for _ in 0..4u64 {
+                    let x = pcg_next(mut s)
+                    for k in 0..4u64 { b.push((x >> (8 * k) & 255).to_u8()) }
+                }
+                // DuckDB keeps the first bit the other way round.
+                b[0] = b[0] ^ 0x80
+                b[6] = b[6] & 0x4F | 0x40
+                b[8] = b[8] & 0xBF | 0x80
+                for k in 0..16u64 {
+                    if k == 4 || k == 6 || k == 8 || k == 10 { c.b.push('-') }
+                    c.b.push_hex(b[k].to_u64(), 2, .Lower)
+                }
+                c.end_s()
+            }
+        }
+        if at < r.calls.len() { r.calls[at] = s }
+        out = .Some(move c)
+    })
+    out
+}
+/// What `sleep_ms` fails with where nothing below may wait: `eval` does it, or lets it look at the clock until it is time.
+const NAP: str = "sleeps"
+/// How many microseconds are left of so many milliseconds from `from` on. Fails once the query was told to stop.
+fn Env.still(env: Env, ms: i64, from: u64) -> u64 fails { Err } {
+    if env.flag != 0 && flag_up(env.flag, false) { fail why_stop(env.flag, env.room) }
+    let gone = (std.perf.now_ns() - from) / 1000
+    // Nobody waits for 285 years.
+    let all: u64 = if ms <= 0 { 0 } else if ms > 9000000000000 { 9000000000000000 } else { ms.to_u64() * 1000 }
+    if all > gone { all - gone } else { 0 }
+}
+/// Waits as `sleep_ms` does where it is all there is, a row at a time.
+fn Env.sleep(env: Env, x: Col, n: u64) needs { Store } fails { Err } {
+    for i in 0..n {
+        if !x.is_ok(x.at(i)) { continue }
+        let from = std.perf.now_ns()
+        loop {
+            let left = env.still(x.i[x.at(i)], from)?
+            if left == 0 { break }
+            Store.rest(left.min_with(5000))
+        }
+    }
+}
+fn Env.seed(env: Env, x: f64) fails { Err } {
+    if !(x >= -1.0 && x <= 1.0) { fail bad_input("SETSEED accepts seed values between -1.0 and 1.0, inclusive") }
+    with_rolls(env.rolls, { mut r =>
+        r.on = true
+        r.own = pcg_from(((x + 1.0) * 2147483647.0).to_u64())
+    })
+}
+
+/// Gives each `random()` and `uuid()` of a query its own generator, in the order in which DuckDB does. Says whether the query has to run on one thread.
+fn deal(mut g: Program) -> bool {
+    let id = g.env.rolls
+    let on = false
+    with_rolls(id, { mut r => on = r.on })
+    let n: u64 = 0
+    let some = false
+    for p in mut g.subs { deal_plan(mut p, on, mut n, mut some) }
+    for p in mut g.shared { deal_plan(mut p, on, mut n, mut some) }
+    deal_plan(mut g.plan, on, mut n, mut some)
+    if on { with_rolls(id, { mut r => for _ in 0..n { r.calls.push(pcg_from(pcg_long(mut r.own))) } }) }
+    // Threads that throw the dice need not ask here for every chunk.
+    if !some { g.env.rolls = 0 }
+    some
+}
+fn deal_plan(mut p: Plan, on: bool, mut n: u64, mut some: bool) {
+    for k in mut p.kids { deal_plan(mut k, on, mut n, mut some) }
+    for e in mut p.exprs { deal_expr(mut e, on, mut n, mut some) }
+    for e in mut p.rkeys { deal_expr(mut e, on, mut n, mut some) }
+    for e in mut p.cond { deal_expr(mut e, on, mut n, mut some) }
+    for e in mut p.aggs { deal_expr(mut e, on, mut n, mut some) }
+    for s in mut p.sorts { deal_expr(mut s.e, on, mut n, mut some) }
+    for r in mut p.rows { for e in mut r { deal_expr(mut e, on, mut n, mut some) } }
+}
+fn deal_expr(mut e: Expr, on: bool, mut n: u64, mut some: bool) {
+    if !facts(e).volatile { return }
+    for k in mut e.kids { deal_expr(mut k, on, mut n, mut some) }
+    if e.k != .Func { return }
+    if e.name == "setseed" { some = true }
+    if on && (e.name == "random" || e.name == "uuid") {
+        e.kids = [e_int(n.to_i64())]
+        n += 1
+        some = true
+    }
+}

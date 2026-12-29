@@ -1,0 +1,24 @@
+namespace monodons_demo
+
+/// Prints the numbers below `n`. A function that uses the database names what it needs.
+fn numbers(n: i64) needs { monodons.Web, monodons.Mem, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { monodons.Err, std.sys.IoError } {
+    let settings = monodons.Settings {}
+    settings.put("threads", ["2"])?
+    settings.put("memory_limit", ["512MB"])?
+    let db = monodons.Conn.start("", settings)?
+    let closed = false
+    errdefer { if !closed { let _ = try db.close() } }
+    db.run("SELECT i::BIGINT FROM range(?) t(i) ORDER BY i", [("1", monodons.e_int(n))])?
+    while db.next()? is .Some(batch) {
+        let col = batch.cols[0]
+        for row in 0..batch.n {
+            if col.is_ok(row) { std.sys.Stdio.write_out("${col.i[col.at(row)]}\n")? }
+        }
+    }
+    closed = true
+    db.close()?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { monodons.Err, std.sys.IoError } {
+    provide { monodons.Web, monodons.Mem, std.tasks.PoolTasks } { numbers(3)? }
+}

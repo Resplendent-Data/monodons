@@ -1,0 +1,167 @@
+namespace monodons
+
+// Comparing many pairs of rows at once, one column at a time.
+
+/// Whether row `li[k]` of `a` (or row `k`, when `whole`) equals row `ri[k]` of `b` for every `k`. Nulls equal each other.
+fn pairs_same(a: Col, li: [u32], whole: bool, b: Col, ri: [u32]) -> bool {
+    let n = ri.len
+    if a.konst && !b.konst && !b.dict && (b.ty.phys() == .B || b.ty.phys() == .I || b.ty.phys() == .F || b.ty.phys() == .S) && a.ty.phys() == b.ty.phys() { return one_same(a, b, ri) }
+    if a.konst || b.konst {
+        for k in 0..n { if !same_val(a, if whole { k } else { li[k].to_u64() }, b, ri[k].to_u64()) { return false } }
+        return true
+    }
+    let aok: [u8] = a.ok
+    let bok: [u8] = b.ok
+    let nulls = aok.len > 0 || bok.len > 0
+    let bad: u8 = 0
+    if nulls {
+        for k in 0..n {
+            let x: u8 = if aok.len == 0 { 1 } else { aok[if whole { k } else { li[k].to_u64() }] }
+            let y: u8 = if bok.len == 0 { 1 } else { bok[ri[k].to_u64()] }
+            bad = bad | (x ^ y)
+        }
+        if bad != 0 { return false }
+    }
+    match a.ty.phys() {
+        .B => { for k in 0..n {
+            let p = if whole { k } else { li[k].to_u64() }
+            if a.b[p] != b.b[ri[k].to_u64()] { if aok.len == 0 || aok[p] != 0 { bad = 1 } }
+        } }
+        .I => {
+            let xs: [i64] = a.i
+            let ys: [i64] = b.i
+            if nulls && aok.len > 0 {
+                for k in 0..n {
+                    let p = if whole { k } else { li[k].to_u64() }
+                    if xs[p] != ys[ri[k].to_u64()] { bad = bad | aok[p] }
+                }
+            } else if whole { for k in 0..n { if xs[k] != ys[ri[k].to_u64()] { bad = 1 } } } else { for k in 0..n { if xs[li[k].to_u64()] != ys[ri[k].to_u64()] { bad = 1 } } }
+        }
+        .F => {
+            let xs: [f64] = a.f
+            let ys: [f64] = b.f
+            for k in 0..n {
+                let p = if whole { k } else { li[k].to_u64() }
+                if f_bits(xs[p]) != f_bits(ys[ri[k].to_u64()]) { if aok.len == 0 || aok[p] != 0 { bad = 1 } }
+            }
+        }
+        .H => {
+            for k in 0..n {
+                let p = if whole { k } else { li[k].to_u64() }
+                let q = ri[k].to_u64()
+                if a.i[p] != b.i[q] || a.hi[p] != b.hi[q] { if aok.len == 0 || aok[p] != 0 { bad = 1 } }
+            }
+        }
+        .S => {
+            let ab: [u8] = a.b
+            let bb: [u8] = b.b
+            let ao: [u32] = a.off
+            let bo: [u32] = b.off
+            // Repeated dictionary entries usually meet the same row again.
+            let last: Vec<u32> = if a.dict { Vec.filled(ao.len, 0) } else { [] }
+            for k in 0..n {
+                let p = if whole { k } else { li[k].to_u64() }
+                if aok.len > 0 && aok[p] == 0 { continue }
+                let q = ri[k].to_u64()
+                let s = p
+                if a.dict {
+                    s = a.codes[p].to_u64()
+                    if last[s] == ri[k] + 1 { continue }
+                }
+                let t = if b.dict { b.codes[q].to_u64() } else { q }
+                if !same_text(ab, ao[s].to_u64(), ao[s + 1].to_u64(), bb, bo[t].to_u64(), bo[t + 1].to_u64()) { return false }
+                if a.dict { last[s] = ri[k] + 1 }
+            }
+        }
+        .T => {
+            // What lies below a NULL says nothing.
+            let (ls, rs): (Vec<u32>, Vec<u32>) = ([], [])
+            if aok.len > 0 { for k in 0..n {
+                let p = if whole { k } else { li[k].to_u64() }
+                if aok[p] != 0 {
+                    ls.push(p.to_u32())
+                    rs.push(ri[k])
+                }
+            } }
+            for k in 0..a.kids.len() { if !(if aok.len > 0 { pairs_same(a.kids[k], ls, false, b.kids[k], rs) } else { pairs_same(a.kids[k], li, whole, b.kids[k], ri) }) { return false } }
+        }
+        _ => { for k in 0..n { if !same_val(a, if whole { k } else { li[k].to_u64() }, b, ri[k].to_u64()) { return false } } }
+    }
+    bad == 0
+}
+
+/// Whether the one value of `a` equals the rows `ri` of `b`.
+fn one_same(a: Col, b: Col, ri: [u32]) -> bool {
+    let n = ri.len
+    let there: u8 = if a.is_ok(0) { 1 } else { 0 }
+    let bad: u8 = 0
+    if b.ok.len() > 0 {
+        let ok: [u8] = b.ok
+        for q in ri { bad = bad | (ok[q.to_u64()] ^ there) }
+    } else if there == 0 { return n == 0 }
+    if bad != 0 || there == 0 { return bad == 0 }
+    match b.ty.phys() {
+        .B => {
+            for q in ri { bad = bad | (b.b[q.to_u64()] ^ a.b[0]) }
+            bad == 0
+        }
+        .I => {
+            let v = a.i[0]
+            let ys: [i64] = b.i
+            let x: i64 = 0
+            for q in ri { x = x | (ys[q.to_u64()] ^ v) }
+            x == 0
+        }
+        .F => {
+            let v = f_bits(a.f[0])
+            let ys: [f64] = b.f
+            for q in ri { if f_bits(ys[q.to_u64()]) != v { bad = 1 } }
+            bad == 0
+        }
+        _ => {
+            let s = a.str_at(0)
+            let bb: [u8] = b.b
+            let bo: [u32] = b.off
+            let last: u32 = SKIP
+            for q in ri {
+                if q == last { continue }
+                if !same_text(s, 0, s.len, bb, bo[q.to_u64()].to_u64(), bo[q.to_u64() + 1].to_u64()) { return false }
+                last = q
+            }
+            true
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+fn same_text(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64) -> bool {
+    let n = a1 - a0
+    if n != b1 - b0 { return false }
+    if n >= 8 {
+        // The first and the last eight bytes are all there is of most.
+        let differ = (std.bytes.load_u64_le(a, a0) ^ std.bytes.load_u64_le(b, b0)) | (std.bytes.load_u64_le(a, a1 - 8) ^ std.bytes.load_u64_le(b, b1 - 8))
+        if n <= 16 || differ != 0 { return differ == 0 }
+        let at: u64 = 8
+        while at + 8 < n {
+            if std.bytes.load_u64_le(a, a0 + at) != std.bytes.load_u64_le(b, b0 + at) { return false }
+            at += 8
+        }
+        return true
+    }
+    if n >= 4 { return std.bytes.load_u32_le(a, a0) == std.bytes.load_u32_le(b, b0) && std.bytes.load_u32_le(a, a1 - 4) == std.bytes.load_u32_le(b, b1 - 4) }
+    for i in 0..n { if a[a0 + i] != b[b0 + i] { return false } }
+    true
+}
+
+/// The first row of each group numbered `from` or later, by group number.
+fn firsts(ids: [u32], from: u64, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(n - from, 0)
+    if n == from { return out }
+    for k in 0..ids.len {
+        let i = ids.len - 1 - k
+        let g = ids[i].to_u64()
+        if g >= from { out[g - from] = i.to_u32() }
+    }
+    out
+}

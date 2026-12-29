@@ -1,0 +1,482 @@
+namespace monodons
+
+// Finds matches of ordinary patterns, and what their groups hold, by trying one way after another and stepping back when
+// it leads nowhere. Most patterns hardly ever step back, which makes this much faster than following all ways at once.
+// Patterns with flags, properties or some characters beyond ASCII in a class are left to the library, and so is a text on
+// which this takes too long. The first way to match counts, as in RE2.
+
+@derive(Copy, Eq)
+enum RK { Empty, Lit, Set, Cat, Alt, Group, Rep, Begin, End, Word, NotWord }
+/// A part of a pattern. `cap` is a group's number, or 0; `lo` and `hi` say how often the only kid comes, -1 for no limit.
+struct RxTree { k: RK, kids: Vec<RxTree> = [], b: Vec<u8> = [], set: Vec<u8> = [], cap: u64 = 0, lo: i64 = 1, hi: i64 = 1, lazy: bool = false }
+fn RxTree.null(t: RxTree) -> bool {
+    match t.k {
+        .Lit | .Set => false,
+        .Cat | .Group => t.kids.find_index({ x => !x.null() }) is .None,
+        .Alt => t.kids.find_index({ x => x.null() }) is .Some(_),
+        .Rep => t.lo == 0 || t.kids[0].null(),
+        _ => true,
+    }
+}
+
+/// Reads what `re2` wrote. `odd` says that something is in it that this cannot do.
+struct RxText { s: Vec<u8>, at: u64 = 0, dot: bool, groups: u64 = 0, odd: bool = false }
+fn RxText.next(p: RxText) -> u8 { if p.at < p.s.len() { p.s[p.at] } else { 0 } }
+fn RxText.sees(p: RxText, t: str) -> bool { std.bytes.starts_with(p.s[p.at..p.s.len()], t) }
+/// A set by the first byte of its characters. Those beyond ASCII are all in or all out.
+fn byte_set(c: Chars) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(256, if c.more { 1 } else { 0 })
+    for i in 0..128u64 { out[i] = (if i < 64 { c.a >> i } else { c.b >> (i - 64) } & 1).to_u8() }
+    out
+}
+/// One character, which may be written as `\x{…}`.
+fn RxText.rune(mut p: RxText) -> u32 {
+    if !p.sees("\\x{") {
+        if p.next() == '\\' || p.at >= p.s.len() { p.odd = true }
+        let (c, n) = if p.at < p.s.len() { first_char(p.s[p.at..p.s.len()]) } else { (0u32, 1u64) }
+        p.at += n
+        return c
+    }
+    p.at += 3
+    let x: u32 = 0
+    while p.at < p.s.len() && p.next() != '}' {
+        let d = p.next()
+        x = x * 16 + (if d <= '9' { d - '0' } else { (d | 32) - 'a' + 10 }).to_u32()
+        p.at += 1
+    }
+    p.at += 1
+    x
+}
+fn RxText.class(mut p: RxText) -> RxTree {
+    p.at += 1
+    let not = p.next() == '^'
+    if not { p.at += 1 }
+    let rs: Vec<(u32, u32)> = []
+    while p.at < p.s.len() && p.next() != ']' && !p.odd {
+        let lo = p.rune()
+        let hi = lo
+        if p.next() == '-' {
+            p.at += 1
+            hi = p.rune()
+        }
+        rs.push((lo, hi))
+    }
+    p.at += 1
+    let some = rune_set(rs, false)
+    if some.more {
+        // Either every character beyond ASCII or none.
+        let all = false
+        for (a, b) in rs { if a <= 128 && b == RUNE_MAX { all = true } }
+        if !all { p.odd = true }
+    }
+    RxTree { k: .Set, set: byte_set(if not { Chars { a: some.a ^ std.u64.MAX, b: some.b ^ std.u64.MAX, more: !some.more } } else { some }) }
+}
+fn RxText.any(mut p: RxText) -> RxTree {
+    let t = RxTree { k: .Alt }
+    t.kids.push(p.row())
+    while p.next() == '|' && !p.odd {
+        p.at += 1
+        t.kids.push(p.row())
+    }
+    if t.kids.len() == 1 { if (try t.kids.pop()).ok() is .Some(x) { return x } }
+    t
+}
+fn RxText.row(mut p: RxText) -> RxTree {
+    let t = RxTree { k: .Cat }
+    while p.at < p.s.len() && p.next() != '|' && p.next() != ')' && !p.odd {
+        let x = p.one()
+        let c = p.next()
+        if p.at < p.s.len() && (c == '*' || c == '+' || c == '?' || c == '{') {
+            let (lo, hi) = if c == '*' { (0i64, -1i64) } else if c == '+' { (1i64, -1i64) } else { (0i64, 1i64) }
+            p.at += 1
+            if c == '{' {
+                lo = p.number()
+                hi = lo
+                if p.next() == ',' {
+                    p.at += 1
+                    hi = if p.next() == '}' { -1 } else { p.number() }
+                }
+                p.at += 1
+            }
+            let lazy = p.next() == '?'
+            if lazy { p.at += 1 }
+            if x.null() || hi == 0 || c != '?' && has_groups(x) { p.odd = true }
+            if x.k == .Lit && x.b.len() == 1 {
+                let set: Vec<u8> = Vec.filled(256, 0)
+                set[x.b[0].to_u64()] = 1
+                x = RxTree { k: .Set, set }
+            }
+            let r = RxTree { k: .Rep, lo, hi, lazy }
+            r.kids.push(move x)
+            t.kids.push(move r)
+            continue
+        }
+        let n = t.kids.len()
+        if x.k == .Lit && n > 0 && t.kids[n - 1].k == .Lit { t.kids[n - 1].b.push_bytes(x.b) } else { t.kids.push(move x) }
+    }
+    t
+}
+fn has_groups(t: RxTree) -> bool { t.cap > 0 || t.kids.find_index({ x => has_groups(x) }) is .Some(_) }
+fn RxText.number(mut p: RxText) -> i64 {
+    let n: i64 = 0
+    while dig(p.next()) {
+        n = times10(n, p.next())
+        p.at += 1
+    }
+    n
+}
+fn RxText.one(mut p: RxText) -> RxTree {
+    let c = p.next()
+    match c {
+        '(' => {
+            if p.sees("(?s:.)") {
+                p.at += 6
+                return RxTree { k: .Set, set: Vec.filled(256, 1) }
+            }
+            let g = RxTree { k: .Group }
+            if p.sees("(?:") { p.at += 3 } else if p.sees("(?") {
+                p.odd = true
+                return g
+            } else {
+                p.at += 1
+                p.groups += 1
+                g.cap = p.groups
+            }
+            g.kids.push(p.any())
+            p.at += 1
+            return g
+        }
+        '[' => return p.class(),
+        '.' => {
+            p.at += 1
+            let set: Vec<u8> = Vec.filled(256, 1)
+            if !p.dot { set[10] = 0 }
+            return RxTree { k: .Set, set }
+        }
+        '^' | '$' => {
+            p.at += 1
+            return RxTree { k: if c == '^' { .Begin } else { .End } }
+        }
+        '\\' => {
+            let d = if p.at + 1 < p.s.len() { p.s[p.at + 1] } else { 0 }
+            if d != 'x' {
+                p.at += 2
+                return RxTree { k: match d { 'A' => .Begin, 'z' => .End, 'b' => .Word, 'B' => .NotWord, _ => {
+                    p.odd = true
+                    .Empty
+                } } }
+            }
+        }
+        _ => {}
+    }
+    let x = p.rune()
+    let b: Vec<u8> = []
+    if x > RUNE_MAX || (x >= 0xD800 && x <= 0xDFFF) { p.odd = true } else { let _ = b.push_scalar(x) }
+    RxTree { k: .Lit, b }
+}
+
+/// `Run` takes characters of set `a`, at least `b` and at most `c`: as many as there are, stepping back one at a time;
+/// `Few` as few as will do; `All` as many as there are, where what follows can never start with one of them.
+@derive(Copy, Eq)
+enum XK { Lit, One, Run, Few, All, Split, Jump, Save, Begin, End, Word, NotWord, Match }
+@derive(Copy)
+struct XOp { k: XK, a: u32 = 0, b: u32 = 0, c: u32 = 0 }
+const NONE32: u32 = 0xFFFFFFFF
+struct Rx {
+    code: Vec<XOp> = []
+    lits: Vec<u8> = []
+    /// Sets one after another, 256 bytes each, and for each the only byte outside it, or 256.
+    sets: Vec<u8> = []
+    stops: Vec<u32> = []
+    /// What a match starts with, unless it can be empty; the byte when there is only one, else 256.
+    first: Vec<u8> = []
+    lead: u32 = 256
+    empty: bool = false
+    /// Whether it only matches at the start of a text.
+    begins: bool = false
+    /// The set of characters a match starts with any number of: none starts further on in a run of them that has none at its start.
+    run: Option<u64> = .None
+    groups: u64 = 0
+}
+@derive(Copy)
+struct XBack { k: XK, pc: u32, pos: u32, lo: u32 }
+/// Where the groups of the last match are: a start and an end each, all ones for those that took no part.
+struct RxWork { caps: Vec<u32> = [], back: Vec<XBack> = [], steps: u64 = 0 }
+
+fn rx_own(text: str, dot: bool) -> Option<Rx> {
+    let b: [u8] = text
+    let p = RxText { s: b.to_vec(), dot }
+    let t = p.any()
+    if p.odd || p.at != p.s.len() { return .None }
+    let r = Rx { groups: p.groups }
+    if !r.emit(t) { return .None }
+    r.code.push(XOp { k: .Match })
+    for i in 0..r.code.len() { if r.code[i].k == .Run || r.code[i].k == .Few {
+        // When the next thing never starts with one of these characters there is only one place to stop.
+        let next: Vec<u8> = Vec.filled(256, 0)
+        let seen: Vec<bool> = Vec.filled(r.code.len(), false)
+        let how = r.starts(i + 1, mut next, mut seen)
+        let meets = how & 2 != 0 || (r.code[i].k == .Few && how & 1 != 0)
+        for b in 0..256u64 { if next[b] & r.sets[r.code[i].a.to_u64() * 256 + b] != 0 { meets = true } }
+        if !meets { r.code[i].k = .All }
+    } }
+    let first: Vec<u8> = Vec.filled(256, 0)
+    let seen: Vec<bool> = Vec.filled(r.code.len(), false)
+    let how = r.starts(0, mut first, mut seen)
+    r.first = move first
+    r.empty = how != 0
+    let n: u64 = 0
+    for b in 0..256u64 { if r.first[b] != 0 {
+        n += 1
+        r.lead = b.to_u32()
+    } }
+    if n != 1 { r.lead = 256 }
+    let k: u64 = 0
+    while r.code[k].k == .Save { k += 1 }
+    r.begins = r.code[k].k == .Begin
+    if (r.code[k].k == .Run || r.code[k].k == .Few || r.code[k].k == .All) && r.code[k].c == NONE32 { r.run = .Some(r.code[k].a.to_u64() * 256) }
+    .Some(r)
+}
+fn Rx.set(mut r: Rx, set: Vec<u8>) -> u32 {
+    let id = r.stops.len().to_u32()
+    r.sets.push_bytes(set)
+    let out: u64 = 0
+    let stop: u32 = 256
+    for b in 0..256u64 { if set[b] == 0 {
+        out += 1
+        stop = b.to_u32()
+    } }
+    r.stops.push(if out == 1 { stop } else { 256 })
+    id
+}
+/// Writes the steps for a part; says whether it could.
+fn Rx.emit(mut r: Rx, t: RxTree) -> bool {
+    if r.code.len() > 2000 { return false }
+    match t.k {
+        .Empty => {}
+        .Lit => {
+            r.code.push(XOp { k: .Lit, a: r.lits.len().to_u32(), b: t.b.len().to_u32() })
+            r.lits.push_bytes(t.b)
+        }
+        .Set => {
+            let id = r.set(t.set)
+            r.code.push(XOp { k: .One, a: id })
+        }
+        .Cat => { for x in t.kids { if !r.emit(x) { return false } } }
+        .Group => {
+            if t.cap > 0 { r.code.push(XOp { k: .Save, a: (2 * t.cap).to_u32() }) }
+            for x in t.kids { if !r.emit(x) { return false } }
+            if t.cap > 0 { r.code.push(XOp { k: .Save, a: (2 * t.cap + 1).to_u32() }) }
+        }
+        .Alt => {
+            let ends: Vec<u64> = []
+            for i in 0..t.kids.len() {
+                let at = r.code.len()
+                let last = i + 1 == t.kids.len()
+                if !last { r.code.push(XOp { k: .Split, a: (at + 1).to_u32() }) }
+                if !r.emit(t.kids[i]) { return false }
+                if !last {
+                    ends.push(r.code.len())
+                    r.code.push(XOp { k: .Jump })
+                    r.code[at].b = r.code.len().to_u32()
+                }
+            }
+            for e in ends { r.code[e].a = r.code.len().to_u32() }
+        }
+        .Rep => {
+            let x = t.kids[0]
+            if x.k == .Set {
+                let id = r.set(x.set)
+                r.code.push(XOp { k: if t.lazy { .Few } else { .Run }, a: id, b: t.lo.to_u32(), c: if t.hi < 0 { NONE32 } else { t.hi.to_u32() } })
+                return true
+            }
+            for _ in 0..t.lo { if !r.emit(x) { return false } }
+            let skips: Vec<u64> = []
+            for _ in 0..if t.hi < 0 { 1 } else { t.hi - t.lo } {
+                skips.push(r.code.len())
+                r.code.push(XOp { k: .Split })
+                if !r.emit(x) { return false }
+                if t.hi < 0 { r.code.push(XOp { k: .Jump, a: skips[0].to_u32() }) }
+            }
+            let out = r.code.len().to_u32()
+            for s in skips {
+                let go = (s + 1).to_u32()
+                r.code[s].a = if t.lazy { out } else { go }
+                r.code[s].b = if t.lazy { go } else { out }
+            }
+        }
+        .Begin => { r.code.push(XOp { k: .Begin }) }
+        .End => { r.code.push(XOp { k: .End }) }
+        .Word => { r.code.push(XOp { k: .Word }) }
+        .NotWord => { r.code.push(XOp { k: .NotWord }) }
+    }
+    true
+}
+/// Marks the bytes that what follows step `pc` can start with. Gives 1 when it can also match nothing, and 2 when a place in
+/// the text decides.
+fn Rx.starts(r: Rx, pc: u64, mut out: Vec<u8>, mut seen: Vec<bool>) -> u32 {
+    if seen[pc] { return 0 }
+    seen[pc] = true
+    let op = r.code[pc]
+    match op.k {
+        .Lit => {
+            out[r.lits[op.a.to_u64()].to_u64()] = 1
+            0
+        }
+        .One | .Run | .Few | .All => {
+            for b in 0..256u64 { out[b] = out[b] | r.sets[op.a.to_u64() * 256 + b] }
+            if op.k != .One && op.b == 0 { r.starts(pc + 1, mut out, mut seen) } else { 0 }
+        }
+        .Split => r.starts(op.a.to_u64(), mut out, mut seen) | r.starts(op.b.to_u64(), mut out, mut seen),
+        .Jump => r.starts(op.a.to_u64(), mut out, mut seen),
+        .Save => r.starts(pc + 1, mut out, mut seen),
+        // Nothing comes after the end, wherever a run before it stops.
+        .End => 4,
+        .Begin | .Word | .NotWord => 2 | r.starts(pc + 1, mut out, mut seen),
+        .Match => 1,
+    }
+}
+
+@inline
+fn is_word(s: [u8], at: u64) -> bool { at < s.len && (dig(s[at]) || (s[at] | 32 >= 'a' && s[at] | 32 <= 'z') || s[at] == '_') }
+/// Where the character at `at` ends.
+@inline
+fn past_char(s: [u8], at: u64) -> u64 {
+    let k = at + 1
+    while k < s.len && s[k] & 0xC0 == 0x80 { k += 1 }
+    k
+}
+
+/// The first match at or after `at`: 1 when there is one, 0 when not, -1 when finding out takes too long.
+fn Rx.find(r: Rx, s: [u8], at: u64, mut w: RxWork) -> i32 {
+    w.steps = 0
+    if r.begins { return if at > 0 { 0 } else { r.here(s, 0, mut w) } }
+    let p = at
+    loop {
+        if !r.empty {
+            if r.lead < 256 { p = if p < s.len { std.bytes.find_byte(s, p, s.len, r.lead.to_u8()) } else { s.len } } else { while p < s.len && r.first[s[p].to_u64()] == 0 { p += 1 } }
+            if p >= s.len { return 0 }
+        }
+        let got = r.here(s, p, mut w)
+        if got != 0 { return got }
+        if p >= s.len { return 0 }
+        let within = if r.run is .Some(k) { r.sets[k + s[p].to_u64()] != 0 } else { false }
+        p = past_char(s, p)
+        if within { if r.run is .Some(k) { while p < s.len && r.sets[k + s[p].to_u64()] != 0 { p += 1 } } }
+    }
+}
+/// The match that starts at `from`, if there is one.
+fn Rx.here(r: Rx, s: [u8], from: u64, mut w: RxWork) -> i32 {
+    let slots = 2 * r.groups + 2
+    if w.caps.len() != slots { w.caps = Vec.filled(slots, NONE32) } else { for x in mut w.caps { x = NONE32 } }
+    w.back.clear()
+    let most = 5000 + 50 * s.len
+    let code: [XOp] = r.code
+    let sets: [u8] = r.sets
+    let pc: u64 = 0
+    let pos = from
+    loop {
+        w.steps += 1
+        if w.steps > most { return -1 }
+        let op = code[pc]
+        let ok = true
+        match op.k {
+            .Lit => {
+                let n = op.b.to_u64()
+                let a = op.a.to_u64()
+                ok = s.len - pos >= n
+                if ok {
+                    for k in 0..n { if s[pos + k] != r.lits[a + k] { ok = false } }
+                    pos += n
+                }
+            }
+            .One => {
+                ok = pos < s.len && sets[op.a.to_u64() * 256 + s[pos].to_u64()] != 0
+                if ok { pos = past_char(s, pos) }
+            }
+            .All | .Run | .Few => {
+                let set = sets[op.a.to_u64() * 256..op.a.to_u64() * 256 + 256]
+                let n: u32 = 0
+                let end = pos
+                // As many as it takes; then, but for `Few`, as many as there are.
+                while n < op.b && end < s.len && set[s[end].to_u64()] != 0 {
+                    end = past_char(s, end)
+                    n += 1
+                }
+                ok = n == op.b
+                if ok && op.k != .Few {
+                    let lo = end
+                    if op.c == NONE32 {
+                        let stop = r.stops[op.a.to_u64()]
+                        if stop < 256 { if end < s.len { end = std.bytes.find_byte(s, end, s.len, stop.to_u8()) } } else { while end < s.len && set[s[end].to_u64()] != 0 { end += 1 } }
+                    } else { while n < op.c && end < s.len && set[s[end].to_u64()] != 0 {
+                        end = past_char(s, end)
+                        n += 1
+                    } }
+                    if op.k == .Run && end > lo { w.back.push(XBack { k: .Run, pc: (pc + 1).to_u32(), pos: end.to_u32(), lo: lo.to_u32() }) }
+                }
+                if ok && op.k == .Few && n < op.c { w.back.push(XBack { k: .Few, pc: pc.to_u32(), pos: end.to_u32(), lo: n }) }
+                pos = end
+            }
+            .Split => {
+                w.back.push(XBack { k: .Split, pc: op.b, pos: pos.to_u32(), lo: 0 })
+                pc = op.a.to_u64()
+                continue
+            }
+            .Jump => {
+                pc = op.a.to_u64()
+                continue
+            }
+            .Save => {
+                let k = op.a.to_u64()
+                if w.back.len() > 0 { w.back.push(XBack { k: .Save, pc: op.a, pos: w.caps[k], lo: 0 }) }
+                w.caps[k] = pos.to_u32()
+            }
+            .Begin => { ok = pos == 0 }
+            .End => { ok = pos == s.len }
+            .Word | .NotWord => { ok = ((pos > 0 && is_word(s, pos - 1)) != is_word(s, pos)) == (op.k == .Word) }
+            .Match => {
+                w.caps[0] = from.to_u32()
+                w.caps[1] = pos.to_u32()
+                return 1
+            }
+        }
+        if ok {
+            pc += 1
+            continue
+        }
+        // Back to the last place with another way to go on.
+        loop {
+            w.steps += 1
+            let n = w.back.len()
+            if n == 0 { return 0 }
+            let b = w.back[n - 1]
+            if b.k == .Save {
+                w.caps[b.pc.to_u64()] = b.pos
+                w.back.truncate(n - 1)
+                continue
+            }
+            pc = b.pc.to_u64()
+            pos = b.pos.to_u64()
+            if b.k == .Run {
+                pos -= 1
+                while pos > b.lo.to_u64() && s[pos] & 0xC0 == 0x80 { pos -= 1 }
+                if pos > b.lo.to_u64() { w.back[n - 1].pos = pos.to_u32() } else { w.back.truncate(n - 1) }
+                break
+            }
+            if b.k == .Few {
+                let op = code[pc]
+                if pos >= s.len || sets[op.a.to_u64() * 256 + s[pos].to_u64()] == 0 {
+                    w.back.truncate(n - 1)
+                    continue
+                }
+                pos = past_char(s, pos)
+                if b.lo + 1 < op.c { w.back[n - 1] = XBack { k: .Few, pc: b.pc, pos: pos.to_u32(), lo: b.lo + 1 } } else { w.back.truncate(n - 1) }
+                pc += 1
+                break
+            }
+            w.back.truncate(n - 1)
+            break
+        }
+    }
+}

@@ -1,0 +1,71 @@
+/// The start of a page without the rest of it.
+namespace parquet
+
+/// Whether a page can be unpacked a piece at a time.
+pub fn stops_early(codec: CompressionCodec) -> bool { codec == .Snappy || codec == .Zstd }
+/// A page that is unpacked a piece at a time, as far as somebody wants it.
+pub struct Flow {
+    codec: CompressionCodec
+    /// How much of what is in the file is used up.
+    at: u64 = 0
+    /// How long the page is, for Snappy, whose text says so at its start.
+    whole: u64 = 0
+    zstd: Vec<std.compress.zstd.Decoder> = []
+}
+pub fn Flow.new(codec: CompressionCodec, len: u64) -> Flow {
+    Flow { codec, zstd: if codec == .Zstd { [std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: len, max_window: MAX_PAGE_BYTES })] } else { [] } }
+}
+/// Adds to `out` until it has `want` bytes or a few more, or fails when there are fewer. `src` is the page as it is in the file, whose end may
+/// be missing. The first `gone` bytes of `out` are not needed any more; returns how many of them it let go of.
+pub fn Flow.fill(mut f: Flow, src: [u8], want: u64, gone: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    if want <= out.len() { return 0 }
+    if f.codec == .Snappy {
+        f.snappy(src, want, mut out)?
+        return 0
+    }
+    // What refers to earlier bytes finds them in the decoder.
+    let left = out.len() - gone
+    if gone > 0 {
+        out.copy_within(0, gone, left)
+        out.truncate(left)
+    }
+    while out.len() < want - gone {
+        if f.at == src.len { fail .Truncated }
+        f.at += f.zstd[0].step(src[f.at..src.len]) catch { _ => fail .InvalidZstd }
+        out.push_bytes(f.zstd[0].take_pending(0) catch { _ => fail .InvalidZstd })
+    }
+    gone
+}
+/// Snappy looks for earlier bytes in `out` itself.
+fn Flow.snappy(mut f: Flow, src: [u8], want: u64, mut out: Vec<u8>) fails { Error } {
+    if f.at == 0 {
+        let (whole, pos): (u64, u64) = match bind.read_uleb128(src, 0u64) {
+            .Ok { value, next } => (value, next),
+            .Truncated => fail .InvalidSnappy,
+            .Overflow => fail .InvalidSnappy,
+        }
+        if whole > MAX_PAGE_BYTES || pos > 5u64 { fail .InvalidSnappy }
+        f.whole = whole
+        f.at = pos
+    }
+    if want > f.whole { fail .Truncated }
+    let op: u64 = out.len()
+    // As much at a time as a block of Zstandard has: many ask for a few bytes more than they were given.
+    let stop: u64 = want.max_with(op + 131072u64).min_with(f.whole)
+    // One piece can go past `stop` by as much as an encoder looks at in one go.
+    let most: u64 = f.whole.min_with(stop + 65536u64)
+    let need: u64 = most + SNAPPY_SLACK
+    out.resize_u8(need, 0u8)
+    {
+        let dst: [u8] = out.slice_mut(0u64, need)
+        while op < stop {
+            if src.len() >= SNAPPY_SLACK && f.at <= src.len() - SNAPPY_SLACK { snappy_decode_fast(src, mut dst, stop, mut f.at, mut op) }
+            if op > most { fail .InvalidSnappy }
+            if op < stop {
+                let was: u64 = op
+                if snappy_decode_slow(src, mut dst, most, mut f.at, mut op, true) || op == was { fail .InvalidSnappy }
+            }
+        }
+    }
+    out.truncate(op)
+}

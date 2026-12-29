@@ -1,0 +1,417 @@
+namespace monodons
+
+// BIT: a row of bits. A column keeps seven of them in each byte, the first one highest, and in the lowest place whether more
+// bytes of them follow. The last byte of a value says how many bits of the one before it count. That way the bytes of two
+// values compare as DuckDB compares the bits: the first difference decides, and of two that begin alike the shorter one is first.
+//
+// DuckDB itself keeps them as bytes with eight bits each, after one that says how many of the first ones do not count. These
+// are the bytes that Arrow hands out and that `greatest`, `least` and quantiles compare. What it hashes and sorts by has a byte for
+// each bit: 2 for a zero and 3 for a one.
+
+fn t_bit() -> Type { Type { k: .Bit } }
+fn has_bit(t: Type) -> bool { t.k == .Bit || t.kids.any({ k => has_bit(k) }) }
+
+@inline
+// A NULL among them may lie there as an empty text.
+fn bit_len(s: [u8]) -> u64 { if s.len == 0 { 0 } else { (s.len - 2) * 7 + s[s.len - 1].to_u64() } }
+@inline
+fn bit_at(s: [u8], i: u64) -> bool { (s[i / 7] >> (7 - i % 7).to_u8()) & 1 != 0 }
+/// Appends a value of `n` bits, at least one.
+@inline
+fn put_bits(mut out: Vec<u8>, n: u64, at: |u64| -> bool) {
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = 0
+        let k: u64 = 0
+        while k < 7 {
+            b = b << 1
+            if i + k < n { if at(i + k) { b = b | 1 } }
+            k += 1
+        }
+        i += 7
+        out.push_byte(b << 1 | (if i < n { 1u8 } else { 0u8 }))
+    }
+    out.push_byte((n - (n - 1) / 7 * 7).to_u8())
+}
+/// How many bits its first byte lacks as DuckDB keeps it.
+fn bits_short(s: [u8]) -> i64 { ((8 - bit_len(s) % 8) % 8).to_i64() }
+/// A value as DuckDB keeps it.
+fn raw_bits(s: [u8], mut out: Vec<u8>) {
+    let n = bit_len(s)
+    let pad = (8 - n % 8) % 8
+    out.push_byte(pad.to_u8())
+    // The bits that do not count are ones.
+    let b: u8 = if pad == 0 { 0 } else { 255 }
+    for i in 0..n {
+        b = b << 1 | (if bit_at(s, i) { 1u8 } else { 0u8 })
+        if (i + pad) % 8 == 7 { out.push_byte(b) }
+    }
+}
+fn long_bits(s: [u8], mut out: Vec<u8>) { for i in 0..bit_len(s) { out.push_byte(if bit_at(s, i) { 3 } else { 2 }) } }
+/// A column whose BIT values, wherever they are in it, are DuckDB's bytes, or if `long` those it hashes (which in a map are the same), or
+/// the other way around.
+fn as_raw_bits(c: Col, to: Type, long: bool) -> Col {
+    if !has_bit(c.ty) && !has_bit(to) { return c.clone() }
+    if c.ty.k != .Bit && to.k != .Bit {
+        let r = c.clone()
+        r.ty = to.clone()
+        for i in 0..c.kids.len() { r.kids[i] = as_raw_bits(c.kids[i], if to.k == .Map { child_type(to) } else { to.kids[i].clone() }, long && to.k != .Map) }
+        return r
+    }
+    let r = Col.new(to)
+    for i in 0..c.stored() {
+        if !c.is_ok(i) {
+            r.push_null()
+            continue
+        }
+        let s = c.str_at(i)
+        if to.k == .Bit {
+            let pad = s[0].to_u64()
+            put_bits(mut r.b, (s.len - 1) * 8 - pad, { q => (s[1 + (q + pad) / 8] >> (7 - (q + pad) % 8).to_u8()) & 1 != 0 })
+        } else if long { long_bits(s, mut r.b) } else { raw_bits(s, mut r.b) }
+        r.end_s()
+    }
+    r.like(c)
+}
+/// The type `as_raw_bits` gives.
+fn raw_type(t: Type) -> Type {
+    if t.k == .Bit { return t_k(.Blob) }
+    let r = t.clone()
+    for i in 0..t.kids.len() { r.kids[i] = raw_type(t.kids[i]) }
+    r
+}
+fn raw_expr(e: Expr) -> Expr { if has_bit(e.ty) { call("raw_bits", [e.clone()], raw_type(e.ty)) } else { e.clone() } }
+/// The same with what DuckDB hashes.
+fn long_expr(e: Expr) -> Expr { if has_bit(e.ty) { call("bitstring_byte_comparable", [e.clone()], raw_type(e.ty)) } else { e.clone() } }
+fn from_raw(e: Expr, t: Type) -> Expr { call("raw_bits", [e.clone()], t) }
+
+/// What is wrong with a text that is to be bits, or nothing. After an `x` they are written four at a time.
+fn bits_fault(s: [u8]) -> str {
+    let hex = s.len > 0 && s[0] == 'x'
+    if hex && s.len == 1 { return "Cannot cast empty string to BIT" }
+    for i in (if hex { 1u64 } else { 0u64 })..s.len { if if hex { hex_digit(s[i]) is .None } else { s[i] != '0' && s[i] != '1' } {
+        let e = i + 1
+        while e < s.len && s[e] & 0xC0 == 0x80 { e += 1 }
+        return "Invalid character encountered in string -> bit conversion: '${std.text.from_utf8_lossy(s[i..e])}'"
+    } }
+    ""
+}
+/// Reads text as bits. No text at all is one bit, as in DuckDB.
+fn read_bits(mut out: Col, s: [u8]) {
+    if s.len == 0 { put_bits(mut out.b, 1, { _ => false }) } else if s[0] == 'x' { put_bits(mut out.b, (s.len - 1) * 4, { i => ((hex_digit(s[1 + i / 4]) ?? 0) >> (3 - i % 4).to_u8()) & 1 != 0 }) } else { put_bits(mut out.b, s.len, { i => s[i] == '1' }) }
+    out.end_s()
+}
+/// A column of them as text.
+fn bit_words(c: Col) -> Col {
+    let r = Col.new(t_str())
+    for i in 0..c.stored() {
+        if c.is_ok(i) {
+            push_bit_text(mut r.b, c.str_at(i))
+            r.end_s()
+        } else { r.push_null() }
+    }
+    r.like(c)
+}
+fn push_bit_text(mut out: Vec<u8>, s: [u8]) { for i in 0..bit_len(s) { out.push_byte(if bit_at(s, i) { '1' } else { '0' }) } }
+
+/// How many bits the values of a type have, for those whose bits can be had.
+fn bit_width(t: Type) -> u64 {
+    match t.k { .Bool => 8, .Int | .Float => t.p.to_u64(), .Huge | .UHuge => 128, _ => 0 }
+}
+fn no_json_bits() -> Err { Err { kind: "Not implemented", msg: "Cannot read a value of type BIT from a json file" } }
+/// Casts to BIT and from it, but for those from text and to it.
+fn cast_bits(c: Col, to: Type, soft: bool) -> Col fails { Err } {
+    let from = c.ty
+    let r = Col.new(to)
+    let other: view Type = if from.k == .Bit { to } else { from }
+    let w = bit_width(other)
+    for i in 0..c.stored() {
+        if !c.is_ok(i) {
+            r.push_null()
+            continue
+        }
+        if from.k == .Json { fail no_json_bits() }
+        if from.k == .Blob {
+            let s = c.str_at(i)
+            if s.len == 0 {
+                if !soft { fail conv_err("Cannot cast empty BLOB to BIT") }
+                r.push_null()
+                continue
+            }
+            put_bits(mut r.b, s.len * 8, { q => (s[q / 8] >> (7 - q % 8).to_u8()) & 1 != 0 })
+            r.end_s()
+            continue
+        }
+        if to.k == .Bit {
+            let v = match from.k {
+                .Bool => I128.of(if c.b[c.at(i)] != 0 { 1 } else { 0 }),
+                .Float => if w == 32 { I128.of(c.f[c.at(i)].to_f32().to_bits().to_i64()) } else { I128.of_u(c.f[c.at(i)].to_bits()) },
+                .UHuge => flipped(c.big(i)),
+                .Huge => c.big(i),
+                _ => I128.of(c.i[c.at(i)]),
+            }
+            put_bits(mut r.b, w, { q => (if w - 1 - q >= 64 { v.hi.to_u64() >> (w - 65 - q) } else { v.lo >> (w - 1 - q) }) & 1 != 0 })
+            r.end_s()
+            continue
+        }
+        let s = c.str_at(i)
+        let n = bit_len(s)
+        if to.k == .Blob {
+            let pad = (8 - n % 8) % 8
+            let b: u8 = 0
+            for q in 0..n {
+                b = b << 1 | (if bit_at(s, q) { 1u8 } else { 0u8 })
+                if (q + pad) % 8 == 7 { r.b.push_byte(b) }
+            }
+            r.end_s()
+            continue
+        }
+        if n > w {
+            if !soft { fail conv_err("Bitstring doesn't fit inside of ${if to.k == .Bool { "UINT8" } else { wire_name(to) }}") }
+            r.push_null()
+            continue
+        }
+        let (hi, lo) = (0u64, 0u64)
+        for q in 0..n {
+            hi = hi << 1 | lo >> 63
+            lo = lo << 1 | (if bit_at(s, q) { 1u64 } else { 0u64 })
+        }
+        match to.k {
+            .Bool => { r.push_b(lo != 0) }
+            .Float => { r.push_f(if w == 32 { f32.from_bits(lo.to_u32()).to_f64() } else { f64.from_bits(lo) }) }
+            .Huge => { r.push_big(I128 { lo, hi: hi.to_i64() }) }
+            .UHuge => { r.push_big(flipped(I128 { lo, hi: hi.to_i64() })) }
+            _ => {
+                // The highest bit is the sign of a type that has one.
+                let v = lo.to_i64()
+                r.push_i(if to.s == 1 && w < 64 && lo >> (w - 1) != 0 { v - (1i64 << w.to_i64()) } else { v })
+            }
+        }
+    }
+    r.like(c)
+}
+
+/// An argument that becomes BIT by itself.
+fn as_bits(e: Expr) -> Option<Expr> fails { Err } { if e.ty.k == .Bit || e.ty.k == .Null || is_str_literal(e) { .Some(cast_to(e.clone(), t_bit())?) } else { .None } }
+/// An argument that becomes an INTEGER by itself.
+fn as_small(e: Expr) -> Option<Expr> fails { Err } {
+    let t = e.ty
+    let fits = is_int_literal(e) && Col.is_ok(e.lit[0], 0) && int_fits(e.lit[0].i[0], t_i32())
+    // A literal has become a BIGINT on the way here.
+    if e.k == .Cast && t.same(t_big()) && is_str_literal(e.kids[0]) { return .Some(cast_to(e.kids[0].clone(), t_i32())?) }
+    if t.k == .Null || is_str_literal(e) || fits || t.k == .Int && (t.p < 32 || t.p == 32 && t.s == 1) { .Some(cast_to(e.clone(), t_i32())?) } else { .None }
+}
+/// The functions of bits, if one of the arguments is some. `None` leaves the call to the others.
+fn bind_bits(name: str, kids: Vec<Expr>) -> Option<Expr> fails { Err } {
+    let n = kids.len()
+    let (big, small, bits) = (t_big(), t_i32(), t_bit())
+    // Bits themselves, and not a list of them.
+    let own = n == 1 && kids[0].ty.k == .Bit
+    match name {
+        "&" | "|" | "xor" if n == 2 => if as_bits(kids[0])? is .Some(a) && as_bits(kids[1])? is .Some(b) { return .Some(call("b$name", [a, b], bits)) },
+        "<<" | ">>" if n == 2 && kids[0].ty.k == .Bit => if as_small(kids[1])? is .Some(b) { return .Some(call("b$name", [kids[0].clone(), b], bits)) },
+        "bit_not" if own => return .Some(call("b~", kids.clone(), bits)),
+        "bit_count" if own => return .Some(call("bcount", kids.clone(), big)),
+        "length" | "len" | "char_length" | "character_length" | "bit_length" if own => return .Some(call("blen", kids.clone(), big)),
+        "octet_length" if own => return .Some(call("bbytes", kids.clone(), big)),
+        "bitstring_byte_comparable" if own => return .Some(call(name, kids.clone(), t_k(.Blob))),
+        "hash" => {
+            let all: Vec<Expr> = []
+            for k in kids { all.push(long_expr(k)) }
+            return .Some(bind_fn(name, move all)?)
+        }
+        "greatest" | "least" => {
+            let ty = unify_in(kids, .Mixed, "")?
+            if !has_bit(ty) || n == 1 { return .None }
+            let all: Vec<Expr> = []
+            for k in kids { all.push(raw_expr(cast_to(k.clone(), ty)?)) }
+            return .Some(from_raw(bind_fn(name, move all)?, ty))
+        }
+        _ => return .None,
+    }
+    fail no_match(name, kids)
+}
+/// `get_bit`, `set_bit`, `bit_position` and `bitstring`, which take text written there for bits.
+fn bind_bit_fn(name: str, kids: Vec<Expr>) -> Expr fails { Err } {
+    let all: Vec<Expr> = []
+    for i in 0..kids.len() {
+        let words = name == "bitstring" && (kids[0].ty.k == .Str || kids[0].ty.k == .Enum || kids[0].ty.k == .Json)
+        let at = if i == 0 && words { Option.Some(call("bits_of", [cast_to(kids[0].clone(), t_str())?], t_bit())) } else if i == 0 || name == "bit_position" { as_bits(kids[i])? } else { as_small(kids[i])? }
+        let .Some(x) = at else { fail no_match(name, kids) }
+        all.push(x)
+    }
+    call(name, move all, if name == "set_bit" || name == "bitstring" { t_bit() } else { t_i32() })
+}
+
+fn uneven_bits(name: str) -> Err { Err { kind: "Invalid Input", msg: "Cannot ${match name { "bit_and" | "b&" => "AND", "bit_or" | "b|" => "OR", _ => "XOR" }} bit strings of different sizes" } }
+/// Two values of the same size, bit by bit. What is not a bit of theirs is the same in both and stays.
+fn join_bits(mut out: Vec<u8>, a: [u8], b: [u8], how: u8) fails { Err } {
+    if a.len != b.len || a[a.len - 1] != b[b.len - 1] { fail uneven_bits(match how { '&' => "b&", '|' => "b|", _ => "bxor" }) }
+    let e = a.len - 1
+    for i in 0..e { out.push_byte(match how { '&' => a[i] & b[i], '|' => a[i] | b[i], _ => (a[i] ^ b[i]) | (a[i] & 1) }) }
+    out.push_byte(a[e])
+}
+fn shift_bits(mut out: Vec<u8>, s: [u8], by: i64, left: bool) fails { Err } {
+    let n = bit_len(s)
+    if left && by < 0 { fail out_of("Cannot left-shift by negative number $by") }
+    let k = if by < 0 { n } else { by.to_u64() }
+    if left { put_bits(mut out, n, { q => q + k < n && bit_at(s, q + k) }) } else { put_bits(mut out, n, { q => q >= k && bit_at(s, q - k) }) }
+}
+fn turn_bits(mut out: Vec<u8>, s: [u8]) { put_bits(mut out, bit_len(s), { q => !bit_at(s, q) }) }
+/// Puts zeros in front, for a value of `long` bits.
+fn stretch_bits(mut out: Vec<u8>, s: [u8], long: i64) fails { Err } {
+    let n = bit_len(s)
+    if long < 0 { fail bad_input("The bitstring length cannot be negative") }
+    if long.to_u64() < n { fail bad_input("Length must be equal or larger than input string") }
+    let k = long.to_u64() - n
+    put_bits(mut out, n + k, { q => q >= k && bit_at(s, q - k) })
+}
+/// The functions `bind_bits` and `bind_bit_fn` make.
+fn eval_bits(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Col fails { Err } {
+    let x = vals[0].col(c)
+    match e.name {
+        "raw_bits" => return as_raw_bits(x, e.ty, false),
+        "b&" | "b|" | "bxor" => {
+            let y = vals[1].col(c)
+            let how = e.name.byte(1)
+            return each(env, vals, c, e.ty, { i, mut r =>
+                join_bits(mut r.b, x.str_at(i), y.str_at(i), how)?
+                r.end_s()
+            })?
+        }
+        "b<<" | "b>>" => {
+            let y = vals[1].col(c)
+            let left = e.name == "b<<"
+            return each(env, vals, c, e.ty, { i, mut r =>
+                shift_bits(mut r.b, x.str_at(i), y.i[y.at(i)], left)?
+                r.end_s()
+            })?
+        }
+        // Here no text at all is an error.
+        "bits_of" => {
+            for i in 0..x.stored() { if x.is_ok(i) { if Col.str_at(x, i).len == 0 { fail conv_err("Cannot cast empty string to BIT") } } }
+            return cast_col(x, e.ty, false, env)?
+        }
+        "b~" => return each(env, vals, c, e.ty, { i, mut r =>
+            turn_bits(mut r.b, x.str_at(i))
+            r.end_s()
+        }),
+        "bcount" => return each(env, vals, c, e.ty, { i, mut r =>
+            let s = x.str_at(i)
+            let n: u64 = 0
+            for k in 0..s.len - 1 { n += (s[k] & 0xFE).popcount().to_u64() }
+            r.push_i(n.to_i64())
+        }),
+        "blen" => return each(env, vals, c, e.ty, { i, mut r => r.push_i(bit_len(x.str_at(i)).to_i64()) }),
+        "bbytes" => return each(env, vals, c, e.ty, { i, mut r => r.push_i(((bit_len(x.str_at(i)) + 7) / 8).to_i64()) }),
+        "bitstring_byte_comparable" => return as_raw_bits(x, e.ty, true),
+        "get_bit" | "set_bit" => {
+            let y = vals[1].col(c)
+            let sets = vals.len() > 2
+            let z = vals[vals.len() - 1].col(c)
+            return each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let n = bit_len(s)
+                let at = y.i[y.at(i)]
+                let to = if sets { z.i[z.at(i)] } else { 0 }
+                if to != 0 && to != 1 { fail bad_input("The new bit must be 1 or 0") }
+                if at < 0 || at >= n.to_i64() { fail out_of("bit index $at out of valid range (0..${n - 1})") }
+                if !sets { r.push_i(if bit_at(s, at.to_u64()) { 1 } else { 0 }) } else {
+                    let from = r.b.len()
+                    r.b.push_bytes(s)
+                    let p = from + at.to_u64() / 7
+                    let bit = 1u8 << (7 - at.to_u64() % 7).to_u8()
+                    r.b[p] = if to == 1 { r.b[p] | bit } else { r.b[p] & (255 ^ bit) }
+                    r.end_s()
+                }
+            })?
+        }
+        "bit_position" => {
+            let y = vals[1].col(c)
+            return each(env, vals, c, e.ty, { i, mut r =>
+                let (a, b) = (x.str_at(i), y.str_at(i))
+                let (n, m) = (bit_len(a), bit_len(b))
+                let at: u64 = 0
+                let p: u64 = 0
+                while at == 0 && p + n <= m {
+                    let k: u64 = 0
+                    while k < n && bit_at(a, k) == bit_at(b, p + k) { k += 1 }
+                    if k == n { at = p + 1 }
+                    p += 1
+                }
+                r.push_i(at.to_i64())
+            })
+        }
+        "bitstring" => {
+            let y = vals[1].col(c)
+            return each(env, vals, c, e.ty, { i, mut r =>
+                stretch_bits(mut r.b, x.str_at(i), y.i[y.at(i)])?
+                r.end_s()
+            })?
+        }
+        _ => fail unsupported("The function ${e.name}"),
+    }
+}
+
+// ---------------------------------------------------------------- aggregates
+
+/// Adds a value to what a group has so far. Values of different sizes do not go together.
+fn mix_bits(mut to: Vec<u8>, b: [u8], name: str) fails { Err } {
+    if to.len() == 0 {
+        to.push_bytes(b)
+        return
+    }
+    let how: u8 = match name { "bit_and" => '&', "bit_xor" => '^', _ => '|' }
+    let e = b.len - 1
+    if to.len() != b.len || to[e] != b[e] { fail uneven_bits(name) }
+    match how {
+        '&' => { for i in 0..e { to[i] = to[i] & b[i] } }
+        '|' => { for i in 0..e { to[i] = to[i] | b[i] } }
+        _ => { for i in 0..e { to[i] = to[i] ^ (b[i] & 0xFE) } }
+    }
+}
+/// `bitstring_agg(x, least, most)`: a bit for each number from the least to the most, which is one if the number is there.
+fn bind_bit_agg(kids: Vec<Expr>) -> Expr fails { Err } {
+    let name = "bitstring_agg"
+    let unknown = "Could not retrieve required statistics. Alternatively, try by providing the statistics explicitly: BITSTRING_AGG(col, min, max) "
+    let whole = t_k(.Huge)
+    if kids[0].ty.k == .UHuge { whole = t_uhuge() } else { whole.s = 1 }
+    if kids.len() == 1 { fail bind_err(unknown) }
+    let all: Vec<Expr> = [cast_to(kids[0].clone(), whole)?]
+    for i in 1..3u64 {
+        if !settled(kids[i]) { fail must_be_constant(if i == 1 { "min" } else { "max" }, name) }
+        let v = eval_const(cast_to(kids[i].clone(), whole)?)?
+        if !v.is_ok(0) { fail bind_err(unknown) }
+        all.push(e_const(move v))
+    }
+    call(name, move all, t_bit())
+}
+fn big_words(t: Type, v: I128) -> str {
+    let t2: Vec<u8> = []
+    if t.k == .UHuge { bare_text(flipped(v), mut t2) } else { v.push_text(mut t2) }
+    std.text.from_utf8_lossy(t2)
+}
+fn Agg.add_bits(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32]) fails { Err } {
+    let x = vals[0].col(c)
+    if st.a.name != "bitstring_agg" {
+        for i in 0..c.n { if x.is_ok(i) { mix_bits(mut st.bufs[grp(g, i)], x.str_at(i), st.a.name)? } }
+        return
+    }
+    let (least, most) = (vals[1].col(c).big(0), vals[2].col(c).big(0))
+    let size = most.sub(least)
+    // From the lowest HUGEINT to the highest there are more than it can say.
+    let wide = size.hi != 0 || size.lo >= 1_000_000_000
+    for i in 0..c.n { if x.is_ok(i) {
+        let v = x.big(i)
+        if least.cmp(most) == .Greater { fail bad_input("Invalid explicit bitstring range: Minimum (${big_words(x.ty, least)}) > maximum (${big_words(x.ty, most)})") }
+        if wide { fail out_of("The range between min and max value (${big_words(x.ty, least)} <-> ${big_words(x.ty, most)}) is too large for bitstring aggregation") }
+        if v.cmp(least) == .Less || v.cmp(most) == .Greater { fail out_of("Value ${big_words(x.ty, v)} is outside of provided min and max range (${big_words(x.ty, least)} <-> ${big_words(x.ty, most)})") }
+        let k = grp(g, i)
+        if st.bufs[k].len() == 0 { put_bits(mut st.bufs[k], size.lo + 1, { _ => false }) }
+        let at = v.sub(least).lo
+        let p = at / 7
+        st.bufs[k][p] = st.bufs[k][p] | 1u8 << (7 - at % 7).to_u8()
+    } }
+}
+/// What a quantile found among DuckDB's bytes, as bits again.
+fn quantile_bits(r: Col, a: Expr) -> Col { if a.name == "quantile_disc" && has_bit(a.ty) { as_raw_bits(r, a.ty, false) } else { r.clone() } }

@@ -1,0 +1,760 @@
+namespace monodons
+
+// The first rows in some order, reading as little as possible.
+
+/// The first `k` rows of a sort, and none beside them. Where the rows come straight from files, only the sort keys are read of all of
+/// them, and the other columns once it is known which rows they are for.
+fn Run.first_pipes(mut r: Run, q: Plan, k: u64) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let from = q.kids[0]
+    let need: Vec<bool> = Vec.filled(from.width(), false)
+    for s in q.sorts { for x in facts(s.e).refs { need[x] = true } }
+    let keys: u64 = 0
+    // One number more is read as soon as its place. A text in memory is not; those of a file would have to be unpacked again.
+    let late: u64 = 0
+    let text: u64 = if from_memory(r.g, from) { 2 } else { 1 }
+    for i in 0..from.width() { if need[i] { keys += 1 } else { late += if from.fields[i].ty.phys() == .S { text } else { 1 } } }
+    if k > 0 && k <= 10000 && k * file_row(r.g, from) < TOP_BYTES && keys > 0 && late > 1 && straight(from) {
+        let none: Vec<Vec<bool>> = []
+        let slim = r.with_places(from)
+        let m = prune(mut slim, and_place(need), mut none)
+        let sorts = q.sorts.clone()
+        for s in mut sorts { remap(mut s.e, m) }
+        let ps = r.pipes(slim)?
+        let rest: Vec<Part> = []
+        if r.top(ps, sorts, slim.types(), k, mut rest)? is .Some((c, _)) {
+            let first = c.n
+            let t = table_in(from.types(), r.rows_at(unasked(from), places_in([c], m[from.width()]))?)
+            balanced("the first rows", first, t.n)?
+            return r.tab(move t)
+        }
+    }
+    if r.sorts_lean(q) is .Some((slim, f)) {
+        let ps = r.first_pipes(slim, k)?
+        r.add_op(mut ps, 0, Op.Fetch(f))
+        return ps
+    }
+    if r.first_joined(q, k)? is .Some(t) { return r.tab(slice_table(move t, 0, k.to_i64())?) }
+    let own = from.clone()
+    if q.sorts.len() == 1 && !q.sorts[0].desc && q.sorts[0].e.k == .Ref && from.k == .Agg && is_place(from, q.sorts[0].e.idx) {
+        if r.only_first(mut own, k)? is .Some(t) { return r.tab(slice_table(move t, 0, k.to_i64())?) }
+    }
+    let ps = r.pipes(own)?
+    let rest: Vec<Part> = []
+    if r.top(ps, q.sorts, from.types(), k, mut rest)? is .Some((c, _)) {
+        r.used_up(ps)
+        return r.tab(table_of(from.types(), move c))
+    }
+    let all: Vec<Pipe> = []
+    if rest.len() > 0 {
+        r.used_up(ps)
+        let more: u64 = 0
+        for x in rest { more += x.c.bytes() + x.c.n * (40 + q.sorts.len() * 8) }
+        r.hold(more)?
+        all = r.sort_held(move rest, from.types(), q.sorts, q.pid, k)?
+    } else { all = r.sort_pipes(ps, q, true, k)? }
+    // How many rows a stretch of runs on disk has shows when it is read.
+    if !(all[0].src is .Late(id) && r.late[id].sort.len() > 0) { return all }
+    let t = r.collect(all, from.types(), k.to_i64())?
+    r.used_up(all)
+    r.tab(slice_table(move t, 0, k.to_i64())?)
+}
+/// How many rows tell which groups are first.
+const FIRST_KEYS: u64 = 16384
+/// Up to that many of the first rows of a `straight` plan, and the share of those read that passed its conditions. Nothing where
+/// something in it may fail, so that a row nobody reads could be noticed, or where all rows are so few that it is no use, or
+/// `k` things are looked for in them.
+fn Run.peek(mut r: Run, p: Plan, k: u64) -> Option<(Chunk, f64)> needs { Store, std.tasks.Tasks } fails { Err } {
+    if !straight(p) || !all_sure(p) { return .None }
+    let some = (est(r.g, p) / 16.0).min(FIRST_KEYS.to_f64()).to_u64()
+    if some < 1024 || k > some { return .None }
+    let left = r.part_left(p)
+    let ps = r.pipes(uncounted(p))?
+    if ps.len() != 1 || ps[0].morsels == 0 || !(ps[0].far is .None) { return .None }
+    ps[0].uncut()
+    ps[0].soon = (some.to_f64() / left.max(0.0001)).to_u64()
+    let w = Walk.new()
+    w.quiet = true
+    let got = try r.pull(ps, Feed.new(0), 1, mut w)
+    r.let_go(mut w)
+    // What fails here does so again.
+    let .Ok(.Some(c)) = got else { return .None }
+    let all = if ps[0].src is .Scan { meta, groups, .. } { r.g.metas[meta].group_rows(groups[0]).to_f64() * w.did } else { 0.0 }
+    let part = c.n.to_f64() / all.max(1.0)
+    .Some((if c.n > some { c.rows(0, some) } else { c }, part))
+}
+/// The groups of a chunk by these keys, and the one of each row.
+fn groups_in(keys: Vec<Expr>, c: Chunk, env: Env) -> (Groups, Vec<u32>) needs { Store } fails { Err } {
+    let types: Vec<Type> = []
+    let vals: Vec<Val> = []
+    for e in keys {
+        types.push(e.ty.clone())
+        vals.push(eval(e, c, env)?)
+    }
+    let g = Groups.new(types, [])
+    let ids: Vec<u32> = []
+    g.assign(vals, c, 0, mut ids)
+    (g, ids)
+}
+/// `LIMIT k` of a DISTINCT without an order, where the first rows have as many different ones.
+fn Run.first_new(mut r: Run, p: Plan, k: u64) -> Option<Table> needs { Store, std.tasks.Tasks } fails { Err } {
+    if p.exprs.len() == 0 || p.sorts.len() > 0 || p.fail != "" { return .None }
+    for e in p.exprs { if !sure(e) || !steady(e) { return .None } }
+    let .Some((c, _)) = r.peek(p.kids[0], k)? else { return .None }
+    let (g, ids) = groups_in(p.exprs, c, r.g.env)?
+    if g.n < k { return .None }
+    .Some(table_of(p.types(), c.take(firsts(ids, 0, g.n)[0..k])))
+}
+/// A limit over groups without an order is for the `k` that are seen first. Which those are the first rows tell, and of all
+/// others only theirs matter, so the scan of the grouping `p` is told their keys. Groups that share one of those come along,
+/// but they were seen later, and whoever takes the first `k` leaves them. Gives the groups where there is nothing to sum up.
+fn Run.only_first(mut r: Run, mut p: Plan, k: u64) -> Option<Table> needs { Store, std.tasks.Tasks } fails { Err } {
+    if p.sets.len() > 0 || p.cond.len() > 0 || p.fail != "" { return .None }
+    for e in p.exprs { if !sure(e) || !steady(e) { return .None } }
+    for a in p.aggs { if !fails_never(a) { return .None } }
+    let look = plan_1(.Project, p.kids[0].clone())
+    look.exprs = p.exprs.clone()
+    look.fields = p.fields[0..p.exprs.len()].to_vec()
+    let none: Vec<Vec<bool>> = []
+    let _ = prune(mut look, Vec.filled(p.exprs.len(), true), mut none)
+    let .Some((c, part)) = r.peek(look, k)? else { return .None }
+    let own: Vec<Expr> = []
+    for i in 0..p.exprs.len() { own.push(e_ref(i, p.exprs[i].ty)) }
+    let (g, ids) = groups_in(own, c, r.g.env)?
+    if g.n < k { return .None }
+    if p.aggs.find_index({ a => a.name != "first_place" }) is .None {
+        let out = c.take(firsts(ids, 0, g.n)[0..k])
+        for _ in p.aggs {
+            let at = Col.new(t_big())
+            for i in 0..k { at.push_i(i.to_i64()) }
+            out.cols.push(move at)
+        }
+        return .Some(table_of(p.types(), move out))
+    }
+    // The other columns of a table are at hand, so a condition that leaves few of its rows had better go first.
+    if part < 0.07 && r.inside(look) { return .None }
+    let keys: Vec<(u64, Col)> = []
+    let tests: Vec<Expr> = []
+    for i in 0..p.exprs.len() {
+        let ty = p.exprs[i].ty
+        let seen = g.keys[i].take(identity32(k))
+        let null = seen.has_nulls()
+        let .Some(v) = key_values(table_of([ty.clone()], Chunk { n: k, cols: [move seen] }), e_ref(0, ty), k, r.g.env)? else { continue }
+        if null { v.push_null() }
+        let one: Vec<Expr> = [among(own[i], v)]
+        if kept_of(one, c, r.g.env)? * 2 > c.n { continue }
+        keys.push((i, move v))
+        for e in move one { tests.push(move e) }
+    }
+    // Without far fewer rows it would only be one more thing to do.
+    if keys.len() == 0 || kept_of(tests, c, r.g.env)? * 4 > c.n { return .None }
+    for (i, v) in keys { keep_kid(mut p, 0, p.exprs[i].clone(), v) }
+    .None
+}
+/// Whether a `straight` plan reads a table.
+fn Run.inside(r: Run, p: Plan) -> bool {
+    if p.k != .Scan { return r.inside(p.kids[0]) }
+    let .Some(m) = r.g.meta_of(p) else { return false }
+    r.g.metas[m].inside
+}
+/// How many rows pass all of the conditions.
+fn kept_of(es: Vec<Expr>, c: Chunk, env: Env) -> u64 needs { Store } fails { Err } { if select_rows(es, c, env)? is .Some(s) { s.len() } else { c.n } }
+/// Whether all that a `straight` plan works out is `sure`.
+fn all_sure(p: Plan) -> bool { p.exprs.find_index({ e => !sure(e) }) is .None && (p.k == .Scan || all_sure(p.kids[0])) }
+/// Whether an aggregate fails for no row, so that nobody can tell whether it got to see one of a group that is not wanted.
+fn fails_never(a: Expr) -> bool {
+    let of = a.kids.clone()
+    if a.x.len() > 0 {
+        for e in a.x[0].filter { of.push(e.clone()) }
+        for s in a.x[0].order { of.push(s.e.clone()) }
+    }
+    for e in of { if !sure(e) || !steady(e) { return false } }
+    ends_well(a) || a.k == .Func && a.kids.len() == 1 && (a.name == "list" || a.distinct && a.name == "count")
+}
+/// About how many bytes a row of a scan takes, as the first row group of its file has it.
+fn file_row(g: Program, p: Plan) -> u64 {
+    if p.k != .Scan { return if p.kids.len() > 0 { file_row(g, p.kids[0]) } else { 0 } }
+    let .Some(i) = g.paths.find_index({ x => x == p.path }) else { return 0 }
+    if g.metas[i].groups() == 0 { return 0 }
+    let rows = g.metas[i].group_rows(0)
+    scan_bytes(g, p) / (if g.metas[i].inside { rows } else { rows.min_with(MORSEL) }).max_with(1)
+}
+/// Whether the scan below a plan reads a table in memory.
+fn from_memory(g: Program, p: Plan) -> bool {
+    if p.k != .Scan { return p.kids.len() > 0 && from_memory(g, p.kids[0]) }
+    if g.meta_of(p) is .Some(m) { g.metas[m].inside } else { false }
+}
+/// Whether a plan reads a file through filters and expressions that give the same rows each time and cannot fail.
+fn straight(p: Plan) -> bool {
+    for e in p.exprs {
+        let f = facts(e)
+        if f.volatile || f.sub || f.unnest || f.outers.len() > 0 || can_fail(e) { return false }
+    }
+    match p.k {
+        .Scan => p.fail == "",
+        .Filter | .Project => p.fail == "" && straight(p.kids[0]),
+        _ => false,
+    }
+}
+
+/// A plan that is `straight` with one more column at the end, which has the place in the file of each row.
+fn Run.with_places(r: Run, p0: Plan) -> Plan {
+    let p = p0.clone()
+    if p.k == .Scan {
+        let at = p.width()
+        let to: Vec<u64> = []
+        for i in 0..p.cols.len() { to.push(if i < at { i } else { i + 1 }) }
+        remap_all(mut p.exprs, to)
+        let cols = p.cols[0..at].to_vec()
+        for i in 0..r.g.paths.len() { if r.g.paths[i] == p.path { cols.push(r.g.metas[i].place_at()) } }
+        cols.append_copy(p.cols[at..p.cols.len()].to_vec())
+        p.cols = move cols
+    } else {
+        let below = r.with_places(p.kids[0])
+        if p.k == .Project { p.exprs.push(e_ref(below.width() - 1, t_big())) }
+        p.kids = [below]
+    }
+    p.fields.push(Field { name: ROW_NUMBER, ty: t_big() })
+    p
+}
+fn and_place(need: Vec<bool>) -> Vec<bool> {
+    let out = need.clone()
+    out.push(true)
+    out
+}
+/// What column `k` says in all of the chunks.
+fn places_in(cs: Vec<Chunk>, k: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in cs {
+        out.reserve(c.n)
+        for i in 0..c.n { out.push(c.cols[k].i[c.cols[k].at(i)].to_u64()) }
+    }
+    out
+}
+/// A plan that is `straight` without its conditions, for rows that are known to pass them. They were counted for the profile.
+fn unasked(p: Plan) -> Plan {
+    if p.k == .Filter { return unasked(p.kids[0]) }
+    let q = p.clone()
+    q.pid = 0
+    if q.k == .Scan {
+        q.exprs = []
+        q.cols = q.cols[0..q.width()].to_vec()
+    } else { q.kids = [unasked(p.kids[0])] }
+    q
+}
+/// The rows of an `unasked` plan at these places, which ascend.
+fn Run.only_at(mut r: Run, p: Plan, places: Vec<u64>) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let ps = r.pipes(p)?
+    r.hold(places.len() * 8)?
+    r.picks.push(places.clone())
+    for x in mut ps {
+        // The places are looked up for whole row groups.
+        x.uncut()
+        x.pick = .Some(r.picks.len() - 1)
+    }
+    let there: u64 = 0
+    for x in ps {
+        if x.src is .Scan { path: _, meta, groups, cols: _, filters: _, outs: _ } {
+            let (g, from) = (0u64, 0u64)
+            for k in x.skip..x.skip + x.morsels {
+                // They nearly always go up.
+                if groups[k] < g {
+                    g = 0
+                    from = 0
+                }
+                while g < groups[k] {
+                    from += r.g.metas[meta].group_rows(g)
+                    g += 1
+                }
+                there += lower_place(places, from + r.g.metas[meta].group_rows(g)) - lower_place(places, from)
+            }
+        }
+    }
+    balanced("the places of rows that are read later", places.len(), there)?
+    ps
+}
+/// Makes each row group one morsel again.
+fn Pipe.uncut(mut x: Pipe) {
+    if x.cut == 1 { return }
+    if x.src is .Scan { path, meta, groups, cols, filters, outs } {
+        let all: Vec<u64> = []
+        for k in 0..groups.len() { if k % x.cut == 0 { all.push(groups[k]) } }
+        x.morsels = all.len()
+        x.cut = 1
+        x.src = Src.Scan { path: path.clone(), meta, groups: all, cols: cols.clone(), filters: filters.clone(), outs }
+    }
+}
+/// How many bytes less the busiest worker has to have to unpack before columns are dealt out instead of row groups.
+const APART: u64 = 262144
+/// The most to hold at once for a step that could take its rows as they come.
+const HELD: u64 = 33554432
+/// The numbers of `n` morsels for `apart`, which wants none of them where there are more than it takes: a count can go on for ever.
+fn Run.no_more(r: Run, n: u64) -> Vec<u64> { identity(n.min_with(r.threads * 2)) }
+/// The rows of the morsels `ms`, in order, of a scan that keeps all of them and has too few row groups for the workers. Each
+/// takes a column at a time, the largest first, once those are read that conditions need. Nothing where row groups or cuts of them do as well,
+/// or, unless rows are `held` anyway, where they are many. Nothing either where they turn out to be too long for memory: what is made of
+/// them may be many times as large as what the file has.
+fn Run.apart(r: Run, ps: Vec<Pipe>, ms: Vec<u64>, held: bool) -> Option<Vec<Chunk>> needs { Store, std.tasks.Tasks } fails { Err } {
+    if r.threads < 2 || ms.len() == 0 || ms.len() >= (if held { 2 * r.threads } else { r.threads }) || ps.len() != 1 || ps[0].skip > 0 || ps[0].cut > 1 { return .None }
+    let .Scan { path, meta, groups, cols, filters, outs } = ps[0].src else { return .None }
+    let fm = r.g.metas[meta]
+    if fm.inside || outs < 2 || Store.far(path) { return .None }
+    let plain = true
+    for id in ps[0].ops { match r.ops[id] {
+        .Project(es) => { for e in es { if e.k != .Ref { plain = false } } }
+        .Filter(_) | .Known(_) | .Beside(_) | .Back(_) | .Top(_) => { plain = false }
+        _ => { return .None }
+    } }
+    // `head` are the columns conditions need, and before them the places of the rows.
+    let asked: Vec<bool> = Vec.filled(cols.len(), false)
+    for e in filters { for x in facts(e).refs { asked[x] = true } }
+    let head: Vec<u64> = [fm.place_at()]
+    let to: Vec<u64> = Vec.filled(cols.len(), 0)
+    let kept: u64 = 1
+    for k in 0..cols.len() { if asked[k] {
+        to[k] = head.len()
+        head.push(cols[k])
+        if k < outs { kept += 1 }
+    } }
+    let left: Vec<u64> = []
+    for k in 0..outs { if !asked[k] { left.push(k) } }
+    let all: u64 = 0
+    let most: u64 = 0
+    // What each worker has to do when the next row group goes to whoever is done first.
+    let load: Vec<u64> = Vec.filled(r.threads, 0)
+    for m in ms {
+        let least: u64 = 0
+        for i in 1..load.len() { if load[i] < load[least] { least = i } }
+        for k in left {
+            let size = fm.plain(groups[m], cols[k])
+            all += size
+            most = most.max_with(size)
+            load[least] += size
+        }
+    }
+    let busy: u64 = 0
+    for x in load { busy = busy.max_with(x) }
+    let best = most.max_with(all / r.threads)
+    if busy < best + APART || busy * 4 < best * 5 || (!held && all > HELD) || (r.lim.memory > 0 && r.used.load(.Relaxed) + all * 2 > r.room() / 2) { return .None }
+    let tests = filters.clone()
+    remap_all(mut tests, to)
+    let steps: Vec<u64> = []
+    let picks: Vec<Option<Vec<u32>>> = []
+    for m in ms {
+        let q = GroupRead.new(path, fm, groups[m], cols, true, ps[0].keys, [], r.made_most())
+        let own: Option<Vec<u32>> = if ps[0].pick is .Some(z) { .Some(r.picked(z, fm, groups[m])) } else { .None }
+        steps.push(if own is .Some(x) { if x.len() * 4 < q.rows { q.rows } else { q.step } } else { q.step })
+        picks.push(move own)
+    }
+    let env = r.g.env
+    let used = r.used.load(.Relaxed)
+    let first: Vec<Vec<Chunk>> = []
+    if filters.len() > 0 {
+        let next = std.sync.Atomic.new(0u64)
+        let got = par_map(r.crew(ps, ms.len(), ENDLESS), { _ =>
+            at_work()
+            let out: Vec<(u64, Vec<Chunk>)> = []
+            let sc = Scratch.new()
+            let bad = try { loop {
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= ms.len() { break }
+                let q = GroupRead.new(path, fm, groups[ms[i]], head, true, ps[0].keys, [], 0)
+                for k in 0..filters.len() { if fm.says(groups[ms[i]], cols, filters[k]) != .Always { q.asks.push(k) } }
+                q.step = steps[i]
+                out.push((i, r.read_all(path, fm, q, head, tests, kept, ps[0].pid, true, mut sc)?))
+            } }
+            (out, bad)
+        })
+        for _ in ms { first.push([]) }
+        for (out, bad) in move got {
+            if bad is .Err(e) { fail e.clone() }
+            for (i, made) in move out { first[i] = move made }
+        }
+        for i in 0..ms.len() {
+            let from = fm.first_row(groups[ms[i]]).to_u64()
+            let own: Vec<u32> = []
+            for x in places_in(first[i], 0) { own.push((x - from).to_u32()) }
+            picks[i] = .Some(move own)
+        }
+    }
+    let todo: Vec<(u64, u64, u64)> = []
+    for i in 0..ms.len() {
+        if picks[i] is .Some(x) { if x.len() == 0 { continue } }
+        for k in left { todo.push((fm.plain(groups[ms[i]], cols[k]), i, k)) }
+    }
+    std.slice.sort_by(mut todo, { a, b => cmp_i(b.0.to_i64(), a.0.to_i64()) })
+    let next = std.sync.Atomic.new(0u64)
+    let got = par_map(r.crew(ps, todo.len(), ENDLESS), { _ =>
+        at_work()
+        let out: Vec<(u64, u64, Vec<Chunk>)> = []
+        let sc = Scratch.new()
+        let bad = try { loop {
+            let x = next.fetch_add(1, .Relaxed)
+            if x >= todo.len() { break }
+            let (_, i, k) = todo[x]
+            let one: Vec<u64> = [cols[k]]
+            let q = GroupRead.new(path, fm, groups[ms[i]], one, true, ps[0].keys, [], 0)
+            q.step = steps[i]
+            q.wanted = picks[i].clone()
+            out.push((i, k, r.read_all(path, fm, q, one, [], 1, ps[0].pid, k == left[0] && filters.len() == 0, mut sc)?))
+        } }
+        (out, bad)
+    })
+    let cells: Vec<Vec<Chunk>> = []
+    for _ in 0..ms.len() * outs { cells.push([]) }
+    let came: u64 = 0
+    for (out, bad) in move got {
+        if bad is .Err(e) { fail e.clone() }
+        for (i, k, made) in move out {
+            let n: u64 = 0
+            for c in made { n += c.n }
+            balanced("a column that is read by itself", if picks[i] is .Some(x) { x.len() } else { fm.group_rows(groups[ms[i]]) }, n)?
+            came += 1
+            cells[i * outs + k] = move made
+        }
+    }
+    balanced("columns that are read by themselves", todo.len(), came)?
+    let out: Vec<Chunk> = []
+    for i in 0..ms.len() { for j in 0..cells[i * outs + left[0]].len() {
+        let c = Chunk { n: cells[i * outs + left[0]][j].n, cols: Vec.with_capacity(outs) }
+        for k in 0..outs { c.cols.push(if asked[k] { std.mem.replace(mut first[i][j].cols[to[k]], Col.new(t_null())) } else { std.mem.replace(mut cells[i * outs + k][j].cols[0], Col.new(t_null())) }) }
+        out.push(move c)
+    } }
+    let want: u64 = 0
+    for i in 0..ms.len() { want += if picks[i] is .Some(x) { x.len() } else { fm.group_rows(groups[ms[i]]) } }
+    balanced("columns that are read by themselves", want, chunk_rows(out))?
+    if ps[0].ops.len() == 0 { return .Some(out) }
+    let done: Vec<Chunk> = []
+    if plain {
+        for c in move out { done.push(r.through(ps[0].ops, move c)?) }
+        return .Some(done)
+    }
+    let most = if r.lim.memory > 0 { (r.room() / 2).saturating_sub(r.used.load(.Relaxed)) } else { std.u64.MAX }
+    let bytes = std.sync.Atomic.new(0u64)
+    let got = par_map(lanes(r.threads, out.len()), { l =>
+        at_work()
+        let made: Vec<Result<Chunk, Err>> = []
+        for k in l {
+            if bytes.load(.Relaxed) > most { break }
+            let c = try r.through(ps[0].ops, out[k].clone())
+            if c is .Ok(x) { let _ = bytes.fetch_add(x.bytes(), .Relaxed) }
+            made.push(move c)
+        }
+        made
+    })
+    r.used.store(used, .Relaxed)
+    if bytes.load(.Relaxed) > most { return .None }
+    r.hold(bytes.load(.Relaxed))?
+    let went: u64 = 0
+    for l in move unlace(move got) {
+        let c = (move l)?
+        went += 1
+        // Nobody who sorts expects a chunk without rows.
+        if c.n > 0 { done.push(move c) }
+    }
+    balanced("pieces of columns that are read by themselves", out.len(), went)?
+    .Some(done)
+}
+fn Run.through(r: Run, ops: Vec<u64>, move c: Chunk) -> Chunk needs { Store } fails { Err } {
+    for id in ops {
+        let t0 = r.now()
+        c = apply(r.ops[id], move c, r.g.env)?
+        r.note(r.pids[id], c.n, t0)
+    }
+    c
+}
+/// What is left of a row group from where `q` stands, in pieces.
+fn Run.read_all(r: Run, path: str, fm: FileMeta, move q: GroupRead, cols: Vec<u64>, filters: Vec<Expr>, outs: u64, pid: u64, count: bool, mut sc: Scratch) -> Vec<Chunk> needs { Store } fails { Err } {
+    let out: Vec<Chunk> = []
+    sc.pass = Vec.filled(filters.len(), 0)
+    while q.row < q.end {
+        r.check()?
+        let t0 = r.now()
+        let c = q.scan(path, fm, cols, filters, outs, r.g.env, mut sc)?
+        r.note(pid, if count { c.n } else { 0 }, t0)
+        if c.n == 0 { continue }
+        r.hold(c.bytes())?
+        out.push(move c)
+    }
+    sc.trim()
+    out
+}
+/// The pipes of an input whose rows are all needed, read by `apart` where that is better.
+fn Run.soon(mut r: Run, move ps: Vec<Pipe>, types: Vec<Type>) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    if r.apart(ps, r.no_more(total(ps)), false)? is .Some(cs) { return r.tab(table_in(types, move cs)) }
+    r.in_pieces(mut ps)?
+    ps
+}
+/// The rows of an `unasked` plan at these places, in the same order, `MORSEL` at a time.
+fn Run.rows_at(mut r: Run, p: Plan, places: Vec<u64>) -> Vec<Chunk> needs { Store, std.tasks.Tasks } fails { Err } {
+    let types = p.types()
+    if places.len() == 0 { return [] }
+    let sorted = places.clone()
+    std.slice.sort_unstable(mut sorted)
+    let ps = r.only_at(p, sorted)?
+    // The morsels that have some, and how many rows come before them.
+    let ms: Vec<(u64, u64)> = []
+    if ps[0].src is .Scan { path: _, meta, groups, cols: _, filters: _, outs: _ } { for k in 0..groups.len() {
+        let from = r.g.metas[meta].first_row(groups[k]).to_u64()
+        let at = lower_place(sorted, from)
+        if at < sorted.len() { if sorted[at] < from + r.g.metas[meta].group_rows(groups[k]) { ms.push((k, at)) } }
+    } }
+    let t = empty_table(types)
+    let sel: Vec<u32> = Vec.with_capacity(places.len())
+    if places.len() < 4096 { for x in places { sel.push(place(lower_place(sorted, x))) } } else { sel = ranks(places) }
+    let some: Vec<u64> = []
+    for x in ms { some.push(x.0) }
+    // A place can be there twice.
+    let want: u64 = 0
+    for i in 0..sorted.len() { if i == 0 || sorted[i] != sorted[i - 1] { want += 1 } }
+    if r.apart(ps, some, true)? is .Some(cs) {
+        t = table_in(types, move cs)
+        balanced("rows that are read later", want, t.n)?
+        r.picks[r.picks.len() - 1] = []
+        return r.in_that_order(move t, sel)
+    }
+    let ahead = r.ahead(ps)
+    for i in 0..ms.len().min_with(ahead) { r.ask(ps, ms[i].0) }
+    let next = std.sync.Atomic.new(0u64)
+    let got = par_map(r.crew(ps, ms.len(), ENDLESS), { _ =>
+        at_work()
+        let out: Vec<Part> = []
+        let w = Walk.new()
+        let bad = try { loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= ms.len() { break }
+            if ahead > 0 && i + ahead < ms.len() { r.ask(ps, ms[i + ahead].0) }
+            let one = Feed.new(ms[i].0)
+            let at = ms[i].1
+            loop {
+                let .Some(c) = r.pull(ps, one, ms[i].0 + 1, mut w)? else { break }
+                r.hold(c.bytes())?
+                let n = c.n
+                out.push(Part { at, c })
+                at += n
+            }
+        } }
+        r.let_go(mut w)
+        (out, bad)
+    })
+    let parts: Vec<Part> = []
+    for (out, bad) in move got {
+        if bad is .Err(e) { fail e.clone() }
+        for x in move out { parts.push(move x) }
+    }
+    std.slice.sort_by(mut parts, { a, b => cmp_i(a.at.to_i64(), b.at.to_i64()) })
+    for x in move parts {
+        t.n += x.c.n
+        t.chunks.push(move x.c)
+    }
+    r.picks[r.picks.len() - 1] = []
+    balanced("rows that are read later", want, t.n)?
+    r.in_that_order(move t, sel)
+}
+/// Which one of all, in ascending order, each is. None comes twice.
+fn ranks(xs: Vec<u64>) -> Vec<u32> {
+    let most: u64 = 0
+    for x in xs { if x > most { most = x } }
+    // A bit for each place, and how many are set before each word.
+    let bits: Vec<u64> = Vec.filled(most / 64 + 1, 0)
+    for x in xs { bits[x / 64] = bits[x / 64] | (1u64 << (x % 64)) }
+    let before: Vec<u32> = Vec.with_capacity(bits.len())
+    let n: u32 = 0
+    for b in bits {
+        before.push(n)
+        n += b.popcount().to_u32()
+    }
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(before[x / 64] + (bits[x / 64] & ((1u64 << (x % 64)) - 1)).popcount().to_u32()) }
+    out
+}
+/// Whether the columns of `from` that are not in `need` are worth reading later, for the rows that are left.
+fn Run.leaves_some(r: Run, from: Plan, need: Vec<bool>) -> bool {
+    let keys: u64 = 0
+    let rest: u64 = 0
+    for i in 0..from.width() { if need[i] { keys += 1 } else { rest += if from.fields[i].ty.phys() == .I { 1 } else { 2 } } }
+    keys > 0 && rest > 1 && straight(from) && near_by(from) && whole_size(r.g, from) >= MANY.to_f64()
+}
+/// Marks the numbers a scan's own conditions read, which cost nothing more to take along.
+fn mark_asked(p: Plan, mut need: Vec<bool>) {
+    if p.k == .Scan { for e in p.exprs { for x in facts(e).refs { if x < p.width() && p.fields[x].ty.phys() == .I { need[x] = true } } } }
+    if p.k == .Project {
+        let below: Vec<bool> = Vec.filled(p.kids[0].width(), false)
+        mark_asked(p.kids[0], mut below)
+        for i in 0..p.exprs.len() { if p.exprs[i].k == .Ref && below[p.exprs[i].idx] { need[i] = true } }
+    }
+}
+/// Whether a plan reads a file that is here.
+fn near_by(p: Plan) -> bool { if p.k == .Scan { !is_far(p.path) } else { near_by(p.kids[0]) } }
+/// The rows of windows that a condition lets through, where it is clear which ones before their other columns are read.
+fn Run.late_rows(mut r: Run, p: Plan) -> Option<Vec<Pipe>> needs { Store, std.tasks.Tasks } fails { Err } {
+    let win = p.kids[0]
+    if win.k != .Window || p.fail != "" || win.fail != "" { return .None }
+    let from = win.kids[0]
+    let w = from.width()
+    let need: Vec<bool> = Vec.filled(p.width(), false)
+    mark_refs(p.exprs, mut need)
+    mark_refs(win.exprs, mut need)
+    mark_asked(from, mut need)
+    // What nobody reads need not be read later either.
+    let known = need.clone()
+    for i in 0..w { if !win.passes(i) { known[i] = true } }
+    if !r.leaves_some(from, known) { return .None }
+    let used = r.used.load(.Relaxed)
+    let kept = r.kept
+    let none: Vec<Vec<bool>> = []
+    let slim = r.with_places(from)
+    let m = prune_tight(mut slim, and_place(need[0..w].to_vec()), mut none)
+    if r.lim.memory > 0 && r.est_bytes(slim) > r.room().to_f64() / 4.0 { return .None }
+    let q = win.clone()
+    let es = p.exprs.clone()
+    let to = m[0..w].to_vec()
+    for i in w..p.width() { to.push(slim.width() + i - w) }
+    remap_all(mut q.exprs, m)
+    remap_all(mut es, to)
+    q.fields = slim.fields.clone()
+    for i in w..p.width() { q.fields.push(win.fields[i].clone()) }
+    q.kids = [slim]
+    q.outs = []
+    let ps = r.pipes(q)?
+    r.add_op(mut ps, p.pid, Op.Filter(es))
+    let t = r.finished(ps, q.types())?
+    let places = places_in(t.chunks, m[w])
+    let rest: Vec<bool> = []
+    for i in 0..w { rest.push(!known[i]) }
+    if places.len() >= MANY && ascends(places) {
+        // They come in the order of the file, so the other columns can be read as they are asked for.
+        let left = unasked(r.with_places(from))
+        let at = prune_tight(mut left, and_place(rest), mut none)
+        let b = Beside { places: places.clone(), place: at[w], here: [], starts: [], cols: [] }
+        let n: u64 = 0
+        let bytes: u64 = places.len() * 16
+        for c in move t.chunks {
+            if c.n == 0 { continue }
+            c.cols[m[w]] = Col.nulls(t_null(), c.n)
+            for z in 0..w { if need[z] && !win.passes(z) { c.cols[to[z]] = Col.nulls(t_null(), c.n) } }
+            b.starts.push(n)
+            n += c.n
+            bytes += c.bytes()
+            b.here.push(move c)
+        }
+        for i in 0..p.width() { b.cols.push(if i < w && !need[i] { if known[i] { .Nothing(p.fields[i].ty.clone()) } else { .Late(at[i]) } } else if win.passes(i) { .Here(to[i]) } else { .Nothing(p.fields[i].ty.clone()) }) }
+        let ps = r.only_at(left, places)?
+        r.add_op(mut ps, p.pid, Op.Beside(move b))
+        r.kept += bytes
+        r.settle_at(used, kept)
+        return .Some(ps)
+    }
+    let left = unasked(from)
+    let at = prune_tight(mut left, rest, mut none)
+    // The other way can do with less memory than all of the rows take.
+    if r.lim.memory > 0 && r.used.load(.Relaxed).to_f64() + r.est_bytes(left) / est(r.g, left) * t.n.to_f64() * 2.0 > r.room().to_f64() / 2.0 {
+        r.settle_at(used, kept)
+        return .None
+    }
+    let late = r.rows_at(left, places)?
+    let a = r.whole(move t)?
+    let out = empty_table(p.types())
+    for b in move late {
+        let c = Chunk { n: b.n, cols: Vec.with_capacity(p.width()) }
+        for i in 0..p.width() { c.cols.push(if i < w && !need[i] {
+            if known[i] { Col.nulls(p.fields[i].ty, b.n) } else { std.mem.replace(mut b.cols[at[i]], Col.new(t_null())) }
+        } else { a.cols[to[i]].slice(out.n, out.n + b.n) }) }
+        out.n += b.n
+        out.chunks.push(move c)
+    }
+    balanced("rows that are read later", a.n, out.n)?
+    let made = r.tab(move out)
+    r.settle_at(used, kept)
+    .Some(made)
+}
+fn ascends(xs: Vec<u64>) -> bool {
+    for i in 1..xs.len() { if xs[i - 1] >= xs[i] { return false } }
+    true
+}
+/// The columns of rows that are known already, for those read later, which come with their places in the file as column `place`.
+/// `starts` has the first row of each chunk that is `here`, and `cols` says where each column of the result is. Without `places`
+/// all rows of the file are meant. Windows whose rows have only their partition come last.
+struct Beside { places: Vec<u64>, place: u64, here: Vec<Chunk>, starts: Vec<u64>, cols: Vec<Found>, win: Vec<WinGroups> = [] }
+enum Found { Here(u64), Late(u64), Nothing(Type) }
+fn Beside.add(b: Beside, move c: Chunk) -> Chunk fails { Err } {
+    let out = Chunk { n: c.n, cols: Vec.with_capacity(b.cols.len()) }
+    let from: u64 = 0
+    if c.n > 0 {
+        let x = c.cols[b.place]
+        let (a, z) = (x.i[x.at(0)].to_u64(), x.i[x.at(c.n - 1)].to_u64())
+        from = if b.places.len() == 0 { a } else { lower_place(b.places, a) }
+        if (if b.places.len() == 0 { z + 1 != a + c.n } else { from + c.n > b.places.len() || b.places[from + c.n - 1] != z }) { fail Err { kind: "IO", msg: "A file changed while it was read" } }
+    }
+    // The chunk with the first of them; the others are in the next ones.
+    let first = lower_place(b.starts, from + 1).max_with(1) - 1
+    for q in b.cols { out.cols.push(match q {
+        .Here(k) => {
+            let x = Col.new(t_null())
+            let i = first
+            let at = from
+            while at < from + c.n {
+                let a = at - b.starts[i]
+                let e = (from + c.n - b.starts[i]).min_with(b.here[i].n)
+                let y = b.here[i].cols[k].slice(a, e)
+                if at == from { x = move y } else { Col.append(mut x, y) }
+                at += e - a
+                i += 1
+            }
+            x
+        }
+        .Late(k) => std.mem.replace(mut c.cols[k], Col.new(t_null())),
+        .Nothing(t) => Col.nulls(t, c.n),
+    }) }
+    for w in b.win {
+        let i = first
+        let at = from
+        let all: Vec<Col> = []
+        while at < from + c.n {
+            let a = at - b.starts[i]
+            let e = (from + c.n - b.starts[i]).min_with(b.here[i].n)
+            let some = w.values(i, a, e)
+            if at == from { all = move some } else { for z in 0..all.len() { Col.append(mut all[z], some[z]) } }
+            at += e - a
+            i += 1
+        }
+        for x in move all { out.cols.push(move x) }
+    }
+    out
+}
+/// How many of the ascending places come before `x`.
+fn lower_place(ps: Vec<u64>, x: u64) -> u64 {
+    let from: u64 = 0
+    let to = ps.len()
+    while from < to {
+        let mid = (from + to) / 2
+        if ps[mid] < x { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+/// The best first key each morsel can have, as far as files say, or null.
+fn Run.bests(r: Run, ps: Vec<Pipe>, s: Sort) -> Option<Col> {
+    if s.e.k != .Ref { return .None }
+    let out = Col.new(s.e.ty)
+    let some = false
+    for p in ps {
+        let known = false
+        if r.scanned(p, s.e.idx) is .Some(at) { if p.src is .Scan { path: _, meta, groups, cols, filters: _, outs: _ } {
+            known = true
+            let fm = r.g.metas[meta]
+            for m in p.skip..p.skip + p.morsels {
+                let (nulls, least, most) = fm.range(groups[m], cols[at])
+                // NaN comes after every other number, and some files do not say that they have one.
+                let c: Option<Col> = if !s.desc { least } else if out.ty.k == .Float && !fm.knows_nan() { .None } else { most }
+                if c is .Some(x) { if x.is_ok(0) && x.ty.same(out.ty) && (!s.nulls_first || (nulls ?? 1) == 0) {
+                    out.push_from(x, 0)
+                    some = true
+                    continue
+                } }
+                out.push_null()
+            }
+        } }
+        if !known { for _ in 0..p.morsels { out.push_null() } }
+    }
+    if some { .Some(out) } else { .None }
+}

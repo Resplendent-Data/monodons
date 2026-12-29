@@ -1,0 +1,185 @@
+namespace monodons
+
+// A stored input of a join that is a whole table of the caller's need not be copied: its keys are, to be found, and the rest is
+// fetched from where the caller has it, by the number of the row. So are rows of one that are sorted.
+
+/// The columns of a stored input that stayed outside: the field of the table that each is, plus one, or 0 when it is stored or
+/// nobody reads it; and about how many bytes of them a row has.
+struct Outside { path: str, field: Vec<u64>, wide: u64 }
+/// What is stored instead: a scan of some columns, which of the input's they are, and the keys over them.
+struct Lean { scan: Plan, at: Vec<u64>, rkeys: Vec<Expr>, out: Outside }
+
+/// From how many rows on that is worth it: copies of fewer are read from the cache.
+const OUTSIDE_FROM: u64 = 500000
+/// From how many bytes of text in a row on it is worth it to sort without them. The number of the row takes room too, and each
+/// text that is looked up far away has to be waited for.
+const FETCH_FROM: u64 = 32
+
+/// The scan of all rows that `p` only takes columns of, and which those are.
+fn scan_below(p: Plan, mut cols: Vec<u64>) -> Option<Plan> {
+    if p.k == .Scan { return if p.exprs.len() == 0 && p.skip.len() == 0 { .Some(p.clone()) } else { .None } }
+    if p.k != .Project { return .None }
+    for c in mut cols {
+        if p.exprs[c].k != .Ref { return .None }
+        c = p.exprs[c].idx
+    }
+    scan_below(p.kids[0], mut cols)
+}
+/// Which columns of input `i + 1` of a star can stay outside, if any, when its rows go out as they come.
+fn Run.leave_out(r: Run, p: Plan, i: u64) -> Option<Lean> needs { Store } {
+    let t = p.steps[i]
+    if t.rkeys.len() == 0 || t.mark || (t.jk != .Inner && t.jk != .Left) { return .None }
+    let w = p.kids[i + 1].width()
+    let cols = identity(w)
+    let .Some(q) = scan_below(p.kids[i + 1], mut cols) else { return .None }
+    let scan = q.clone()
+    let m = r.g.paths.find_index({ x => x == scan.path }) ?? 0
+    let fm = r.g.metas[m]
+    if !fm.inside || fm.rows < OUTSIDE_FROM || (r.lim.memory > 0 && fm.rows * 64 > r.room() / 2) { return .None }
+    // Whatever is compared is stored.
+    let need: Vec<bool> = Vec.filled(w, false)
+    mark_refs(t.rkeys, mut need)
+    let all = read_by(p, t.at, w)
+    let out = Outside { path: scan.path.clone(), field: Vec.filled(w, 0), wide: 0 }
+    let some = false
+    for c in 0..w {
+        if all[c] { need[c] = true }
+        if need[c] || !p.outs[t.at + c] { continue }
+        let f = scan.cols[cols[c]]
+        if fm.is_place(f) || fm.is_made(f) || !Store.reaches(scan.path, f) {
+            need[c] = true
+            continue
+        }
+        out.field[c] = f + 1
+        let bytes: u64 = 0
+        for x in fm.mem[f].len { bytes += x }
+        out.wide += bytes / fm.rows
+        some = true
+    }
+    if !some { return .None }
+    let at: Vec<u64> = []
+    let to: Vec<u64> = Vec.filled(w, 0)
+    q.cols = []
+    q.fields = []
+    for c in 0..w { if need[c] {
+        to[c] = at.len()
+        at.push(c)
+        q.cols.push(scan.cols[cols[c]])
+        q.fields.push(p.kids[i + 1].fields[c].clone())
+    } }
+    let rkeys = t.rkeys.clone()
+    remap_all(mut rkeys, to)
+    .Some(Lean { scan: q, at, rkeys, out })
+}
+/// Puts the columns of every chunk where they are in the input, or back.
+fn spread_out(mut t: Table, at: Vec<u64>, types: Vec<Type>) {
+    t.types = types.clone()
+    for c in mut t.chunks {
+        let was = std.mem.take(mut c.cols)
+        for _ in types { c.cols.push(Col { ty: t_null(), n: c.n }) }
+        let i: u64 = 0
+        for x in move was {
+            c.cols[at[i]] = move x
+            i += 1
+        }
+    }
+}
+fn close_up(mut t: Table, at: Vec<u64>) {
+    let types: Vec<Type> = []
+    for x in at { types.push(t.types[x].clone()) }
+    t.types = move types
+    for c in mut t.chunks {
+        let was = std.mem.take(mut c.cols)
+        for x in at { c.cols.push(std.mem.replace(mut was[x], Col { ty: t_null() })) }
+    }
+}
+
+/// Columns of rows in their final order that a table of the caller's has: `field` is which of its fields each is, plus one, or 0
+/// for those that came along, as column `at`. Column `place` has the numbers of the rows. `wide` is about how many bytes a row gets.
+struct Fetch { path: str, types: Vec<Type>, field: Vec<u64>, at: Vec<u64>, place: u64, wide: u64 }
+
+/// The field that column `i` of a `straight` plan is.
+fn field_below(p: Plan, i: u64) -> Option<u64> {
+    match p.k {
+        .Scan => .Some(p.cols[i]),
+        .Filter => field_below(p.kids[0], i),
+        .Project => if p.exprs[i].k == .Ref { field_below(p.kids[0], p.exprs[i].idx) } else { .None },
+        _ => .None,
+    }
+}
+/// How to sort the rows of a table of the caller's by their keys and numbers alone, and what to fetch then.
+fn Run.sorts_lean(r: Run, p: Plan) -> Option<(Plan, Fetch)> needs { Store } {
+    if p.k != .Sort || p.sorts.len() == 0 || p.fail != "" { return .None }
+    let from = p.kids[0]
+    if !straight(from) || !from_memory(r.g, from) { return .None }
+    let scan = from.clone()
+    while scan.k != .Scan { scan = scan.kids[0].clone() }
+    let .Some(m) = r.g.meta_of(scan) else { return .None }
+    let fm = r.g.metas[m]
+    if fm.rows < MANY { return .None }
+    let w = from.width()
+    let need: Vec<bool> = Vec.filled(w, false)
+    for s in p.sorts { for x in facts(s.e).refs { need[x] = true } }
+    let out = Fetch { path: scan.path.clone(), types: from.types(), field: Vec.filled(w, 0), at: [], place: 0, wide: 0 }
+    // A number is copied along sooner than it is looked up far away, but a text is not.
+    for c in 0..w {
+        if need[c] { continue }
+        need[c] = true
+        if out.types[c].phys() != .S { continue }
+        let .Some(f) = field_below(from, c) else { continue }
+        if fm.is_place(f) || fm.is_made(f) || !Store.reaches(scan.path, f) || !fm.fields[f].ty.same(out.types[c]) { continue }
+        need[c] = false
+        out.field[c] = f + 1
+        let bytes: u64 = 0
+        for x in fm.mem[f].len { bytes += x }
+        out.wide += bytes / fm.rows
+    }
+    if out.wide < FETCH_FROM { return .None }
+    let none: Vec<Vec<bool>> = []
+    let q = p.clone()
+    let slim = r.with_places(from)
+    out.at = prune(mut slim, and_place(need), mut none)
+    out.place = out.at[w]
+    for s in mut q.sorts { remap(mut s.e, out.at) }
+    q.fields = slim.fields.clone()
+    q.kids = [slim]
+    .Some((q, move out))
+}
+@overflow(wrap)
+fn Fetch.rows(f: Fetch, c: Chunk) -> Vec<u32> {
+    let x = c.cols[f.place]
+    let out: Vec<u32> = Vec.filled(c.n, 0)
+    if x.konst {
+        for y in mut out { y = x.i[0].to_u32() }
+        return out
+    }
+    let from = x.i[0..c.n]
+    let to = out.slice_mut(0, c.n)
+    for i in 0..from.len { to[i] = from[i].to_u32() }
+    out
+}
+fn Fetch.add(f: Fetch, move c: Chunk) -> Chunk needs { Store } {
+    let sel = f.rows(c)
+    let cols: Vec<Col> = Vec.with_capacity(f.types.len())
+    for k in 0..f.types.len() { cols.push(if f.field[k] > 0 { Store.rows_of(f.path, f.field[k] - 1, f.types[k], sel, false) } else { std.mem.replace(mut c.cols[f.at[k]], Col { ty: t_null() }) }) }
+    Chunk { n: c.n, cols }
+}
+/// Puts the columns `slots` straight into an Arrow array, texts as `views` or not. Nothing when that would be too large for one.
+fn Fetch.hand_out(f: Fetch, c: Chunk, slots: Vec<u64>, whose: u64, views: bool) -> Option<Chunk> needs { Store } fails { Err } {
+    for k in slots { if f.field[k] == 0 { sure_maps(c.cols[f.at[k]])? } }
+    let sel = f.rows(c)
+    let at = Store.early(whose)
+    Store.out_root(at, c.n, slots.len(), if views { 1 } else { 0 })
+    if c.n * slots.len() >= 32768 { Store.out_room(at, c.n * slots.len() * 24 + 65536) }
+    let size: u64 = 0
+    for k in slots {
+        let most = OUT_MOST * 2 - size
+        let n = if f.field[k] > 0 { Store.out_reach(at, f.path, f.field[k] - 1, sel, false, most) } else { whole_out(at, c.cols[f.at[k]], most) }
+        if n < 0 || n.to_u64() > most {
+            Store.out_drop(at)
+            return .None
+        }
+        size += n.to_u64()
+    }
+    .Some(Chunk { n: c.n, cols: [], out: at, size })
+}

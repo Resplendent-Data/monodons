@@ -1,0 +1,475 @@
+namespace monodons
+
+// Rows in and out through the Arrow C data interface. Addresses of its structs travel as numbers.
+
+pub shareable extern service Arrow {
+    fn say(text: [u8]) = "monodons_say";
+    fn rest(conn: u64, schema: u64, out: u64, state: u64) = "monodons_arrow_rest";
+    fn said(mut out: [u8]) = "monodons_arrow_said";
+    fn said_len() -> u64 = "monodons_arrow_said_len";
+    fn schema(out: u64, text: [u8], views: i32) = "monodons_arrow_schema";
+    fn hand(from: u64, to: u64) = "monodons_arrow_hand";
+    /// How many rows such an array has, or the first of its columns that has another number of them.
+    fn length(at: u64) -> u64 = "monodons_arrow_length";
+    fn forget(whose: u64) = "monodons_arrow_forget";
+    fn open(stream: u64) -> u64 = "monodons_arrow_open";
+    fn lend(h: u64, id: u64, rows: u64, bytes: u64) -> i64 = "monodons_arrow_lend";
+    fn close(h: u64) = "monodons_arrow_close";
+}
+
+fn said() -> str needs { Arrow } {
+    let out: Vec<u8> = Vec.filled(Arrow.said_len(), 0)
+    Arrow.said(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+// ---------------------------------------------------------------- out
+
+/// A type as Arrow spells it, and how `monodons_arrow_put` is to write its values.
+fn arrow_kind(ty: Type, tz: str) -> (str, u8) {
+    match ty.k {
+        // Arrays have nothing but their elements, as rows have.
+        .List if ty.fix > 0 => ("+w:${ty.fix.to_u64()}", 's'),
+        .Null => ("n", 'n'),
+        .Bool => ("b", 'b'),
+        .Int => match ty.p {
+            8 => (if ty.s == 1 { "c" } else { "C" }, '1'),
+            16 => (if ty.s == 1 { "s" } else { "S" }, '2'),
+            32 => (if ty.s == 1 { "i" } else { "I" }, '4'),
+            _ => (if ty.s == 1 { "l" } else { "L" }, '8'),
+        },
+        .Huge | .UHuge => ("d:38,0", 'd'),
+        .Dec => ("d:${ty.p.to_u64()},${ty.s.to_u64()}", 'd'),
+        .Float => if ty.p == 32 { ("f", 'f') } else { ("g", 'g') },
+        .Str | .Json | .Uuid => ("u", 'u'),
+        // Numbers of the labels in the dictionary beside them, as narrow as DuckDB has them.
+        .Enum => if ty.names.len() <= 255 { ("@C", '1') } else if ty.names.len() <= 65535 { ("@S", '2') } else { ("@I", '4') },
+        .Blob | .Bit => ("z", 'u'),
+        .Date => ("tdD", '4'),
+        .Time => ("ttu", '8'),
+        // Arrow has no such times: these are the numbers they are kept as, of which the caller makes what it needs.
+        .TimeTz => ("l", '8'),
+        .Ts => if ty.p == 0 { ("tsu:", '8') } else if ty.p == 3 { ("tsm:", 'M') } else { ("tss:", 'E') },
+        .TsTz => ("tsu:$tz", '8'),
+        .TimeNs => ("ttn", '8'),
+        .TsNs => ("tsn:", '8'),
+        .TzNs => ("tsn:$tz", '8'),
+        .Interval => ("tin", 'v'),
+        .List => ("+l", 'l'),
+        .Map => ("+m", 'l'),
+        .Struct => ("+s", 's'),
+        .Lambda | .Named => ("n", 'n'),
+    }
+}
+/// Texts that stand between 0x1e and 0x1f, without either of them inside.
+pub fn sealed(s: str) -> str {
+    let plain = true
+    for b in std.bytes.of_str(s) { if b == 0x1b || b == 0x1e || b == 0x1f { plain = false } }
+    if plain { s.clone() } else { s.replace("\x1b", "\x1b0").replace("\x1f", "\x1b1").replace("\x1e", "\x1b2") }
+}
+pub fn unsealed(s: str) -> str { if s.contains("\x1b") { s.replace("\x1b1", "\x1f").replace("\x1b2", "\x1e").replace("\x1b0", "\x1b") } else { s.clone() } }
+fn describe_type(ty: Type, name: str, tz: str, mut out: str) {
+    let kids: u64 = if ty.k == .Struct { ty.kids.len() } else if ty.k == .List || ty.k == .Map { 1 } else { 0 }
+    out.push("${arrow_kind(ty, tz).0}\x1f${sealed(name)}\x1f$kids\x1f")
+    if ty.k == .Struct { for i in 0..ty.kids.len() { describe_type(ty.kids[i], if unnamed(ty) { "element${i + 1}" } else { ty.names[i] }, tz, mut out) } }
+    if ty.k == .List { describe_type(ty.kids[0], if ty.fix > 0 { "" } else { "l" }, tz, mut out) }
+    if ty.k == .Map { describe_type(child_type(ty), "entries", tz, mut out) }
+}
+/// Writes the schema of these columns to the struct at `to`. With `views` texts are to come as views, which Polars keeps as they are.
+fn schema_out(to: u64, names: Vec<str>, types: Vec<Type>, tz: str, views: bool) needs { Arrow } {
+    let text = "+s\x1f\x1f${types.len()}\x1f"
+    for i in 0..types.len() { describe_type(types[i], names[i], tz, mut text) }
+    Arrow.schema(to, text, if views { 1 } else { 0 })
+}
+/// Writes the schema of the rows to come to the struct at `to`, or says that there are none. What it says of `views` goes for all of them,
+/// so nobody can ask for that once some are made.
+pub fn Conn.schema_out(mut c: Conn, to: u64, views: bool) -> bool needs { Arrow } {
+    if c.live.len() == 0 { return false }
+    if c.live[0].rows.len() == 0 { c.live[0].views = views }
+    schema_out(to, c.live[0].names, c.live[0].types, c.live[0].env.tz_name, c.live[0].views)
+    true
+}
+/// Copies rows to the array at `to`.
+fn chunk_out(to: u64, c: Chunk, views: bool) needs { Store } {
+    Store.out_root(to, c.n, c.cols.len(), if views { 1 } else { 0 })
+    for x in c.cols { col_out(to, x) }
+}
+/// Puts the next rows into the array at `to`, or says that there are none. Workers make the arrays. With `all`, the caller
+/// is going to take every row, so nobody waits for them to be taken.
+pub fn Conn.next_out(mut c: Conn, to: u64, all: bool) -> bool needs { Web, Mem, Arrow, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    match (try c.hand_next(to, all)) {
+        .Ok(some) => some,
+        .Err(e) => {
+            // Nothing comes after an error, so nobody will ask for what is made already.
+            c.finish()
+            c.drop_out()
+            fail e
+        }
+    }
+}
+fn Conn.hand_next(mut c: Conn, to: u64, all: bool) -> bool needs { Web, Mem, Arrow, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    if c.live.len() > 0 { c.live[0].out_for(c.ses, all) }
+    Mem.work_for(c.pays, c.flag)
+    defer Mem.work_for(0, 0)
+    let Some(x) = c.next()? else { return false }
+    if x.out > 0 {
+        Arrow.hand(x.out, to)
+        balanced("the answer", x.n, Arrow.length(to))?
+        return true
+    }
+    if x.n == 1 && x.spread(0, 1, true) > 0x7FFFFFFF { fail Err { kind: "Invalid Input", msg: "a value of more than 2 GB cannot be handed out" } }
+    for y in x.cols { sure_maps(y)? }
+    provide { Store.Open(c.ses, []) } { chunk_out(to, x, c.live[0].views) }
+    Mem.give(to)
+    balanced("the answer", x.n, Arrow.length(to))?
+    true
+}
+/// Lets go of rows that nobody took.
+pub fn Conn.drop_out(c: Conn) needs { Arrow } { Arrow.forget(c.ses) }
+/// Arrays with elements for the null ones too, or none if they have them.
+fn padded(c: Col) -> Option<Col> {
+    let w = c.ty.fix.to_u64()
+    let whole = c.kids[0].n == c.n * w && c.off[0] == 0
+    for i in 0..c.n { if c.off[i + 1].to_u64() != (i + 1) * w { whole = false } }
+    // Nor may a null one have elements that say something.
+    if whole && c.has_nulls() { for i in 0..c.n { if !c.is_ok(i) { for k in i * w..(i + 1) * w { if c.kids[0].is_ok(k) { whole = false } } } } }
+    if whole { return .None }
+    let kid = c.kids[0].clone().flat()
+    let none = kid.n.to_u32()
+    kid.push_null()
+    let pick: Vec<u32> = Vec.with_capacity(c.n * w)
+    let r = Col { ty: c.ty.clone(), n: c.n, ok: c.ok.clone(), off: [0] }
+    for i in 0..c.n {
+        for k in 0..w { pick.push(if c.is_ok(i) { c.off[i] + k.to_u32() } else { none }) }
+        r.off.push(place(pick.len()))
+    }
+    r.kids.push(kid.take(pick))
+    .Some(r)
+}
+/// A column of lists or structs without what its kids have beside its rows: elements that no list has or that lie under a null, and
+/// fields of a null. Whoever gets an array can read all of it. None if there is nothing of that kind.
+fn bare_rows(c: Col) -> Option<Col> {
+    if c.ty.k == .Struct {
+        if !c.has_nulls() { return .None }
+        let more = false
+        for k in c.kids { if !more { for i in 0..c.n { if !c.is_ok(i) && k.is_ok(i) {
+            more = true
+            break
+        } } } }
+        if !more { return .None }
+        let r = Col { ty: c.ty.clone(), n: c.n, ok: c.ok.clone() }
+        for k in c.kids {
+            let x = k.clone().flat()
+            if x.ok.len() == 0 { x.ok = c.ok.clone() } else { for i in 0..c.n { x.ok[i] = x.ok[i] & c.ok[i] } }
+            r.kids.push(move x)
+        }
+        return .Some(r)
+    }
+    if c.ty.phys() != .L || c.ty.fix > 0 { return .None }
+    let more = c.off[0] != 0 || c.kids[0].n != c.off[c.n].to_u64()
+    if !more && c.has_nulls() { for i in 0..c.n { if !c.is_ok(i) && c.off[i + 1] > c.off[i] { more = true } } }
+    if more { .Some(c.take(range_u(0, c.n))) } else { .None }
+}
+/// The kind of a column of text that is not a child of the array it goes to but its dictionary.
+const DICTIONARY: u32 = 256 + 117
+fn col_out(up: u64, c: Col) needs { Store } {
+    if c.ty.k == .UHuge { return col_out(up, bare_col(c)) }
+    if c.ty.k == .Bit { return col_out(up, as_raw_bits(c, t_k(.Blob), false)) }
+    // What is on the other side checks no bounds.
+    if c.apart() { return col_out(up, c.together()) }
+    let kind = arrow_kind(c.ty, "").1
+    if c.ty.k == .Enum {
+        let at = Store.out_put(up, kind.to_u32(), c.n, if c.konst { 1 } else { 0 }, 0, c.ok, c.i, [], [], [], [], [])
+        let labels = Col.new(t_str())
+        for x in c.ty.names { labels.push_s(x) }
+        Store.out_put(at, DICTIONARY, labels.n, 0, 0, [], [], [], [], labels.off, labels.b, [])
+        return
+    }
+    if c.konst && c.kids.len() > 0 { return col_out(up, c.clone().flat()) }
+    if c.ty.fix > 0 && (c.kids[0].n != c.n * c.ty.fix.to_u64() || c.off[0] != 0 || c.has_nulls()) { if padded(c) is .Some(x) { return col_out(up, x) } }
+    if c.kids.len() > 0 { if bare_rows(c) is .Some(x) { return col_out(up, x) } }
+    let at = Store.out_put(up, kind.to_u32(), c.n, if c.konst { 1 } else { 0 }, c.kids.len(), c.ok, c.i, c.hi, c.f, c.off, c.b, c.codes)
+    for k in c.kids { col_out(at, k) }
+}
+
+// ---------------------------------------------------------------- in
+
+/// The next field of a schema written depth first, as a type.
+fn arrow_type(parts: Vec<str>, mut at: u64) -> (str, Type) fails { Err } {
+    let f = parts[at].clone()
+    let name = unsealed(parts[at + 1])
+    let n = std.num.parse_u64(parts[at + 2]) ?? 0
+    at += 3
+    if f.starts_with("&") { return (name, if f.ends_with("z") || f == "&Z" { Type { k: .Blob } } else { t_str() }) }
+    if f.starts_with("+") {
+        let kids: Vec<Type> = []
+        let names: Vec<str> = []
+        for _ in 0..n {
+            let (k, t) = arrow_type(parts, mut at)?
+            kids.push(move t)
+            names.push(move k)
+        }
+        if f == "+s" { return (name, Type { k: .Struct, kids, names }) }
+        if f == "+l" || f == "+L" { return (name, t_list(kids[0].clone())) }
+        if f.starts_with("+w:") {
+            let t = t_list(kids[0].clone())
+            t.fix = std.num.parse_u32(f.replace("+w:", "")) ?? 0
+            if t.fix == 0 { fail bad_input("Attempted to convert a DuckDB ARRAY type with a size of 0, which is not supported") }
+            return (name, t)
+        }
+        if f == "+m" { return (name, Type { k: .Map, kids: kids[0].kids.clone() }) }
+        fail unsupported("Arrow columns of type $f")
+    }
+    if f.starts_with("d:") {
+        let p = f.replace("d:", "").split(",")
+        if p.len() > 2 && p[2] == "256" || p[1].starts_with("-") { fail unsupported("Arrow columns of type $f") }
+        return (name, t_dec(std.num.parse_u8(p[0]) ?? 38, std.num.parse_u8(p[1]) ?? 0))
+    }
+    if f.starts_with("tsn") { return (name, Type { k: if f.len() > 4 { K.TzNs } else { K.TsNs } }) }
+    if f.starts_with("ts") { return (name, if f.len() > 4 { t_k(.TsTz) } else { Type { k: .Ts, p: if f.starts_with("tsm") { 3 } else if f.starts_with("tss") { 1 } else { 0 } } }) }
+    if f.starts_with("tD") || f.starts_with("ti") { return (name, t_k(.Interval)) }
+    if f.starts_with("tt") { return (name, Type { k: if f == "ttn" { K.TimeNs } else { K.Time } }) }
+    if f.starts_with("w:") { return (name, Type { k: .Blob }) }
+    (name, match f {
+        "n" => t_null(),
+        "b" => t_bool(),
+        "c" => t_int(8),
+        "C" => t_uint(8),
+        "s" => t_int(16),
+        "S" => t_uint(16),
+        "i" => t_i32(),
+        "I" => t_uint(32),
+        "l" => t_big(),
+        "L" => t_uint(64),
+        "e" | "f" => Type { k: .Float, p: 32 },
+        "g" => t_f64(),
+        "u" | "U" | "vu" => t_str(),
+        "uuid" => t_k(.Uuid),
+        "json" => t_k(.Json),
+        "bool8" => t_bool(),
+        "z" | "Z" | "vz" => Type { k: .Blob },
+        "tdD" | "tdm" => Type { k: .Date },
+        _ => fail unsupported("Arrow columns of type $f"),
+    })
+}
+// Columns the caller keeps are named by addresses no block of a store has: the two highest bits, then the group and the
+// field, or for row numbers, with only the highest bit, the first and how many.
+const LENT: u64 = 0x8000000000000000
+const LENT_FIELD: u64 = 0xC000000000000000
+fn is_lent(at: u64) -> bool { at != 0xFFFFFFFFFFFFFFFF && at >= LENT }
+
+/// Copies a column of a group out of the caller's memory.
+fn lent_col(id: u64, at: u64, ty: Type) -> Col needs { Mem } { lent_part(id, at, ty, 0, if at < LENT_FIELD { at & 0xFFFFF } else { Mem.group_rows(id, (at - LENT_FIELD) >> 20) }, false, [], false) }
+/// The same for `n` rows from `from` on, or with `some` only the rows `pick` of them, which ascend.
+fn lent_part(id: u64, at: u64, ty: Type, from: u64, n: u64, some: bool, pick: [u32], words: bool) -> Col needs { Mem } {
+    if at < LENT_FIELD {
+        let first = ((at - LENT) >> 20).to_i64() + from.to_i64()
+        let c = Col { ty: ty.clone(), n: if some { pick.len } else { n } }
+        c.i.reserve(c.n)
+        if some { for x in pick { c.i.push(first + x.to_i64()) } } else { for k in 0..n { c.i.push(first + k.to_i64()) } }
+        return c
+    }
+    let g = (at - LENT_FIELD) >> 20
+    let field = at & 0xFFFFF
+    let xs: Vec<Col> = []
+    let seen: u64 = 0
+    for j in 0..Mem.slices(id, g) {
+        let m = Mem.slice_rows(id, g, j)
+        let a = from.max_with(seen)
+        let b = (from + n).min_with(seen + m)
+        if a < b || (n == 0 && j == 0) {
+            let h = Mem.view(id, g, j, field, a - seen, b.saturating_sub(a))
+            defer Mem.unview(h)
+            if some && b - a == n && ty.phys() == .S && ty.k != .Uuid && pick.len * 4 < n {
+                let c = Col { ty: ty.clone(), n: pick.len, off: Vec.filled(pick.len + 1, 0), b: Vec.filled(Mem.some_len(h, 0, pick), 0) }
+                Mem.some_text(h, 0, pick, mut c.off, mut c.b)
+                if Mem.has_nulls(h, 0) != 0 {
+                    let ok: Vec<u8> = Vec.filled(n, 1)
+                    if Mem.ok(h, 0, mut ok) > 0 { for x in pick { c.ok.push(ok[x.to_u64()]) } }
+                }
+                return c
+            }
+            let p = ty.phys()
+            if some && b - a == n && few_of(pick, n) && (p == .I || p == .H || p == .F) && ty.k != .Null {
+                let c = Col { ty: ty.clone(), n: pick.len }
+                if p == .F { c.f = Vec.filled(pick.len, 0.0) } else { c.i = Vec.filled(pick.len, 0) }
+                if p == .H { c.hi = Vec.filled(pick.len, 0) }
+                if Mem.has_nulls(h, 0) != 0 { c.ok = Vec.filled(pick.len, 0) }
+                if Mem.pick_view(h, pick, mut c.i, mut c.hi, mut c.f, mut c.ok) != 0 { return c }
+            }
+            let few: Option<Col> = if words && ty.k == .Str && b - a >= 512 { few_words(h, ty, b - a) } else { .None }
+            if move few is .Some(c) { xs.push(move c) } else {
+                let k: u64 = 0
+                xs.push(col_in(h, ty, mut k))
+            }
+        }
+        seen += m
+    }
+    if some {
+        let c = if xs.len() == 1 { xs.swap_remove(0) ?? Col.new(ty) } else { end_to_end(move xs, ty) }
+        return c.take(pick)
+    }
+    if xs.len() == 1 { return xs.swap_remove(0) ?? Col.new(ty) }
+    end_to_end(move xs, ty)
+}
+/// The rows `sel` of field `field` of a whole table, where `SKIP` stands for a missing one.
+fn lent_rows(id: u64, field: u64, ty: Type, sel: [u32], gaps: bool) -> Col needs { Mem } {
+    let n = sel.len
+    let c = Col { ty: ty.clone(), n, ok: Vec.filled(n, 0) }
+    let p = ty.phys()
+    if p == .I { c.i = Vec.filled(n, 0) } else if p == .F { c.f = Vec.filled(n, 0.0) } else if p == .B { c.b = Vec.filled(n, 0) }
+    if p == .S {
+        c.off = Vec.filled(n + 1, 0)
+        let none: Vec<u8> = []
+        let all = Mem.reach_text(id, field, sel, mut c.off, mut none)
+        let _ = place(all)
+        c.b = Vec.filled(all, 0)
+        if all > 0 { let _ = Mem.reach_text(id, field, sel, mut c.off, mut c.b) }
+        // Only who is null is asked for here.
+        if Mem.reach_nulls(id, field, sel, mut c.ok) == 0 { c.ok = [] }
+        return c
+    }
+    if Mem.reach_nums(id, field, if gaps { 1 } else { 0 }, sel, mut c.i, mut c.f, mut c.b, mut c.ok) == 0 { c.ok = [] }
+    c
+}
+/// The texts of a view as codes for the words among them, if those are few: what is done with them next, grouping above all,
+/// is then done once for each word.
+fn few_words(h: u64, ty: Type, n: u64) -> Option<Col> needs { Mem } {
+    let first: Vec<u32> = Vec.filled(512, 0)
+    // The first rows tell mostly.
+    if n > 4096 {
+        let some: Vec<u32> = Vec.filled(2048, 0)
+        if Mem.words(h, mut some, mut first) < 1 { return .None }
+    }
+    let c = Col { ty: ty.clone(), n, dict: true, codes: Vec.filled(n, 0) }
+    let words = Mem.words(h, mut c.codes, mut first)
+    if words < 1 { return .None }
+    first.truncate(words.to_u64())
+    c.off = Vec.filled(first.len() + 1, 0)
+    c.b = Vec.filled(Mem.some_len(h, 0, first), 0)
+    Mem.some_text(h, 0, first, mut c.off, mut c.b)
+    if Mem.has_nulls(h, 0) != 0 {
+        let ok: Vec<u8> = Vec.filled(n, 1)
+        if Mem.ok(h, 0, mut ok) > 0 { c.ok = move ok }
+    }
+    .Some(c)
+}
+/// Reads field `k` of a view, and leaves `k` at the field after it.
+fn col_in(h: u64, ty: Type, mut k: u64) -> Col needs { Mem } {
+    let n = Mem.rows(h, k)
+    let c = Col { ty: ty.clone(), n }
+    let me = k
+    k += 1
+    if Mem.has_nulls(h, me) != 0 {
+        let ok: Vec<u8> = Vec.filled(n, 1)
+        if Mem.ok(h, me, mut ok) > 0 { c.ok = move ok }
+    }
+    match ty.phys() {
+        .B => {
+            c.b = Vec.filled(n, 0)
+            if Mem.is_bool8(h, me) != 0 {
+                let x: Vec<i64> = Vec.filled(n, 0)
+                Mem.ints(h, me, mut x)
+                for i in 0..n { c.b[i] = if x[i] != 0 { 1 } else { 0 } }
+            } else if ty.k == .Bool { Mem.bools(h, me, mut c.b) }
+        }
+        .I => {
+            c.i = Vec.filled(n, 0)
+            if ty.k == .Dec {
+                let hi: Vec<i64> = []
+                Mem.wide(h, me, mut c.i, mut hi)
+            } else if ty.k != .Null { Mem.ints(h, me, mut c.i) }
+        }
+        .H => {
+            c.i = Vec.filled(n, 0)
+            c.hi = Vec.filled(n, 0)
+            Mem.wide(h, me, mut c.i, mut c.hi)
+        }
+        .F => {
+            c.f = Vec.filled(n, 0.0)
+            Mem.floats(h, me, mut c.f)
+        }
+        .S => {
+            let d = Mem.dict_len(h, me)
+            c.dict = d > 0
+            c.off = Vec.filled((if d > 0 { d } else { n }) + 1, 0)
+            c.b = Vec.filled(Mem.text_len(h, me), 0)
+            Mem.text(h, me, mut c.off, mut c.b)
+            if ty.k == .Uuid {
+                let raw = std.mem.replace(mut c.b, [])
+                let ends = std.mem.replace(mut c.off, [0u32])
+                for i in 0..n {
+                    let from = ends[i].to_u64()
+                    if ends[i + 1].to_u64() == from + 16 { put_uuid(mut c, raw.view_range(from, from + 16)) } else { c.off.push(place(c.b.len())) }
+                }
+            }
+            if d > 0 {
+                c.codes = Vec.filled(n, 0)
+                Mem.codes(h, me, mut c.codes)
+            }
+        }
+        .L => {
+            c.off = Vec.filled(n + 1, 0)
+            Mem.offs(h, me, mut c.off)
+            c.kids.push(col_in(h, child_type(ty), mut k))
+        }
+        .T => { for t in ty.kids { c.kids.push(col_in(h, t, mut k)) } }
+        .V => {
+            c.i = Vec.filled(n, 0)
+            c.hi = Vec.filled(n, 0)
+            Mem.wide(h, me, mut c.i, mut c.hi)
+        }
+    }
+    c
+}
+
+/// Makes a table of an Arrow stream. Its rows stay where the caller has them, and the stream's memory is kept until
+/// nothing reads the table any more.
+pub fn Conn.register(mut c: Conn, name: str, stream: u64) needs { Arrow, Mem } fails { Err } {
+    Mem.work_for(c.pays, c.flag)
+    defer Mem.work_for(0, 0)
+    let h = Arrow.open(stream)
+    if h == 0 { fail Err { kind: "Invalid Input", msg: said() } }
+    defer Arrow.close(h)
+    let parts = said().split("\x1f")
+    let cols: Vec<ColDef> = []
+    let at: u64 = 0
+    while at + 2 < parts.len() {
+        let (n, t) = arrow_type(parts, mut at)?
+        cols.push(ColDef { name: if n == "" { "v${cols.len()}" } else { n }, ty: t })
+    }
+    if cols.len() == 0 { fail Err { kind: "Invalid Input", msg: "Provided table/dataframe must have at least one column" } }
+    let id = Mem.fresh()
+    let t = Tab.make("temp", name, move cols, id)
+    t.outside = true
+    // The rows of a relation in Python are nobody's table.
+    if !name.starts_with("\x01") { t.oid = c.next_oid() }
+    let groups = Arrow.lend(h, id, MORSEL, WIDE)
+    if groups < 0 {
+        Mem.drop(id)
+        if groups == -3 { fail conv_err("Could not convert Timestamp or Interval to Microsecond: the value is out of range") }
+        fail Err { kind: "Invalid Input", msg: said() }
+    }
+    let last = t.cols.len()
+    for g in 0..groups.to_u64() {
+        let n = Mem.group_rows(id, g)
+        for i in 0..last {
+            let ty = t.cols[i].ty
+            MemCol.push(mut t.meta.mem[i], Piece { at: LENT_FIELD + (g << 20) + i, len: Mem.group_bytes(id, g, i), nulls: Mem.group_nulls(id, g, i), lo: Col.new(ty), hi: Col.new(ty) })
+        }
+        let lo = Col.new(t_big())
+        lo.push_i(t.next)
+        let hi = Col.new(t_big())
+        hi.push_i(t.next + n.to_i64() - 1)
+        MemCol.push(mut t.meta.mem[last], Piece { at: LENT + (t.next.to_u64() << 20) + n, len: 0, nulls: 0, lo, hi })
+        t.next += n.to_i64()
+        t.meta.sizes.push(n)
+        t.meta.rows += n
+    }
+    c.temp.views.retain({ x => !eq_ci(x.name, name) })
+    if c.temp.tabs.find_index({ x => eq_ci(x.name, name) }) is .Some(i) {
+        Mem.drop(c.temp.tabs[i].id)
+        let _ = c.temp.tabs.remove(i) ?? Tab.make("", "", [], 0)
+    }
+    c.temp.tabs.push(move t)
+}

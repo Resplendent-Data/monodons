@@ -1,0 +1,201 @@
+namespace monodons
+
+// What each step of a query cost: the rows it made and how long threads worked on it. The report has the shape of
+// DuckDB's JSON profile.
+
+/// Counts for one execution. Without steps to count for, nothing is measured.
+struct Prof {
+    /// For each step the rows it made and the nanoseconds it took, on all threads together.
+    cells: Vec<std.sync.Atomic<u64>>
+    /// Nanoseconds in `cells`, and how many threads the last parallel read used.
+    spent: std.sync.Atomic<u64>
+    wide: std.sync.Atomic<u64>
+    began: u64
+    /// Of steps that ran to completion: how long that took, and how much of `spent` it was.
+    wall: u64 = 0
+    inner: u64 = 0
+}
+fn Prof.new(steps: u64, began: u64) -> Prof {
+    let cells: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..steps * 2 { cells.push(std.sync.Atomic.new(0u64)) }
+    Prof { cells, spent: std.sync.Atomic.new(0u64), wide: std.sync.Atomic.new(1u64), began }
+}
+@derive(Copy) struct Lap { t0: u64, wall: u64, inner: u64, spent: u64 }
+
+/// The time, or 0 when nobody asked for a profile.
+fn Run.now(r: Run) -> u64 needs { Store } { if r.prof.cells.len() == 0 { 0 } else { Store.clock() } }
+fn bump(x: std.sync.Atomic<u64>, by: u64) { let _ = x.fetch_add(by, .Relaxed) }
+fn set_to(x: std.sync.Atomic<u64>, n: u64) { x.store(n, .Relaxed) }
+fn seen_in(x: std.sync.Atomic<u64>) -> u64 { x.load(.Relaxed) }
+/// Rows from a discarded sample will be counted when they are read again.
+fn Prof.before_sample(p: Prof) -> Vec<u64> {
+    let was: Vec<u64> = []
+    for i in 0..p.cells.len() / 2 { was.push(seen_in(p.cells[i * 2])) }
+    was
+}
+fn Prof.forget_sample(p: Prof, was: Vec<u64>) {
+    for i in 0..was.len() { set_to(p.cells[i * 2], was[i]) }
+}
+fn Run.count(r: Run, pid: u64, rows: u64, ns: u64) {
+    if pid == 0 || pid * 2 >= r.prof.cells.len() { return }
+    bump(r.prof.cells[pid * 2], rows)
+    bump(r.prof.cells[pid * 2 + 1], ns)
+}
+/// Counts what one thread did for a step since `t0`.
+fn Run.note(r: Run, pid: u64, rows: u64, t0: u64) needs { Store } {
+    if t0 == 0 { return }
+    let ns = Store.clock() - t0
+    r.count(pid, rows, ns)
+    bump(r.prof.spent, ns)
+}
+/// Before a step that runs to completion, whatever it runs on the way.
+fn Run.lap(r: Run) -> Lap needs { Store } {
+    r.prof.wide.store(1, .Relaxed)
+    Lap { t0: r.now(), wall: r.prof.wall, inner: r.prof.inner, spent: r.prof.spent.load(.Relaxed) }
+}
+/// After it: what its threads did that no other step was charged for is its own.
+fn Run.lap_end(mut r: Run, a: Lap, pid: u64, rows: u64) needs { Store } {
+    if a.t0 == 0 { return }
+    let wall = Store.clock() - a.t0
+    let others = r.prof.wall - a.wall
+    let mine = (wall - others.min_with(wall)) * r.prof.wide.load(.Relaxed)
+    let passed = r.prof.spent.load(.Relaxed) - a.spent - (r.prof.inner - a.inner)
+    let own = mine - passed.min_with(mine)
+    r.count(pid, rows, own)
+    bump(r.prof.spent, own)
+    r.prof.wall = a.wall + wall
+    r.prof.inner = a.inner + (r.prof.spent.load(.Relaxed) - a.spent)
+    r.prof.wide.store(1, .Relaxed)
+}
+
+/// Numbers the steps of a program that is to be profiled.
+fn number_steps(mut g: Program) {
+    let n: u64 = 1
+    number_plan(mut g.plan, mut n)
+    for p in mut g.shared { number_plan(mut p, mut n) }
+    for p in mut g.subs { number_plan(mut p, mut n) }
+    g.pids = n
+}
+fn number_plan(mut p: Plan, mut n: u64) {
+    p.pid = n
+    n += 1 + p.steps.len()
+    for k in mut p.kids { number_plan(mut k, mut n) }
+}
+
+/// A step of a plan: DuckDB's name for it, what it reads, the rows it made or is expected to make, and its nanoseconds.
+struct Spent { name: str, about: str, rows: u64, ns: u64, kids: Vec<Spent> }
+/// The profile of a query that has run. `made` is the statement it was part of, or empty for a query alone.
+pub fn Cursor.profile(c: Cursor, made: str, rows: u64) -> str needs { Store } {
+    let took = Store.clock() - c.r.prof.began
+    let q = c.steps(rows)
+    // Only what was counted has rows: DuckDB says none for EXPLAIN itself.
+    if made != "" { q = Spent { name: made.clone(), about: "", rows: if made == "EXPLAIN_ANALYZE" { 0 } else { 1 }, ns: 0, kids: [move q] } }
+    let top = Spent { name: "RESULT_COLLECTOR", about: "", rows: 0, ns: 0, kids: [move q] }
+    "{\"query\":{\"total_time\":${secs(took)},\"rows_returned\":$rows},\"operator\":[${top.cost_json()}]}"
+}
+/// The same as text, a line for each step.
+pub fn Cursor.costs(c: Cursor, rows: u64) -> str needs { Store } {
+    let out = "Total Time: ${secs(Store.clock() - c.r.prof.began)}s\n"
+    c.steps(rows).lines(0, mut out)
+    out
+}
+fn Cursor.steps(c: Cursor, rows: u64) -> Spent {
+    let cells: Vec<u64> = []
+    for i in 0..c.r.prof.cells.len() { cells.push(seen_in(c.r.prof.cells[i])) }
+    let seen: Vec<bool> = Vec.filled(c.r.g.shared.len(), false)
+    step_of(c.r.g, cells, c.r.g.plan, mut seen, .Some(rows))
+}
+/// A plan as DuckDB writes one in JSON.
+pub fn plan_json(g: Program) -> str {
+    let seen: Vec<bool> = Vec.filled(g.shared.len(), false)
+    "[${step_of(g, [], g.plan, mut seen, .None).plan_json()}]"
+}
+fn secs(ns: u64) -> f64 { ns.to_f64() / 1000000000.0 }
+fn Spent.cost_json(s: Spent) -> str {
+    let kind = match s.name { "SEQ_SCAN" | "READ_PARQUET" | "RANGE" => "TABLE_SCAN", _ => s.name.clone() }
+    let kids: Vec<str> = []
+    for k in s.kids { kids.push(k.cost_json()) }
+    "{\"name\":\"${s.name}\",\"type\":\"$kind\",\"extra_info\":{${s.about}},\"intermediate_rows\":${s.rows},\"timing\":${secs(s.ns)},\"children\":[${std.text.join(kids, ",")}]}"
+}
+fn Spent.plan_json(s: Spent) -> str {
+    let kids: Vec<str> = []
+    for k in s.kids { kids.push(k.plan_json()) }
+    let about = if s.about == "" { "" } else { "${s.about}," }
+    "{\"name\":\"${s.name}\",\"children\":[${std.text.join(kids, ",")}],\"extra_info\":{$about\"Estimated Cardinality\":\"${s.rows}\"}}"
+}
+fn Spent.lines(s: Spent, depth: u64, mut out: str) {
+    out = "$out${"  ".repeat(depth)}${s.name}${if s.about == "" { "" } else { " ${s.about}" }}: ${s.rows} rows, ${secs(s.ns)}s\n"
+    for k in s.kids { k.lines(depth + 1, mut out) }
+}
+fn quoted(s: str) -> str {
+    let b: Vec<u8> = []
+    json_quote(mut b, s)
+    std.text.from_utf8_lossy(b)
+}
+
+/// A step and those below it. `cells` are the counts of `Prof`, or empty for a plan that has not run, whose rows are guessed. `rows` says how
+/// many it gave when nobody counted. Shared steps appear where they are first read.
+fn step_of(g: Program, cells: [u64], p: Plan, mut seen: Vec<bool>, rows: Option<u64>) -> Spent {
+    let n = rows ?? (if cells.len() == 0 { est(g, p).to_u64() } else { cells[p.pid * 2] })
+    let ns = if cells.len() == 0 { 0 } else { cells[p.pid * 2 + 1] }
+    let kids: Vec<Spent> = []
+    // Sorting for the first rows is one step.
+    if p.k == .Limit && p.kids[0].k == .Sort {
+        kids.push(step_of(g, cells, p.kids[0].kids[0], mut seen, .None))
+        return Spent { name: "TOP_N", about: "", rows: n, ns: ns, kids: move kids }
+    }
+    for k in p.kids { kids.push(step_of(g, cells, k, mut seen, .None)) }
+    if p.k == .Star { return star_step(p, cells, kids, n, ns) }
+    if p.k == .CteScan && !seen[p.id] {
+        seen[p.id] = true
+        kids.push(step_of(g, cells, g.shared[p.id], mut seen, .None))
+    }
+    if p.k == .Apply { kids.push(step_of(g, cells, g.subs[p.id], mut seen, .None)) }
+    let about = ""
+    let name = match p.k {
+        .Scan => if mem_id(p.path) is .Some(_) {
+            about = "\"Table\":${quoted(std.text.join(p.path.split(":")[2..].to_vec(), ":"))}"
+            "SEQ_SCAN"
+        } else {
+            about = "\"Filename(s)\":${quoted(bare(p.path))}"
+            "READ_PARQUET"
+        },
+        .Unnest => if counted(p) is .Some(_) { "RANGE" } else { "UNNEST" },
+        .Join => if p.asof { "ASOF_JOIN" } else if p.exprs.len() > 0 { "HASH_JOIN" } else if p.cond.len() > 0 { "NESTED_LOOP_JOIN" } else { "CROSS_PRODUCT" },
+        .Agg => if p.exprs.len() > 0 { "HASH_GROUP_BY" } else { "UNGROUPED_AGGREGATE" },
+        .Distinct => "HASH_GROUP_BY",
+        .Filter => "FILTER",
+        .Project => "PROJECTION",
+        .Sort => "ORDER_BY",
+        .Limit => "STREAMING_LIMIT",
+        .Window => "WINDOW",
+        .SetOp => match p.setop { .Union => "UNION", .Intersect => "INTERSECT", .Except => "EXCEPT" },
+        .CteScan => "CTE_SCAN",
+        .RecCte => "RECURSIVE_CTE",
+        .Apply => "DELIM_JOIN",
+        .Values => "COLUMN_DATA_SCAN",
+        .Single | .Star => "DUMMY_SCAN",
+    }
+    Spent { name: name, about: about, rows: n, ns: ns, kids: move kids }
+}
+/// A star as one join inside another, in the order most rows took.
+fn star_step(p: Plan, cells: [u64], kids: Vec<Spent>, rows: u64, ns: u64) -> Spent {
+    let n = p.steps.len()
+    let came: Vec<u64> = []
+    let all: u64 = 0
+    for i in 0..n {
+        came.push(if cells.len() == 0 { 0 } else { cells[(p.pid + 1 + i) * 2 + 1] })
+        all += came[i]
+    }
+    let order = identity(n)
+    std.slice.sort_by(mut order, { a, b => cmp_i(came[b].to_i64(), came[a].to_i64()) })
+    let q = kids[0].clone()
+    let k: u64 = 0
+    for i in order {
+        k += 1
+        let made = if k == n || cells.len() == 0 { rows } else { cells[(p.pid + 1 + i) * 2] }
+        let part = if all == 0 { 0 } else { (ns.to_f64() * came[i].to_f64() / all.to_f64()).to_u64() }
+        q = Spent { name: "HASH_JOIN", about: "", rows: made, ns: part, kids: [q.clone(), kids[i + 1].clone()] }
+    }
+    q
+}

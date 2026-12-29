@@ -1,0 +1,1745 @@
+namespace monodons
+
+// Tables kept in memory. Each is a file in the shape of a Parquet one, with row groups and per-column ranges, but its
+// columns are stored the way `Col` holds them. Queries read it through `Store` like any other file.
+
+pub shareable extern service Mem {
+    fn fresh() -> u64 = "monodons_mem_new";
+    fn open(path: [u8], how: u32, mut err: [u8]) -> u64 = "monodons_mem_open";
+    fn keep(id: u64) = "monodons_mem_keep";
+    fn drop(id: u64) = "monodons_mem_drop";
+    fn size(id: u64) -> u64 = "monodons_mem_size";
+    fn cost(id: u64) -> u64 = "monodons_mem_cost";
+    fn seal(id: u64, at: u64, len: u64) = "monodons_mem_seal";
+    fn mark(id: u64, at: u64) = "monodons_mem_mark";
+    fn used(id: u64, slot: u64, at: [u64], len: [u64]) = "monodons_mem_used";
+    fn reuse(id: u64, refs: u64, all: u32) = "monodons_mem_reuse";
+    fn len(id: u64, at: u64) -> u64 = "monodons_mem_len";
+    fn sound(id: u64, at: u64) -> u32 = "monodons_mem_sound";
+    fn sure(id: u64, now: u32) -> u32 = "monodons_mem_sure";
+    fn on_disk(id: u64) -> i32 = "monodons_mem_on_disk";
+    fn flush(id: u64) -> i32 = "monodons_mem_flush";
+    fn sync(id: u64) -> i32 = "monodons_mem_sync";
+    fn spill(id: u64, dir: [u8]) -> i32 = "monodons_mem_spill";
+    fn temp(dir: [u8], most: u64, db: u64) -> u64 = "monodons_mem_temp";
+    /// Has it give up once the query of a session is told to stop.
+    fn heed(id: u64, ses: u64) = "monodons_mem_heed";
+    fn share(id: u64, held: u64) -> u64 = "monodons_mem_share";
+    fn error(id: u64) -> i32 = "monodons_mem_error";
+    fn reason(code: i32, mut err: [u8]) = "monodons_mem_reason";
+    fn block(id: u64, len: u64) -> u64 = "monodons_mem_block";
+    fn put_begin(id: u64, at: u64) = "monodons_mem_put_begin";
+    fn put_end(id: u64) = "monodons_mem_put_end";
+    fn get_begin(id: u64, at: u64, len: u64) = "monodons_mem_get_begin";
+    fn get_end(id: u64) = "monodons_mem_get_end";
+    fn copy(id: u64, at: u64, len: u64, to: u64) -> u64 = "monodons_mem_copy";
+    fn nap() = "monodons_mem_nap";
+    fn rest(us: u64) = "monodons_mem_rest";
+    fn spot32(mut xs: [u32]) -> u64 = "monodons_mem_spot32";
+    fn put_rows(order: u64, room: u64, cells: [u64], lo: i64, xs: [i64], ok: [u8], from: u64, to: u64) = "monodons_mem_put_rows";
+    fn deal_rows(order: u64, room: u64, mut next: [u32], cells: [u64], lo: i64, xs: [i64], ok: [u8], from: u64, to: u64) = "monodons_mem_deal_rows";
+    fn spot64(mut xs: [u64]) -> u64 = "monodons_mem_spot64";
+    fn set_keys(cells: u64, words: u64, lo: i64, xs: [i64], ok: [u8], from: u64, to: u64) = "monodons_mem_set_keys";
+    // Whose memory it is, see `c/heap.c`.
+    fn account(of: u32) -> u32 = "monodons_heap_account";
+    fn account_shut(a: u32) = "monodons_heap_shut";
+    fn account_limit(a: u32, most: u64, spare: u64, dir: [u8], disk: u64, said: u64, flag: u64) = "monodons_heap_limit";
+    fn disk_room(dir: [u8], most: u64) -> u64 = "monodons_heap_disk";
+    fn over() -> i32 = "monodons_heap_over";
+    fn away(mut to: [u64]) = "monodons_heap_away";
+    fn work_for(a: u32, flag: u64) = "monodons_heap_for";
+    fn give(at: u64) = "monodons_arrow_give";
+    // Rows on their way out.
+    fn early(whose: u64) -> u64 = "monodons_arrow_early";
+    fn out_root(to: u64, n: u64, kids: u64, views: i32) = "monodons_arrow_root";
+    fn out_put(up: u64, kind: u32, n: u64, one: i32, kids: u64, ok: [u8], i: [i64], hi: [i64], f: [f64], off: [u32], b: [u8], codes: [u32]) -> u64 = "monodons_arrow_put";
+    fn out_pick(up: u64, kind: u32, sel: [u32], gaps: i32, most: u64, ok: [u8], i: [i64], hi: [i64], f: [f64], off: [u32], b: [u8], codes: [u32]) -> i64 = "monodons_arrow_gather";
+    fn out_drop(at: u64) = "monodons_arrow_drop";
+    fn out_room(up: u64, bytes: u64) = "monodons_arrow_room";
+    // Rows of a whole table of the caller's by their numbers.
+    fn reaches(id: u64, field: u64) -> u32 = "monodons_arrow_reaches";
+    fn out_reach(up: u64, id: u64, field: u64, gaps: i32, most: u64, sel: [u32]) -> i64 = "monodons_arrow_reach";
+    fn reach_nums(id: u64, field: u64, gaps: i32, sel: [u32], mut i: [i64], mut f: [f64], mut b: [u8], mut ok: [u8]) -> u64 = "monodons_arrow_reach_nums";
+    fn reach_nulls(id: u64, field: u64, sel: [u32], mut ok: [u8]) -> u64 = "monodons_arrow_reach_nulls";
+    fn reach_text(id: u64, field: u64, sel: [u32], mut off: [u32], mut out: [u8]) -> u64 = "monodons_arrow_reach_text";
+    fn passes(id: u64, g: u64, field: u64) -> u32 = "monodons_arrow_passes";
+    fn out_pass(up: u64, id: u64, g: u64, field: u64, from: u64, all: i32, most: u64, sel: [u32]) -> i64 = "monodons_arrow_pass";
+    fn ram() -> u64 = "monodons_mem_ram";
+    fn long() -> u64 = "monodons_mem_long";
+    fn cores() -> u64 = "monodons_mem_cores";
+    fn clock() -> u64 = "monodons_mem_clock";
+    fn width(xs: [i64], mut base: [i64]) -> u32 = "monodons_mem_width";
+    fn tight(xs: [i64], mut base: [i64]) -> u32 = "monodons_mem_tight";
+    fn len_width(xs: [u32]) -> u32 = "monodons_mem_len_width";
+    fn put_small(id: u64, at: u64, width: u32, up: u32, xs: [u32]) = "monodons_mem_put_small";
+    fn get_small(id: u64, at: u64, width: u32, up: u32, mut xs: [u32]) = "monodons_mem_get_small";
+    fn put(id: u64, at: u64, xs: [u8]) = "monodons_mem_put";
+    fn get(id: u64, at: u64, mut xs: [u8]) = "monodons_mem_get";
+    fn get_some(id: u64, at: u64, off: [u32], rows: [u32], mut out: [u8]) = "monodons_mem_get_some";
+    fn put_u32(id: u64, at: u64, xs: [u32]) = "monodons_mem_put_u32";
+    fn get_u32(id: u64, at: u64, mut xs: [u32]) = "monodons_mem_get_u32";
+    fn put_f64(id: u64, at: u64, xs: [f64]) = "monodons_mem_put_f64";
+    fn get_f64(id: u64, at: u64, mut xs: [f64]) = "monodons_mem_get_f64";
+    fn put_i64(id: u64, at: u64, width: u32, base: i64, xs: [i64]) = "monodons_mem_put_i64";
+    fn get_i64(id: u64, at: u64, width: u32, base: i64, mut xs: [i64]) = "monodons_mem_get_i64";
+    // Tables that stay in the caller's memory: the groups of one, and views of a slice of a column, whose fields are
+    // numbered depth first.
+    fn group_rows(id: u64, g: u64) -> u64 = "monodons_arrow_group_rows";
+    fn group_bytes(id: u64, g: u64, field: u64) -> u64 = "monodons_arrow_group_bytes";
+    fn group_nulls(id: u64, g: u64, field: u64) -> u64 = "monodons_arrow_group_nulls";
+    fn slices(id: u64, g: u64) -> u64 = "monodons_arrow_slices";
+    fn slice_rows(id: u64, g: u64, k: u64) -> u64 = "monodons_arrow_slice_rows";
+    fn within(id: u64, at: u64, width: u32, base: i64, ok: u64, n: u64, lo: i64, hi: i64, not: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_mem_within";
+    fn within_view(h: u64, lo: i64, hi: i64, not: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_arrow_within";
+    fn same_texts(id: u64, col: u64, from: u64, at: u64, text: u64, ok: u64, n: u64, x: [u8], not: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_mem_same_texts";
+    fn same_texts_view(h: u64, x: [u8], not: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_arrow_same_texts";
+    fn texts_in(id: u64, col: u64, from: u64, at: u64, text: u64, ok: u64, n: u64, x: [u8], len: [u32], pick: [u32], mut to: [u32]) -> i64 = "monodons_mem_texts_in";
+    fn sieve_len(n: u64, rows: u64) -> u64 = "monodons_mem_sieve_len";
+    fn sieve(id: u64, col: u64, far: u64, rows: u64) = "monodons_mem_sieve";
+    fn copy_sifted(id: u64, at: u64, len: u64, to: u64, rows: u64) -> u64 = "monodons_mem_copy_sifted";
+    fn sift(id: u64, col: u64, x: [u8], len: [u32]) -> u64 = "monodons_mem_sift";
+    fn texts_meet(id: u64, col: u64, at: u64, text: u64, ok: u64, n: u64, off: [u32], b: [u8], mut rows: [u32]) -> u64 = "monodons_mem_texts_meet";
+    fn like(id: u64, at: u64, text: u64, ok: u64, n: u64, x: [u8], len: [u32], how: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_mem_like";
+    fn like_view(h: u64, x: [u8], len: [u32], how: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_arrow_like";
+    fn pick(id: u64, at: u64, width: u32, base: i64, rows: [u32], mut out: [i64]) -> u32 = "monodons_mem_pick";
+    fn pick_f64(id: u64, at: u64, rows: [u32], mut out: [f64]) -> u32 = "monodons_mem_pick_f64";
+    fn pick_u8(id: u64, at: u64, rows: [u32], mut out: [u8]) -> u32 = "monodons_mem_pick_u8";
+    fn pick_view(h: u64, rows: [u32], mut out: [i64], mut hi: [i64], mut real: [f64], mut ok: [u8]) -> u32 = "monodons_arrow_pick";
+    fn lens_view(h: u64, rows: [u32], mut out: [i64], mut ok: [u8]) -> u32 = "monodons_arrow_lens";
+    fn fold(id: u64, at: u64, width: u32, base: i64, ok: u64, n: u64, what: u32, mut to: [i64]) -> u32 = "monodons_mem_fold";
+    fn fold_view(h: u64, what: u32, mut to: [i64]) -> u32 = "monodons_arrow_fold";
+    fn view(id: u64, g: u64, k: u64, field: u64, from: u64, n: u64) -> u64 = "monodons_arrow_view";
+    fn unview(h: u64) = "monodons_arrow_unview";
+    fn rows(h: u64, k: u64) -> u64 = "monodons_arrow_rows";
+    fn has_nulls(h: u64, k: u64) -> i32 = "monodons_arrow_has_nulls";
+    fn ok(h: u64, k: u64, mut out: [u8]) -> u64 = "monodons_arrow_ok";
+    fn is_bool8(h: u64, k: u64) -> u32 = "monodons_arrow_is_bool8";
+    fn bools(h: u64, k: u64, mut out: [u8]) = "monodons_arrow_bools";
+    fn ints(h: u64, k: u64, mut out: [i64]) = "monodons_arrow_ints";
+    fn floats(h: u64, k: u64, mut out: [f64]) = "monodons_arrow_floats";
+    fn wide(h: u64, k: u64, mut lo: [i64], mut hi: [i64]) = "monodons_arrow_wide";
+    fn offs(h: u64, k: u64, mut out: [u32]) = "monodons_arrow_offs";
+    fn text_len(h: u64, k: u64) -> u64 = "monodons_arrow_text_len";
+    fn dict_len(h: u64, k: u64) -> u64 = "monodons_arrow_dict_len";
+    fn text(h: u64, k: u64, mut off: [u32], mut out: [u8]) = "monodons_arrow_text";
+    fn codes(h: u64, k: u64, mut out: [u32]) = "monodons_arrow_codes";
+    fn some_len(h: u64, k: u64, rows: [u32]) -> u64 = "monodons_arrow_some_len";
+    fn some_text(h: u64, k: u64, rows: [u32], mut off: [u32], mut out: [u8]) = "monodons_arrow_some";
+    fn words(h: u64, mut codes: [u32], mut first: [u32]) -> i64 = "monodons_arrow_words";
+    // Changes to columns where they lie: see edit.c.
+    fn mask(id: u64, old: u64, n: u64, gone: [u32], to: u64, mut out: [u64]) -> u64 = "monodons_mem_mask";
+    fn holes(id: u64, at: u64, from: u64, n: u64, mut span: [u64], mut out: [u32]) -> i64 = "monodons_mem_holes";
+    fn nth(id: u64, at: u64, k: u64) -> u64 = "monodons_mem_nth";
+    fn rows_open(rows: [u32], holes: [u32], mut out: [u32]) = "monodons_rows_open";
+    fn rows_shut(rows: [u32], holes: [u32], mut out: [u32]) -> u64 = "monodons_rows_shut";
+    fn close_i64(mut xs: [i64], holes: [u32]) = "monodons_close_i64";
+    fn close_f64(mut xs: [f64], holes: [u32]) = "monodons_close_f64";
+    fn close_u32(mut xs: [u32], holes: [u32]) = "monodons_close_u32";
+    fn close_u8(mut xs: [u8], holes: [u32]) = "monodons_close_u8";
+    fn close_text(mut off: [u32], mut b: [u8], holes: [u32]) -> u64 = "monodons_close_text";
+    fn places(id: u64, at: u64, width: u32, base: i64, n: u64, mask: u64, ids: [i64], mut out: [u32]) -> u64 = "monodons_mem_places";
+    fn ascend(ids: [i64]) -> u32 = "monodons_ascend";
+    fn span(id: u64, at: u64, width: u32, base: i64, n: u64, mut to: [i64]) = "monodons_mem_span";
+    fn ends(id: u64, at: u64, width: u32, base: i64, n: u64, ok: u64, mask: u64, mut to: [i64]) -> u32 = "monodons_mem_ends";
+    fn text_ends(id: u64, at: u64, text: u64, n: u64, ok: u64, mask: u64, skip: [u32], mut rows: [u32]) -> u32 = "monodons_mem_text_ends";
+    fn below(id: u64, at: u64, width: u32, base: i64, n: u64, mask: u64, x: i64, mut to: [u64]) -> u64 = "monodons_mem_below";
+    fn meet(id: u64, at: u64, width: u32, base: i64, n: u64, ok: u64, mask: u64, from: u64, to: u64, v: [i64], mut rows: [u32], mut which: [u32]) -> u64 = "monodons_mem_meet";
+    fn hashes_among(xs: [u64], v: [i64]) -> u64 = "monodons_hashes_among";
+    fn rising(id: u64, at: u64, width: u32, n: u64, ok: u64, mask: u64) -> u32 = "monodons_mem_rising";
+    fn apart(id: u64, at: u64, width: u32, base: i64, n: u64, ok: u64, mask: u64, lo: i64, mut bits: [u64]) -> u32 = "monodons_mem_apart";
+    fn patch_i64(id: u64, at: u64, width: u32, base: i64, n: u64, to: u64, at2: u64, width2: u32, base2: i64, rows: [u32], xs: [i64], ok: [u8]) -> u32 = "monodons_mem_patch_i64";
+    fn patch_f64(id: u64, at: u64, n: u64, same: f64, to: u64, at2: u64, rows: [u32], xs: [f64]) -> u32 = "monodons_mem_patch_f64";
+    fn patch_u8(id: u64, at: u64, n: u64, same: u32, to: u64, at2: u64, rows: [u32], xs: [u8], one: u32) -> u32 = "monodons_mem_patch_u8";
+    fn patch_u32(id: u64, at: u64, n: u64, to: u64, at2: u64, rows: [u32], xs: [u32], more: u32) -> u32 = "monodons_mem_patch_u32";
+    fn texts_len(id: u64, at: u64, n: u64, rows: [u32]) -> u64 = "monodons_mem_text_len";
+    fn patch_text(id: u64, at: u64, text: u64, n: u64, to: u64, at2: u64, text2: u64, room: u64, rows: [u32], off: [u32], b: [u8]) -> u32 = "monodons_mem_patch_text";
+    fn beside(id: u64, at: u64) -> u32 = "monodons_mem_beside";
+    fn others(id: u64, at: u64, from: u64, n: u64, mut first: [u64], mut rows: [u32]) -> u64 = "monodons_mem_others";
+    fn rows_which(pick: [u32], rows: [u32], mut out: [u32]) -> u64 = "monodons_rows_which";
+    fn rows_join(hits: [u32], rows: [u32], own: [u32], mut out: [u32]) -> u64 = "monodons_rows_join";
+    fn lay_texts(id: u64, old: u64, to: u64, base: u64, len: u64, n: u64, most: u64, rows: [u32], off: [u32], b: [u8], ok: [u8], mut out: [u64]) -> u64 = "monodons_mem_lay_texts";
+    fn texts_over(id: u64, at: u64, text: u64, n: u64, at2: u64, text2: u64, rows: [u32], mut off: [u32], mut out: [u8]) -> u64 = "monodons_mem_texts_over";
+    fn pick_over(id: u64, at: u64, text: u64, n: u64, at2: u64, text2: u64, k: u64, pick: [u32], which: [u32], mut off: [u32], mut out: [u8]) -> u64 = "monodons_mem_pick_over";
+    fn pick_text(id: u64, at: u64, text: u64, n: u64, rows: [u32], mut off: [u32], mut out: [u8]) -> u64 = "monodons_mem_pick_text";
+}
+
+/// A table's column: for each row group where its values are, how many bytes they take, how many are null, and the
+/// smallest and largest, null when not known.
+pub struct MemCol { at: Vec<u64> = [], len: Vec<u64> = [], nulls: Vec<u64> = [], lo: Col, hi: Col }
+/// One group of a column.
+struct Piece { at: u64, len: u64, nulls: u64, lo: Col, hi: Col }
+
+fn MemCol.new(ty: Type) -> MemCol { MemCol { lo: Col.new(ty), hi: Col.new(ty) } }
+fn MemCol.push(mut c: MemCol, p: Piece) {
+    c.at.push(p.at)
+    c.len.push(p.len)
+    c.nulls.push(p.nulls)
+    if p.lo.n > 0 { c.lo.push_from(p.lo, 0) } else { c.lo.push_null() }
+    if p.hi.n > 0 { c.hi.push_from(p.hi, 0) } else { c.hi.push_null() }
+}
+/// Adds group `g` of the same column in another version of the table.
+fn MemCol.push_group(mut c: MemCol, o: MemCol, g: u64) {
+    c.at.push(o.at[g])
+    c.len.push(o.len[g])
+    c.nulls.push(o.nulls[g])
+    c.lo.push_from(o.lo, g)
+    c.hi.push_from(o.hi, g)
+}
+
+/// The path a table is read by. Tables of one database file share their store, so the name tells them apart.
+pub fn mem_path(id: u64, name: str) -> str { "mem:$id:$name" }
+fn mem_id(path: str) -> Option<u64> { if path.starts_with("mem:") { .Some(std.num.parse_u64(path.split(":")[1]) ?? 0) } else { .None } }
+
+// ---------------------------------------------------------------- one column
+
+/// Words before a column's values: row count, flags, then the length of each part and how its integers are packed.
+const HEAD: u64 = 16
+
+fn pad8(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+/// Bytes a column takes, with the columns inside it.
+fn col_room(c: Col, tight: bool) -> u64 needs { Mem } {
+    let w = widths(c, tight)
+    let n = HEAD * 8 + pad8(if c.has_nulls() { c.ok.len() } else { 0 }) + pad8(c.b.len()) + pad8(c.i.len() * across(w.i)) + pad8(c.hi.len() * across(w.hi)) + c.f.len() * 8 + pad8(c.off.len() * w.off.to_u64()) + pad8(c.codes.len() * w.codes.to_u64())
+    for k in c.kids { n += col_room(k, tight) }
+    n
+}
+/// How many bytes each number of a column takes, and what integers are the distance from. The temporary file, where columns
+/// are only read as a whole, has small ones instead of positions and codes.
+@derive(Copy) struct Widths { i: u32, base: i64, hi: u32, hbase: i64, off: u32 = 4, codes: u32 = 4 }
+fn widths(c: Col, tight: bool) -> Widths needs { Mem } {
+    let base: [i64; 1] = [0]
+    let hbase: [i64; 1] = [0]
+    let i = if tight { Mem.tight(c.i, mut base) } else { Mem.width(c.i, mut base) }
+    let hi = if tight { Mem.tight(c.hi, mut hbase) } else { Mem.width(c.hi, mut hbase) }
+    let w = Widths { i, base: base[0], hi, hbase: hbase[0] }
+    if tight {
+        w.off = Mem.len_width(c.off)
+        if c.codes.len() > 0 && c.off.len() > 0 { w.codes = if c.off.len() <= 256 { 1 } else if c.off.len() <= 65536 { 2 } else { 4 } }
+    }
+    w
+}
+/// The bytes that `width` stands for: 3 is for places, in four.
+fn across(width: u32) -> u64 { if width == 3 { 4 } else { width.to_u64() } }
+
+/// A column that holds nothing but what its rows say: no values under a null, no words of a dictionary that no row has, no elements of no list.
+/// What a condition took away may still be there, and whoever gets the file can read it. None if there is nothing of that kind.
+fn Col.bared(c: Col) -> Option<Col> {
+    if c.apart() { return .Some(c.together().bared() ?? c.together()) }
+    if c.kids.len() > 0 {
+        let r = if c.konst { c.clone().flat() } else { c.clone() }
+        let more = false
+        let less: Option<Col> = if c.ty.fix > 0 { if r.n > 0 { padded(r) } else { .None } } else { bare_rows(r) }
+        if less is .Some(x) {
+            r = move x
+            more = true
+        }
+        for k in mut r.kids { if k.bared() is .Some(x) {
+            k = move x
+            more = true
+        } }
+        if !more { return .None }
+        // A constant stays one: its rows are all alike.
+        return .Some(if c.konst { r.take([0]).repeated(c.n) } else { r })
+    }
+    let n = c.stored()
+    let ph = c.ty.phys()
+    if ph == .S && c.off.len() == 0 { return .None }
+    if c.dict {
+        let words = c.off.len() - 1
+        let to: Vec<u32> = Vec.filled(words, 0)
+        let some: u64 = 0
+        for i in 0..n { if c.is_ok(i) && to[c.codes[i].to_u64()] == 0 {
+            to[c.codes[i].to_u64()] = 1
+            some += 1
+        } }
+        if some == words && !c.has_nulls() { return .None }
+        let r = Col { ty: c.ty.clone(), n: c.n, dict: true, ok: c.ok.clone(), off: [0], codes: Vec.with_capacity(n) }
+        for w in 0..words { if to[w] > 0 {
+            to[w] = (r.off.len() - 1).to_u32()
+            r.b.push_bytes(c.b[c.off[w].to_u64()..c.off[w + 1].to_u64()])
+            r.off.push(place(r.b.len()))
+        } }
+        // Rows that are null need a word too.
+        if some == 0 { r.off.push(0) }
+        for i in 0..n { r.codes.push(if c.is_ok(i) { to[c.codes[i].to_u64()] } else { 0 }) }
+        return .Some(r)
+    }
+    if ph == .S {
+        let more = c.off[0] != 0 || c.b.len() > c.off[n].to_u64()
+        for i in 0..n { if !c.is_ok(i) && c.off[i + 1] > c.off[i] { more = true } }
+        if !more { return .None }
+        let r = Col { ty: c.ty.clone(), n: c.n, konst: c.konst, ok: c.ok.clone(), off: [0] }
+        for i in 0..n {
+            if c.is_ok(i) { r.b.push_bytes(c.b[c.off[i].to_u64()..c.off[i + 1].to_u64()]) }
+            r.off.push(place(r.b.len()))
+        }
+        return .Some(r)
+    }
+    if !c.has_nulls() { return .None }
+    let more = false
+    for i in 0..n { if !c.is_ok(i) { more = more || c.b.len() > i && c.b[i] != 0 || c.i.len() > i && c.i[i] != 0 || c.hi.len() > i && c.hi[i] != 0 || c.f.len() > i && c.f[i].to_bits() != 0 } }
+    if !more { return .None }
+    let r = c.clone()
+    for i in 0..n { if !c.is_ok(i) {
+        if r.b.len() > i { r.b[i] = 0 }
+        if r.i.len() > i { r.i[i] = 0 }
+        if r.hi.len() > i { r.hi[i] = 0 }
+        if r.f.len() > i { r.f[i] = 0.0 }
+    } }
+    .Some(r)
+}
+/// Stores a column in one block: columns are stored side by side, so nothing may come between it and what is inside it.
+fn put_col(id: u64, c: Col) -> Piece needs { Mem } fails { Err } { put_key_col(id, c, false)? }
+/// The same for a column that rows may be looked for by, if it is a `key`: one of texts gets a sieve, see `Tab.is_sifted`.
+fn put_key_col(id: u64, c: Col, key: bool) -> Piece needs { Mem } fails { Err } {
+    if Mem.on_disk(id) == 0 { return put_block(id, c, key)? }
+    // A file gets it in one go, with a check over its bytes.
+    let here = Mem.fresh()
+    defer Mem.drop(here)
+    let p = if c.bared() is .Some(x) { put_block(here, x, key)? } else { put_block(here, c, key)? }
+    Mem.seal(here, p.at, p.len)
+    p.at = Mem.copy(here, p.at, p.len, id)
+    if p.at == 0xFFFFFFFFFFFFFFFF { fail Err { kind: "Out of Memory", msg: "no memory left for the table" } }
+    p
+}
+fn put_block(id: u64, c: Col, key: bool) -> Piece needs { Mem } fails { Err } {
+    let nulls: u64 = 0
+    for i in 0..c.stored() { if !c.is_ok(i) { nulls += 1 } }
+    if c.konst { nulls = if nulls > 0 { c.n } else { 0 } }
+    let more = if key && c.ty.phys() == .S && !c.konst && !c.dict && c.kids.len() == 0 && c.off.len() == c.n + 1 { sieve_room(c.n) } else { 0 }
+    let at = Mem.block(id, col_room(c, false) + more)
+    if at == 0xFFFFFFFFFFFFFFFF { fail Err { kind: "Out of Memory", msg: "no memory left for the table" } }
+    let len = write_col(id, at, c, false)
+    if more > 0 { Mem.sieve(id, at, len, SIEVE_ROWS) }
+    len += more
+    let (lo, hi) = col_range(c)
+    Piece { at, len, nulls, lo, hi }
+}
+
+/// Texts are found by a sieve, which says for every so many rows whether one may be among them, in groups of at least so many.
+const SIEVE_ROWS: u64 = 4096
+const SIEVE_FROM: u64 = 8192
+fn sieve_room(n: u64) -> u64 needs { Mem } { if n < SIEVE_FROM { 0 } else { Mem.sieve_len(n, SIEVE_ROWS) } }
+
+/// Rows that wait in the temporary file: how many, where each column is, and how many bytes they take, all side by side.
+struct Away { n: u64, at: Vec<u64>, len: u64 }
+
+/// Puts rows in a temporary store, given as one or more sets of columns, and returns where each set is.
+fn keep_cols(id: u64, move sets: Vec<Vec<Col>>) -> Vec<Away> needs { Mem } fails { Err } {
+    let out: Vec<Away> = []
+    let all: u64 = 0
+    for cs in sets {
+        let a = Away { n: cs[0].n, at: [], len: 0 }
+        for c in cs {
+            a.at.push(a.len)
+            a.len += col_room(c, true)
+        }
+        all += a.len
+        out.push(move a)
+    }
+    let at = Mem.block(id, all)
+    if at == 0xFFFFFFFFFFFFFFFE { fail Err { kind: "Out of Memory", msg: "failed to offload data to temporary storage (${size_text(Mem.size(id))} used).\nThis limit was set by the 'max_temp_directory_size' setting." } }
+    if at != 0xFFFFFFFFFFFFFFFF {
+        Mem.put_begin(id, at)
+        let k: u64 = 0
+        // Each set goes as soon as it is written.
+        for cs in move sets {
+            for i in 0..cs.len() {
+                out[k].at[i] += at
+                let _ = write_col(id, out[k].at[i], cs[i], true)
+            }
+            at += out[k].len
+            k += 1
+        }
+        Mem.put_end(id)
+    }
+    temp_ok(id)?
+    out
+}
+fn fetch_cols(id: u64, a: Away, types: Vec<Type>) -> Vec<Col> needs { Mem } fails { Err } {
+    let out: Vec<Col> = Vec.with_capacity(types.len())
+    if types.len() == 0 { return out }
+    Mem.get_begin(id, a.at[0], a.len)
+    defer Mem.get_end(id)
+    for k in 0..types.len() {
+        let (c, _) = get_col(id, a.at[k], types[k])?
+        out.push(move c)
+    }
+    temp_ok(id)?
+    out
+}
+/// The error of a temporary store whose query was told to stop.
+const GAVE_UP: i32 = 9999
+fn temp_ok(id: u64) needs { Mem } fails { Err } {
+    let bad = Mem.error(id)
+    if bad == 0 { return }
+    if bad == GAVE_UP { fail Err { kind: "INTERRUPT", msg: "Interrupted!" } }
+    let why: Vec<u8> = Vec.filled(120, 0)
+    Mem.reason(bad, mut why)
+    fail Err { kind: "IO", msg: "Could not use the temporary directory: ${std.text.from_utf8_lossy(why).replace("\0", "")}" }
+}
+
+/// Writes a column at a place that has room for it, and returns the bytes it took.
+fn write_col(id: u64, at: u64, c: Col, tight: bool) -> u64 needs { Mem } {
+    let w = widths(c, tight)
+    let head: Vec<i64> = []
+    // Widths of positions and codes other than four bytes, which tables never have, follow those two.
+    let flags: i64 = (if c.konst { 1 } else { 0 }) + (if c.dict { 2 } else { 0 }) + (w.off % 4).to_i64() * 4 + (w.codes % 4).to_i64() * 16
+    let ok = if c.has_nulls() { c.ok.len() } else { 0 }
+    for x in [c.n.to_i64(), flags, ok.to_i64(), c.b.len().to_i64(), c.i.len().to_i64(), w.i.to_i64(), w.base, c.hi.len().to_i64(), w.hi.to_i64(), w.hbase, c.f.len().to_i64(), c.off.len().to_i64(), c.codes.len().to_i64(), 0, 0, 0] { head.push(x) }
+    let p = at
+    Mem.put_i64(id, p, 8, 0, head)
+    p += HEAD * 8
+    if ok > 0 { Mem.put(id, p, c.ok) }
+    p += pad8(ok)
+    Mem.put(id, p, c.b)
+    p += pad8(c.b.len())
+    Mem.put_i64(id, p, w.i, w.base, c.i)
+    p += pad8(c.i.len() * across(w.i))
+    Mem.put_i64(id, p, w.hi, w.hbase, c.hi)
+    p += pad8(c.hi.len() * across(w.hi))
+    Mem.put_f64(id, p, c.f)
+    p += c.f.len() * 8
+    if w.off == 4 { Mem.put_u32(id, p, c.off) } else { Mem.put_small(id, p, w.off, 1, c.off) }
+    p += pad8(c.off.len() * w.off.to_u64())
+    if w.codes == 4 { Mem.put_u32(id, p, c.codes) } else { Mem.put_small(id, p, w.codes, 0, c.codes) }
+    p += pad8(c.codes.len() * w.codes.to_u64())
+    // Children follow as columns of their own.
+    for k in c.kids { p += write_col(id, p, k, tight) }
+    p - at
+}
+
+fn col_range(c: Col) -> (Col, Col) {
+    let lo = Col.new(c.ty)
+    let hi = Col.new(c.ty)
+    let ph = c.ty.phys()
+    if ph == .L || ph == .T || ph == .V || c.dict { return (lo, hi) }
+    let a: Option<u64> = .None
+    let b: Option<u64> = .None
+    if ph == .I && c.ok.len() == 0 && !c.konst && c.n > 0 {
+        let flip: u64 = if c.ty.k == .Int && c.ty.s == 0 && c.ty.p == 64 { 0 } else { 0x8000000000000000 }
+        let least: u64 = 0xFFFFFFFFFFFFFFFF
+        let most: u64 = 0
+        for x in c.i {
+            least = least.min_with(x.to_u64() ^ flip)
+            most = most.max_with(x.to_u64() ^ flip)
+        }
+        lo.push_i((least ^ flip).to_i64())
+        hi.push_i((most ^ flip).to_i64())
+        return (lo, hi)
+    }
+    if ph == .B && !c.konst {
+        // Two values are soon seen.
+        let seen: [bool; 2] = [false, false]
+        for i in 0..c.n { if c.ok.len() == 0 || c.ok[i] != 0 {
+            let k: u64 = if c.b[i] != 0 { 1 } else { 0 }
+            seen[k] = true
+            if seen[0] && seen[1] { break }
+        } }
+        if seen[0] || seen[1] {
+            lo.push_b(!seen[0])
+            hi.push_b(seen[1])
+        }
+        return (lo, hi)
+    }
+    if ph == .S {
+        // Most texts are ruled out by their first eight bytes.
+        let least: u64 = 0
+        let most: u64 = 0
+        for i in 0..c.stored() {
+            if !c.is_ok(i) { continue }
+            let t = c.str_at(i)
+            let w = first_word(t)
+            if a is .Some(x) { if w < least || w == least && std.bytes.cmp(t, c.str_at(x)) == .Less {
+                a = .Some(i)
+                least = w
+            } } else {
+                a = .Some(i)
+                least = w
+            }
+            if b is .Some(x) { if w > most || w == most && std.bytes.cmp(t, c.str_at(x)) == .Greater {
+                b = .Some(i)
+                most = w
+            } } else {
+                b = .Some(i)
+                most = w
+            }
+        }
+    } else { for i in 0..c.stored() {
+        if !c.is_ok(i) { continue }
+        if ph == .F { if c.f[i] != c.f[i] { return (lo, hi) } }
+        if a is .Some(x) { if cmp_val(c, i, c, x) == .Less { a = .Some(i) } } else { a = .Some(i) }
+        if b is .Some(x) { if cmp_val(c, i, c, x) == .Greater { b = .Some(i) } } else { b = .Some(i) }
+    } }
+    if a is .Some(x) { if b is .Some(y) {
+        lo.push_from(c, x)
+        hi.push_from(c, y)
+    } }
+    (lo, hi)
+}
+
+/// Reads a table's column, once it is certain that it is as it was written.
+fn whole_col(id: u64, at: u64, ty: Type) -> Col needs { Mem } fails { Err } {
+    if is_holed(at) {
+        if !holed_sound(id, at) { fail damaged() }
+        let h = holed(id, at)
+        let c = whole_col(id, h.at, ty)?
+        if c.n != h.all { fail damaged() }
+        c.close(h.gone(id, 0, h.n).2)
+        return c
+    }
+    if has_others(at) { return whole_others(id, at, ty)? }
+    let known = Mem.sound(id, at)
+    if known == 0 { fail damaged() }
+    let c = get_col(id, at, ty)?.0
+    if known == 2 {
+        if !c.sane() { fail damaged() }
+        Mem.mark(id, at)
+    }
+    c
+}
+fn damaged() -> Err { Err { kind: "IO", msg: "Corrupt database file: a column is not what was written" } }
+/// Whether the parts of a column fit each other.
+fn Col.sane(c: Col) -> bool {
+    let n = if c.konst { 1 } else { c.n }
+    let ph = c.ty.phys()
+    if c.ok.len() > 0 && c.ok.len() < n || c.dict && ph != .S || c.konst && c.n == 0 { return false }
+    if c.off.len() > 0 {
+        for i in 1..c.off.len() { if c.off[i] < c.off[i - 1] { return false } }
+        let end = c.off[c.off.len() - 1].to_u64()
+        if end > (if ph == .L { c.kids[0].n } else { c.b.len() }) { return false }
+    }
+    let fine = match ph {
+        .B => c.b.len() >= n,
+        .I => c.i.len() >= n || c.ty.k == .Null,
+        .H | .V => c.i.len() >= n && c.hi.len() >= n,
+        .F => c.f.len() >= n,
+        .S if c.dict => c.codes.len() >= n && c.codes.all({ k => k.to_u64() + 1 < c.off.len() }),
+        .S | .L => c.off.len() > n,
+        .T => c.kids.all({ k => k.n >= n }),
+    }
+    fine && c.kids.all({ k => k.sane() })
+}
+
+fn get_col(id: u64, at: u64, ty: Type) -> (Col, u64) needs { Mem } fails { Err } {
+    if is_lent(at) { return (lent_col(id, at, ty), 0) }
+    let h: Vec<i64> = Vec.filled(HEAD, 0)
+    Mem.get_i64(id, at, 8, 0, mut h)
+    let size = Mem.size(id)
+    for k in [0u64, 2, 3, 4, 5, 7, 8, 10, 11, 12] { if h[k] < 0 { fail damaged() } }
+    // Numbers that go up by one take no room, and neither do repeated ones.
+    for k in [2u64, 3, 10, 11, 12] { if h[k].to_u64() > size { fail damaged() } }
+    for k in [4u64, 7] { if h[k].to_u64() > (if h[k + 1] == 0 { h[0].to_u64().min_with(1u64 << 32).max_with(1) } else { size }) || h[k + 1] > 8 { fail damaged() } }
+    let c = Col { ty: ty.clone(), n: h[0].to_u64(), konst: h[1] % 2 == 1, dict: h[1] / 2 % 2 == 1 }
+    let (offs, codes) = ((h[1] / 4 % 4).to_u32(), (h[1] / 16 % 4).to_u32())
+    let p = at + HEAD * 8
+    c.ok = Vec.filled(h[2].to_u64(), 0)
+    Mem.get(id, p, mut c.ok)
+    p += pad8(c.ok.len())
+    c.b = Vec.filled(h[3].to_u64(), 0)
+    Mem.get(id, p, mut c.b)
+    p += pad8(c.b.len())
+    c.i = Vec.filled(h[4].to_u64(), 0)
+    Mem.get_i64(id, p, h[5].to_u32(), h[6], mut c.i)
+    p += pad8(c.i.len() * across(h[5].to_u32()))
+    c.hi = Vec.filled(h[7].to_u64(), 0)
+    Mem.get_i64(id, p, h[8].to_u32(), h[9], mut c.hi)
+    p += pad8(c.hi.len() * across(h[8].to_u32()))
+    c.f = Vec.filled(h[10].to_u64(), 0.0)
+    Mem.get_f64(id, p, mut c.f)
+    p += c.f.len() * 8
+    c.off = Vec.filled(h[11].to_u64(), 0)
+    if offs == 0 { Mem.get_u32(id, p, mut c.off) } else { Mem.get_small(id, p, offs, 1, mut c.off) }
+    p += pad8(c.off.len() * (if offs == 0 { 4 } else { offs.to_u64() }))
+    c.codes = Vec.filled(h[12].to_u64(), 0)
+    if codes == 0 { Mem.get_u32(id, p, mut c.codes) } else { Mem.get_small(id, p, codes, 0, mut c.codes) }
+    p += pad8(c.codes.len() * (if codes == 0 { 4 } else { codes.to_u64() }))
+    let kinds: Vec<Type> = if ty.k == .Struct { ty.kids.clone() } else if ty.k == .List || ty.k == .Map {
+        let one: Vec<Type> = []
+        one.push(child_type(ty))
+        one
+    } else { [] }
+    c.kids = []
+    for t in kinds {
+        let (k, len) = get_col(id, p, t)?
+        c.kids.push(move k)
+        p += len
+    }
+    (c, p - at)
+}
+
+/// How a column is best read a stretch of rows at a time: as it lies there, the same with a small
+/// dictionary, cut up after reading all of it, or not at all, because every stretch would repeat a large dictionary.
+@derive(Copy, Eq)
+pub enum Cut { Apart, Words, After, Never }
+fn cut_of(id: u64, at: u64, ty: Type) -> Cut needs { Mem } {
+    if is_lent(at) {
+        if at < LENT_FIELD || ty.phys() != .S { return .Apart }
+        let g = (at - LENT_FIELD) >> 20
+        let kind: Cut = .Apart
+        for j in 0..Mem.slices(id, g) {
+            let h = Mem.view(id, g, j, at & 0xFFFFF, 0, Mem.slice_rows(id, g, j))
+            let words = Mem.dict_len(h, 0)
+            Mem.unview(h)
+            if words > 2048 { return .Never }
+            if words > 0 { kind = .Words }
+        }
+        return kind
+    }
+    if ty.phys() == .L || ty.phys() == .T { return .After }
+    if is_holed(at) { return if holed_sound(id, at) { cut_of(id, holed(id, at).at, ty) } else { .Never } }
+    if has_others(at) { return if lies_sound(id, at) { .Apart } else { .Never } }
+    // Only what is read as a whole is checked on the way.
+    if Mem.sound(id, at) != 1 { return .Never }
+    let h: Vec<i64> = Vec.filled(HEAD, 0)
+    Mem.get_i64(id, at, 8, 0, mut h)
+    if h[1] % 2 == 1 { .After } else if h[1] < 2 { .Apart } else if h[11] > 2048 { .Never } else { .Words }
+}
+/// A condition on one column that can be settled where the column lies: whether a whole number is from `lo` to `hi`, or a text
+/// is `text`, or with `not` that it is another. With `len` the text is a pattern's, as in `Parts`: its texts of so many bytes each.
+/// With `bar` the text is 8 bytes that the first 8 of one must not come after, or with `not` not before.
+/// With `among` it is one of these numbers, which ascend. With `any` it is one of the texts of so many bytes each.
+pub struct Here { col: u64, lo: i64 = 0, hi: i64 = 0, among: Vec<i64> = [], text: Option<Vec<u8>> = .None, not: bool = false, len: Vec<u32> = [], any: bool = false, before: bool = false, after: bool = false, bar: bool = false }
+fn Here.how(t: Here) -> u32 { (if t.before { 1 } else { 0 }) + (if t.after { 2 } else { 0 }) + (if t.not { 4 } else { 0 }) + (if t.bar { 8 } else { 0 }) }
+/// Adds another condition on the same numbers, if both together are still one.
+fn Here.meet(mut a: Here, b: Here) -> bool {
+    if a.col != b.col || a.not || b.not || a.among.len() > 0 || b.among.len() > 0 || a.text is .Some(_) || b.text is .Some(_) { return false }
+    if b.lo > a.lo { a.lo = b.lo }
+    if b.hi < a.hi { a.hi = b.hi }
+    true
+}
+/// Finds the rows that meet a condition among the `n` rows from `from` on of a column, or those of them in `pick` if there are
+/// any there, without reading it. They go to `to`, which has room for all, and their number is returned; -1 when it has to be read.
+fn rows_here(id: u64, at: u64, from: u64, n: u64, t: Here, pick: [u32], mut to: [u32]) -> i64 needs { Mem } {
+    let not: u32 = if t.not { 1 } else { 0 }
+    if is_lent(at) {
+        if at < LENT_FIELD || t.among.len() > 0 || t.any { return -1 }
+        let g = (at - LENT_FIELD) >> 20
+        let seen: u64 = 0
+        for j in 0..Mem.slices(id, g) {
+            let m = Mem.slice_rows(id, g, j)
+            // Rows of more than one batch are rare enough to be read.
+            if from >= seen && from + n <= seen + m {
+                let h = Mem.view(id, g, j, at & 0xFFFFF, from - seen, n)
+                let k = if t.text is .Some(x) { if t.len.len() > 0 { Mem.like_view(h, x, t.len, t.how(), pick, mut to) } else { Mem.same_texts_view(h, x, not, pick, mut to) } } else { Mem.within_view(h, t.lo, t.hi, not, pick, mut to) }
+                Mem.unview(h)
+                return k
+            }
+            seen += m
+        }
+        return -1
+    }
+    if is_holed(at) {
+        if !holed_sound(id, at) { return -1 }
+        let h = holed(id, at)
+        let (lo, hi, gone) = h.gone(id, from, n)
+        if gone.len() == 0 { return rows_here(id, h.at, lo, n, t, pick, mut to) }
+        let own: Vec<u32> = Vec.filled(if pick.len > 0 { pick.len } else { hi - lo }, 0)
+        let k = if pick.len > 0 {
+            let p: Vec<u32> = Vec.filled(pick.len, 0)
+            Mem.rows_open(pick, gone, mut p)
+            rows_here(id, h.at, lo, hi - lo, t, p, mut own)
+        } else { rows_here(id, h.at, lo, hi - lo, t, [], mut own) }
+        if k > 0 && to.len == 0 {
+            let left: Vec<u32> = Vec.filled(k.to_u64(), 0)
+            return Mem.rows_shut(own[0..k.to_u64()], gone, mut left).to_i64()
+        }
+        return if k < 0 { k } else { Mem.rows_shut(own[0..k.to_u64()], gone, mut to).to_i64() }
+    }
+    if has_others(at) { return rows_over(id, at, from, n, t, pick, mut to) }
+    if Mem.sound(id, at) != 1 { return -1 }
+    let h: Vec<i64> = Vec.filled(HEAD, 0)
+    Mem.get_i64(id, at, 8, 0, mut h)
+    if h[1] != 0 { return -1 }
+    let ok = if h[2] > 0 { at + HEAD * 8 + from } else { 0 }
+    let texts = at + HEAD * 8 + pad8(h[2].to_u64())
+    let p = texts + pad8(h[3].to_u64())
+    if t.text is .Some(x) {
+        if h[11] == 0 { return -1 }
+        p += pad8(h[4].to_u64() * h[5].to_u64()) + pad8(h[7].to_u64() * h[8].to_u64()) + h[10].to_u64() * 8
+        return if t.any { Mem.texts_in(id, at, from, p + from * 4, texts, ok, n, x, t.len, pick, mut to) } else if t.len.len() > 0 { Mem.like(id, p + from * 4, texts, ok, n, x, t.len, t.how(), pick, mut to) } else { Mem.same_texts(id, at, from, p + from * 4, texts, ok, n, x, not, pick, mut to) }
+    }
+    if h[4] == 0 { return -1 }
+    if t.among.len() > 0 {
+        if pick.len > 0 { return -1 }
+        let which: Vec<u32> = []
+        let k = Mem.meet(id, p + from * h[5].to_u64(), h[5].to_u32(), if h[5] == 0 { h[6] + from.to_i64() } else { h[6] }, n, ok, NO_MASK, 0, n, t.among, mut to, mut which)
+        return if k > n { -1 } else { k.to_i64() }
+    }
+    Mem.within(id, p + from * h[5].to_u64(), h[5].to_u32(), if h[5] == 0 { h[6] + from.to_i64() } else { h[6] }, ok, n, t.lo, t.hi, not, pick, mut to)
+}
+/// Among how many of the `n` rows of a column those are that have a certain text or one of a few, as far as its sieve knows.
+fn rows_sifted(id: u64, at: u64, n: u64, t: Here) -> u64 needs { Mem } {
+    let .Some(x) = t.text else { return n }
+    if is_lent(at) || t.not || t.bar || t.len.len() > 0 && !t.any { return n }
+    if is_holed(at) { return if holed_sound(id, at) { rows_sifted(id, holed(id, at).at, n, t) } else { n } }
+    if has_others(at) {
+        if !others_sound(id, at) { return n }
+        let o = others_of(id, at)
+        let old = rows_sifted(id, o.at, n, t)
+        if old == n { return n }
+        let to: Vec<u32> = Vec.filled(o.k, 0)
+        let new = rows_here(id, o.vals, 0, o.k, t, [], mut to)
+        return if new < 0 { n } else { n.min_with(old + new.to_u64()) }
+    }
+    let one: Vec<u32> = [x.len().to_u32()]
+    n.min_with(if t.any { Mem.sift(id, at, x, t.len) } else { Mem.sift(id, at, x, one) })
+}
+/// Adds up all `n` whole numbers of a column without reading it, if that can be: `to` gets how many have a value, the lower
+/// and the upper half of their sum, the least and the greatest. `what` asks for the sum with 1 and for the ends with 2.
+fn fold_col(id: u64, at: u64, n: u64, what: u32, mut to: [i64]) -> bool needs { Mem } {
+    to[0] = 0
+    to[1] = 0
+    to[2] = 0
+    to[3] = std.i64.MAX
+    to[4] = std.i64.MIN
+    if is_lent(at) {
+        if at < LENT_FIELD { return false }
+        let g = (at - LENT_FIELD) >> 20
+        for j in 0..Mem.slices(id, g) {
+            let h = Mem.view(id, g, j, at & 0xFFFFF, 0, Mem.slice_rows(id, g, j))
+            let done = Mem.fold_view(h, what, mut to)
+            Mem.unview(h)
+            if done == 0 { return false }
+        }
+        return true
+    }
+    if is_holed(at) { return fold_holed(id, at, what, mut to) }
+    if has_others(at) || Mem.sound(id, at) != 1 { return false }
+    let h: Vec<i64> = Vec.filled(HEAD, 0)
+    Mem.get_i64(id, at, 8, 0, mut h)
+    if h[1] != 0 || h[4] == 0 { return false }
+    Mem.fold(id, at + HEAD * 8 + pad8(h[2].to_u64()) + pad8(h[3].to_u64()), h[5].to_u32(), h[6], if h[2] > 0 { at + HEAD * 8 } else { 0 }, n, what, mut to) != 0
+}
+/// How long the texts of `n` rows from `from` on are, or with `some` those of the rows `pick` of them, if that is known without reading them.
+fn lens_here(id: u64, at: u64, from: u64, n: u64, some: bool, pick: [u32]) -> Option<Col> needs { Mem } {
+    let c = Col { ty: t_big(), n: if some { pick.len } else { n } }
+    if c.n == 0 { return .Some(c) }
+    if is_holed(at) {
+        let h = holed(id, at)
+        let (lo, hi, gone) = h.gone(id, from, n)
+        if gone.len() == 0 { return lens_here(id, h.at, lo, n, some, pick) }
+        if some {
+            let p: Vec<u32> = Vec.filled(pick.len, 0)
+            Mem.rows_open(pick, gone, mut p)
+            return lens_here(id, h.at, lo, hi - lo, true, p)
+        }
+        let .Some(all) = lens_here(id, h.at, lo, hi - lo, false, []) else { return .None }
+        all.close(gone)
+        return .Some(all)
+    }
+    if has_others(at) {
+        let o = others_of(id, at)
+        let (first, rows) = others_in(id, at, from, n)
+        let .Some(all) = lens_here(id, o.at, from, n, some, pick) else { return .None }
+        if rows.len() == 0 { return .Some(all) }
+        let .Some(own) = lens_here(id, o.vals, first, rows.len(), false, []) else { return .None }
+        if all.ok.len() == 0 && own.ok.len() > 0 { all.ok = Vec.filled(all.n, 1) }
+        let which: Vec<u32> = if some { Vec.filled(pick.len, 0) } else { [] }
+        if some { let _ = Mem.rows_which(pick, rows, mut which) }
+        for k in 0..(if some { pick.len } else { rows.len() }) {
+            let (to, j) = if some { (k, which[k].to_u64()) } else { (rows[k].to_u64(), k) }
+            if j == 0xFFFFFFFF { continue }
+            all.i[to] = own.i[j]
+            if all.ok.len() > 0 { all.ok[to] = if own.is_ok(j) { 1 } else { 0 } }
+        }
+        return .Some(all)
+    }
+    if !is_lent(at) {
+        let h: Vec<i64> = Vec.filled(HEAD, 0)
+        Mem.get_i64(id, at, 8, 0, mut h)
+        if h[1] != 0 || h[11] == 0 { return .None }
+        let p = at + HEAD * 8
+        let ok: Vec<u8> = []
+        if h[2] > 0 {
+            ok = Vec.filled(n, 0)
+            Mem.get(id, p + from, mut ok)
+        }
+        p += pad8(h[2].to_u64()) + pad8(h[3].to_u64()) + pad8(h[4].to_u64() * h[5].to_u64()) + pad8(h[7].to_u64() * h[8].to_u64()) + h[10].to_u64() * 8
+        let off: Vec<u32> = Vec.filled(n + 1, 0)
+        Mem.get_u32(id, p + from * 4, mut off)
+        c.i = Vec.filled(c.n, 0)
+        if some { for k in 0..pick.len { c.i[k] = (off[pick[k].to_u64() + 1] - off[pick[k].to_u64()]).to_i64() } } else { byte_lens(off, mut c.i) }
+        if ok.len() > 0 { if some { for x in pick { c.ok.push(ok[x.to_u64()]) } } else { c.ok = move ok } }
+        return .Some(c)
+    }
+    if at < LENT_FIELD { return .None }
+    let g = (at - LENT_FIELD) >> 20
+    let seen: u64 = 0
+    for j in 0..Mem.slices(id, g) {
+        let m = Mem.slice_rows(id, g, j)
+        // Rows of more than one batch are rare enough to be read.
+        if from >= seen && from + n <= seen + m {
+            let h = Mem.view(id, g, j, at & 0xFFFFF, from - seen, n)
+            defer Mem.unview(h)
+            c.i = Vec.filled(c.n, 0)
+            if Mem.has_nulls(h, 0) != 0 { c.ok = Vec.filled(c.n, 0) }
+            let known = if some { Mem.lens_view(h, pick, mut c.i, mut c.ok) } else { Mem.lens_view(h, [], mut c.i, mut c.ok) }
+            return if known != 0 { .Some(c) } else { .None }
+        }
+        seen += m
+    }
+    .None
+}
+/// Whether so few of `n` rows are wanted that it is better to fetch each by itself.
+fn few_of(pick: [u32], n: u64) -> bool { pick.len > 0 && pick.len * 2 < n }
+/// `n` rows from `from` on of a column that lies there for it, or with `some` only the rows `pick` of them, which ascend.
+/// With `words` texts come with a dictionary if few of them differ.
+fn cut_col(id: u64, at: u64, ty: Type, from: u64, n: u64, some: bool, pick: [u32], words: bool) -> Col needs { Mem } {
+    if is_lent(at) { return lent_part(id, at, ty, from, n, some, pick, words) }
+    if is_holed(at) {
+        let h = holed(id, at)
+        let (lo, hi, gone) = h.gone(id, from, n)
+        if gone.len() == 0 { return cut_col(id, h.at, ty, lo, n, some, pick, words) }
+        if some {
+            let p: Vec<u32> = Vec.filled(pick.len, 0)
+            Mem.rows_open(pick, gone, mut p)
+            return cut_col(id, h.at, ty, lo, hi - lo, true, p, words)
+        }
+        let c = cut_col(id, h.at, ty, lo, hi - lo, false, [], words)
+        c.close(gone)
+        return c
+    }
+    if has_others(at) { return cut_others(id, at, ty, from, n, some, pick, words) }
+    let h: Vec<i64> = Vec.filled(HEAD, 0)
+    Mem.get_i64(id, at, 8, 0, mut h)
+    // Numbers without a width are each one more than the last.
+    let p = at + HEAD * 8
+    if some && (few_of(pick, n) || h[4] > 0 && h[5] == 0 && pick.len > 0) && h[1] == 0 && h[3] == 0 && h[11] == 0 && (h[4] > 0 || h[10] > 0) {
+        // Few numbers are fetched one by one, and so are those that lie nowhere.
+        let r = Col { ty: ty.clone(), n: pick.len }
+        let q = p + pad8(h[2].to_u64())
+        let done = true
+        if h[2] > 0 {
+            r.ok = Vec.filled(pick.len, 0)
+            done = Mem.pick_u8(id, p + from, pick, mut r.ok) != 0
+        }
+        if done && h[4] > 0 {
+            r.i = Vec.filled(pick.len, 0)
+            done = Mem.pick(id, q + from * h[5].to_u64(), h[5].to_u32(), if h[5] == 0 { h[6] + from.to_i64() } else { h[6] }, pick, mut r.i) != 0
+        }
+        q += pad8(h[4].to_u64() * h[5].to_u64())
+        if done && h[7] > 0 {
+            r.hi = Vec.filled(pick.len, 0)
+            done = Mem.pick(id, q + from * h[8].to_u64(), h[8].to_u32(), if h[8] == 0 { h[9] + from.to_i64() } else { h[9] }, pick, mut r.hi) != 0
+        }
+        q += pad8(h[7].to_u64() * h[8].to_u64())
+        if done && h[10] > 0 {
+            r.f = Vec.filled(pick.len, 0.0)
+            done = Mem.pick_f64(id, q + from * 8, pick, mut r.f) != 0
+        }
+        if done { return r }
+    }
+    if some && pick.len > 0 && pick.len * 4 < n && h[1] == 0 && h[11] > 0 {
+        // The same goes for texts.
+        let r = Col { ty: ty.clone(), n: pick.len, off: Vec.filled(pick.len + 1, 0) }
+        let q = p + pad8(h[2].to_u64())
+        let done = true
+        if h[2] > 0 {
+            r.ok = Vec.filled(pick.len, 0)
+            done = Mem.pick_u8(id, p + from, pick, mut r.ok) != 0
+        }
+        let offs = q + pad8(h[3].to_u64()) + from * 4
+        let size = if done { Mem.texts_len(id, offs, n, pick) } else { 0xFFFFFFFFFFFFFFFF }
+        if size <= 0xFFFFFFFF {
+            r.b = Vec.filled(size, 0)
+            if Mem.pick_text(id, offs, q, n, pick, mut r.off, mut r.b) == size { return r }
+        }
+    }
+    let c = Col { ty: ty.clone(), n, dict: h[1] >= 2 }
+    if h[2] > 0 {
+        c.ok = Vec.filled(n, 0)
+        Mem.get(id, p + from, mut c.ok)
+    }
+    let texts = p + pad8(h[2].to_u64())
+    p = texts + pad8(h[3].to_u64())
+    if h[4] > 0 {
+        c.i = Vec.filled(n, 0)
+        Mem.get_i64(id, p + from * h[5].to_u64(), h[5].to_u32(), if h[5] == 0 { h[6] + from.to_i64() } else { h[6] }, mut c.i)
+    }
+    p += pad8(h[4].to_u64() * h[5].to_u64())
+    if h[7] > 0 {
+        c.hi = Vec.filled(n, 0)
+        Mem.get_i64(id, p + from * h[8].to_u64(), h[8].to_u32(), if h[8] == 0 { h[9] + from.to_i64() } else { h[9] }, mut c.hi)
+    }
+    p += pad8(h[7].to_u64() * h[8].to_u64())
+    if h[10] > 0 {
+        c.f = Vec.filled(n, 0.0)
+        Mem.get_f64(id, p + from * 8, mut c.f)
+    }
+    p += h[10].to_u64() * 8
+    if c.dict {
+        c.off = Vec.filled(h[11].to_u64(), 0)
+        Mem.get_u32(id, p, mut c.off)
+        c.b = Vec.filled(h[3].to_u64(), 0)
+        Mem.get(id, texts, mut c.b)
+        c.codes = Vec.filled(n, 0)
+        Mem.get_u32(id, p + pad8(h[11].to_u64() * 4) + from * 4, mut c.codes)
+    } else if h[11] > 0 {
+        c.off = Vec.filled(n + 1, 0)
+        Mem.get_u32(id, p + from * 4, mut c.off)
+        let first = c.off[0]
+        if some && pick.len * 4 < n {
+            // Few texts are fetched one by one.
+            let r = Col { ty: ty.clone(), n: pick.len, off: Vec.filled(pick.len + 1, 0) }
+            let size: u64 = 0
+            for k in 0..pick.len {
+                size += (c.off[pick[k].to_u64() + 1] - c.off[pick[k].to_u64()]).to_u64()
+                r.off[k + 1] = place(size)
+            }
+            r.b = Vec.filled(size, 0)
+            Mem.get_some(id, texts, c.off, pick, mut r.b)
+            if c.ok.len() > 0 { for x in pick { r.ok.push(c.ok[x.to_u64()]) } }
+            return r
+        }
+        c.b = Vec.filled((c.off[n] - first).to_u64(), 0)
+        Mem.get(id, texts + first.to_u64(), mut c.b)
+        for x in mut c.off { x = x - first }
+    } else if h[3] > 0 {
+        c.b = Vec.filled(n, 0)
+        Mem.get(id, texts + from, mut c.b)
+    }
+    if some { c.take(pick) } else { c }
+}
+
+// ---------------------------------------------------------------- tables
+
+/// One version of a table. A change makes the next version, which shares every column and row group it did not touch.
+pub struct Tab {
+    /// `main`, `temp`, or the name an attached file goes by.
+    db: str
+    name: str
+    cols: Vec<ColDef>
+    cons: Vec<Con> = []
+    idx: Vec<Index> = []
+    /// Columns that are not kept.
+    made: Vec<Derived> = []
+    note: str = ""
+    /// Its columns, then the row numbers, which rows keep for life and which ascend.
+    meta: FileMeta
+    id: u64
+    /// What people know it by, see `Catalog`; 0 for one that no list of tables shows.
+    oid: i64 = 0
+    next: i64 = 0
+    age: u64 = 0
+    /// Its age when it last lost a row or a key that others may refer to.
+    cut: u64 = 0
+    /// The caller's own rows, which do not count against the memory limit.
+    outside: bool = false
+    /// Kept in a temporary file, which does not count against it either.
+    spilled: bool = false
+}
+const MOVED: u64 = 100000
+
+const ROWID: str = "rowid"
+/// What the numbers of its rows are called in queries: a table may have a column of its own that goes by `rowid`.
+fn Tab.row_name(t: Tab) -> str { if t.col(ROWID) is .Some(_) || t.made_as(ROWID) is .Some(_) { "\x01rowid" } else { ROWID.clone() } }
+
+fn Tab.make(db: str, name: str, move cols: Vec<ColDef>, id: u64) -> Tab {
+    let t = Tab { db: db.clone(), name: name.clone(), cols, id, meta: FileMeta { fields: [], rows: 0, size: 0, meta: no_parquet(), inside: true } }
+    for c in t.cols { t.meta.mem.push(MemCol.new(c.ty)) }
+    t.meta.mem.push(MemCol.new(t_big()))
+    t.name_fields()
+    t
+}
+fn no_parquet() -> Footer { Footer {} }
+fn Tab.name_fields(mut t: Tab) {
+    t.meta.fields = []
+    for c in t.cols { t.meta.fields.push(Field { name: c.name.clone(), ty: c.ty.clone() }) }
+    t.meta.fields.push(Field { name: t.row_name(), ty: t_big(), secret: true })
+}
+fn Tab.col(t: Tab, name: str) -> Option<u64> {
+    for i in 0..t.cols.len() { if eq_ci(t.cols[i].name, name) { return .Some(i) } }
+    .None
+}
+fn Tab.types(t: Tab) -> Vec<Type> {
+    let out: Vec<Type> = []
+    for c in t.cols { out.push(c.ty.clone()) }
+    out
+}
+/// Bytes this version's values take, where they are kept in memory.
+fn Tab.bytes(t: Tab) -> u64 {
+    let n: u64 = 0
+    for c in t.meta.mem { for x in c.len { n += x } }
+    n
+}
+/// The same table without rows.
+fn Tab.bare(t: Tab) -> Tab {
+    let r = t.clone()
+    r.meta.sizes = []
+    r.meta.rows = 0
+    for i in 0..r.meta.mem.len() { r.meta.mem[i] = MemCol.new(r.meta.fields[i].ty) }
+    r
+}
+
+/// Whether column `i` has texts that a key, an index or a link to another table names: rows are looked for by it, so each larger group of it has a
+/// sieve. Texts that are the same without having the same bytes would slip through one.
+fn Tab.is_sifted(t: Tab, i: u64) -> bool {
+    if i >= t.cols.len() || t.cols[i].ty.phys() != .S || t.cols[i].ty.picky() { return false }
+    let name = t.cols[i].name
+    t.cons.find_index({ k => (k.is_key() || k.is_link()) && k.has(name) }) is .Some(_) || t.idx.find_index({ x => x.cols.find_index({ y => eq_ci(y, name) }) is .Some(_) }) is .Some(_)
+}
+fn Tab.sifted(t: Tab) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let some = false
+    for i in 0..t.meta.mem.len() {
+        out.push(t.is_sifted(i))
+        some = some || out[i]
+    }
+    if some { out } else { [] }
+}
+struct Putting { cols: Vec<Col> = [], key: Vec<bool> = [], out: Vec<std.Result<Piece, Err>> = [] }
+/// Stores columns side by side and returns where. `keys` says which of them are those of a key, or nothing if none is.
+/// Each column goes as soon as it is stored, so that a group is hardly ever there twice.
+fn put_all(id: u64, move cols: Vec<Col>, keys: Vec<bool>, threads: u64) -> Vec<Piece> needs { Mem, std.tasks.Tasks } fails { Err } {
+    let hands: Vec<Putting> = []
+    for ks in lanes(threads, cols.len()) {
+        let h = Putting {}
+        for k in ks {
+            h.cols.push(std.mem.replace(mut cols[k], Col.new(t_big())))
+            h.key.push(keys.len() > 0 && keys[k])
+        }
+        hands.push(move h)
+    }
+    std.tasks.par_for_chunks_mut(mut hands, 1, { _, hs =>
+        at_work()
+        for h in mut hs { for k in 0..h.cols.len() {
+            let c = std.mem.replace(mut h.cols[k], Col.new(t_big()))
+            h.out.push(try put_key_col(id, c, h.key[k]))
+        } }
+    })
+    let got: Vec<Vec<std.Result<Piece, Err>>> = []
+    for h in mut hands { got.push(std.mem.take(mut h.out)) }
+    let out: Vec<Piece> = []
+    let all = unlace(move got)
+    for r in move all { match r {
+        .Ok(p) => { out.push(p) }
+        .Err(e) => fail e.clone(),
+    } }
+    flushed(id)?
+    out
+}
+
+/// Adds rows, given as the table's visible columns, and numbers them.
+fn Tab.add(mut t: Tab, move c: Chunk, threads: u64) needs { Mem, std.tasks.Tasks } fails { Err } {
+    let from: u64 = 0
+    let step = MORSEL.min_with((c.n / (c.bytes() / WIDE).max_with(1)).max_with(1))
+    if step * 2 > c.n && c.n <= MORSEL { step = c.n }
+    while from < c.n {
+        let to = (from + step).min_with(c.n)
+        let cols: Vec<Col> = []
+        if from == 0 && to == c.n { cols = std.mem.take(mut c.cols) } else { for x in c.cols { cols.push(x.slice(from, to)) } }
+        let ids = Col { ty: t_big(), n: to - from }
+        for k in 0..to - from { ids.i.push(t.next + k.to_i64()) }
+        cols.push(move ids)
+        t.next += (to - from).to_i64()
+        t.push_group(to - from, put_all(t.id, move cols, t.sifted(), threads)?)
+        from = to
+    }
+    t.settle(threads)?
+}
+fn Tab.push_group(mut t: Tab, n: u64, ps: Vec<Piece>) {
+    for i in 0..ps.len() { MemCol.push(mut t.meta.mem[i], ps[i]) }
+    t.meta.sizes.push(n)
+    t.meta.rows += n
+}
+fn Tab.read(t: Tab, g: u64, i: u64) -> Col needs { Mem } fails { Err } { whole_col(t.id, t.meta.mem[i].at[g], t.meta.fields[i].ty)? }
+
+/// Groups of this many bytes are large enough, however few rows they have.
+const WIDE: u64 = 33554432
+/// Joins small groups at the end, so that many small inserts do not leave a group each.
+fn Tab.settle(mut t: Tab, threads: u64) needs { Mem, std.tasks.Tasks } fails { Err } {
+    loop {
+        let n = t.meta.sizes.len()
+        if n < 2 { return }
+        let a = t.meta.sizes[n - 2]
+        let b = t.meta.sizes[n - 1]
+        if a > b * 2 || a + b > MORSEL { return }
+        let size: u64 = 0
+        for m in t.meta.mem { size += m.len[n - 2] + m.len[n - 1] }
+        if size > WIDE { return }
+        let cols: Vec<Col> = []
+        for i in 0..t.meta.mem.len() {
+            let c = Col.new(t.meta.fields[i].ty)
+            c.append(t.read(n - 2, i)?)
+            c.append(t.read(n - 1, i)?)
+            cols.push(move c)
+        }
+        let r = t.bare()
+        for g in 0..n - 2 { r.keep_group(t, g) }
+        r.push_group(a + b, put_all(t.id, move cols, t.sifted(), threads)?)
+        t = move r
+    }
+}
+fn Tab.keep_group(mut t: Tab, o: Tab, g: u64) {
+    for i in 0..t.meta.mem.len() { MemCol.push_group(mut t.meta.mem[i], o.meta.mem[i], g) }
+    t.meta.sizes.push(o.meta.sizes[g])
+    t.meta.rows += o.meta.sizes[g]
+}
+
+/// Moves the table to a store of its own once most of the present one is out of use. Returns whether it did.
+fn Tab.compact(mut t: Tab, dir: str) -> bool needs { Mem } fails { Err } {
+    if Mem.on_disk(t.id) != 0 && !t.spilled { return false }
+    let used = t.bytes()
+    for c in t.meta.mem { used += c.at.len() * 64 }
+    let cost = if t.spilled { Mem.size(t.id) } else { Mem.cost(t.id) }
+    if cost < 1048576 || cost < used * 2 { return false }
+    let to = Mem.fresh()
+    if t.spilled && Mem.spill(to, dir) != 0 {
+        Mem.drop(to)
+        return false
+    }
+    if (try t.moved(to, 0)) is .Err(e) {
+        Mem.drop(to)
+        fail e
+    }
+    true
+}
+/// Copies the groups from `g` on to another store, which the table uses from then on.
+fn Tab.moved(mut t: Tab, to: u64, g: u64) needs { Mem } fails { Err } {
+    for i in 0..t.meta.mem.len() { for k in g..t.meta.sizes.len() {
+        if is_holed(t.meta.mem[i].at[k]) || has_others(t.meta.mem[i].at[k]) {
+            // What is gone stays behind, and so does what others have taken the place of.
+            let p = put_key_col(to, t.read(k, i)?, t.is_sifted(i))?
+            t.meta.mem[i].at[k] = p.at
+            t.meta.mem[i].len[k] = p.len
+            continue
+        }
+        let at = Mem.copy(t.id, t.meta.mem[i].at[k], t.meta.mem[i].len[k], to)
+        if at == 0xFFFFFFFFFFFFFFFF { fail Err { kind: "Out of Memory", msg: "no memory left for the table" } }
+        t.meta.mem[i].at[k] = at
+    } }
+    t.id = to
+    flushed(to)?
+}
+
+// ---------------------------------------------------------------- database files
+
+// A database file starts with 8 bytes of name, then has columns as `put_col` lays them out, and ends with a list of its
+// tables. A change adds columns and a new list, and only then says that this one counts. What no table has any more is
+// written over by later changes, once nobody in this process looks at it either; at the end of the file it is cut off.
+
+const MAGIC: str = "BLOODB02"
+/// What it is called instead from the first time on that a column has rows that are gone or that have others beside it. An older Monodons would not see
+/// that these take room of their own, and write over them: it refuses a file of this name.
+const MAGIC_BESIDE: str = "BLOODB03"
+/// The file begins with its name and two places that can say where the list of tables is: a number that grows with every
+/// list, the list's position and length, and a check over all of it. The one with the larger number counts, and the next
+/// list is announced in the other, so a write that is cut off leaves the list before it in place.
+const PREFACE: u64 = 72
+struct Slot { serial: u64 = 0, at: u64 = 0, len: u64 = 0, which: u64 = 1 }
+/// Part of the file format, so it stays as it is whatever happens to `hash_bytes`.
+@overflow(wrap)
+fn file_hash(d: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325 ^ d.len()
+    let at: u64 = 0
+    let n = d.len()
+    while at + 8 <= n {
+        h = mix(h, std.bytes.load_u64_le(d, at))
+        at += 8
+    }
+    if at < n {
+        let t: u64 = 0
+        if n >= 8 { t = std.bytes.load_u64_le(d, n - 8) } else {
+            while at < n {
+                t = (t << 8) | d[at].to_u64()
+                at += 1
+            }
+        }
+        h = mix(h, t)
+    }
+    mix(h, n)
+}
+fn Slot.check(s: Slot, list: [u8]) -> u64 { std.hash.mix64(file_hash(list) ^ std.hash.mix64(s.serial.wrapping_mul(31).wrapping_add(s.at)) ^ s.len) }
+/// The place that counts and the list it names, or nothing in a file that was cut off before its first.
+fn read_slot(id: u64) -> Option<(Slot, Vec<u8>)> needs { Mem } {
+    let size = Mem.size(id)
+    if size < PREFACE { return .None }
+    let b: Vec<u8> = Vec.filled(PREFACE, 0)
+    Mem.get(id, 0, mut b)
+    let name = std.text.from_utf8_lossy(b[0..8])
+    if name != MAGIC && name != MAGIC_BESIDE { return .None }
+    let best: Vec<(Slot, Vec<u8>)> = []
+    for k in 0..2 {
+        let o = 8 + k * 32
+        let s = Slot { serial: std.bytes.load_u64_le(b, o), at: std.bytes.load_u64_le(b, o + 8), len: std.bytes.load_u64_le(b, o + 16), which: k }
+        if s.serial == 0 || s.at > size || s.len > size - s.at || (best.len() > 0 && best[0].0.serial > s.serial) { continue }
+        let list: Vec<u8> = Vec.filled(s.len, 0)
+        Mem.get(id, s.at, mut list)
+        if s.check(list) != std.bytes.load_u64_le(b, o + 24) { continue }
+        best = [(s, list)]
+    }
+    best.try_pop()
+}
+
+struct Pen { b: Vec<u8> = [] }
+/// A number that can be below zero.
+fn Pen.whole(mut p: Pen, n: i64) { p.num(if n < 0 { (-(n + 1)).to_u64() * 2 + 1 } else { n.to_u64() * 2 }) }
+fn Pen.num(mut p: Pen, x: u64) {
+    let v = x
+    while v >= 128 {
+        p.b.push(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    p.b.push(v.to_u8())
+}
+fn Pen.text(mut p: Pen, s: str) {
+    p.num(s.len())
+    p.b.push_str(s)
+}
+struct Eye { b: Vec<u8>, at: u64 = 0 }
+fn Eye.num(mut e: Eye) -> u64 {
+    let x: u64 = 0
+    let s: u32 = 0
+    while e.at < e.b.len() {
+        let c = e.b[e.at].to_u64()
+        e.at += 1
+        if s < 64 { x |= (c & 127) << s }
+        s += 7
+        if c < 128 { break }
+    }
+    x
+}
+/// A number that can be below zero.
+fn Eye.whole(mut e: Eye) -> i64 {
+    let x = e.num()
+    if x % 2 == 1 { -((x / 2).to_i64()) - 1 } else { (x / 2).to_i64() }
+}
+fn Eye.text(mut e: Eye) -> str {
+    let n = e.num().min_with(e.b.len() - e.at)
+    e.at += n
+    std.text.from_utf8_lossy(e.b[e.at - n..e.at])
+}
+
+/// What a file calls something in the schema `db`: the names of the schemas on the way there come before its own.
+fn filed(db: str, name: str) -> str { if (try db.find("\0")) is .Ok(i) { "${db[i + 1..]}\0$name" } else { name.clone() } }
+/// The other way around, for the file of the database `base`.
+fn unfiled(base: str, said: str) -> (str, str) {
+    if !is_schema(said) { return (base.clone(), said.clone()) }
+    let l = said.split("\0")
+    let name = l.pop() ?? ""
+    ("$base\0${std.text.join(l, "\0")}", name)
+}
+/// Writes the list of a file's tables and views, which is what makes changes to them last.
+fn save_file(id: u64, db: str, c: Catalog) needs { Mem } fails { Err } {
+    let p = Pen {}
+    let n: u64 = 0
+    let used = Used { at: [0], len: [PREFACE] }
+    let beside = false
+    let deps: Vec<(u64, u64, str)> = []
+    let old_arrays: Vec<u64> = []
+    let object: u64 = 0
+    for t in c.tabs { if base_of(t.db) == db { n += 1 } }
+    p.num(n)
+    n = 0
+    for t in c.tabs {
+        if base_of(t.db) != db { continue }
+        p.text(filed(t.db, t.name))
+        p.text(t.note)
+        p.num(t.next.to_u64())
+        p.num(t.cols.len())
+        for i in 0..t.cols.len() {
+            let x = t.cols[i]
+            p.text(x.name)
+            p.text(x.ty.whole())
+            p.text(x.dflt)
+            p.text(x.note)
+            p.num(if x.not_null { 1 } else { 0 })
+            for key in x.seqs { if base_of(key) == db { deps.push((n, i, key[db.len() + 1..].clone())) } }
+        }
+        n += 1
+        p.num(t.meta.sizes.len())
+        for x in t.meta.sizes { p.num(x) }
+        let masks: std.Set<u64> = std.Set.new()
+        for x in t.meta.mem {
+            for k in 0..x.at.len() {
+                p.num(x.at[k])
+                p.num(x.len[k])
+                p.num(x.nulls[k])
+                if x.at[k] >= OTHERS { beside = true }
+                used.piece(id, x.at[k], x.len[k], mut masks)
+            }
+            for y in [put_col(id, x.lo)?, put_col(id, x.hi)?] {
+                p.num(y.at)
+                used.push(y.at, y.len)
+            }
+        }
+    }
+    n = 0
+    for v in c.views { if base_of(v.db) == db { n += 1 } }
+    p.num(n)
+    for v in c.views {
+        if base_of(v.db) != db { continue }
+        if v.old_arrays { old_arrays.push(object) }
+        object += 1
+        p.text(filed(v.db, v.name))
+        p.num(v.cols.len())
+        for x in v.cols { p.text(x) }
+        p.text(v.text)
+    }
+    n = 0
+    for x in c.seqs { if base_of(x.db) == db { n += 1 } }
+    p.num(n)
+    for x in c.seqs { if base_of(x.db) == db {
+        p.text(filed(x.db, x.name))
+        for n in [x.at, x.step, x.first] { p.whole(n) }
+        p.num(8 + if x.used { 1 } else { 0 } + if x.over { 2 } else { 0 } + if x.cycle { 4 } else { 0 } + if x.kept is .Some(_) { 16 } else { 0 })
+        p.whole(x.min)
+        p.whole(x.max)
+        if x.kept is .Some(v) { p.whole(v) }
+    } }
+    n = 0
+    for m in c.macros { if base_of(m.db) == db { n += 1 } }
+    p.num(n)
+    for m in c.macros { if base_of(m.db) == db {
+        if m.old_arrays { old_arrays.push(object) }
+        object += 1
+        p.text(filed(m.db, m.name))
+        p.text(m.text)
+    } }
+    n = 0
+    for t in c.tabs { if base_of(t.db) == db && t.cons.len() > 0 { n += 1 } }
+    p.num(n)
+    for t in c.tabs { if base_of(t.db) == db && t.cons.len() > 0 {
+        p.text(filed(t.db, t.name))
+        p.num(t.cons.len())
+        for k in t.cons {
+            p.text(k.kind)
+            p.text(if k.is_link() { "${k.to}\0${std.text.join(k.keys, "\0")}" } else if k.apart { "," } else { k.text })
+            p.num(k.cols.len())
+            for x in k.cols { p.text(x) }
+        }
+    } }
+    n = 0
+    for t in c.types { if base_of(t.db) == db { n += 1 } }
+    p.num(n)
+    for t in c.types { if base_of(t.db) == db {
+        p.text(filed(t.db, t.name))
+        p.text(readable(t.ty))
+    } }
+    // Comments on views, on their columns and on sequences.
+    let notes: Vec<str> = []
+    for v in c.views { if base_of(v.db) == db {
+        if v.note != "" { notes.append_move(["view", filed(v.db, v.name), "", v.note.clone()]) }
+        for (n, x) in v.col_notes { notes.append_move(["view", filed(v.db, v.name), n.clone(), x.clone()]) }
+    } }
+    for s in c.seqs { if base_of(s.db) == db && s.note != "" { notes.append_move(["sequence", filed(s.db, s.name), "", s.note.clone()]) } }
+    p.num(notes.len())
+    for x in notes { p.text(x) }
+    n = 0
+    for t in c.tabs { if base_of(t.db) == db { n += t.idx.len() } }
+    p.num(n)
+    for t in c.tabs { if base_of(t.db) == db { for x in t.idx {
+        p.text(filed(t.db, t.name))
+        p.text(x.name)
+        p.num(if x.unique { 1 } else { 0 })
+        for l in [x.cols.clone(), x.keys.clone()] {
+            p.num(l.len())
+            for y in l { p.text(y) }
+        }
+    } } }
+    // Whether every column of the file has a check, so that one without is a damaged one.
+    p.num(Mem.sure(id, 0).to_u64())
+    n = 0
+    for x in c.schemas { if base_of(x.key) == db { n += 1 } }
+    p.num(n)
+    for x in c.schemas { if base_of(x.key) == db { p.text(filed(x.key, x.name)) } }
+    n = 0
+    for t in c.tabs { if base_of(t.db) == db { n += t.made.len() } }
+    p.num(n)
+    for t in c.tabs { if base_of(t.db) == db { for m in t.made {
+        p.text(filed(t.db, t.name))
+        p.num(m.at)
+        for x in [m.c.name.clone(), m.c.ty.whole(), m.c.gen.clone(), m.c.note.clone()] { p.text(x) }
+    } } }
+    // The search path that bound a default is gone on reopening. Like a table name, its sequence key leaves off the database.
+    p.num(deps.len())
+    for (table, col, key) in deps {
+        p.num(table)
+        p.num(col)
+        p.text(key)
+    }
+    // Keep the original SQL readable by older versions, which resolve construct_array as a macro.
+    if old_arrays.len() > 0 {
+        p.num(old_arrays.len())
+        for i in old_arrays { p.num(i) }
+    }
+    let at = Mem.block(id, p.b.len())
+    if at == 0xFFFFFFFFFFFFFFFF { fail Err { kind: "Out of Memory", msg: "no memory left for the database file" } }
+    Mem.put(id, at, p.b)
+    if beside {
+        let name: Vec<u8> = []
+        name.push_str(MAGIC_BESIDE)
+        Mem.put(id, 0, name)
+    }
+    flushed(id)?
+    let was = if read_slot(id) is .Some((s, _)) { s } else { Slot {} }
+    // A new file has nothing to lose yet.
+    if was.serial > 0 { synced(id)? }
+    let s = Slot { serial: was.serial + 1, at, len: p.b.len(), which: 1 - was.which }
+    let b: Vec<u8> = []
+    for x in [s.serial, s.at, s.len, s.check(p.b)] { for k in 0..8 { b.push((x >> (k * 8) & 255).to_u8()) } }
+    Mem.put(id, 8 + s.which * 32, b)
+    let done = try {
+        flushed(id)?
+        if was.serial > 0 { synced(id)? }
+    }
+    if done is .Err(e) {
+        // Nobody knows which of the two lists counts now, so what either names has to stay.
+        Mem.used(id, 0, [], [])
+        fail e.clone()
+    }
+    used.push(at, p.b.len())
+    Mem.used(id, s.which, used.at, used.len)
+}
+/// The parts of a database file that its list of tables names, and the list itself.
+struct Used { at: Vec<u64>, len: Vec<u64> }
+fn Used.push(mut u: Used, at: u64, len: u64) {
+    u.at.push(at)
+    u.len.push(len)
+}
+/// One group of a column. The columns of a group share the mask of the rows that are gone, which counts once.
+fn Used.piece(mut u: Used, id: u64, at: u64, len: u64, mut masks: std.Set<u64>) needs { Mem } {
+    if is_holed(at) {
+        let h = holed(id, at)
+        u.push(at - HOLED, HEAD * 8)
+        u.piece(id, h.at, h.len, mut masks)
+        if masks.insert(h.mask) { u.push(h.mask, h.mlen) }
+    } else if has_others(at) {
+        let o = others_of(id, at)
+        u.push(at - OTHERS, o.own)
+        u.push(o.at, o.len)
+    } else { u.push(at, len) }
+}
+/// Lets the database files of `c` write over what no table has any more, unless somebody still looks at it.
+fn reuse_files(c: Catalog, all: bool) needs { Mem } {
+    for f in c.files { if f.path != "" && !f.read_only {
+        let refs: u64 = 1
+        for t in c.tabs { if t.id == f.id { refs += 1 } }
+        Mem.reuse(f.id, refs, if all { 1 } else { 0 })
+    } }
+}
+fn synced(id: u64) needs { Mem } fails { Err } { if Mem.sync(id) != 0 { fail Err { kind: "IO", msg: "Could not write the database file" } } }
+/// Makes what was put in a store readable, or says what went wrong with its file.
+fn flushed(id: u64) needs { Mem } fails { Err } {
+    let bad = Mem.flush(id)
+    if bad == 0 { return }
+    let why: Vec<u8> = Vec.filled(120, 0)
+    Mem.reason(bad, mut why)
+    fail Err { kind: "IO", msg: "Could not write the database file: ${std.text.from_utf8_lossy(why).replace("\0", "")}" }
+}
+
+/// Opens a database file and adds what it holds to `c` under the name `db`.
+fn load_file(path: str, db: str, read_only: bool, mut c: Catalog) -> u64 needs { Mem } fails { Err } {
+    let why: Vec<u8> = Vec.filled(120, 0)
+    let id = Mem.open(path, if read_only { 0 } else { 1 }, mut why)
+    if id == 0 { fail Err { kind: "IO", msg: "${if std.text.from_utf8_lossy(why).starts_with("Conflicting") { "Could not set lock on file" } else { "Cannot open file" }} \"$path\": ${std.text.from_utf8_lossy(why).replace("\0", "")}" } }
+    let size = Mem.size(id)
+    if size == 0 && !read_only {
+        let _ = Mem.block(id, PREFACE)
+        let name: Vec<u8> = []
+        name.push_str(MAGIC)
+        while name.len() < PREFACE { name.push(0) }
+        Mem.put(id, 0, name)
+        let _ = Mem.sure(id, 1)
+        save_file(id, db, Catalog {})?
+        return id
+    }
+    let got = try { read_list(id, db, mut c)? }
+    if got is .Err(e) {
+        Mem.drop(id)
+        fail Err { kind: "IO", msg: "The file \"$path\" exists, but it is not a valid database file: ${e.msg}" }
+    }
+    id
+}
+fn read_list(id: u64, base: str, mut c: Catalog) needs { Mem } fails { Err } {
+    let .Some((slot, list)) = read_slot(id) else { fail Err { kind: "IO", msg: "it has no list of tables" } }
+    let used = Used { at: [0, slot.at], len: [PREFACE, slot.len] }
+    let known = true
+    let e = Eye { b: move list }
+    for _ in 0..e.num() {
+        let (db, name) = unfiled(base, e.text())
+        let note = e.text()
+        let next = e.num().to_i64()
+        let cols: Vec<ColDef> = []
+        for _ in 0..e.num() {
+            let x = ColDef { name: e.text(), ty: type_of_text(e.text())?, dflt: e.text() }
+            x.note = e.text()
+            x.not_null = e.num() == 1
+            cols.push(move x)
+        }
+        let t = Tab.make(db, name, move cols, id)
+        t.note = move note
+        t.next = next
+        for _ in 0..e.num() {
+            let n = e.num()
+            t.meta.sizes.push(n)
+            t.meta.rows += n
+        }
+        let masks: std.Set<u64> = std.Set.new()
+        for i in 0..t.meta.mem.len() {
+            for _ in 0..t.meta.sizes.len() {
+                t.meta.mem[i].at.push(e.num())
+                t.meta.mem[i].len.push(e.num())
+                t.meta.mem[i].nulls.push(e.num())
+                let k = t.meta.mem[i].at.len() - 1
+                if !place_sound(id, t.meta.mem[i].at[k]) { fail damaged() }
+                used.piece(id, t.meta.mem[i].at[k], t.meta.mem[i].len[k], mut masks)
+            }
+            let ty = t.meta.fields[i].ty.clone()
+            let (lo, hi) = (e.num(), e.num())
+            t.meta.mem[i].lo = whole_col(id, lo, ty)?
+            t.meta.mem[i].hi = whole_col(id, hi, ty)?
+            for at in [lo, hi] {
+                let n = Mem.len(id, at)
+                if n == 0 { known = false }
+                used.push(at, n)
+            }
+        }
+        Mem.keep(id)
+        c.tabs.push(move t)
+    }
+    if known { Mem.used(id, slot.which, used.at, used.len) }
+    for _ in 0..e.num() {
+        let (db, name) = unfiled(base, e.text())
+        let cols: Vec<str> = []
+        for _ in 0..e.num() { cols.push(e.text()) }
+        c.views.push(View { db, name, cols, text: e.text(), q: Query {} })
+    }
+    // Files from before sequences were kept have zero more entries.
+    for _ in 0..e.num() {
+        let (db, name) = unfiled(base, e.text())
+        let at = e.whole()
+        let step = e.whole()
+        let first = e.whole()
+        let how = e.num()
+        let q = Sequence { db: db.clone(), name, at, step, first, used: how % 2 == 1, over: how / 2 % 2 == 1, cycle: how / 4 % 2 == 1 }
+        // Files from before bounds were kept say nothing about them.
+        if how >= 8 {
+            q.min = e.whole()
+            q.max = e.whole()
+        }
+        if how >= 16 { q.kept = .Some(e.whole()) }
+        c.seqs.push(move q)
+    }
+    read_more(mut e, id, known, base, mut c)?
+    // The last section says which views and macros still use the old grammar.
+    let old = e.at >= e.b.len()
+    if !old {
+        let n = e.num()
+        if n > (e.b.len() - e.at) / 3 { fail damaged() }
+        for _ in 0..n {
+            let (table, col, key) = (e.num(), e.num(), e.text())
+            if table >= c.tabs.len() || col >= c.tabs[table].cols.len() || key == "" { fail damaged() }
+            c.tabs[table].cols[col].seqs.push("$base\0$key")
+        }
+        let count = e.num()
+        if count > e.b.len() - e.at { fail damaged() }
+        for _ in 0..count {
+            let i = e.num()
+            if i < c.views.len() { c.views[i].old_arrays = true }
+            else if i - c.views.len() < c.macros.len() { c.macros[i - c.views.len()].old_arrays = true }
+            else { fail damaged() }
+        }
+    }
+    for v in mut c.views {
+        let s = parser(v.text, [])?
+        v.words = words_in(s.toks)
+        if old { v.old_arrays = v.words.contains("construct_array") }
+        s.old_arrays = v.old_arrays
+        v.q = parse_query(mut s)?
+    }
+    for m in mut c.macros {
+        let s = parser(m.text, [])?
+        s.old_arrays = old || m.old_arrays
+        let parsed = parse_macro(mut s, m.name)?
+        parsed.db = m.db.clone()
+        parsed.words = words_of(parsed.text)?
+        parsed.old_arrays = s.old_arrays && parsed.words.contains("construct_array")
+        m = move parsed
+    }
+    if old {
+        for t in mut c.tabs { for x in mut t.cols { if x.dflt != "" {
+            if low(x.dflt).contains("construct_array") { x.dflt = old_array_calls(x.dflt)? }
+            if c.seqs.len() > 0 { x.seqs = old_sequences(base, x.dflt, c.macros, c.seqs) }
+        } } }
+    }
+}
+/// Keep only the scalar calls marked by parse_call. A literal, parameter or column can have the same text.
+fn old_array_calls(text: str) -> str fails { Err } {
+    let s = parser(text, [])?
+    s.old_arrays = true
+    let _ = parse_expr(mut s)?
+    let out = ""
+    let at: u64 = 0
+    for t in s.toks { if t.low == OLD_ARRAY && (t.k == .Word || t.k == .Quoted) {
+        out.push(text[at..t.at])
+        out.push(quote(OLD_ARRAY))
+        at = t.end
+    } }
+    out.push(text[at..])
+    out
+}
+/// Text that needs no evaluation, including a macro that only supplies a string.
+fn old_literal(e: Expr, macros: Vec<Macro>) -> Option<str> {
+    if e.k == .Const { return e.str_const() }
+    if (e.k == .Cast || e.k == .TryCast) && e.ty.k == .Str { return old_literal(e.kids[0], macros) }
+    if e.k != .Func || e.kids.len() > 0 || is_value_word(e.name) || function_names().contains(e.name) { return .None }
+    let found: Option<str> = .None
+    for m in macros { if !m.table() && eq_ci(m.name, called_name(e.name)) { for f in m.forms {
+        if f.params.len() != f.dflts.len() { continue }
+        if found is .Some(_) || f.body[0].str_const() is .None { return .None }
+        found = f.body[0].str_const()
+    } } }
+    found
+}
+/// Substitute literal arguments only. Other expressions are visited separately, so a recursive macro cannot keep doubling them.
+fn Shape.old_call(f: Shape, kids: Vec<Expr>, macros: Vec<Macro>, mut todo: Vec<Expr>) {
+    let .Some((args, given)) = f.seat(kids) else { return }
+    for i in 0..args.len() {
+        if args[i].k == .Const { continue }
+        if given[i] == 0 { todo.push(args[i].clone()) }
+        args[i] = if old_literal(args[i], macros) is .Some(s) { e_str(s) } else { e_null() }
+    }
+    let body = f.body[0].clone()
+    let into = Fill { params: f.params.clone(), args, scope: 0, vars: 0, as_is: true }
+    into.expr(mut body)
+    todo.push(move body)
+}
+/// Old files have just the SQL, without the original search path or database alias. Keep plausible matches until the next bind.
+fn old_sequences(base: str, text: str, macros: Vec<Macro>, seqs: Vec<Sequence>) -> Vec<str> {
+    let .Ok(root) = try value_of_text(text) else { return seqs.map({ q => q.key() }) }
+    let todo: Vec<Expr> = [move root]
+    let expanded: u64 = 0
+    let literals: Vec<str> = []
+    while todo.try_pop() is .Some(e) {
+        let name = if e.k == .Func { called_name(e.name) } else if e.k == .Col && e.path.len() == 1 && is_value_word(low(e.path[0])) { low(e.path[0]) } else { "" }
+        let dotted = e.dotted && e.kids[0].k == .Col
+        if (name == "nextval" || name == "currval" || name == "setval") && e.kids.len() > 0 {
+            if dotted && is_value_word(low(e.kids[0].path[0])) { return seqs.map({ q => q.key() }) }
+            let at = e.kids.find_index({ k => k.k == .Named && eq_ci(k.name, "sequence_name") }) ?? (if dotted && e.kids.len() > 1 { 1 } else { 0 })
+            let k = e.kids[at]
+            let first: view Expr = if k.k == .Named { k.kids[0] } else { k }
+            // A computed name (including session variables and type names) need not occur anywhere in the SQL.
+            if old_literal(first, macros) is .Some(s) { literals.push(s.clone()) } else { return seqs.map({ q => q.key() }) }
+        }
+        // A dotted call may name a schema or pass the receiver as its first argument.
+        let ways: u64 = if dotted { 2 } else { 1 }
+        if name != "" && macros.len() > 0 { for skip in 0..ways {
+            let before = todo.len()
+            let kids = e.kids[skip..].to_vec()
+            for m in macros { if eq_ci(m.name, name) && !m.table() { for f in m.forms {
+                f.old_call(kids, macros, mut todo)
+            } } }
+            // The functions in a built-in macro's expansion can themselves be user macros.
+            if known_macro(name, kids.len()) is .Some(m) {
+                let .Ok(body) = try value_of_text(m.1) else { return seqs.map({ q => q.key() }) }
+                let f = Shape { params: m.0.clone(), body: [move body] }
+                f.old_call(kids, macros, mut todo)
+            }
+            if name == "in_search_path" && kids.len() == 2 {
+                if macros.any({ m => eq_ci(m.name, "list_value") }) { return seqs.map({ q => q.key() }) }
+                todo.push(path_test(e_func(name, move kids), []))
+            }
+            expanded += todo.len() - before
+            if expanded > 200 { return seqs.map({ q => q.key() }) }
+        } }
+        todo.append_move(parts_of(e))
+    }
+    let keys: Vec<str> = []
+    for s in literals {
+        let .Ok(path) = try name_parts(s) else { continue }
+        let n = path.len() - 1
+        // A two-part name can be the old database alias followed by a sequence on the old search path.
+        for q in seqs { if eq_ci(q.name, path[n]) && (n <= 1 || q.db == schema_key(base, path[0..n].to_vec()) || q.db == schema_key(base, path[1..n].to_vec())) {
+            if !keys.contains(q.key()) { keys.push(q.key()) }
+        } }
+    }
+    keys
+}
+fn read_more(mut e: Eye, id: u64, known: bool, base: str, mut c: Catalog) needs { Mem } fails { Err } {
+    // The same goes for macros.
+    if e.at >= e.b.len() { return }
+    for _ in 0..e.num() {
+        let (db, name) = unfiled(base, e.text())
+        c.macros.push(Macro { db, name, forms: [], text: e.text() })
+    }
+    // And for constraints.
+    if e.at >= e.b.len() { return }
+    for _ in 0..e.num() {
+        let (db, name) = unfiled(base, e.text())
+        let cons: Vec<Con> = []
+        for _ in 0..e.num() {
+            let k = Con { kind: e.text(), text: e.text(), cols: [] }
+            for _ in 0..e.num() { k.cols.push(e.text()) }
+            if k.is_link() {
+                let l = k.text.split("\0")
+                k.to = l[0].clone()
+                k.keys = l[1..l.len()].to_vec()
+                k.text = ""
+            }
+            if k.is_key() && k.text != "" {
+                k.apart = true
+                k.text = ""
+            }
+            cons.push(move k)
+        }
+        if c.tabs.find_index({ t => t.db == db && t.name == name }) is .Some(i) { c.tabs[i].cons = move cons }
+    }
+    // And for types.
+    if e.at >= e.b.len() { return }
+    for _ in 0..e.num() {
+        let (db, name) = unfiled(base, e.text())
+        c.types.push(UserType { db: db.clone(), name, ty: type_of_text(e.text())? })
+    }
+    // And for comments.
+    if e.at >= e.b.len() { return }
+    for _ in 0..e.num() / 4 {
+        let kind = e.text()
+        let (db, name) = unfiled(base, e.text())
+        let (col, text) = (e.text(), e.text())
+        if kind == "sequence" { for s in mut c.seqs { if s.db == db && s.name == name { s.note = text.clone() } } } else {
+            for v in mut c.views { if v.db == db && v.name == name { v.comment(col, text) } }
+        }
+    }
+    // And for indexes.
+    if e.at >= e.b.len() { return }
+    for _ in 0..e.num() {
+        let (db, table) = unfiled(base, e.text())
+        let x = Index { name: e.text(), unique: e.num() == 1, cols: [], keys: [] }
+        for _ in 0..e.num() { x.cols.push(e.text()) }
+        for _ in 0..e.num() { x.keys.push(e.text()) }
+        for t in mut c.tabs { if t.db == db && t.name == table { t.idx.push(x.clone()) } }
+    }
+    if e.at < e.b.len() && e.num() == 1 {
+        if !known { fail damaged() }
+        let _ = Mem.sure(id, 1)
+    }
+    // And for schemas.
+    if e.at >= e.b.len() { return }
+    for _ in 0..e.num() {
+        let (up, name) = unfiled(base, e.text())
+        c.schemas.push(Schema { key: up, name })
+    }
+    // And for generated columns.
+    if e.at >= e.b.len() { return }
+    for _ in 0..e.num() {
+        let (db, table) = unfiled(base, e.text())
+        let m = Derived { at: e.num(), c: ColDef { name: e.text(), ty: type_of_text(e.text())?, gen: e.text(), note: e.text() } }
+        for t in mut c.tabs { if t.db == db && t.name == table {
+            t.made.push(m.clone())
+            t.name_fields()
+        } }
+    }
+}
+pub fn type_of_text(s: str) -> Type fails { Err } {
+    if s == "\"NULL\"" { return t_null() }
+    let p = parser(s, [])?
+    let t = parse_type(mut p)?
+    if p.kw("collate") { with_collation(mut p, t)? } else { t }
+}
+fn parse_text(sql: str, args: Vec<(str, Expr)>) -> Query fails { Err } {
+    let p = parser(sql, args)?
+    parse_query(mut p)?
+}

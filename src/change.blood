@@ -1,0 +1,2527 @@
+namespace monodons
+
+// Statements that make, change or drop tables and views. Each builds the next version of a table beside the present one
+// and publishes it at the end, so one that fails leaves nothing behind.
+
+/// Where a new object goes, and its plain name.
+fn Conn.home(c: Conn, cx: Cx, name: Vec<str>, temp: bool) -> (str, str) fails { Err } {
+    let n = name[name.len() - 1].clone()
+    let quals = name[0..name.len() - 1].to_vec()
+    if quals.len() == 1 && cx.named_db(quals[0]) is .Some(_) { cx.one_of(quals[0], cx.on_path(quals))? }
+    if quals.len() > 0 && temp && (try cx.places(quals, n)) is .Err(_) { fail Err { kind: "Catalog", msg: "Schema with name ${quals[quals.len() - 1]} does not exist!" } }
+    if quals.len() > 0 && temp != eq_ci(quals[0], "temp") && !(temp && quals.len() == 1 && eq_ci(quals[0], "main")) { fail parse_err(if temp { "TEMPORARY table names can *only* use the \"temp\" catalog" } else { "Only TEMPORARY table names can use the \"temp\" catalog" }) }
+    if temp { return ("temp", n) }
+    if quals.len() == 0 {
+        // The schema somebody chose may be gone by now.
+        let db = cx.search[1].clone()
+        if base_of(db) == cx.lost { fail Err { kind: "Catalog", msg: "Catalog with name ${cx.lost} does not exist!" } }
+        if is_schema(db) && !cx.cat.has(db) { fail Err { kind: "Catalog", msg: "Schema with name ${schema_label(cx, db)} does not exist!" } }
+        return (db, n)
+    }
+    let at = try cx.places(quals, n)
+    if at is .Err(e) { if e.kind == "Binder" { fail e.clone() } }
+    for db in at.ok() ?? [] { if db != "temp" { return (db.clone(), n) } }
+    fail Err { kind: "Catalog", msg: "Schema with name ${quals[quals.len() - 1]} does not exist!" }
+}
+fn read_only_err(what: str, db: str) -> Err { Err { kind: "Invalid Input", msg: "Cannot execute statement of type \"$what\" on database \"$db\" which is attached in read-only mode!" } }
+fn writable(cx: Cx, db: str, what: str) fails { Err } { cx.cat.check_file(db, what)? }
+fn Catalog.check_file(cat: Catalog, db: str, what: str) fails { Err } {
+    for f in cat.files { if f.read_only && f.name == base_of(db) {
+        fail read_only_err(if what == "" { "SELECT" } else { what.clone() }, if f.name == "main" { cat.own.clone() } else { f.name.clone() })
+    } }
+}
+
+/// Puts version `t` in the place of the one with age `was`, or adds it when `was` is 0. Perhaps only its `rows` are other ones.
+fn Conn.publish(mut c: Conn, move t: Tab, was: u64, rows: bool = false) needs { Mem } fails { Err } {
+    let (lease, d) = c.take()
+    d.age += 1
+    t.age = d.age
+    if t.oid == 0 { t.oid = d.oid() }
+    for x in mut t.idx { if x.oid == 0 { x.oid = d.oid() } }
+    t.meta.size = t.bytes()
+    let bad = ""
+    let temp = t.db == "temp"
+    let db = t.db.clone()
+    let name = t.name.clone()
+    if was == 0 || c.relies.find_index({ x => x.kind == "cut" && x.db == db && eq_ci(x.name, name) }) is .Some(_) { t.cut = d.age }
+    let mine = try {
+        if !temp { c.claim(mut d, "", db, name, rows)? }
+        c.relied(mut d, rows)?
+    }
+    if mine is .Err(e) {
+        c.give(move lease, move d)
+        fail e.clone()
+    }
+    let tabs = if temp { std.mem.take(mut c.temp.tabs) } else { std.mem.take(mut d.cat.tabs) }
+    let i = tabs.find_index({ x => x.db == t.db && eq_ci(x.name, t.name) })
+    let old: Vec<Tab> = []
+    if was == 0 {
+        if i is .Some(_) { bad = "Table with name \"${t.name}\" already exists!" } else {
+            Mem.keep(t.id)
+            tabs.push(move t)
+        }
+    } else if i is .Some(k) {
+        if tabs[k].age != was { bad = "Conflict on update!" } else {
+            Mem.keep(t.id)
+            old.push(std.mem.replace(mut tabs[k], move t))
+        }
+    } else { bad = "Conflict on update!" }
+    c.raced = bad == "Conflict on update!"
+    if temp { c.temp.tabs = move tabs } else { d.cat.tabs = move tabs }
+    let saved = try { if bad == "" && !temp { c.save(db, d.cat)? } }
+    if saved is .Err(_) {
+        // What the file does not have must not be here either.
+        drop_from(mut d.cat, false, db, name)
+        for x in move old { d.cat.tabs.push(move x) }
+    } else { for x in old { Mem.drop(x.id) } }
+    c.give(move lease, move d)
+    if bad != "" { fail Err { kind: if was == 0 { "Catalog" } else { "TransactionContext" }, msg: bad } }
+    if saved is .Err(e) { fail e.clone() }
+}
+/// Writes a database file's list of tables again, if `db` is one.
+fn save_changes(db: str, c: Catalog) needs { Mem } fails { Err } { for f in c.files { if f.name == base_of(db) && f.path != "" { save_file(f.id, f.name, c)? } } }
+
+/// The store a new table of `db` uses. A fresh one is held until the statement ends.
+fn Conn.store_of(mut c: Conn, cx: Cx, db: str) -> u64 needs { Mem } {
+    // Nobody may write over what goes into a file before a list of tables names it.
+    for f in cx.cat.files { if f.name == base_of(db) && f.path != "" {
+        Mem.keep(f.id)
+        c.held.push(f.id)
+        return f.id
+    } }
+    let id = Mem.fresh()
+    c.held.push(id)
+    id
+}
+
+/// What tables in memory take there. Those of a database file, of a temporary one and of the caller are elsewhere.
+fn in_memory(ts: Vec<Tab>) -> u64 needs { Mem } {
+    let n: u64 = 0
+    for t in ts { if Mem.on_disk(t.id) == 0 && !t.outside { n += t.meta.size } }
+    n
+}
+/// Moves tables from memory to files until they leave half of the limit to queries.
+fn Conn.make_fit(mut c: Conn, set: Settings) needs { Mem } fails { Err } {
+    let (lease, d) = c.take()
+    let kept = in_memory(d.cat.tabs) + in_memory(c.temp.tabs)
+    let ok = try {
+        kept = files_for(mut d.cat.tabs, kept, set)?
+        files_for(mut c.temp.tabs, kept, set)?
+    }
+    c.give(move lease, move d)
+    let _ = ok?
+}
+fn files_for(mut ts: Vec<Tab>, all: u64, set: Settings) -> u64 needs { Mem } fails { Err } {
+    let kept = all
+    for i in 0..ts.len() {
+        if kept <= set.room() / 2 { break }
+        if ts[i].meta.size == 0 || ts[i].outside || Mem.on_disk(ts[i].id) != 0 { continue }
+        let to = Mem.fresh()
+        let t = ts[i].clone()
+        if Mem.spill(to, set.temp_dir()) != 0 {
+            Mem.drop(to)
+            break
+        }
+        if (try t.moved(to, 0)) is .Err(e) {
+            Mem.drop(to)
+            fail e
+        }
+        t.spilled = true
+        kept -= t.meta.size
+        Mem.drop(ts[i].id)
+        ts[i] = move t
+    }
+    kept
+}
+/// A nameless file in the temporary directory for a table to go on in, if there can be one.
+fn Conn.file_for(mut c: Conn, set: Settings) -> Option<u64> needs { Mem } {
+    let to = Mem.fresh()
+    c.held.push(to)
+    if Mem.spill(to, set.temp_dir()) == 0 { .Some(to) } else { .None }
+}
+/// Counts what a change has stored since `was`. Once that is much for a table in memory, what is left of it and the version
+/// in the making move to a file.
+fn Conn.stored_more(mut c: Conn, a: Answer, set: Settings, mut t: Tab, mut x: Editing, was: u64, mut more: u64) needs { Mem } fails { Err } {
+    let most = a.rows[0].r.lim.memory
+    if most == 0 || Mem.on_disk(x.r.id) != 0 { return }
+    let now = Mem.size(x.r.id) - was
+    if now > most / 4 { if c.file_for(set) is .Some(to) {
+        x.r.moved(to, 0)?
+        t.moved(to, x.g)?
+        x.r.spilled = true
+        t.spilled = true
+        a.rows[0].r.give_back(more)
+        more = 0
+        return
+    } }
+    a.rows[0].r.hold(now - more)?
+    more = now
+}
+
+/// Adds everything a query returns to a table, and returns how many rows that was.
+fn Conn.fill(mut c: Conn, mut t: Tab, mut a: Answer, set: Settings, kept: u64, fresh: bool) -> u64 needs { Store, Mem, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    let types = t.types()
+    let wait: Vec<Chunk> = []
+    let rows: u64 = 0
+    let all: u64 = 0
+    let held: u64 = 0
+    let over = false
+    let disk = Mem.on_disk(t.id) != 0
+    let most = a.rows[0].r.lim.memory
+    let stored: u64 = 0
+    let room = if most == 0 { WIDE } else { WIDE.min_with(most / 8) }
+    let temp = set.temp_said()
+    a.rows[0].r.to_table = most == 0 || most > WIDE * 16
+    let (came, had) = (0u64, t.meta.rows)
+    while !over {
+        if c.pull(mut a)? is .Some(x) {
+            came += x.n
+            let b = x.bytes()
+            a.rows[0].r.hold(b)?
+            held += b
+            rows += x.n
+            wait.push(move x)
+        } else { over = true }
+        if rows == 0 || (!over && rows < MORSEL && held < room) { continue }
+        let x = merge_chunks(std.mem.take(mut wait), types)
+        t.check(x)?
+        if !disk && most > 0 && (stored + held > most / 4 || kept + stored + held > set.room() / 2) {
+            // A table this large leaves queries too little room, so a file takes it from here on.
+            let ok = if fresh { Mem.spill(t.id, set.temp_dir()) == 0 } else if c.file_for(set) is .Some(to) {
+                t.moved(to, 0)?
+                true
+            } else { false }
+            if ok {
+                a.rows[0].r.give_back(stored)
+                disk = true
+                t.spilled = true
+            }
+        }
+        let was = Mem.size(t.id)
+        all += x.n
+        t.add(move x, a.rows[0].r.threads)?
+        rows = 0
+        // What was stored stays counted, at its packed size, unless a file has it.
+        a.rows[0].r.give_back(held)
+        held = 0
+        if !disk {
+            stored += Mem.size(t.id) - was
+            a.rows[0].r.hold(Mem.size(t.id) - was)?
+        }
+        if t.spilled && temp > 0 && Mem.size(t.id) > temp { fail Err { kind: "Out of Memory", msg: "failed to offload data to temporary storage (${size_text(Mem.size(t.id))}/${size_text(temp)} used).\nThis limit was set by the 'max_temp_directory_size' setting." } }
+    }
+    balanced("a table that is filled", came, t.meta.rows - had)?
+    all
+}
+/// Omitted MERGE defaults take numbers in clause order, then column order within each input vector. A supplied NULL stays NULL.
+fn Conn.number(mut c: Conn, mut x: Chunk, fills: Vec<(u64, Expr)>, open: Vec<Vec<bool>>, by: Vec<(u64, i64)>, env: Env) needs { Store, Mem } fails { Err } {
+    let cols: Vec<Col> = []
+    for (k, _) in fills { cols.push(Col.new(x.cols[k].ty)) }
+    let at: u64 = 0
+    while at < x.n {
+        let w = by[at].0
+        let to = at + 1
+        while to < x.n && by[to] == by[at] { to += 1 }
+        let values: Vec<Expr> = []
+        for f in fills { values.push(f.1.clone()) }
+        let all: Vec<bool> = Vec.filled(to - at, true)
+        let f: u64 = 0
+        // A failed cast stops the next column from taking numbers.
+        for e in mut values {
+            if open[f][w] {
+                let batch = Chunk { n: to - at, cols: [] }
+                c.number_calls(mut e, mut batch, all, env)?
+                cols[f].append(eval_col(e, batch, env)?)
+            } else { cols[f].append(x.cols[fills[f].0].slice(at, to)) }
+            f += 1
+        }
+        at = to
+    }
+    for f in 0..fills.len() { x.cols[fills[f].0] = std.mem.replace(mut cols[f], Col.new(t_null())) }
+}
+/// Even when a batch reaches the end of the sequence, the values already taken stay taken.
+fn Conn.next_of(mut c: Conn, oid: i64, n: i64) -> Vec<i64> needs { Mem } fails { Err } {
+    let out: Vec<i64> = []
+    if c.temp.seqs.find_index({ s => s.oid == oid }) is .Some(i) {
+        for _ in 0..n { out.push(Sequence.take(mut c.temp.seqs[i])?) }
+        return out
+    }
+    let (lease, d) = c.take()
+    let there = d.cat.seqs.find_index({ s => s.oid == oid })
+    let bad = try { if there is .Some(i) {
+        d.cat.check_file(d.cat.seqs[i].db, c.kind)?
+        c.write_here(d, d.cat.seqs[i].db)?
+        let was = d.cat.seqs[i].clone()
+        let took = try { for _ in 0..n { out.push(Sequence.take(mut d.cat.seqs[i])?) } }
+        if out.len() > 0 { c.save_numbers(mut d, i, was)? }
+        if took is .Err(e) { fail e.clone() }
+    } }
+    c.give(move lease, move d)
+    if bad is .Err(e) { fail e.clone() }
+    if there is .None { fail changed_sequence() }
+    out
+}
+/// `setval`, for values that are there. NULL leaves the sequence alone.
+fn Conn.set_next(mut c: Conn, oid: i64, vals: Vec<(i64, bool)>) needs { Mem } fails { Err } {
+    if vals.len() == 0 { return }
+    if c.temp.seqs.find_index({ s => s.oid == oid }) is .Some(i) {
+        for v in vals { Sequence.put(mut c.temp.seqs[i], v.0, v.1)? }
+        return
+    }
+    let (lease, d) = c.take()
+    let there = d.cat.seqs.find_index({ s => s.oid == oid })
+    let bad = try { if there is .Some(i) {
+        d.cat.check_file(d.cat.seqs[i].db, c.kind)?
+        c.write_here(d, d.cat.seqs[i].db)?
+        let was = d.cat.seqs[i].clone()
+        let changed = false
+        let put = try { for v in vals {
+            Sequence.put(mut d.cat.seqs[i], v.0, v.1)?
+            changed = true
+        } }
+        if changed { c.save_numbers(mut d, i, was)? }
+        if put is .Err(e) { fail e.clone() }
+    } }
+    c.give(move lease, move d)
+    if bad is .Err(e) { fail e.clone() }
+    if there is .None { fail changed_sequence() }
+}
+fn changed_sequence() -> Err { Err { kind: "TransactionContext", msg: "The sequence was dropped or detached while the query was running" } }
+fn no_sequence(name: str) -> Err { Err { kind: "Catalog", msg: "Sequence with name $name does not exist!" } }
+
+// `nextval` in a query. Whoever hands out the rows takes the numbers, in their order, so it works where each row is computed
+// once and in turn: in VALUES, in a SELECT without FROM, and in the outermost select lists and conditions. One further in has its
+// rows worked out and numbered first, and the rest reads them as a table. What an aggregate reads becomes such a list.
+
+fn takes_next(e: Expr) -> bool { facts(e).volatile && first_call(e, { x => x.name == "nextval" || x.name == "currval" || x.name == "setval" }) is .Some(_) }
+fn asks_last(e: Expr) -> bool { facts(e).volatile && first_call(e, { x => x.name == "currval" }) is .Some(_) }
+/// Whether only `currval` stands in a plan, which then is a number that does not change.
+fn never_takes(p: Plan) -> bool {
+    let all: Vec<Expr> = []
+    plan_exprs(p, mut all)
+    all.find_index({ e => facts(e).volatile && first_call(e, { x => x.name == "nextval" || x.name == "setval" }) is .Some(_) }) is .None
+}
+fn plan_exprs(p: Plan, mut out: Vec<Expr>) {
+    for k in p.kids { plan_exprs(k, mut out) }
+    for e in p.exprs { out.push(e.clone()) }
+    for e in p.rkeys { out.push(e.clone()) }
+    for e in p.cond { out.push(e.clone()) }
+    for e in p.aggs { out.push(e.clone()) }
+    for s in p.sorts { out.push(s.e.clone()) }
+    for r in p.rows { for e in r { out.push(e.clone()) } }
+}
+fn know_last(mut p: Plan) fails { Err } {
+    for k in mut p.kids { know_last(mut k)? }
+    for e in mut p.exprs { last_known(mut e)? }
+    for e in mut p.rkeys { last_known(mut e)? }
+    for e in mut p.cond { last_known(mut e)? }
+    for e in mut p.aggs { last_known(mut e)? }
+    for s in mut p.sorts { last_known(mut s.e)? }
+    for r in mut p.rows { for e in mut r { last_known(mut e)? } }
+}
+fn last_known(mut e: Expr) fails { Err } {
+    if e.k == .Func && e.name == "currval" && e.kids.len() == 2 { e = e.kids[1].clone() } else { for k in mut e.kids { last_known(mut k)? } }
+}
+fn no_last() -> Err { Err { kind: "Sequence", msg: "currval: sequence is not yet defined in this session" } }
+/// The value of a sequence that was given out last.
+fn Conn.last_of(mut c: Conn, oid: i64) -> i64 needs { Mem } fails { Err } {
+    let seen: Option<Sequence> = .None
+    for s in c.temp.seqs { if s.oid == oid { seen = .Some(s.clone()) } }
+    if seen is .None {
+        let (lease, d) = c.take()
+        for s in d.cat.seqs { if s.oid == oid { seen = .Some(s.clone()) } }
+        c.give(move lease, move d)
+    }
+    let .Some(s) = seen else { fail changed_sequence() }
+    if !s.used { fail no_last() }
+    s.last()
+}
+fn some_take(es: Vec<Expr>) -> bool { es.find_index({ e => takes_next(e) }) is .Some(_) }
+/// Whether a plan has `nextval` anywhere.
+fn plan_takes(p: Plan) -> bool {
+    if some_take(p.exprs) || some_take(p.rkeys) || some_take(p.cond) || some_take(p.aggs) { return true }
+    for s in p.sorts { if takes_next(s.e) { return true } }
+    for r in p.rows { if some_take(r) { return true } }
+    for k in p.kids { if plan_takes(k) { return true } }
+    false
+}
+/// Whether this is a single row, perhaps with the values of subqueries beside it.
+fn gives_one(p: Plan) -> bool { p.k == .Single || p.k == .Apply && gives_one(p.kids[0]) || p.k == .Join && p.jk == .Left && (p.single || p.mark) && gives_one(p.kids[0]) }
+/// Puts numbers in the place of the calls whose rows are here already.
+fn Conn.settle(mut c: Conn, mut p: Plan) needs { Mem } fails { Err } {
+    for k in mut p.kids { c.settle(mut k)? }
+    if p.k == .Values { for r in mut p.rows { for e in mut r { c.settle_expr(mut e)? } } }
+    // A select list that sets a sequence to what only a row tells, or perhaps takes no number, waits for that row as a whole.
+    if p.k == .Project && gives_one(p.kids[0]) && !plan_takes(p.kids[0]) && p.exprs.find_index({ e => waits(e) }) is .None { for e in mut p.exprs { c.settle_expr(mut e)? } }
+}
+fn waits(e: Expr) -> bool { takes_next(e) && (whims(e) || e.k == .Func && e.name == "setval" && !sets_const(e) || e.kids.find_index({ k => waits(k) }) is .Some(_)) }
+fn sets_const(e: Expr) -> bool {
+    let f = facts(e_2("row", e.kids[1].clone(), e.kids[2].clone()))
+    f.refs.len() == 0 && f.outers.len() == 0 && !f.sub && !f.volatile
+}
+fn Conn.settle_expr(mut c: Conn, mut e: Expr) needs { Mem } fails { Err } {
+    if e.k == .Func && e.name == "nextval" {
+        e = e_cast(e_int(c.next_of(e.idx.to_i64(), 1)?[0]), t_big())
+        return
+    }
+    if e.k == .Func && e.name == "currval" {
+        e = e_cast(e_int(c.last_of(e.idx.to_i64())?), t_big())
+        return
+    }
+    if e.k == .Func && e.name == "setval" {
+        if !sets_const(e) { fail nextval_err() }
+        let v = eval_const(e.kids[1])?
+        let given = eval_const(e.kids[2])?
+        if !v.is_ok(0) || !given.is_ok(0) {
+            e = typed_null(t_big())
+            return
+        }
+        c.set_next(e.idx.to_i64(), [(v.clone().flat().i[0], given.flat().b[0] != 0)])?
+        e = e_const(move v)
+        return
+    }
+    if takes_next(e) && whims(e) || open_in(e) { fail nextval_err() }
+    for k in mut e.kids { c.settle_expr(mut k)? }
+}
+/// Whether an expression may leave out part of itself, or ask for it twice.
+fn whims(e: Expr) -> bool { e.k == .Case || e.k == .Func && (e.name == "coalesce" || e.name == "ifnull" || e.name == "nullif") || either(e) }
+fn either(e: Expr) -> bool { e.k == .Func && (e.name == "and" || e.name == "or") }
+fn nextval_err() -> Err { unsupported("nextval and setval in a window function, a lambda, a recursive query, the condition of an outer join or a subquery that reads the query around it") }
+/// One step over rows that are worked out already: a select list, or conditions of which each asks only the rows that those before it kept, or without
+/// any of these a limit that has `skip` rows to leave out and `most` to let through.
+struct Stage { es: Vec<Expr>, keep: bool = false, skip: u64 = 0, most: u64 = 0 }
+/// Moves what calls `nextval` in a step into a select list below it, or a condition above it, which are the places that take numbers.
+fn lift_numbers(mut p: Plan) fails { Err } {
+    let n = p.kids.len()
+    if n == 0 { return }
+    let w = p.kids[0].width()
+    let extra: Vec<Expr> = []
+    match p.k {
+        .Filter => {
+            if p.kids[0].k == .Join { lift_numbers(mut p.kids[0])? }
+            if !some_take(p.exprs) {
+                // The condition of a join came to stand below this one.
+                if p.kids[0].k != .Filter || !some_take(p.kids[0].exprs) { return }
+                let own = std.mem.take(mut p.exprs)
+                p = p.kids.pop() ?? Plan { k: .Single }
+                p.exprs.append_move(own)
+            }
+            let all: Vec<Expr> = []
+            for e in std.mem.take(mut p.exprs) { conjuncts(e.clone(), mut all) }
+            // Plain conditions are asked further down, but for those over a limit, over groups and over a table function. Those that
+            // may fail wait for their turn.
+            let far = p.kids[0].k != .Limit && p.kids[0].k != .Agg && p.kids[0].k != .Unnest
+            let plain: Vec<Expr> = []
+            for e in mut all {
+                // The constant stands on the right.
+                if e.k == .Func && e.kids.len() == 2 && takes_next(e.kids[1]) && plain_value(e.kids[0]) && match e.name { "<" | "<=" | ">" | ">=" | "=" => true, _ => false } {
+                    e.name = mirrored(e.name)
+                    e.kids.swap(0, 1)
+                }
+                // DuckDB knows a comparison with a constant again, and an equation, but asks everything else as often as it stands there.
+                let again = p.exprs.find_index({ x => same_said(x, e) }) is .Some(_)
+                if again && known_again(e) { continue }
+                // Two comparisons of one call become one, which asks once.
+                if !again && e.kids.len() > 0 && takes_next(e.kids[0]) && p.exprs.find_index({ x => x.kids.len() > 0 && same_expr(x.kids[0], e.kids[0]) }) is .Some(_) { fail unsupported("two conditions on the same call of nextval") }
+                if far && !facts(e).volatile && (p.exprs.len() == 0 || is_simple(e)) { plain.push(e.clone()) } else {
+                    if far && !facts(e).volatile && !can_overflow(e) { fail unsupported("this condition after one that calls nextval") }
+                    p.exprs.push(e.clone())
+                }
+            }
+            // DuckDB asks what is compared with a constant after everything else.
+            if p.exprs.find_index({ e => !same_expr(e, p.exprs[0]) }) is .Some(_) && p.exprs.find_index({ e => !against_const(e) }) is .Some(_) { fail unsupported("nextval in one of several conditions that do not all compare with a constant") }
+            if plain.len() > 0 {
+                let q = plan_1(.Filter, p.kids.pop() ?? Plan { k: .Single })
+                q.exprs = move plain
+                p.kids.push(move q)
+            }
+            return
+        }
+        .Join => {
+            if p.jk != .Inner || !some_take(p.cond) { return }
+            let up: Vec<Expr> = []
+            let stay: Vec<Expr> = []
+            for e in std.mem.take(mut p.cond) {
+                let all: Vec<Expr> = []
+                conjuncts(e.clone(), mut all)
+                for x in all { if takes_next(x) { up.push(x.clone()) } else { stay.push(x.clone()) } }
+            }
+            p.cond = move stay
+            p = plan_1(.Filter, std.mem.replace(mut p, Plan { k: .Single }))
+            p.exprs = move up
+            return
+        }
+        .Agg => {
+            hoist_all(mut p.exprs, w, mut extra)
+            for a in mut p.aggs { hoist_call(mut a, w, mut extra) }
+        }
+        .Unnest => hoist_all(mut p.exprs, w, mut extra)
+        _ => return
+    }
+    if extra.len() == 0 { return }
+    let q = plan_1(.Project, p.kids.pop() ?? Plan { k: .Single })
+    for i in 0..w { q.exprs.push(e_ref(i, q.fields[i].ty)) }
+    for e in extra {
+        q.fields.push(anon(e.ty))
+        q.exprs.push(e.clone())
+    }
+    p.kids.push(move q)
+    if p.k == .Agg { return }
+    // What stood behind the columns of the input stands further on now.
+    let own = p.fields.clone()
+    for i in 0..extra.len() { p.fields.insert(w + i, anon(extra[i].ty)) ?? () }
+    p = plan_1(.Project, std.mem.replace(mut p, Plan { k: .Single }))
+    for i in 0..own.len() { p.exprs.push(e_ref(if i < w { i } else { i + extra.len() }, own[i].ty)) }
+    p.fields = move own
+}
+fn hoist_all(mut es: Vec<Expr>, w: u64, mut extra: Vec<Expr>) {
+    for e in mut es { if takes_next(e) {
+        let r = e_ref(w + extra.len(), e.ty)
+        extra.push(std.mem.replace(mut e, move r))
+    } }
+}
+fn known_again(e: Expr) -> bool { !takes_next(e) || against_const(e) || e.k == .Func && (e.name == "=" || e.name == "between" && plain_value(e.kids[1]) && plain_value(e.kids[2])) }
+fn against_const(e: Expr) -> bool {
+    e.k == .Func && e.kids.len() == 2 && plain_value(e.kids[1]) && match e.name { "=" | "<>" | "<" | "<=" | ">" | ">=" => true, _ => false }
+}
+/// Whether a condition compares a column with a constant, which the scan sees to before anything else.
+fn is_simple(e: Expr) -> bool { e.k == .Func && e.kids.len() > 0 && e.kids[0].k == .Ref && (against_const(e) || e.name == "isnull" || e.name == "isnotnull") }
+/// Whether it counts something out, which DuckDB takes for something that may fail.
+fn can_overflow(e: Expr) -> bool { e.k == .Func && (e.name == "+" || e.name == "-" || e.name == "*" || e.name == "%" || e.name == "//") || e.kids.find_index({ k => can_overflow(k) }) is .Some(_) }
+/// The same for what an aggregate reads.
+fn hoist_call(mut e: Expr, w: u64, mut extra: Vec<Expr>) {
+    hoist_all(mut e.kids, w, mut extra)
+    for x in mut e.x {
+        hoist_all(mut x.filter, w, mut extra)
+        for s in mut x.order { if takes_next(s.e) {
+            let r = e_ref(w + extra.len(), s.e.ty)
+            extra.push(std.mem.replace(mut s.e, move r))
+        } }
+    }
+}
+/// The sequences a plan takes numbers of.
+fn seqs_of(p: Plan) -> Vec<str> {
+    let all: Vec<Expr> = []
+    plan_exprs(p, mut all)
+    let out: Vec<str> = []
+    for e in all { if takes_next(e) { add_seqs(e, mut out) } }
+    out
+}
+fn add_seqs(e: Expr, mut out: Vec<str>) {
+    if e.k == .Func && (e.name == "nextval" || e.name == "setval" || e.name == "currval") { out.push(e.kids[0].str_const() ?? "") }
+    for k in parts_of(e) { add_seqs(k, mut out) }
+}
+fn just_scans(p: Plan) -> bool { p.k == .Scan || p.k == .Project && just_scans(p.kids[0]) }
+/// How many rows an OFFSET below leaves out. They are missing in the first vectors, except where DuckDB finds out the rows of a stored table or a file
+/// first and then reads those.
+fn rows_past(p: Plan) -> i64 {
+    if p.k == .Project { return rows_past(p.kids[0]) }
+    if p.k != .Limit || p.limit >= 0 && just_scans(p.kids[0]) { return 0 }
+    p.offset + rows_past(p.kids[0])
+}
+/// Has a limit over a select list that takes numbers end the rows below it. Those that OFFSET leaves out had their numbers, and so had the
+/// others of the same vector; only a small limit without one, or one that ends with a vector, comes first of all.
+fn number_fewer(mut p: Plan) { fewer_for(mut p, ALL) }
+/// More rows than any limit looks at.
+const ALL: i64 = 1 << 40
+/// The same where whatever stands above reads only the first `want` rows. That never comes further down than to the limit next to the select list, but
+/// ends it with a vector.
+fn fewer_for(mut p: Plan, want: i64) {
+    if p.k != .Limit || p.fail != "" || p.offset > ALL { return }
+    let most = if p.limit < 0 || p.limit > want { want } else { p.limit }
+    if p.kids[0].k == .Limit { return fewer_for(mut p.kids[0], (p.offset + most).min_i(ALL)) }
+    if p.kids[0].k != .Project { return }
+    if !some_take(p.kids[0].exprs) {
+        // A select list that takes none may as well come after it.
+        let top = p.kids.pop() ?? Plan { k: .Single }
+        let below = top.kids.pop() ?? Plan { k: .Single }
+        p.fields = below.fields.clone()
+        p.kids.push(move below)
+        fewer_for(mut p, want)
+        top.kids.push(std.mem.replace(mut p, Plan { k: .Single }))
+        p = move top
+        return
+    }
+    // Told already, by this limit or by one that stood between.
+    if p.kids[0].kids[0].k == .Limit && p.kids[0].kids[0].all { return }
+    let whole = p.offset == 0 && p.limit >= 0 && (p.limit < 8192 || p.limit % VECTOR.to_i64() == 0)
+    let past = rows_past(p.kids[0])
+    if !whole && most >= ALL || past > ALL { return }
+    let need = (p.offset + (if whole { want } else { most }) + past + VECTOR.to_i64() - 1) / VECTOR.to_i64() * VECTOR.to_i64() - past
+    if whole { need = need.min_i(p.limit) }
+    let below = p.kids[0].kids.pop() ?? Plan { k: .Single }
+    let end = Plan { k: .Limit, fields: below.fields.clone(), limit: need, all: true }
+    end.kids.push(move below)
+    p.kids[0].kids.push(move end)
+    if whole { p = p.kids.pop() ?? Plan { k: .Single } }
+}
+/// Splits off the select lists on top of a plan that call `nextval`, innermost first, for `Conn.pull` to work out.
+fn Conn.split_late(mut c: Conn, mut cx: Cx, mut p: Plan) -> Vec<Stage> needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let out: Vec<Stage> = []
+    if !plan_takes(p) { return out }
+    c.settle(mut p)?
+    while plan_takes(p) {
+        number_fewer(mut p)
+        if p.k == .Filter { lift_numbers(mut p)? }
+        if ends_numbers(p) {
+            out.insert(0, Stage { es: [], skip: p.offset.to_u64(), most: if p.limit < 0 { ALL.to_u64() } else { p.limit.to_u64() } }) ?? ()
+            p = p.kids.pop() ?? Plan { k: .Single }
+            continue
+        }
+        if p.k != .Project && (p.k != .Filter || !some_take(p.exprs)) {
+            c.hold_numbers(mut cx, mut p)?
+            break
+        }
+        for e in p.exprs { if open_in(e) { fail nextval_err() } }
+        // One of which nobody reads a column lets every row through.
+        out.insert(0, Stage { es: std.mem.take(mut p.exprs), keep: p.k == .Filter, most: ALL.to_u64() }) ?? ()
+        p = p.kids.pop() ?? Plan { k: .Single }
+    }
+    out
+}
+/// Whether this is a limit right over a step that takes numbers.
+fn ends_numbers(p: Plan) -> bool {
+    if p.k != .Limit || p.fail != "" || p.offset > ALL || p.limit > ALL { return false }
+    let q = p.kids[0]
+    ends_numbers(q) || (q.k == .Project || q.k == .Filter) && some_take(q.exprs)
+}
+/// Whether a lambda takes numbers, which would be one for each element.
+fn open_in(e: Expr) -> bool { takes_next(e) && (e.k == .Lambda || e.kids.find_index({ k => open_in(k) }) is .Some(_)) }
+/// Works out every select list and condition of `p` that calls `nextval`, innermost first, and leaves its rows as a table in its place.
+fn Conn.hold_numbers(mut c: Conn, mut cx: Cx, mut p: Plan) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    if !plan_takes(p) { return }
+    // Its steps read what the step before gave.
+    if p.k == .RecCte { fail nextval_err() }
+    if p.k == .Join {
+        let left = seqs_of(p.kids[0])
+        for s in seqs_of(p.kids[1]) { if left.contains(s) { fail unsupported("numbers of one sequence on both sides of a join: which side is worked out first is open") } }
+    }
+    number_fewer(mut p)
+    lift_numbers(mut p)?
+    if (p.k == .Project || p.k == .Filter) && some_take(p.exprs) {
+        let shown = p.fields.clone()
+        let late = c.split_late(mut cx, mut p)?
+        return c.hold_result(mut cx, mut p, move shown, move late)?
+    }
+    for k in mut p.kids { c.hold_numbers(mut cx, mut k)? }
+    if plan_takes(p) { fail nextval_err() }
+}
+/// Run a projection once, leaving a scan of the result in its place.
+fn Conn.hold_result(mut c: Conn, mut cx: Cx, mut p: Plan, move shown: Vec<Field>, move late: Vec<Stage>) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let own = cx.clone()
+    own.numbered = false
+    own.ret = ""
+    let a = c.open(mut own, std.mem.replace(mut p, Plan { k: .Single, fields: move shown }))?
+    a.late = move late
+    let defs: Vec<ColDef> = []
+    for i in 0..p.fields.len() { defs.push(ColDef { name: "c$i", ty: p.fields[i].ty.clone() }) }
+    let id = Mem.fresh()
+    c.held.push(id)
+    let n = defs.len()
+    let t = Tab.make("temp", "numbered", move defs, id)
+    if cx.ret == "returning statements" {
+        a.start()?
+        let _ = c.fill(mut t, mut a, cx.set, cx.kept, true)?
+    } else {
+        while c.pull(mut a)? is .Some(x) { if x.n > 0 { t.add(x.clone(), 1)? } }
+    }
+    let path = mem_path(id, "temp.numbered")
+    cx.files.push(FileSchema { path: path.clone(), meta: t.meta.clone() })
+    p = Plan { k: .Scan, path, cols: identity(n), fields: std.mem.take(mut p.fields), limit: t.meta.rows.to_i64() }
+}
+/// The next rows of an answer, with the numbers they take.
+fn Conn.pull(mut c: Conn, mut a: Answer) -> Option<Chunk> needs { Store, Mem, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    let .Some(x) = a.next()? else { return .None }
+    if x.n <= VECTOR || calls_in(a.late) < 2 { return .Some(c.late_lists(mut a, move x)?) }
+    // Each call takes the numbers of as many rows as DuckDB works out at once, and `currval` is the last of those.
+    let out: Vec<Chunk> = []
+    let at: u64 = 0
+    while at < x.n {
+        let to = (at + VECTOR).min_with(x.n)
+        out.push(c.late_lists(mut a, x.rows(at, to))?)
+        at = to
+    }
+    let types: Vec<Type> = []
+    for col in out[0].cols { types.push(col.ty.clone()) }
+    .Some(merge_chunks(move out, types))
+}
+const VECTOR: u64 = 2048
+/// How many calls take numbers; `currval` counts twice, because it always minds how many rows there are at once.
+fn calls_in(late: Vec<Stage>) -> u64 {
+    let n: u64 = 0
+    for s in late { for e in s.es { if takes_next(e) {
+        let seqs: Vec<str> = []
+        add_seqs(e, mut seqs)
+        n += seqs.len() + (if asks_last(e) { 1 } else { 0 })
+    } } }
+    n
+}
+fn Conn.late_lists(mut c: Conn, mut a: Answer, move x: Chunk) -> Chunk needs { Store, Mem } fails { Err } {
+    for s in mut a.late {
+        if s.es.len() == 0 && !s.keep {
+            let from = s.skip.min_with(x.n)
+            let n = s.most.min_with(x.n - from)
+            s.skip -= from
+            s.most -= n
+            if n < x.n { x = x.rows(from, from + n) }
+            continue
+        }
+        let y = Chunk { n: x.n, cols: [] }
+        let own: Vec<Expr> = s.es.clone()
+        let all: Vec<bool> = Vec.filled(x.n, true)
+        if s.keep {
+            let w = x.cols.len()
+            for e in mut own { all = c.number_test(mut e, mut x, all, a.env)? }
+            x.cols.truncate(w)
+            let sel: Vec<u32> = []
+            for k in 0..x.n { if all[k] { sel.push(k.to_u32()) } }
+            if sel.len() < x.n { x = x.take(sel) }
+            continue
+        }
+        for e in mut own { c.number_calls(mut e, mut x, all, a.env)? }
+        for e in own { y.cols.push(eval_col(e, x, a.env)?) }
+        x = move y
+    }
+    x
+}
+/// Puts numbers in the place of the calls in `e`, for the rows that are `on`; those a CASE or `coalesce` never asks take none.
+fn Conn.number_calls(mut c: Conn, mut e: Expr, mut x: Chunk, on: Vec<bool>, env: Env) needs { Store, Mem } fails { Err } {
+    if !takes_next(e) { return }
+    if e.k == .Func && e.name == "nextval" {
+        let r = Col.new(t_big())
+        let n: i64 = 0
+        for o in on { if o { n += 1 } }
+        let got = if n > 0 { c.next_of(e.idx.to_i64(), n)? } else { [] }
+        let at: u64 = 0
+        for o in on { if o {
+            r.push_i(got[at])
+            at += 1
+        } else { r.push_null() } }
+        e = e_ref(x.cols.len(), t_big())
+        x.cols.push(move r)
+        return
+    }
+    if e.k == .Func && e.name == "currval" {
+        if on.contains(true) { e = e_cast(e_int(c.last_of(e.idx.to_i64())?), t_big()) } else { e = typed_null(t_big()) }
+        return
+    }
+    if e.k == .Func && e.name == "setval" {
+        for i in 1..3 { c.number_calls(mut e.kids[i], mut x, on, env)? }
+        let v = eval_col(e.kids[1], x, env)?.flat()
+        let given = eval_col(e.kids[2], x, env)?.flat()
+        let r = Col.new(t_big())
+        let vals: Vec<(i64, bool)> = []
+        for k in 0..x.n {
+            if on[k] && v.is_ok(k) && given.is_ok(k) {
+                vals.push((v.i[k], given.b[k] != 0))
+                r.push_i(v.i[k])
+            } else { r.push_null() }
+        }
+        c.set_next(e.idx.to_i64(), vals)?
+        e = e_ref(x.cols.len(), t_big())
+        x.cols.push(move r)
+        return
+    }
+    if either(e) {
+        // One part that settles the answer leaves nothing to ask; otherwise all of them are asked for every row.
+        let sure: i64 = if e.name == "and" { 0 } else { 1 }
+        if e.kids.find_index({ k => truth(k) == sure }) is .Some(_) {
+            e = e_bool(sure == 1)
+            return
+        }
+        for k in mut e.kids { c.number_calls(mut k, mut x, on, env)? }
+        return
+    }
+    if e.k == .Func && e.name == "nullif" {
+        // It is `CASE WHEN a = b THEN NULL ELSE a END`, and so asks for `a` twice.
+        let r = typed(e_of(.Case), e.ty)
+        r.kids = [bind_fn("=", e.kids.clone())?, typed_null(e.ty), cast_to(e.kids[0].clone(), e.ty)?]
+        e = move r
+    }
+    let left = on.clone()
+    for i in 0..e.kids.len() {
+        if e.k == .Case && i % 2 == 0 && i + 1 < e.kids.len() {
+            if x.n > 1 && jumbles(e.kids[i]) && some_take(e.kids[i + 2..].to_vec()) { fail jumbled() }
+            let now = c.number_test(mut e.kids[i], mut x, left, env)?
+            for k in 0..x.n { if now[k] { left[k] = false } }
+            c.number_calls(mut e.kids[i + 1], mut x, now, env)?
+            // What was decided for some of the rows only is not to be asked again for all of them.
+            let hit = Col.new(t_bool())
+            for o in now { hit.push_b(o) }
+            e.kids[i] = e_ref(x.cols.len(), t_bool())
+            x.cols.push(move hit)
+            continue
+        }
+        if e.k == .Case && i % 2 == 1 { continue }
+        c.number_calls(mut e.kids[i], mut x, left, env)?
+        if whims(e) && e.k != .Case {
+            let had = eval_col(e.kids[i], x, env)?.flat()
+            for k in 0..x.n { if had.is_ok(k) { left[k] = false } }
+        }
+    }
+}
+/// Whether DuckDB goes on with the rows that a condition turned down in another order than theirs: first those that failed the first part.
+fn jumbles(e: Expr) -> bool { either(e) && (e.name == "and" || e.kids.find_index({ k => jumbles(k) }) is .Some(_)) || e.k == .Func && e.name == "not" && first_call(e, { x => either(x) }) is .Some(_) }
+fn jumbled() -> Err { unsupported("nextval for the rows that a condition with AND turns down") }
+/// Which of the rows that are `on` a condition keeps. AND and OR ask each part only for the rows that are still open.
+fn Conn.number_test(mut c: Conn, mut e: Expr, mut x: Chunk, on: Vec<bool>, env: Env) -> Vec<bool> needs { Store, Mem } fails { Err } {
+    let left = on.clone()
+    if either(e) && takes_next(e) {
+        let all = e.name == "and"
+        let hit: Vec<bool> = Vec.filled(x.n, false)
+        if e.kids.find_index({ k => truth(k) == (if all { 0 } else { 1 }) }) is .Some(_) { return if all { hit } else { left } }
+        if !all && x.n > 1 { for i in 1..e.kids.len() { if some_take(e.kids[i..].to_vec()) && jumbles(e.kids[i - 1]) { fail jumbled() } } }
+        for k in mut e.kids {
+            let now = c.number_test(mut k, mut x, left, env)?
+            if all { left = move now } else { for i in 0..x.n { if now[i] {
+                hit[i] = true
+                left[i] = false
+            } } }
+        }
+        return if all { left } else { hit }
+    }
+    c.number_calls(mut e, mut x, on, env)?
+    let had = eval_col(e, x, env)?.flat()
+    for i in 0..x.n { left[i] = on[i] && had.is_ok(i) && had.b[i] != 0 }
+    left
+}
+fn Conn.rest(mut c: Conn, mut a: Answer) -> Vec<Chunk> needs { Store, Mem, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    if a.late.len() == 0 { return a.rest()? }
+    let out: Vec<Chunk> = []
+    while c.pull(mut a)? is .Some(x) { out.push(move x) }
+    out
+}
+fn Tab.check(t: Tab, x: Chunk) fails { Err } {
+    for i in 0..t.cols.len() { if t.cols[i].not_null && x.n > 0 && x.cols[i].has_nulls() { fail Err { kind: "Constraint", msg: "NOT NULL constraint failed: ${t.name}.${t.cols[i].name}" } } }
+}
+// ---------------------------------------------------------------- CREATE, DROP, ATTACH, COMMENT
+
+fn Conn.make_macro(mut c: Conn, name: Vec<str>, m0: Macro, replace: bool, quiet: bool, temp: bool, set: Settings, words: Vec<str>, stable: bool) -> Answer needs { std.sys.Clock, Store, Mem, std.tasks.Tasks } fails { Err } {
+    let cx = c.cx(words, set)
+    let (db, plain) = c.home(cx, name, temp)?
+    writable(cx, db, "CREATE")?
+    let m = m0.clone()
+    m.db = db.clone()
+    let table = m.table()
+    if cx.macro_at([db.clone()], plain, table) is .Some(_) {
+        if quiet { return done("Count") }
+        if !replace { fail Err { kind: "Catalog", msg: "${if m.table() { "Table Macro Function" } else { "Macro Function" }} with name \"${m.name}\" already exists!" } }
+    }
+    check_macro(cx, m)?
+    if !stable { fail changed_definition() }
+    m.words = words_of(m.text)?
+    m.oid = c.next_oid()
+    if temp {
+        c.temp.macros.retain({ x => !x.is(db, plain, table) })
+        c.temp.macros.push(move m)
+        return done("Count")
+    }
+    let (lease, d) = c.take()
+    let kept = c.undo_copy(d.cat, db)
+    let saved = try {
+        c.claim(mut d, "macro", db, m.name)?
+        d.cat.macros.retain({ x => !x.is(db, plain, table) })
+        d.cat.macros.push(m.clone())
+        c.save(db, d.cat)?
+    }
+    finish_ddl(mut d, move kept, saved is .Err(_))
+    c.give(move lease, move d)
+    if saved is .Err(e) { fail e.clone() }
+    done("Count")
+}
+/// Drops a macro, or the table macro of that name where there is no other.
+fn Conn.drop_macro(mut c: Conn, cx: Cx, name: Vec<str>, table: bool, quiet: bool) -> Answer needs { Store, Mem, std.tasks.Tasks } fails { Err } {
+    let plain = low(name[name.len() - 1])
+    let dbs = (try cx.places(name[0..name.len() - 1].to_vec(), plain)).ok() ?? []
+    let hit = cx.macro_at(dbs, plain, table)
+    if hit is .None && !table { hit = cx.macro_at(dbs, plain, true) }
+    let .Some(i) = hit else {
+        if quiet { return done("Success") }
+        fail Err { kind: "Catalog", msg: "${if table { "Table Macro Function" } else { "Macro Function" }} with name $plain does not exist!" }
+    }
+    let m = cx.cat.macros[i].clone()
+    writable(cx, m.db, "DROP")?
+    if m.db == "temp" {
+        c.temp.macros.retain({ x => !x.is(m.db, m.name, m.table()) })
+        return done("Success")
+    }
+    let (lease, d) = c.take()
+    let kept = c.undo_copy(d.cat, m.db)
+    let saved = try {
+        c.claim(mut d, "macro", m.db, m.name)?
+        d.cat.macros.retain({ x => !x.is(m.db, m.name, m.table()) })
+        c.save(m.db, d.cat)?
+    }
+    finish_ddl(mut d, move kept, saved is .Err(_))
+    c.give(move lease, move d)
+    if saved is .Err(e) { fail e.clone() }
+    done("Success")
+}
+
+fn Conn.make_view(mut c: Conn, name: Vec<str>, v0: View, replace: bool, quiet: bool, temp: bool, set: Settings, words: Vec<str>, prepared: bool, stable: bool) -> Answer needs { std.sys.Clock, Store, Mem, std.tasks.Tasks } fails { Err } {
+    let cx = c.cx(words, set)
+    let (db, plain) = c.home(cx, name, temp)?
+    writable(cx, db, "CREATE")?
+    let there = cx.cat.views.any({ v => v.db == db && eq_ci(v.name, plain) })
+    if there && quiet { return done("Count") }
+    if v0.q.asks { fail no_open_pivot("view") }
+    // Binding it now reports its mistakes here rather than at its first reader.
+    cx.seek_from(db)
+    cx.near = if db == "temp" { "" } else { cx.base(db) }
+    // A view can name a sequence in a read-only file. Check the write when someone reads the view.
+    cx.defer_write = true
+    cx.prepared_view = prepared
+    let p = bind_query(mut cx, v0.q)?
+    if v0.cols.len() > p.fields.len() { fail bind_err("More VIEW aliases than columns in query result") }
+    for t in cx.cat.tabs { if t.db == db && eq_ci(t.name, plain) {
+        if quiet { return done("Count") }
+        fail Err { kind: "Catalog", msg: "Existing object \"$plain\" is of type Table, trying to replace with type View" }
+    } }
+    if there && !replace { fail Err { kind: "Catalog", msg: "View with name \"$plain\" already exists!" } }
+    if !stable { fail changed_definition() }
+    let v = v0.clone()
+    if v.words.len() == 0 { v.words = words_of(v.text)? }
+    v.db = db.clone()
+    v.oid = c.next_oid()
+    if temp {
+        c.temp.views.retain({ x => !eq_ci(x.name, plain) })
+        c.temp.views.push(move v)
+        return done("Count")
+    }
+    let (lease, d) = c.take()
+    let kept = c.undo_copy(d.cat, db)
+    let saved = try {
+        c.claim(mut d, "", db, plain)?
+        d.cat.views.retain({ x => !(x.db == db && eq_ci(x.name, plain)) })
+        d.cat.views.push(v.clone())
+        c.save(db, d.cat)?
+    }
+    finish_ddl(mut d, move kept, saved is .Err(_))
+    c.give(move lease, move d)
+    if saved is .Err(e) { fail e.clone() }
+    done("Count")
+}
+
+fn twice(name: str) -> Err { Err { kind: "Catalog", msg: "Column with name \"$name\" already exists!" } }
+fn Conn.make_table(mut c: Conn, name: Vec<str>, cols: Vec<ColDef>, cons: Vec<Con>, names: Vec<str>, q: Vec<Query>, replace: bool, quiet: bool, temp: bool, set: Settings, words: Vec<str>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let cx = c.cx(if replace { with_kin(words) } else { words }, set)
+    let (db, plain) = c.home(cx, name, temp)?
+    writable(cx, db, "CREATE")?
+    c.relies = []
+    // What it says has to be right even where the table is there already.
+    let defs = cols.clone()
+    let rules = cons.clone()
+    let plans: Vec<Plan> = []
+    if q.len() == 0 {
+        for i in 0..cols.len() { for j in 0..i { if eq_ci(cols[i].name, cols[j].name) { fail twice(cols[i].name) } } }
+        // Types from beside the table come first.
+        let own = cx.clone()
+        own.seek_from(db)
+        for d in mut defs { d.ty = own.real(d.ty)? }
+        for d in mut defs { check_default(cx, db, mut d)? }
+        check_made(cx, db, mut defs, rules)?
+        check_cons(cx, plain, mut defs, mut rules)?
+        check_links(cx, db, plain, defs, mut rules)?
+    } else {
+        let p = bind_query(mut cx, q[0])?
+        if names.len() > p.fields.len() { fail bind_err("Target table has more column names than query result.") }
+        if names.len() == 0 { p = renamed(move p, "", []) }
+        for i in 0..names.len() { p.fields[i].name = names[i].clone() }
+        for i in 0..p.fields.len() {
+            for j in 0..i { if eq_ci(p.fields[i].name, p.fields[j].name) { fail twice(p.fields[i].name) } }
+            defs.push(ColDef { name: p.fields[i].name.clone(), ty: p.fields[i].ty.clone() })
+        }
+        if defs.len() == 0 { fail bind_err("Creating a table without columns is not supported") }
+        plans.push(move p)
+    }
+    let was: u64 = 0
+    for t in cx.cat.tabs { if t.db == db && eq_ci(t.name, plain) { was = t.age } }
+    for v in cx.cat.views { if v.db == db && eq_ci(v.name, plain) {
+        if quiet { return done("Count") }
+        fail Err { kind: "Catalog", msg: "Existing object \"$plain\" is of type View, trying to replace with type Table" }
+    } }
+    if was > 0 && quiet { return done("Count") }
+    if was > 0 && !replace { fail Err { kind: "Catalog", msg: "Table with name \"$plain\" already exists!" } }
+    if was > 0 { for t in cx.cat.tabs { if t.db == db && eq_ci(t.name, plain) {
+        cx.unlinked(t)?
+        c.relies.push(Rely { kind: "cut", db: db.clone(), name: t.name.clone(), seen: t.cut })
+    } } }
+    for k in rules { if k.is_link() && !eq_ci(k.to, plain) { for t in cx.cat.tabs { if t.db == db && eq_ci(t.name, k.to) { c.relies.push(Rely { kind: "kept", db: db.clone(), name: k.to.clone(), seen: t.cut }) } } } }
+    let id = c.store_of(cx, db)
+    let .Some(p) = (try plans.pop()).ok() else {
+        let made = part_made(mut defs)
+        let t = Tab.make(db, plain, move defs, id)
+        t.cons = move rules
+        t.made = move made
+        t.name_fields()
+        c.publish(move t, was)?
+        return done("Count")
+    }
+    let a = c.open(mut cx, move p)?
+    let t = Tab.make(db, plain, move defs, id)
+    a.start()?
+    let n = c.fill(mut t, mut a, set, cx.kept, true)?
+    c.publish(move t, was)?
+    if a.cost("CREATE_TABLE_AS", n) is .Some(s) { c.profile = s }
+    let r = count_answer(n)?
+    r.kind = "CREATE"
+    r
+}
+
+/// On rollback the old temporary sequence comes back, with any numbers already taken from it.
+fn Conn.remove_temp_sequence(mut c: Conn, q: Sequence) fails { Err } {
+    c.temp.unused_sequence(q)?
+    if c.was.len() > 0 { go_on(c.temp, mut c.was[0]) }
+    c.temp.seqs.retain({ x => x.key() != q.key() })
+}
+fn Conn.make_sequence(mut c: Conn, name: Vec<str>, q0: Sequence, replace: bool, quiet: bool, temp: bool, set: Settings) -> Answer needs { std.sys.Clock, Store, Mem, std.tasks.Tasks } fails { Err } {
+    let cx = c.cx([], set)
+    let (db, plain) = c.home(cx, name, temp)?
+    writable(cx, db, "CREATE")?
+    let q = q0.clone()
+    q.db = db.clone()
+    if cx.cat.seqs.find_index({ x => x.key() == q.key() }) is .Some(_) {
+        if quiet { return done("Count") }
+        if !replace { fail Err { kind: "Catalog", msg: "Sequence with name \"$plain\" already exists!" } }
+    }
+    q.oid = c.next_oid()
+    if temp {
+        if replace { c.remove_temp_sequence(q)? }
+        c.temp.seqs.push(move q)
+        return done("Count")
+    }
+    let (lease, d) = c.take()
+    let kept = c.undo_copy(d.cat, db)
+    let saved = try {
+        if replace { d.cat.unused_sequence(q)? }
+        c.claim(mut d, "sequence", db, plain)?
+        d.cat.seqs.retain({ x => x.key() != q.key() })
+        d.cat.seqs.push(q.clone())
+        c.save(db, d.cat)?
+    }
+    finish_ddl(mut d, move kept, saved is .Err(_))
+    c.give(move lease, move d)
+    if saved is .Err(e) { fail e.clone() }
+    done("Count")
+}
+/// Reports what is wrong with a default here rather than at the first row that needs it.
+fn check_default(cx: Cx, db: str, mut d: ColDef, creating: bool = true) needs { Store } fails { Err } {
+    d.seqs = []
+    if d.dflt == "" { return }
+    let e = parse_text("SELECT ${d.dflt}", [])?.body[0].select[0].items[0].clone()
+    if reads_other(e) { fail bind_err("DEFAULT value cannot contain column names") }
+    if first_call(e, { x => is_agg(canon(low(x.name))) }) is .Some(_) { fail bind_err("DEFAULT value cannot contain aggregates!") }
+    bind_default(cx, db, mut d, creating)?
+}
+fn bind_default(cx: Cx, db: str, mut d: ColDef, creating: bool) needs { Store } fails { Err } {
+    // It may also call a macro that is more than a value.
+    let probe = cx.clone()
+    probe.ret = "DEFAULT values"
+    if creating { probe.writing = db.clone() }
+    probe.defer_write = !creating
+    probe.seek_default(db)
+    let _ = bind_query(mut probe, parse_text("SELECT CAST((${d.dflt}) AS ${readable(d.ty)})", [])?)?
+    d.seqs = std.mem.take(mut probe.default_seqs)
+}
+/// Rebind surviving defaults only on a real column change. A stored default can now include lambda variables from a field edit.
+fn Tab.rebind_defaults(mut t: Tab, cx: Cx, a: Alteration) needs { Store } fails { Err } {
+    for d in mut t.cols {
+        if d.dflt == "" { continue }
+        if a is .DropCol { name: col, .. } { if eq_ci(d.name, col) { continue } }
+        if a is .Default { name: col, .. } { if eq_ci(d.name, col) { continue } }
+        bind_default(cx, t.db, mut d, false)?
+    }
+}
+/// A later ATTACH or change of search path may hide a sequence without removing the dependency.
+fn Catalog.unused_sequence(cat: Catalog, q: Sequence) fails { Err } {
+    let key = q.key()
+    let base = base_of(q.db)
+    for t in cat.tabs { if base_of(t.db) == base { for x in t.cols {
+        if x.seqs.contains(key) { fail Err { kind: "Dependency", msg: "Cannot drop entry \"${q.name}\" because there are entries that depend on it.\ntable \"${t.name}\" depends on sequence \"${q.name}\".\nUse DROP...CASCADE to drop all dependents." } }
+    } } }
+}
+/// Whether it names anything but the session's user or place.
+fn reads_other(e: Expr) -> bool { e.k == .Col && (e.path.len() > 1 || !is_value_word(low(e.path[0]))) || e.kids.find_index({ k => reads_other(k) }) is .Some(_) }
+fn reads_column(e: Expr) -> bool {
+    if e.k == .Col || e.kids.find_index({ k => reads_column(k) }) is .Some(_) { return true }
+    // A call may read one in its FILTER, its ORDER BY or its window.
+    for x in e.x { if x.filter.find_index({ k => reads_column(k) }) is .Some(_) || x.part.find_index({ k => reads_column(k) }) is .Some(_) || x.order.find_index({ o => reads_column(o.e) }) is .Some(_) || x.worder.find_index({ o => reads_column(o.e) }) is .Some(_) { return true } }
+    false
+}
+
+fn Conn.drop_object(mut c: Conn, what: str, name: Vec<str>, quiet: bool, all_too: bool, set: Settings, words: Vec<str>) -> Answer needs { std.sys.Clock, Store, Mem, std.tasks.Tasks } fails { Err } {
+    let cx = c.cx(if what == "table" { with_kin(words) } else { words }, set)
+    let plain = name[name.len() - 1].clone()
+    if what == "macro" || what == "function" || what == "macro table" || what == "function table" { return c.drop_macro(cx, name, what.ends_with("table"), quiet)? }
+    if what == "type" { return c.drop_type(cx, name, quiet, all_too)? }
+    if what == "index" { return c.drop_index(c.cx(["duckdb_tables"], set), name, quiet)? }
+    if what == "sequence" {
+        let quals = name[0..name.len() - 1].to_vec()
+        let q = Sequence { name: "" }
+        for db in (try cx.places(quals, plain)).ok() ?? [] { if q.name == "" { for x in cx.cat.seqs { if x.db == db && eq_ci(x.name, plain) { q = x.clone() } } } }
+        if q.name == "" {
+            if quiet { return done("Success") }
+            fail no_sequence(plain)
+        }
+        writable(cx, q.db, "DROP")?
+        if q.db == "temp" {
+            c.remove_temp_sequence(q)?
+            return done("Success")
+        }
+        let (lease, d) = c.take()
+        let kept = c.undo_copy(d.cat, q.db)
+        let saved = try {
+            d.cat.unused_sequence(q)?
+            c.claim(mut d, "sequence", q.db, q.name)?
+            d.cat.seqs.retain({ x => x.key() != q.key() })
+            c.save(q.db, d.cat)?
+        }
+        finish_ddl(mut d, move kept, saved is .Err(_))
+        c.give(move lease, move d)
+        if saved is .Err(e) { fail e.clone() }
+        return done("Success")
+    }
+    if what != "table" && what != "view" { fail unsupported("DROP $what") }
+    let found = try cx.locate(name[0..name.len() - 1].to_vec(), plain)
+    let at = if quiet { found.ok() ?? .None } else { found? }
+    let .Some((view, i)) = at else {
+        if quiet { return done("Success") }
+        fail Err { kind: "Catalog", msg: "${if what == "view" { "View" } else { "Table" }} with name $plain does not exist!" }
+    }
+    if view != (what == "view") { fail Err { kind: "Catalog", msg: "Existing object \"$plain\" is of type ${if view { "View" } else { "Table" }}, trying to drop type ${if view { "Table" } else { "View" }}" } }
+    let db = if view { cx.cat.views[i].db.clone() } else { cx.cat.tabs[i].db.clone() }
+    writable(cx, db, "DROP")?
+    if !view { cx.unlinked(cx.cat.tabs[i])? }
+    if db == "temp" {
+        drop_from(mut c.temp, view, db, plain)
+        return done("Success")
+    }
+    let (lease, d) = c.take()
+    let kept = c.undo_copy(d.cat, db)
+    let saved = try {
+        c.claim(mut d, "", db, plain)?
+        if !view {
+            c.relies = [Rely { kind: "cut", db: db.clone(), name: plain.clone(), seen: 0 }]
+            c.relied(mut d)?
+        }
+        drop_from(mut d.cat, view, db, plain)
+        c.save(db, d.cat)?
+    }
+    finish_ddl(mut d, move kept, saved is .Err(_))
+    c.give(move lease, move d)
+    if saved is .Err(e) { fail e.clone() }
+    done("Success")
+}
+/// Forgets a schema or a database and everything in it.
+fn Catalog.leave(mut c: Catalog, key: str) {
+    c.tabs.retain({ x => !inside_of(x.db, key) })
+    c.views.retain({ x => !inside_of(x.db, key) })
+    c.macros.retain({ x => !inside_of(x.db, key) })
+    c.types.retain({ x => !inside_of(x.db, key) })
+    c.seqs.retain({ x => !inside_of(x.db, key) })
+    c.schemas.retain({ x => !inside_of(x.key, key) })
+}
+/// What `path` names in CREATE SCHEMA and DROP SCHEMA: the database and the way from its top to the schema.
+fn Cx.around(cx: Cx, path: Vec<str>, drop: bool) -> (str, Vec<str>) fails { Err } {
+    let n = path.len()
+    let plain = cx.on_path([path[0].clone()])
+    // DROP looks for a name alone in one database, CREATE along the path.
+    let first = if plain.len() > 0 && !(drop && n == 1) { cx.base(plain[0]) } else { cx.base(cx.search[1]) }
+    if n == 1 { return (first, path.clone()) }
+    let b = if eq_ci(path[0], "system") { Option.Some("system") } else { cx.named_db(path[0]) }
+    if b is .Some(x) {
+        if drop && n == 2 { cx.one_of(path[0], plain)? }
+        return (x, path[1..n].to_vec())
+    }
+    if plain.len() == 0 && !eq_ci(path[0], "main") { return ("", path.clone()) }
+    (first, path.clone())
+}
+fn no_schema(name: str) -> Err { Err { kind: "Catalog", msg: "Schema with name $name does not exist!" } }
+/// The first schema on a way that is not there.
+fn Catalog.missing(c: Catalog, base: str, path: Vec<str>) -> str {
+    for i in 0..path.len() {
+        let key = schema_key(base, path[0..i + 1].to_vec())
+        if is_schema(key) && !c.has(key) { return path[i].clone() }
+    }
+    ""
+}
+fn Conn.make_schema(mut c: Conn, cx: Cx, path: Vec<str>, quiet: bool, replace: bool) -> Answer needs { Store, Mem, std.tasks.Tasks } fails { Err } {
+    let name = path[path.len() - 1].clone()
+    let (base, way) = cx.around(path, false)?
+    if base == "" { fail Err { kind: "Catalog", msg: "\"${path[0]}\" is not a catalog or schema" } }
+    if way.len() == 1 && (eq_ci(name, "information_schema") || eq_ci(name, "pg_catalog")) && path.len() > 1 && base != "system" { fail Err { kind: "Catalog", msg: "Schema with name \"$name\" already exists!" } }
+    if base == "system" || way.len() == 1 && (eq_ci(name, "information_schema") || eq_ci(name, "pg_catalog")) { fail bind_err("Cannot create schema in system catalog") }
+    if base == "temp" { fail bad_input("Cannot create non-temporary entry \"$name\" in temporary catalog") }
+    writable(cx, base, "CREATE_SCHEMA")?
+    let up = cx.cat.missing(base, way[0..way.len() - 1].to_vec())
+    if up != "" { fail Err { kind: "Catalog", msg: "\"$up\" is not a catalog or schema" } }
+    if replace {
+        if quiet { fail parse_err("syntax error at or near \"NOT\"") }
+        let _ = c.drop_schema(cx, path, true, false)?
+    }
+    let key = schema_key(base, way)
+    let (lease, d) = c.take()
+    let there = !is_schema(key) || d.cat.has(key)
+    let bad = try { if !there {
+        c.claim(mut d, "schema", base, key)?
+        d.cat.schemas.push(Schema { key: key.clone(), name: name.clone(), oid: d.oid() })
+        if (try c.save(base, d.cat)) is .Err(e) {
+            d.cat.schemas.retain({ x => x.key != key })
+            fail e.clone()
+        }
+    } }
+    c.give(move lease, move d)
+    if bad is .Err(e) { fail e.clone() }
+    if there && !quiet { fail Err { kind: "Catalog", msg: "Schema with name \"$name\" already exists!" } }
+    done("Count")
+}
+fn Conn.drop_schema(mut c: Conn, cx: Cx, path: Vec<str>, quiet: bool, all: bool) -> Answer needs { Store, Mem, std.tasks.Tasks } fails { Err } {
+    let name = path[path.len() - 1].clone()
+    let (base, way) = cx.around(path, true)?
+    if base != "" && way.len() == 1 && eq_ci(name, "main") { fail Err { kind: "Catalog", msg: "Cannot drop entry \"$name\" because it is an internal system entry" } }
+    let gone = if base == "" { path[0].clone() } else { cx.cat.missing(base, way) }
+    if gone != "" {
+        if quiet { return done("Success") }
+        fail no_schema(gone)
+    }
+    writable(cx, base, "DROP")?
+    let (lease, d) = c.take()
+    let db = schema_key(base, way)
+    let there = d.cat.has(db)
+    let uses: Vec<str> = []
+    for t in d.cat.tabs { if inside_of(t.db, db) { uses.push("table \"${t.name}\" depends on schema \"${schema_label(cx, t.db)}\".") } }
+    for v in d.cat.views { if inside_of(v.db, db) { uses.push("view \"${v.name}\" depends on schema \"${schema_label(cx, v.db)}\".") } }
+    for m in d.cat.macros { if inside_of(m.db, db) { uses.push("macro \"${m.name}\" depends on schema \"${schema_label(cx, m.db)}\".") } }
+    for t in d.cat.types { if inside_of(t.db, db) { uses.push("type \"${t.name}\" depends on schema \"${schema_label(cx, t.db)}\".") } }
+    for q in d.cat.seqs { if inside_of(q.db, db) { uses.push("sequence \"${q.name}\" depends on schema \"${schema_label(cx, q.db)}\".") } }
+    for x in d.cat.schemas { if x.key != db && inside_of(x.key, db) { uses.push("schema \"${x.name}\" depends on schema \"$name\".") } }
+    let undo: Vec<Catalog> = []
+    let bad = try { if there && (all || uses.len() == 0) {
+        for t in d.cat.types { if inside_of(t.db, db) { unused_type(d.cat, cx, t, db)? } }
+        for t in d.cat.tabs { if base_of(t.db) == base && !inside_of(t.db, db) { for k in t.cols {
+            for q in d.cat.seqs { if inside_of(q.db, db) && k.seqs.contains(q.key()) { fail Err { kind: "Dependency", msg: "Cannot drop entry \"${q.name}\" because there are entries that depend on it.\ntable \"${t.name}\" depends on sequence \"${q.name}\"." } } }
+        } } }
+        c.claim(mut d, "schema", base, db)?
+        undo.push(held_copy(d.cat))
+        for t in d.cat.tabs { if inside_of(t.db, db) { Mem.drop(t.id) } }
+        d.cat.leave(db)
+        c.save(base, d.cat)?
+    } }
+    if undo.len() > 0 { if bad is .Err(_) {
+        release(d.cat)
+        d.cat = undo[0].clone()
+    } else {
+        release(undo[0])
+        // The search path becomes the first main schema on it when it began in this one, and is left alone otherwise.
+        if c.path.len() > 0 && inside_of(c.path[0], db) {
+            let at = c.path.find_index({ x => !is_schema(x) })
+            let to = if at is .Some(i) { c.path[i].clone() } else { base.clone() }
+            c.loose = if c.loose.contains(c.path[at ?? 0]) { [to.clone()] } else { [] }
+            c.path = [to]
+        }
+    } }
+    c.give(move lease, move d)
+    if bad is .Err(e) { fail e.clone() }
+    if !there && !quiet { fail no_schema(name) }
+    if there && !all && uses.len() > 0 { fail Err { kind: "Dependency", msg: "Cannot drop entry \"${schema_label(cx, db)}\" because there are entries that depend on it.\n${std.text.join(uses, "\n")}\nUse DROP...CASCADE to drop all dependents." } }
+    done("Success")
+}
+fn drop_from(mut c: Catalog, view: bool, db: str, name: str) needs { Mem } {
+    if view { c.views.retain({ x => !(x.db == db && eq_ci(x.name, name)) }) } else if c.tabs.find_index({ x => x.db == db && eq_ci(x.name, name) }) is .Some(i) {
+        Mem.drop(c.tabs[i].id)
+        let _ = c.tabs.remove(i) ?? Tab.make("", "", [], 0)
+    }
+}
+
+/// Attaches a database file, or a new database in memory when `path0` names none.
+/// `opts` are the other options and their values. Whether the file may be touched at all is said before anything about them.
+fn Conn.attach(mut c: Conn, path0: str, alias: str, read_only: bool, quiet: bool, opts: Vec<(str, str)>, set: Settings) -> Answer needs { Store, Mem, std.tasks.Tasks } fails { Err } {
+    let path = if path0 == ":memory:" { "" } else { path0 }
+    let only = set.only()
+    if path != "" { Store.may(path)? }
+    for (name, said) in opts { match name {
+        "type" => { if !eq_ci(said, "duckdb") {
+            if only.len() > 0 { fail Err { kind: "Permission", msg: "Loading external extensions is disabled through configuration" } }
+            fail unsupported("ATTACH of a database of the type \"$said\"")
+        } }
+        "encryption_key" | "encryption_cipher" => fail unsupported("ATTACH with $name")
+        // About how DuckDB lays out its own files.
+        "read_write" | "block_size" | "row_group_size" | "storage_version" | "recovery_mode" | "compress" | "hidden" => {}
+        _ => fail bind_err("Unrecognized option for attach \"$name\"")
+    } }
+    // `postgres:dbname=x` and `https://..` are no files, and a file of that name would only look like the database.
+    if (try path.find(":")) is .Ok(i) { if i > 1 && path[0..i] != "file" && !path[0..i].contains("/") && !path[0..i].contains(".") { fail unsupported("ATTACH of \"${path[0..i]}:\"") } }
+    if path == "" && read_only { fail Err { kind: "Catalog", msg: "Cannot launch in-memory database in read-only mode!" } }
+    let more = Catalog {}
+    let (lease, d) = c.take()
+    let there = eq_ci(alias, "main") || eq_ci(alias, "temp") || eq_ci(alias, d.cat.own) || d.cat.files.find_index({ x => eq_ci(x.name, alias) }) is .Some(_)
+    let got: std.Result<u64, Err> = if there { .Ok(0) } else { try {
+        c.claim(mut d, "file", "", alias)?
+        if path == "" { Mem.fresh() } else { load_file(path, alias, read_only, mut more)? }
+    } }
+    if got is .Ok(id) { if !there {
+        d.age += 1
+        for t in mut more.tabs { t.age = d.age }
+        more.number(mut d.oids)
+        d.cat.tabs.append_move(std.mem.take(mut more.tabs))
+        d.cat.views.append_move(std.mem.take(mut more.views))
+        d.cat.macros.append_move(std.mem.take(mut more.macros))
+        d.cat.types.append_move(std.mem.take(mut more.types))
+        d.cat.seqs.append_move(std.mem.take(mut more.seqs))
+        d.cat.schemas.append_move(std.mem.take(mut more.schemas))
+        d.cat.files.push(DbFile { name: alias.clone(), path: if path == ":memory:" { "" } else { path.clone() }, id, read_only, home: d.oid(), oid: d.oid() })
+    } }
+    c.give(move lease, move d)
+    if there && !quiet { fail bind_err("Failed to attach database: database with name \"$alias\" already exists") }
+    if got is .Err(e) { fail e.clone() }
+    done("Success")
+}
+fn Conn.detach(mut c: Conn, cx: Cx, alias: str, quiet: bool) -> Answer needs { Store, Mem, std.tasks.Tasks } fails { Err } {
+    if eq_ci(alias, db_label(cx, cx.base(cx.search[1]))) { fail bind_err("Cannot detach database \"$alias\" because it is the default database. Select a different database using `USE` to allow detaching this database") }
+    if eq_ci(alias, cx.cat.own) { fail unsupported("DETACH of the database the connection was opened with") }
+    let (lease, d) = c.take()
+    let i = d.cat.files.find_index({ x => eq_ci(x.name, alias) && x.name != "main" })
+    let bad = try { if i is .Some(k) {
+        let name = d.cat.files[k].name.clone()
+        if c.tx != 0 && d.cat.files[k].path != "" && c.wrote_oid == d.cat.files[k].oid && c.mine[0].attached_oid(name) != c.wrote_oid {
+            fail Err { kind: "TransactionContext", msg: "Cannot detach \"$name\" before committing writes to a newly attached file" }
+        }
+        c.claim(mut d, "file", "", name)?
+        if c.tx == 0 { d.cat.flush_numbers(name)? }
+    } }
+    if i is .Some(k) && bad is .Ok(_) {
+        let f = d.cat.files[k].clone()
+        for t in d.cat.tabs { if inside_of(t.db, f.name) { Mem.drop(t.id) } }
+        d.cat.leave(f.name)
+        d.cat.files.retain({ x => x.name != f.name })
+        Mem.drop(f.id)
+    }
+    c.give(move lease, move d)
+    if bad is .Err(e) { fail e.clone() }
+    if i is .None && !quiet { fail bind_err("Failed to detach database with name \"$alias\": database not found") }
+    done("Success")
+}
+
+/// The table a statement changes.
+fn target(cx: Cx, name: Vec<str>, what: str) -> Tab fails { Err } {
+    let plain = name[name.len() - 1].clone()
+    let .Some((view, i)) = cx.locate(name[0..name.len() - 1].to_vec(), plain)? else { fail no_table(plain) }
+    if view && what == "ALTER" { fail Err { kind: "Catalog", msg: "Can only modify view with ALTER VIEW statement" } }
+    if view { fail bind_err("Can only ${low(what)} base table!") }
+    writable(cx, cx.cat.tabs[i].db, what)?
+    cx.cat.tabs[i].clone()
+}
+fn no_update(t: Tab, name: str) -> Err {
+    if t.made_as(name) is .Some(i) { return bind_err("Cant update column \"${t.made[i].c.name}\" because it is a generated column!") }
+    let all: Vec<str> = []
+    for x in t.cols { all.push(x.name.clone()) }
+    bind_err("Referenced update column $name not found in table!${suggest_near("\nDid you mean", all, name)}")
+}
+/// The same for a column to put a value into.
+fn no_target(t: Tab, name: str) -> Err { if t.made_as(name) is .Some(_) { bind_err("Cannot insert into a generated column") } else { no_column(t, name) } }
+fn no_column(t: Tab, name: str) -> Err {
+    let all: Vec<str> = []
+    for c in t.cols { all.push(c.name.clone()) }
+    bind_err("Table \"${t.name}\" does not have a column with name \"${name.replace("\"", "\"\"")}\"${suggest_near("\nDid you mean", all, name)}")
+}
+
+fn Catalog.put_note(mut cat: Catalog, db: str, seq: bool, name: str, col: str, text: str) {
+    if seq { for s in mut cat.seqs { if s.db == db && s.name == name { s.note = text.clone() } } } else { for v in mut cat.views { if v.db == db && v.name == name { v.comment(col, text) } } }
+}
+/// Keeps a comment on a sequence, a view or one of its columns.
+fn Conn.set_note(mut c: Conn, cx: Cx, db: str, seq: bool, name: str, col: str, text: str) -> Answer needs { Store, Mem, std.tasks.Tasks } fails { Err } {
+    writable(cx, db, "ALTER")?
+    if db == "temp" {
+        c.temp.put_note(db, seq, name, col, text)
+        return done("Success")
+    }
+    let (lease, d) = c.take()
+    let kept = c.undo_copy(d.cat, db)
+    let saved = try {
+        c.claim(mut d, if seq { "sequence" } else { "" }, db, name)?
+        d.cat.put_note(db, seq, name, col, text)
+        c.save(db, d.cat)?
+    }
+    finish_ddl(mut d, move kept, saved is .Err(_))
+    c.give(move lease, move d)
+    if saved is .Err(e) { fail e.clone() }
+    done("Success")
+}
+fn Conn.comment(mut c: Conn, what: str, path: Vec<str>, text: str, set: Settings, words: Vec<str>) -> Answer needs { std.sys.Clock, Store, Mem, std.tasks.Tasks } fails { Err } {
+    let cx = c.cx(words, set)
+    if what == "column" && path.len() == 1 { fail parse_err("Invalid column reference: ${path[0]}") }
+    let name = if what == "column" { path[0..path.len() - 1].to_vec() } else { path.clone() }
+    let plain = name[name.len() - 1].clone()
+    let quals = name[0..name.len() - 1].to_vec()
+    if what == "sequence" {
+        let q = cx.sequence(std.text.join(path.map({ x => quote(x) }), "."))?
+        return c.set_note(cx, q.db, true, q.name, "", text)?
+    }
+    if what == "macro" || what == "type" {
+        // They are nowhere to be seen again.
+        let dbs = (try cx.places(quals, plain)).ok() ?? []
+        let there = if what == "macro" { cx.macro_at(dbs, plain, false) is .Some(_) || cx.macro_at(dbs, plain, true) is .Some(_) } else { cx.cat.types.find_index({ x => dbs.contains(x.db) && eq_ci(x.name, plain) }) is .Some(_) }
+        if !there { fail Err { kind: "Catalog", msg: "${if what == "macro" { "Macro Function" } else { "Type" }} with name $plain does not exist!" } }
+        return done("Success")
+    }
+    if cx.locate(quals, plain)? is .Some((true, i)) {
+        let v = cx.cat.views[i].clone()
+        let col = ""
+        if what == "column" {
+            col = path[path.len() - 1].clone()
+            if (v.fields(cx) ?? []).find_index({ f => eq_ci(f.name, col) }) is .None { fail bind_err("View \"${v.name}\" does not have a column with name \"$col\"") }
+        }
+        return c.set_note(cx, v.db, false, v.name, col, text)?
+    }
+    if what == "view" && cx.locate(quals, plain)? is .None { fail Err { kind: "Catalog", msg: "View with name $plain does not exist!" } }
+    let t = target(cx, name, "ALTER")?
+    let was = t.age
+    if what != "column" { t.note = text.clone() } else if t.made_as(path[path.len() - 1]) is .Some(i) { t.made[i].c.note = text.clone() } else {
+        let .Some(i) = t.col(path[path.len() - 1]) else { fail no_column(t, path[path.len() - 1]) }
+        t.cols[i].note = text.clone()
+    }
+    c.publish(move t, was)?
+    done("Success")
+}
+
+// ---------------------------------------------------------------- ALTER TABLE
+
+fn quote(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+fn Conn.alter(mut c: Conn, name: Vec<str>, quiet: bool, a: Alteration, set: Settings, words: Vec<str>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let cx = c.cx(with_kin(words), set)
+    c.relies = []
+    if quiet && ((try cx.locate(name[0..name.len() - 1].to_vec(), name[name.len() - 1])).ok() ?? .None) is .None { return done("Success") }
+    if a is .View { to } { return c.rename_view(cx, name, to)? }
+    // ALTER TABLE renames a view as well.
+    if a is .Rename { to } {
+        let at = (try cx.locate(name[0..name.len() - 1].to_vec(), name[name.len() - 1])).ok() ?? .None
+        if at is .Some((true, _)) { return c.rename_view(cx, name, to)? }
+    }
+    let t = target(cx, name, "ALTER")?
+    let was = t.age
+    let old = t.name.clone()
+    // An index stands in the way of whatever changes a column that is there.
+    let bound = match a {
+        .Add { .. } | .Default { .. } => false,
+        .DropCol { name: col, .. } => t.col(col) is .Some(_) || t.made_as(col) is .Some(_),
+        .RenameCol { name: col, .. } => t.col(col) is .Some(_) || t.made_as(col) is .Some(_),
+        .Retype { name: col, .. } => t.col(col) is .Some(_),
+        .Null { name: col, .. } => t.col(col) is .Some(_),
+        _ => true,
+    }
+    if a is .Rename { to } {
+        if !eq_ci(old, to) && (cx.cat.tabs.find_index({ x => x.db == t.db && eq_ci(x.name, to) }) is .Some(_) || cx.cat.views.find_index({ x => x.db == t.db && eq_ci(x.name, to) }) is .Some(_)) { fail Err { kind: "Catalog", msg: "Could not rename \"$old\" to \"$to\": another entry with this name already exists!" } }
+    }
+    let heirs = cx.heirs(t)
+    if a is .RenameCol { name: col, .. } { if t.cons.find_index({ k => k.is_link() && (k.has(col) || eq_ci(k.to, old) && k.keys.find_index({ n => eq_ci(n, col) }) is .Some(_)) }) is .Some(_) || heirs.find_index({ h => h.1.keys.find_index({ n => eq_ci(n, col) }) is .Some(_) }) is .Some(_) { fail Err { kind: "Catalog", msg: "Cannot rename column \"$col\" because this is involved in the foreign key constraint" } } }
+    match a {
+        .DropCol { name: col, .. } => { if t.made.len() == 0 && t.cols.len() > 1 { if t.col(col) is .Some(i) { free_to_drop(t, i)? } } }
+        .Retype { name: col, .. } => {
+            free_to_change(t, col)?
+            if t.idx.find_index({ x => x.cols.find_index({ n => eq_ci(n, col) }) is .Some(_) }) is .Some(_) { fail Err { kind: "Catalog", msg: "Cannot change the type of this column: an index depends on it!" } }
+        }
+        .Null { name: col, not_null } => { if !not_null && t.in_primary(col) { fail Err { kind: "Catalog", msg: "column \"$col\" is in a primary key" } } }
+        .Key { k } => { if k.kind == "PRIMARY KEY" { for x in t.cons { if x.kind == k.kind { fail Err { kind: "Catalog", msg: "table \"$old\" can have only one primary key: ${x.show()}" } } } } }
+        _ => {}
+    }
+    if (t.idx.len() > 0 || heirs.len() > 0) && bound { fail Err { kind: "Dependency", msg: "Cannot alter entry \"$old\" because there are entries that depend on it." } }
+    if a is .Add { c: def, quiet: ok } {
+        if t.col(def.name) is .Some(_) || t.made_as(def.name) is .Some(_) {
+            if ok { return done("Success") }
+            fail Err { kind: "Catalog", msg: "Column with name \"${def.name}\" already exists!" }
+        }
+    }
+    if a is .DropCol { quiet: ok, .. } { if ok && !bound { return done("Success") } }
+    // Nobody comes to refer to what it is no longer.
+    if bound { c.relies.push(Rely { kind: "cut", db: t.db.clone(), name: old.clone(), seen: t.cut }) }
+    if !(a is .Rename { .. }) && !(a is .Part { .. }) { t.rebind_defaults(cx, a)? }
+    match a {
+        .Add { c: said, .. } => {
+            let def = said.clone()
+            def.ty = cx.real(said.ty)?
+            check_default(cx, t.db, mut def)?
+            let v = def.default_sql()
+            let from = cx.sql(t)
+            t.cols.push(def.clone())
+            let at = t.meta.mem.len() - 1
+            t.meta.mem.insert(at, MemCol.new(def.ty)) ?? ()
+            t.name_fields()
+            cx.writing = t.db.clone()
+            c.fill_column(mut cx, from, "CAST(($v) AS ${readable(def.ty)})", mut t, at)?
+        }
+        .DropCol { name: col, .. } => {
+            let place = t.all_cols().find_index({ x => eq_ci(x.name, col) }) ?? 0
+            if t.reader_of(col) is .Some(_) { fail Err { kind: "Catalog", msg: "Cannot drop column: column is a dependency of 1 or more generated column(s)" } }
+            if t.made_as(col) is .Some(_) {
+                t.made.retain({ m => m.at != place })
+                for m in mut t.made { if m.at > place { m.at -= 1 } }
+                t.name_fields()
+                c.publish(move t, was)?
+                return done("Success")
+            }
+            let .Some(i) = t.col(col) else { fail no_column(t, col) }
+            if t.cols.len() == 1 { fail Err { kind: "Catalog", msg: "Cannot drop column: table only has one column remaining!" } }
+            // A check of this column alone goes with it.
+            t.cons.retain({ k => k.kind != "CHECK" || k.cols.len() != 1 || !eq_ci(k.cols[0], col) })
+            free_to_drop(t, i)?
+            let _ = t.cols.remove(i) ?? ColDef { name: "", ty: t_null() }
+            let _ = t.meta.mem.remove(i) ?? MemCol.new(t_null())
+            for m in mut t.made { if m.at > place { m.at -= 1 } }
+            t.name_fields()
+        }
+        .RenameCol { name: col, to } => {
+            let all = t.all_cols()
+            let .Some(k) = all.find_index({ x => eq_ci(x.name, col) }) else { fail no_column(t, col) }
+            if all.find_index({ x => eq_ci(x.name, to) }) is .Some(j) { if j != k { fail Err { kind: "Catalog", msg: "Column with name \"$to\" already exists!" } } }
+            for m in mut t.made {
+                m.c.gen = Con { kind: "CHECK", cols: [], text: m.c.gen.clone() }.renamed("", all, col, to)?
+                if eq_ci(m.c.name, col) { m.c.name = to.clone() }
+            }
+            let .Some(i) = t.col(col) else {
+                t.name_fields()
+                c.publish(move t, was)?
+                return done("Success")
+            }
+            for k in mut t.cons { if k.has(col) {
+                if k.kind == "CHECK" { k.text = k.renamed(t.name, t.cols, col, to)? }
+                for n in mut k.cols { if eq_ci(n, col) { n = to.clone() } }
+            } }
+            t.cols[i].name = to.clone()
+            t.name_fields()
+        }
+        .Part { path, c: said, act, quiet: ok } => {
+            free_of_made(t, path[0])?
+            let .Some(i) = t.col(path[0]) else { fail no_column(t, path[0]) }
+            free_to_change(t, path[0])?
+            let what = act.clone()
+            let seqs: Vec<str> = []
+            if act is .Add { .. } {
+                let def = said.clone()
+                def.ty = cx.real(said.ty)?
+                check_default(cx, t.db, mut def)?
+                seqs = std.mem.take(mut def.seqs)
+                what = .Add { name: def.name.clone(), ty: def.ty.clone(), value: cast_text(def.default_sql(), def.ty) }
+            }
+            let had = t.cols[i].ty.clone()
+            let got = try touched(t.cols[i].name, had, quote(t.cols[i].name), path[1..].to_vec(), what, 0)
+            if got is .Err(e) { if ok && (e.msg.starts_with("Duplicate field") || e.msg.ends_with("it does not exist")) { return done("Success") } }
+            let (ty, e) = got?
+            t.rebind_defaults(cx, a)?
+            if t.cols[i].dflt != "" { t.cols[i].seqs.append_move(move seqs) }
+            if act is .Add { .. } { cx.writing = t.db.clone() }
+            let from = cx.sql(t)
+            // Without the field the cast to the column's type leaves it out.
+            if t.cols[i].dflt != "" && !(act is .Drop { .. }) {
+                let stored: Touch = if what is .Add { name, ty, .. } {
+                    .Add { name: name.clone(), ty: ty.clone(), value: cast_text(if said.dflt == "" { "NULL" } else { "(${said.dflt})" }, ty) }
+                } else { what.clone() }
+                t.cols[i].dflt = touched(t.cols[i].name, had, "CAST((${t.cols[i].dflt}) AS ${readable(had)})", path[1..].to_vec(), stored, 0)?.1
+            }
+            t.cols[i].ty = ty.clone()
+            t.meta.mem[i] = MemCol.new(ty)
+            t.name_fields()
+            c.fill_column(mut cx, from, "CAST($e AS ${readable(ty)})", mut t, i)?
+        }
+        .View { .. } => {}
+        .Rename { to } => {
+            return c.rename_table(t, to)?
+        }
+        .Retype { name: col, ty: said, using } => {
+            let own = t_null()
+            if using != "" {
+                let probe = cx.clone()
+                probe.ret = "alter statements"
+                own = bind_query(mut probe, cx.within(parse_text("SELECT ($using) FROM ${cx.sql(t)}", [])?))?.fields[0].ty.clone()
+            }
+            let ty = if said.k == .Named && said.names.len() == 0 { own.clone() } else { cx.real(said)? }
+            if t.made_as(col) is .Some(_) || using != "" && names_in(using)?.find_index({ x => t.made_as(x) is .Some(_) }) is .Some(_) { fail bind_err("Using generated columns in alter statement not supported") }
+            let .Some(i) = t.col(col) else { fail no_column(t, col) }
+            free_of_made(t, col)?
+            free_to_change(t, col)?
+            if using != "" { only_own(t, parse_text("SELECT ($using)", [])?.body[0].select[0].items[0])? }
+            let e = if using == "" { quote(t.cols[i].name) } else { "($using)" }
+            let from = cx.sql(t)
+            let had = t.cols[i].ty.clone()
+            let kept: Option<MemCol> = if using == "" { t.meta.mem[i].as_type(had, ty) } else { .None }
+            t.cols[i].ty = ty.clone()
+            t.meta.mem[i] = MemCol.new(ty)
+            t.name_fields()
+            if move kept is .Some(m) { t.meta.mem[i] = move m } else { c.fill_column(mut cx, from, "CAST($e AS ${readable(ty)})", mut t, i)? }
+            if t.cols[i].not_null { for n in t.meta.mem[i].nulls { if n > 0 { fail Err { kind: "Constraint", msg: "NOT NULL constraint failed: $old.${t.cols[i].name}" } } } }
+        }
+        .Default { name: col, e } => {
+            if t.made_as(col) is .Some(k) { fail bind_err("Cannot SET DEFAULT for generated column \"${t.made[k].c.name}\"") }
+            let .Some(i) = t.col(col) else { fail no_column(t, col) }
+            t.cols[i].dflt = e.clone()
+            check_default(cx, t.db, mut t.cols[i], false)?
+        }
+        .Null { name: col, not_null } => {
+            if t.made_as(col) is .Some(_) {
+                if not_null { fail bind_err("Unsupported constraint for generated column!") }
+                return done("Success")
+            }
+            let .Some(i) = t.col(col) else { fail no_column(t, col) }
+            if not_null { for n in t.meta.mem[i].nulls { if n > 0 { fail Err { kind: "Constraint", msg: "NOT NULL constraint failed: $old.${t.cols[i].name}" } } } }
+            if !not_null && t.cons.find_index({ k => k.kind == "PRIMARY KEY" && k.has(col) }) is .Some(_) { fail Err { kind: "Catalog", msg: "Column \"${t.cols[i].name}\" is in the primary key, which takes no nulls" } }
+            t.cols[i].not_null = not_null
+        }
+        .Key { k } => {
+            if k.is_link() { fail unsupported("No support for adding FOREIGN_KEY constraints with ALTER TABLE") }
+            for n in k.cols { if t.made_as(n) is .Some(i) { fail bind_err("cannot create a ${k.kind} on a generated column: ${t.made[i].c.name}") } }
+            let cons = t.cons.clone()
+            if cons.find_index({ x => x.kind == k.kind && x.cols == k.cols }) is .Some(_) { fail Err { kind: "Catalog", msg: "table \"$old\" already has the constraint ${k.show()}" } }
+            cons.push(k.clone())
+            check_cons(cx, t.name, mut t.cols, mut cons)?
+            t.cons = [k.clone()]
+            for i in 0..t.cols.len() { if t.cols[i].not_null { for n in t.meta.mem[i].nulls { if n > 0 { fail Err { kind: "Constraint", msg: "NOT NULL constraint failed: $old.${t.cols[i].name}" } } } } }
+            if (try c.keep_cons(cx, t, 0, k.cols, Fresh { many: true })) is .Err(e) { fail doubled(e) }
+            t.cons = move cons
+            t.add_sieves()?
+        }
+    }
+    if a is .Add { c: def, .. } { if def.not_null { for n in t.meta.mem[t.meta.mem.len() - 2].nulls { if n > 0 { fail Err { kind: "Constraint", msg: "NOT NULL constraint failed: $old.${def.name}" } } } } }
+    c.publish(move t, was)?
+    done("Success")
+}
+/// Stores what `e` is for each row of the table `from` as column `i` of `t`, a group at a time.
+fn Conn.fill_column(mut c: Conn, mut cx: Cx, from: str, e: str, mut t: Tab, i: u64) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let types: Vec<Type> = [t.cols[i].ty.clone()]
+    let sizes = t.meta.sizes.clone()
+    if sizes.len() > 0 && c.same_for_all(cx, e) {
+        // It is worked out once then, and kept once for each group.
+        let q = c.query(mut cx, "SELECT $e", [])?
+        let one = merge_chunks(c.rest(mut q)?, types)
+        for g in 0..sizes.len() { MemCol.push(mut t.meta.mem[i], t.put_beside(g, one.cols[0].clone().repeated(sizes[g]))?) }
+        flushed(t.id)?
+        return
+    }
+    let q = c.query(mut cx, "SELECT $e FROM $from", [])?
+    let had: Vec<Chunk> = []
+    let n: u64 = 0
+    let g: u64 = 0
+    while c.pull(mut q)? is .Some(x) {
+        n += x.n
+        had.push(move x)
+        while g < sizes.len() && n >= sizes[g] {
+            let all = merge_chunks(std.mem.take(mut had), types)
+            if n > sizes[g] { had.push(all.rows(sizes[g], n)) }
+            MemCol.push(mut t.meta.mem[i], t.put_beside(g, if n > sizes[g] { all.cols[0].slice(0, sizes[g]) } else { std.mem.replace(mut all.cols[0], Col.new(t_null())) })?)
+            n -= sizes[g]
+            g += 1
+        }
+    }
+    flushed(t.id)?
+}
+/// Whether an expression has the same value however often it is worked out.
+fn Conn.same_for_all(c: Conn, cx: Cx, e: str) -> bool needs { Store } {
+    if draws([e.clone()]) { return false }
+    let probe = cx.clone()
+    let p = try { bind_query(mut probe, parse_text("SELECT $e", [])?)? }
+    let .Ok(q) = p else { return false }
+    let f = facts_in(q.exprs)
+    q.exprs.len() == 1 && f.refs.len() == 0 && f.outers.len() == 0 && !f.agg && !f.win && !f.sub && !f.unnest && !f.volatile
+}
+/// The same whole numbers as another type of them, if that has them all: they are kept alike.
+fn MemCol.as_type(m: MemCol, from: Type, to: Type) -> Option<MemCol> {
+    if from.k != .Int || to.k != .Int || from.phys() != .I || to.phys() != .I || from.s == 0 && from.p == 64 || to.s == 0 && to.p == 64 { return .None }
+    let r = m.clone()
+    for x in mut r.lo.i { if !int_fits(x, to) { return .None } }
+    for x in mut r.hi.i { if !int_fits(x, to) { return .None } }
+    for g in 0..m.nulls.len() { if !m.lo.is_ok(g) && m.nulls[g] == 0 { return .None } }
+    r.lo.ty = to.clone()
+    r.hi.ty = to.clone()
+    .Some(move r)
+}
+fn free_of_made(t: Tab, col: str) fails { Err } {
+    if t.made_as(col) is .Some(_) { fail bind_err("Using generated columns in alter statement not supported") }
+    if t.reader_of(col) is .Some(x) { fail bind_err("This column is referenced by the generated column \"$x\", so its type can not be changed") }
+}
+fn free_to_drop(t: Tab, i: u64) fails { Err } {
+    let name = t.cols[i].name.clone()
+    for k in t.cons { if k.has(name) && (k.kind != "CHECK" || k.cols.len() > 1) { fail Err { kind: "Catalog", msg: "Cannot drop column \"$name\" because ${if k.apart { "it is referenced in ${low(k.kind)} constraint ${k.show()}" } else { "there is a ${k.kind} constraint that depends on it" }}" } } }
+    // An index knows its columns by their places, which the ones after this would lose.
+    let used: Vec<str> = []
+    for k in t.cons { if k.kind != "CHECK" { used.append_move(k.cols.clone()) } }
+    for x in t.idx { used.append_move(x.cols.clone()) }
+    for n in used {
+        if t.col(n) is .Some(at) { if at >= i { fail Err { kind: "Catalog", msg: "Cannot drop this column: an index depends on ${if at == i { "it" } else { "a column after it" }}!" } } }
+    }
+}
+fn free_to_change(t: Tab, col: str) fails { Err } {
+    for k in t.cons { if k.has(col) { fail bind_err("Cannot change the type of a column that has a ${if k.is_link() { FOREIGN } else if k.kind == "CHECK" { "CHECK" } else { "UNIQUE or PRIMARY KEY" }} constraint specified") } }
+}
+/// Refuses in `ALTER … USING` whatever is not worked out from the row's own columns.
+fn only_own(t: Tab, e: Expr) fails { Err } {
+    if e.k == .Star { fail bind_err("STAR expression is not supported here") }
+    if has_sub(e) { fail bind_err("cannot use subquery in alter statement") }
+    if e.k == .Func && e.over() { fail bind_err("window functions are not allowed in alter statement") }
+    if e.k == .Func && is_agg(canon(low(e.name))) { fail bind_err("aggregate functions are not allowed in alter statement") }
+    if e.k == .Func && low(e.name) == "unnest" { fail no_unnest(e) }
+    if e.k == .Col {
+        let n = e.path[if e.path.len() > 1 && eq_ci(e.path[0], t.name) && t.col(t.name) is .None { 1 } else { 0 }]
+        if t.col(n) is .None && (eq_ci(n, t.row_name()) || eq_ci(n, t.name)) { fail bind_err("Table does not contain column \"$n\" referenced in alter statement!") }
+    }
+    for k in e.kids { only_own(t, k)? }
+}
+fn Conn.rename_view(mut c: Conn, cx: Cx, name: Vec<str>, to: str) -> Answer needs { Store, Mem, std.tasks.Tasks } fails { Err } {
+    let plain = name[name.len() - 1].clone()
+    let .Some((view, i)) = cx.locate(name[0..name.len() - 1].to_vec(), plain)? else { fail Err { kind: "Catalog", msg: "View with name $plain does not exist!" } }
+    if !view { fail Err { kind: "Catalog", msg: "Can only modify view with ALTER VIEW statement" } }
+    let v = cx.cat.views[i].clone()
+    writable(cx, v.db, "ALTER")?
+    if !eq_ci(v.name, to) {
+        let there = cx.cat.views.find_index({ x => x.db == v.db && eq_ci(x.name, to) }) is .Some(_) || cx.cat.tabs.find_index({ x => x.db == v.db && eq_ci(x.name, to) }) is .Some(_)
+        if there { fail Err { kind: "Catalog", msg: "Could not rename \"${v.name}\" to \"$to\": another entry with this name already exists!" } }
+    }
+    if v.db == "temp" {
+        for x in mut c.temp.views { if eq_ci(x.name, v.name) { x.name = to.clone() } }
+        return done("Success")
+    }
+    let (lease, d) = c.take()
+    let kept = c.undo_copy(d.cat, v.db)
+    let saved = try {
+        c.claim(mut d, "", v.db, v.name)?
+        c.claim(mut d, "", v.db, to)?
+        for x in mut d.cat.views { if x.db == v.db && eq_ci(x.name, v.name) { x.name = to.clone() } }
+        c.save(v.db, d.cat)?
+    }
+    finish_ddl(mut d, move kept, saved is .Err(_))
+    c.give(move lease, move d)
+    if saved is .Err(e) { fail e.clone() }
+    done("Success")
+}
+fn Conn.rename_table(mut c: Conn, t: Tab, to: str) -> Answer needs { Store, Mem, std.tasks.Tasks } fails { Err } {
+    let cons = t.cons.clone()
+    for k in mut cons {
+        if k.kind == "CHECK" { k.text = k.renamed(t.name, t.cols, "", to)? }
+        if k.is_link() && eq_ci(k.to, t.name) { k.to = to.clone() }
+    }
+    if t.db == "temp" {
+        for x in mut c.temp.tabs { if eq_ci(x.name, t.name) {
+            x.name = to.clone()
+            x.cons = cons.clone()
+        } }
+        return done("Success")
+    }
+    let (lease, d) = c.take()
+    let kept = c.undo_copy(d.cat, t.db)
+    let saved = try {
+        c.claim(mut d, "", t.db, t.name)?
+        c.claim(mut d, "", t.db, to)?
+        c.relied(mut d)?
+        for x in mut d.cat.tabs { if x.db == t.db && eq_ci(x.name, t.name) {
+            x.name = to.clone()
+            x.cons = cons.clone()
+        } }
+        c.save(t.db, d.cat)?
+    }
+    finish_ddl(mut d, move kept, saved is .Err(_))
+    c.give(move lease, move d)
+    if saved is .Err(e) { fail e.clone() }
+    done("Success")
+}
+
+// ---------------------------------------------------------------- INSERT, UPDATE, DELETE, MERGE
+
+/// `q` behind the WITH clause of the change it is for.
+fn Cx.within(cx: Cx, q: Query) -> Query {
+    if cx.with.len() == 0 { return q.clone() }
+    let f = From {}
+    f.sub.push(q.clone())
+    let r = all_of(move f)
+    r.ctes = cx.with.clone()
+    r
+}
+/// Whether the WITH clause of a statement changes something.
+fn with_changes(st: Stmt) -> bool {
+    match st {
+        .Select { q } => q.ctes.find_index({ x => x.change.len() > 0 }) is .Some(_),
+        .Change { c } => c.ctes.find_index({ x => x.change.len() > 0 }) is .Some(_),
+        _ => false,
+    }
+}
+/// Makes the changes in a statement's WITH clause one after the other and then runs the statement: all of it or nothing.
+fn Conn.in_steps(mut c: Conn, st: Stmt, args: Vec<(str, Expr)>, set: Settings, words: Vec<str>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let own = c.tx == 0
+    if own {
+        c.began = c.time()
+        c.begin()?
+    }
+    let r = try c.steps(st, args, set, words)
+    c.aside = []
+    if own { c.end(r is .Err(_))? }
+    r?
+}
+fn Conn.steps(mut c: Conn, st: Stmt, args: Vec<(str, Expr)>, set: Settings, words: Vec<str>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let ctes = match st {
+        .Select { q } => q.ctes.clone(),
+        .Change { c: ch } => ch.ctes.clone(),
+        _ => [],
+    }
+    let past: Vec<Cte> = []
+    for x in ctes {
+        if x.change.len() == 0 {
+            past.push(x.clone())
+            continue
+        }
+        let ch = x.change[0].clone()
+        ch.ctes = past.clone()
+        let a = c.change(ch, args, set, words)?
+        let defs: Vec<ColDef> = []
+        for i in 0..a.types.len() { defs.push(ColDef { name: "c$i", ty: a.types[i].clone() }) }
+        let id = Mem.fresh()
+        c.held.push(id)
+        let t = Tab.make("temp", "\x01${c.aside.len()}", move defs, id)
+        let f = From { name: t.name.clone(), quals: ["temp"], alias: x.name.clone(), cols: a.names.clone() }
+        for y in c.rest(mut a)? { if y.n > 0 { t.add(y.clone(), 1)? } }
+        c.aside.push(move t)
+        past.push(Cte { name: x.name.clone(), cols: x.cols.clone(), q: all_of(move f) })
+    }
+    let a = match st {
+        .Select { q } => {
+            let r = q.clone()
+            r.ctes = move past
+            c.step(.Select { q: r }, args, set, words)?
+        }
+        .Change { c: ch } => {
+            let r = ch.clone()
+            r.ctes = move past
+            c.change(r, args, set, words)?
+        }
+        _ => fail unsupported("this statement with a change in its WITH clause"),
+    }
+    let kind = a.kind.clone()
+    let names = a.names.clone()
+    let types = a.types.clone()
+    let whole = merge_chunks(c.rest(mut a)?, types)
+    let r = fixed(names, move whole.cols)?
+    r.kind = kind
+    r
+}
+
+fn Tab.returning_table(t: Tab, merge: bool) -> Tab {
+    let x = t.bare()
+    if merge {
+        let at = x.cols.len()
+        x.meta.mem.insert(at, MemCol.new(t_str())) ?? ()
+        x.meta.fields.insert(at, Field { name: "merge_action", ty: t_str(), secret: true }) ?? ()
+    }
+    x
+}
+fn Cx.return_sql(mut cx: Cx, ch: Change, t: Tab, first: i64) -> str {
+    cx.ret = "returning statements"
+    cx.ret_ids = ch.act == .Delete && !ch.merge
+    let old = if ch.act == .Insert && !ch.merge && ch.clash.len() == 0 { " WHERE ${quote(t.row_name())} >= $first" } else { "" }
+    "SELECT ${ch.ret} FROM ${cx.aimed(t, ch)}$old"
+}
+fn Conn.change(mut c: Conn, ch: Change, args: Vec<(str, Expr)>, set: Settings, words: Vec<str>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let cx = c.cx(with_kin(words), set)
+    let what = change_kind(ch)
+    if ch.act != .Insert && ch.table.len() == 1 && ch.ctes.find_index({ x => eq_ci(x.name, ch.table[0]) }) is .Some(_) { fail bind_err("Can only ${low(what)} base table") }
+    let t = target(cx, ch.table, what)?
+    c.writes(cx.cat, t.db)?
+    cx.writing = t.db.clone()
+    cx.with = ch.ctes.clone()
+    let was = t.age
+    let seen: Vec<Chunk> = []
+    let count: u64 = 0
+    let first = t.next
+    // Refuse a second database or a read-only file before a default or the statement itself can advance a sequence.
+    if ch.ret != "" && cx.cat.seqs.any({ s => s.db != "temp" && (
+        t.db != "temp" && base_of(s.db) != base_of(t.db) || cx.cat.files.any({ f => f.read_only && f.name == base_of(s.db) })
+    ) }) {
+        let probe = cx.clone()
+        let i = probe.cat.tabs.find_index({ y => y.db == t.db && y.name == t.name }) ?? 0
+        probe.cat.tabs[i] = t.returning_table(ch.merge)
+        let sql = probe.return_sql(ch, t, first)
+        let p = bind_query(mut probe, parse_text(sql, args)?)?
+        if probe.numbered { probe.ask_first(mut p)? }
+    }
+    c.relies = []
+    c.struck = if t.cons.find_index({ k => k.is_link() }) is .Some(_) || cx.heirs(t).len() > 0 { [Struck {}] } else { [] }
+    let set = t.touched(ch)
+    c.fresh = if set.len() > 0 && t.rules().find_index({ k => k.is_key() && set.find_index({ s => k.has(s) }) is .Some(_) }) is .Some(_) { [Fresh {}] } else { [] }
+    if ch.merge { count = c.merge(mut cx, mut t, ch, args, mut seen)? } else if ch.act == .Insert { count = c.insert(mut cx, mut t, ch, args, mut seen)? } else { count = c.rewrite(mut cx, mut t, ch, args, mut seen)? }
+    let over = ch.clash.len() > 0
+    if count > 0 {
+        c.keep_cons(cx, t, first, set, c.fresh.try_pop() ?? Fresh { many: true })?
+        c.keep_links(cx, t, first)?
+    }
+    if t.made.len() > 0 && t.next > first { c.try_made(cx, t, first)? }
+    let r: Option<Answer> = .None
+    if ch.ret != "" {
+        // The rows concerned, as a table of their own under the same name.
+        let x = t.returning_table(ch.merge)
+        if ch.merge {
+            x.id = Mem.fresh()
+            c.held.push(x.id)
+            for s in seen {
+                let cols = s.cols.clone()
+                cols.push(Col { ty: t_big(), n: s.n, i: Vec.filled(s.n, 0) })
+                x.push_group(s.n, put_all(x.id, move cols, [], 1)?)
+            }
+        } else if ch.act == .Insert && !over {
+            let last = t.cols.len()
+            for g in 0..t.meta.sizes.len() { if t.meta.mem[last].hi.i[g] >= first { x.keep_group(t, g) } }
+        } else {
+            x.id = Mem.fresh()
+            c.held.push(x.id)
+            for s in seen { if ch.act == .Delete { x.push_group(s.n, put_all(x.id, s.cols.clone(), [], 1)?) } else { x.add(s.clone(), 1)? } }
+        }
+        let i = cx.cat.tabs.find_index({ y => y.db == t.db && y.name == t.name }) ?? 0
+        cx.cat.tabs[i] = move x
+        cx.files = []
+        cx.with = []
+        // A default may have advanced a sequence since the statement took its catalog snapshot.
+        if cx.cat.seqs.len() > 0 {
+            let (lease, d) = c.take()
+            go_on(d.cat, mut cx.cat)
+            c.give(move lease, move d)
+            go_on(c.temp, mut cx.cat)
+        }
+        let sql = cx.return_sql(ch, t, first)
+        let a = c.query(mut cx, sql, args)?
+        r = .Some(move a)
+    }
+    if count > 0 {
+        let id = t.id
+        if t.compact(cx.set.temp_dir())? { c.held.push(t.id) }
+        let _ = id
+        c.publish(move t, was, true)?
+    }
+    if r is .Some(a) {
+        a.kind = what
+        return move a
+    }
+    let a = count_answer(count)?
+    a.kind = what
+    a
+}
+
+/// Omitted columns and UPDATE defaults look beside the table. An explicit DEFAULT in VALUES binds in the caller's path.
+fn ColDef.default_sql(d: ColDef, in_values: bool = false) -> str {
+    if d.dflt == "" { return "NULL" }
+    "\"${if in_values { OF_VALUE } else { OF_DEFAULT }}\"((${d.dflt}))"
+}
+/// A macro can hide a sequence call or stand in its place. Decide when to draw numbers from the bound expression.
+fn Cx.merge_default(cx: Cx, sql: str) -> Expr needs { Store } fails { Err } {
+    let own = cx.clone()
+    own.ret = "DEFAULT values"
+    own.scopes.push(Scope { fields: [] })
+    bind_expr(mut own, value_of_text(sql)?)?
+}
+fn cast_text(e: str, ty: Type) -> str { "CAST($e AS ${readable(ty)})" }
+
+fn Conn.insert(mut c: Conn, mut cx: Cx, mut t: Tab, ch: Change, args: Vec<(str, Expr)>, mut seen: Vec<Chunk>) -> u64 needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    // The table's column each value goes to.
+    let into: Vec<u64> = []
+    for n in ch.cols {
+        let .Some(i) = t.col(n) else { fail no_target(t, n) }
+        if into.contains(i) { fail bind_err("Duplicate column name \"$n\" in INSERT") }
+        into.push(i)
+    }
+    if ch.cols.len() == 0 && !ch.by_name { for i in 0..t.cols.len() { into.push(i) } }
+    let body: Vec<Query> = []
+    if ch.body.len() > 0 {
+        let q = ch.body[0].clone()
+        let n: u64 = 0
+        let is_values = q.body.len() > 0 && q.body[0].select.len() > 0 && q.body[0].select[0].values.len() > 0
+        if is_values { n = q.body[0].select[0].values[0].len() } else {
+            let probe = cx.clone()
+            let p = bind_query(mut probe, cx.within(q))?
+            cx.looked = std.mem.take(mut probe.looked)
+            n = p.fields.len()
+            if ch.by_name { for f in p.fields {
+                let .Some(i) = t.col(f.name) else { fail no_target(t, f.name) }
+                if into.contains(i) { fail bind_err("Duplicate column name \"${f.name}\" in INSERT") }
+                into.push(i)
+            } }
+        }
+        if n != into.len() {
+            if ch.cols.len() > 0 { fail bind_err("Column name/value mismatch for insert on \"${t.name}\": expected ${into.len()} columns but $n values were supplied") }
+            fail bind_err("table \"${t.name}\" has ${t.cols.len()} columns but $n values were supplied")
+        }
+        if is_values {
+            let rows = std.mem.take(mut q.body[0].select[0].values)
+            for r in rows { if r.len() != n { fail bind_err("VALUES lists must all be the same length") } }
+            for (r, k) in ch.dflts {
+                let d = t.cols[into[k]].default_sql(true)
+                let s = parser(d, args)?
+                rows[r][k] = parse_expr(mut s)?
+            }
+            // Each value becomes its column's type by itself, not by way of what the list has in common.
+            for r in mut rows { for k in 0..n { r[k] = e_cast(r[k].clone(), t.cols[into[k]].ty) } }
+            q.body[0].select[0].values = move rows
+        }
+        body.push(move q)
+    } else { into = [] }
+    let names: Vec<str> = []
+    for k in 0..into.len() { names.push("c$k") }
+    let items: Vec<str> = []
+    for i in 0..t.cols.len() {
+        items.push(cast_text(if into.find_index({ x => x == i }) is .Some(k) { "c$k" } else { t.cols[i].default_sql() }, t.cols[i].ty))
+    }
+    let q = parse_text("SELECT ${std.text.join(items, ", ")}${if body.len() > 0 { " FROM (SELECT 1) AS v(${std.text.join(names, ", ")})" } else { "" }}", args)?
+    // What errors call the columns that come from others by name.
+    let said: Vec<str> = Vec.filled(into.len(), "")
+    if body.len() > 0 && body[0].body.len() > 0 && body[0].body[0].select.len() > 0 {
+        let from = body[0].body[0].select[0].items.clone()
+        if from.find_index({ x => has_star(x) || x.k == .Star }) is .None { for k in 0..from.len().min_with(into.len()) { if from[k].k == .Col { said[k] = if from[k].alias != "" { from[k].alias.clone() } else { from[k].path[from[k].path.len() - 1].clone() } } } }
+    }
+    if body.len() > 0 { q.body[0].select[0].from[0].sub = move body }
+    q.ctes = cx.with.clone()
+    let p = bind_query(mut cx, q)?
+    for e in mut p.exprs { if e.path.len() > 0 && e.k == .Cast {
+        let k = names.find_index({ x => x == e.path[0] })
+        if k is .Some(i) { e.path = if said[i] == "" { [] } else { [said[i].clone()] } }
+    } }
+    // The casts belong to the query's own projection if that has nothing but columns, which matters to what `hand_casts` does.
+    if p.k == .Project && p.kids[0].k == .Project && p.kids[0].path == "" && p.kids[0].exprs.find_index({ e => e.k != .Ref }) is .None {
+        let q = kid(mut p)
+        for e in mut p.exprs { inline_refs(mut e, q.exprs) }
+        p.kids.push(kid(mut q))
+    }
+    let a = c.open(mut cx, move p)?
+    a.start()?
+    if ch.clash.len() > 0 {
+        let threads = a.threads
+        let rows = merge_chunks(c.rest(mut a)?, t.types())
+        return c.insert_over(cx, mut t, ch, rows, into, args, threads, mut seen)?
+    }
+    c.fill(mut t, mut a, cx.set, cx.kept, false)?
+}
+
+/// Sorts found rows by number, keeping the last of those found twice, or of those that `goes` says are dropped, if one is.
+fn last_of_each(ids: Vec<i64>, goes: Vec<bool>) -> Option<Vec<u32>> needs { Mem } {
+    if Mem.ascend(ids) != 0 { return .None }
+    let order: Vec<u32> = range_u(0, ids.len())
+    std.slice.sort_by(mut order, { a, b => if ids[a.to_u64()] != ids[b.to_u64()] { cmp_i(ids[a.to_u64()], ids[b.to_u64()]) } else if goes.len() > 0 && goes[a.to_u64()] != goes[b.to_u64()] { if goes[a.to_u64()] { .Greater } else { .Less } } else { cmp_i(a.to_i64(), b.to_i64()) } })
+    let out: Vec<u32> = []
+    for i in 0..order.len() { if i + 1 == order.len() || ids[order[i].to_u64()] != ids[order[i + 1].to_u64()] { out.push(order[i]) } }
+    .Some(out)
+}
+/// The numbers of rows in the first column of a chunk, which gives them away.
+fn Chunk.give_ids(mut c: Chunk) -> Vec<i64> {
+    let x = std.mem.replace(mut c.cols[0], Col.new(t_big()))
+    let y = x.flat()
+    std.mem.take(mut y.i)
+}
+/// Edits with the rows and the new values of `y`, whose values begin at column `at`.
+fn Edits.of(move y: Chunk, at: u64, set: Vec<u64>) -> Edits {
+    let e = Edits { ids: y.give_ids(), gone: [], set: set.clone(), vals: [] }
+    for k in 0..set.len() { e.vals.push(std.mem.replace(mut y.cols[at + k], Col.new(t_null()))) }
+    e
+}
+
+/// What a change reads beside its table cannot read the table in turn.
+fn by_itself(cx: Cx, ch: Change, args: Vec<(str, Expr)>) needs { Store } fails { Err } {
+    if !ch.from.contains("(") { return }
+    let probe = cx.clone()
+    let _ = bind_query(mut probe, cx.within(parse_text("SELECT * FROM ${ch.from}", args)?))?
+}
+/// UPDATE and DELETE.
+fn Conn.rewrite(mut c: Conn, mut cx: Cx, mut t: Tab, ch: Change, args: Vec<(str, Expr)>, mut seen: Vec<Chunk>) -> u64 needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    by_itself(cx, ch, args)?
+    let set: Vec<u64> = []
+    let items: Vec<str> = ["${cx.whom(t, ch)}.${quote(t.row_name())}"]
+    let types: Vec<Type> = [t_big()]
+    for (n, e) in ch.sets {
+        let .Some(i) = t.col(n) else { fail no_update(t, n) }
+        if set.contains(i) { fail bind_err("Multiple assignments to same column \"$n\"") }
+        set.push(i)
+        if e != "" {
+            // On its own first, as a parenthesis may end early in it.
+            let _ = parse_text("SELECT ($e)", args)?
+        }
+        items.push(cast_text(if e == "" { t.cols[i].default_sql() } else { "\"$OF_SET\"(($e))" }, t.cols[i].ty))
+        types.push(t.cols[i].ty.clone())
+    }
+    if ch.act == .Delete && ch.from == "" && ch.wher == "" && ch.ret == "" && c.struck.len() == 0 && c.planned == "" {
+        // Nobody asks which rows they are when all go. EXPLAIN does, for it has to stop where the plan is.
+        let n = t.meta.rows
+        if n > 0 { t = t.bare() }
+        return n
+    }
+    let from = if ch.from == "" { "" } else { ", ${ch.from}" }
+    let cond = if ch.wher == "" { "" } else { " WHERE (${ch.wher})" }
+    let whole = draws(items) || draws([ch.wher.clone(), ch.from.clone()])
+    // The rows of one table come in order. A join may bring them in any.
+    let by = if whole || (ch.from == "" && !low(ch.wher).contains("select") && !low(std.text.join(items, " ")).contains("select")) { "" } else { " ORDER BY 1" }
+    let a = c.query(mut cx, "SELECT ${std.text.join(items, ", ")} FROM ${cx.aimed(t, ch)}$from$cond$by", args)?
+    a.start()?
+    let x = Editing { r: t.bare() }
+    let was = Mem.size(t.id)
+    let more: u64 = 0
+    let some = Batch { whole }
+    let count: u64 = 0
+    let done: u64 = 0
+    let swaps = c.struck.len() > 0 && (ch.act == .Delete || t.swaps(set, ch.ret != ""))
+    while !some.over {
+        count += c.batch(mut a, types, mut some)?
+        let all = std.mem.replace(mut some.c, Chunk { n: 0, cols: [] })
+        let ids = all.give_ids()
+        let sel = last_of_each(ids, [])
+        all.cols[0].n = ids.len()
+        all.cols[0].i = move ids
+        // A batch whose rows come once each needs no copy beside its edits.
+        let e = if sel is .Some(s) { Edits.of(all.take(s), 1, set) } else { Edits.of(std.mem.replace(mut all, Chunk { n: 0, cols: [] }), 1, set) }
+        let n = e.ids.len()
+        let shown = seen.len()
+        for k in 0..e.set.len() { if n > 0 && t.cols[e.set[k]].not_null && e.vals[k].has_nulls() { fail Err { kind: "Constraint", msg: "NOT NULL constraint failed: ${t.name}.${t.cols[e.set[k]].name}" } } }
+        let k = t.edit(mut x, e, some.over, a.threads, ch.ret != "", mut seen)?
+        done += k
+        if swaps { c.strikes(e.ids[0..k], e.ids[0..if ch.act == .Update { k } else { 0 }]) }
+        for f in mut c.fresh { f.note(e.ids[0..k]) }
+        if ch.act == .Delete && ch.ret != "" {
+            // The numbers of the rows that go come along.
+            let at: u64 = 0
+            for i in shown..seen.len() {
+                seen[i].cols.push(Col { ty: t_big(), n: seen[i].n, i: e.ids[at..at + seen[i].n].to_vec() })
+                at += seen[i].n
+            }
+        }
+        some.c = if sel is .Some(_) { left_over(mut all, n, e, k) } else { e.rest(k) }
+        // Every match comes back, though only the last one of a row stays.
+        if ch.act == .Update && ch.ret != "" && k < all.n { again(mut seen, shown, t.types(), e, all.cols[0], all.cols[1..].to_vec()) }
+        if !some.over { c.stored_more(a, cx.set, mut t, mut x, was, mut more)? }
+    }
+    if count == 0 { return 0 }
+    t = move x.r
+    if ch.act == .Delete { done } else { count }
+}
+fn Conn.strikes(mut c: Conn, gone: [i64], back: [i64]) {
+    for s in mut c.struck {
+        for x in gone { s.gone.push(x) }
+        for x in back { s.back.push(x) }
+    }
+}
+fn with_kin(words: Vec<str>) -> Vec<str> {
+    let r = words.clone()
+    r.push(KIN.clone())
+    r
+}
+/// Whether an expression among these draws numbers from a sequence, which only happens in the outermost list of a query.
+fn draws(es: Vec<str>) -> bool { es.find_index({ e => low(e).contains("nextval") || low(e).contains("setval") }) is .Some(_) }
+
+/// Rows of a query as many at a time as there is room for, or all of them when `whole`.
+struct Batch { whole: bool, c: Chunk = Chunk { n: 0, cols: [] }, over: bool = false, held: u64 = 0 }
+/// Adds the next rows to those that are left in `b.c`, and returns how many it read.
+fn Conn.batch(mut c: Conn, mut a: Answer, types: Vec<Type>, mut b: Batch) -> u64 needs { Store, Mem, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    let most = a.rows[0].r.lim.memory
+    let room = if most == 0 { WIDE } else { WIDE.min_with(most / 8) }
+    let left = b.c.bytes()
+    a.rows[0].r.give_back(b.held - left.min_with(b.held))
+    b.held = left.min_with(b.held)
+    let cs: Vec<Chunk> = []
+    let before = std.mem.replace(mut b.c, Chunk { n: 0, cols: [] })
+    // Numbers of rows alone all go into one piece of memory, which serves for every batch.
+    let alone = types.len() == 1
+    let ids = if alone && before.cols.len() == 1 { before.give_ids() } else { [] }
+    if before.n > 0 && !alone { cs.push(move before) }
+    let rows: u64 = 0
+    let bytes: u64 = 0
+    while b.whole || rows == 0 || (rows < MORSEL && bytes < room) {
+        let .Some(x) = c.pull(mut a)? else {
+            b.over = true
+            break
+        }
+        let n = x.bytes()
+        a.rows[0].r.hold(n)?
+        b.held += n
+        bytes += n
+        rows += x.n
+        if alone { ids.append_copy(x.give_ids()) } else { cs.push(move x) }
+    }
+    b.c = if alone { Chunk { n: ids.len(), cols: [Col { ty: types[0].clone(), n: ids.len(), i: move ids }] } } else { merge_chunks(move cs, types) }
+    rows
+}
+
+fn Edits.goes(e: Edits, i: u64) -> bool { if e.gone.len() > 0 { e.gone[i] } else { e.set.len() == 0 } }
+/// The edits past the first `k` as a batch once more.
+fn Edits.rest(mut e: Edits, k: u64) -> Chunk {
+    let n = e.ids.len()
+    if e.vals.len() == 0 {
+        let ids = std.mem.take(mut e.ids)
+        for i in k..n { ids[i - k] = ids[i] }
+        ids.truncate(n - k)
+        return Chunk { n: n - k, cols: [Col { ty: t_big(), n: n - k, i: move ids }] }
+    }
+    if k == n { return Chunk { n: 0, cols: [] } }
+    let c = Chunk { n: n - k, cols: [Col { ty: t_big(), n: n - k, i: if k == 0 { std.mem.take(mut e.ids) } else { e.ids[k..n].to_vec() } }] }
+    for v in mut e.vals { c.cols.push(if k == 0 { std.mem.replace(mut v, Col.new(t_null())) } else { v.slice(k, n) }) }
+    c
+}
+/// Takes the matches that come again out of those a batch had: all of rows past the first `k` of `n` edits.
+fn left_over(mut all: Chunk, n: u64, e: Edits, k: u64) -> Chunk {
+    if k == n { return Chunk { n: 0, cols: [] } }
+    let ids = all.cols[0].clone().flat().i
+    let (lo, hi) = (0u64, all.n)
+    while lo < hi { if ids[(lo + hi) / 2] < e.ids[k] { lo = (lo + hi) / 2 + 1 } else { hi = (lo + hi) / 2 } }
+    let more = all.rows(lo, all.n)
+    all = all.rows(0, lo)
+    more
+}
+/// The changed rows once for every match, each with the values that match gave. They are in `seen` from chunk `shown` on.
+fn again(mut seen: Vec<Chunk>, shown: u64, types: Vec<Type>, e: Edits, ids: Col, vals: Vec<Col>) {
+    let own: Vec<Chunk> = []
+    while seen.len() > shown { if seen.try_pop() is .Some(c) { own.push(move c) } }
+    own.reverse()
+    let one = merge_chunks(move own, types)
+    let at: Vec<u32> = []
+    for id in ids.clone().flat().i {
+        let (lo, hi) = (0u64, e.ids.len())
+        while lo + 1 < hi { if e.ids[(lo + hi) / 2] <= id { lo = (lo + hi) / 2 } else { hi = (lo + hi) / 2 } }
+        at.push(lo.to_u32())
+    }
+    let r = one.take(at)
+    for k in 0..e.set.len() { r.cols[e.set[k]] = vals[k].clone() }
+    seen.push(move r)
+}
+/// What the columns of MERGE's source are qualified with.
+fn source_name(from: str, args: Vec<(str, Expr)>) -> str fails { Err } {
+    let q = parse_text("SELECT * FROM $from", args)?
+    let f = q.body[0].select[0].from[0]
+    if f.alias != "" { f.alias.clone() } else if f.name != "" { f.name.clone() } else { "unnamed_subquery" }
+}
+
+/// `e` as clause `w` of a MERGE into `t` reads it: a row without a partner has only its own side's columns.
+fn of_side(t: Tab, w: When, e: str) -> str {
+    "\"${if w.side == 0 { OF_BOTH } else if w.side == 1 { OF_SOURCE } else { OF_TABLE }}\"(($e), ${quote(t.row_name())})"
+}
+/// All columns of MERGE's source and the columns of the table they go to: by their place unless BY NAME is asked for.
+fn whole_source(cx: Cx, t: Tab, w: When, theirs: Vec<Field>, src: str) -> Vec<(u64, str)> fails { Err } {
+    if w.side == 2 { fail bind_err("Referenced table \"${src[..src.len() - 1]}\" not found!") }
+    let out: Vec<(u64, str)> = []
+    for i in 0..theirs.len() { if theirs[..i].find_index({ f => eq_ci(f.name, theirs[i].name) }) is .Some(_) { fail unsupported("MERGE from a source with two columns called \"${theirs[i].name}\"") } }
+    if !w.by_name && theirs.len() != t.cols.len() { fail bind_err(if w.act == .Update { "Data provided for UPDATE did not match column count in table - expected ${t.cols.len()} columns but got ${theirs.len()}" } else { "table \"${t.name}\" has ${t.cols.len()} columns but ${theirs.len()} values were supplied" }) }
+    for i in 0..theirs.len() {
+        let to = i
+        if w.by_name {
+            let .Some(j) = t.col(theirs[i].name) else { fail bind_err(if w.act == .Update { "Referenced update column ${theirs[i].name} not found in table!" } else { "Table \"${t.name}\" does not have a column with name \"${theirs[i].name}\"" }) }
+            to = j
+        }
+        out.push((to, "$src${quote(theirs[i].name)}"))
+    }
+    out
+}
+
+/// How the names of MERGE's columns begin that draw numbers.
+const DRAWN: str = "\"\x01drawn_"
+fn Conn.merge(mut c: Conn, mut cx: Cx, mut t: Tab, ch: Change, args: Vec<(str, Expr)>, mut seen: Vec<Chunk>) -> u64 needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let me = cx.whom(t, ch)
+    // The source's own columns, for the forms that take them all by name.
+    let theirs: Vec<Field> = []
+    if ch.whens.find_index({ w => w.star }) is .Some(_) || ch.cols.len() > 0 {
+        let probe = cx.clone()
+        theirs = bind_query(mut probe, cx.within(parse_text("SELECT * FROM ${ch.from}", args)?))?.fields
+    } else { by_itself(cx, ch, args)? }
+    let src = "${quote(source_name(ch.from, args)?)}."
+    let on = if ch.cols.len() == 0 { "ON (${ch.wher})" } else {
+        let all: Vec<str> = []
+        for n in ch.cols { all.push(quote(n)) }
+        "USING (${std.text.join(all, ", ")})"
+    }
+    let nr = "$me.${quote(t.row_name())}"
+    let mine = "$nr IS NOT NULL"
+    // Beside the source stands a column that no query can name, which a row without a partner in it lacks.
+    let there = "\"$OF_SOURCE\".\"\x01found\""
+    let other = "$there IS NOT NULL"
+    // Which clause a row falls to: the first whose conditions hold.
+    let tests: Vec<str> = []
+    let left = false
+    let right = false
+    for w in ch.whens {
+        let side = if w.side == 0 { "$mine AND $other" } else if w.side == 1 { "$nr IS NULL" } else { "$there IS NULL" }
+        if w.side == 1 { right = true }
+        if w.side == 2 { left = true }
+        tests.push(if w.cond == "" { side } else { "$side AND ${of_side(t, w, w.cond)}" })
+    }
+    let set: Vec<u64> = []
+    let sets: Vec<Vec<(u64, str)>> = []
+    for w in ch.whens {
+        let mine: Vec<(u64, str)> = []
+        if w.act == .Update {
+            if w.star { mine = whole_source(cx, t, w, theirs, src)? } else { for (n, e) in w.sets {
+                let .Some(i) = t.col(n) else { fail no_update(t, n) }
+                mine.push((i, if e == "" { t.cols[i].default_sql() } else { of_side(t, w, e) }))
+            } }
+            for (i, _) in mine { if !set.contains(i) { set.push(i) } }
+        } else if w.act == .Insert {
+            if w.star { mine = whole_source(cx, t, w, theirs, src)? } else if !w.plain {
+                let n = if w.cols.len() > 0 { w.cols.len() } else { t.cols.len() }
+                if n != w.vals.len() { fail bind_err("Column name/value mismatch for insert on \"${t.name}\": expected $n columns but ${w.vals.len()} values were supplied") }
+                for k in 0..n {
+                    let i = k
+                    if w.cols.len() > 0 {
+                        let .Some(j) = t.col(w.cols[k]) else { fail no_target(t, w.cols[k]) }
+                        i = j
+                    }
+                    // A DEFAULT that stands there takes its number for every row too, and a column that is left out only for the new ones.
+                    mine.push((i, of_side(t, w, if w.vals[k] == "" { t.cols[i].default_sql(true) } else { w.vals[k].clone() })))
+                }
+            }
+        }
+        sets.push(move mine)
+    }
+    std.slice.sort(mut set)
+    let how = if left && right { "FULL" } else if left { "LEFT" } else if right { "RIGHT" } else { "INNER" }
+    let joined = "${cx.aimed(t, ch)} $how JOIN (${ch.from} CROSS JOIN (SELECT TRUE AS \"\x01found\") AS \"$OF_SOURCE\") $on"
+    // Bind explicit expressions against both sides: a macro may take numbers even when its arguments include source columns.
+    let drawn: Vec<str> = []
+    if cx.cat.seqs.len() > 0 {
+        let values: Vec<str> = []
+        let places: Vec<(u64, u64)> = []
+        for side in [2u64, 1, 0] { for k in 0..sets.len() { if ch.whens[k].side == side { for l in 0..sets[k].len() {
+            values.push("${sets[k][l].1} AS $DRAWN${places.len()}\"")
+            places.push((k, l))
+        } } } }
+        if values.len() > 0 {
+            let probe = cx.clone()
+            let q = parse_text("SELECT ${std.text.join(values, ", ")} FROM $joined", args)?
+            q.ctes = cx.with.clone()
+            let p = bind_query(mut probe, q)?
+            if p.exprs.len() != places.len() { fail unsupported("MERGE expressions with multiple columns") }
+            for i in 0..places.len() { if takes_next(p.exprs[i]) {
+                let (k, l) = places[i]
+                drawn.push(values[i].clone())
+                sets[k][l] = (sets[k][l].0, "$DRAWN$i\"")
+            } }
+        }
+    }
+    let pick = "CASE"
+    let fault = "CASE"
+    for k in 0..tests.len() {
+        let w = ch.whens[k]
+        pick = "$pick WHEN ${tests[k]} THEN $k"
+        if w.fault.len() > 0 {
+            let said = "Merge error condition WHEN ${if w.side == 0 { "MATCHED" } else if w.side == 1 { "NOT MATCHED" } else { "NOT MATCHED BY SOURCE" }}${if w.cond == "" { "" } else { " AND ${show(value_of_text(w.cond)?)}" }}"
+            fault = "$fault WHEN ${tests[k]} THEN ${e_text(said)}${if w.fault[0] == "" { "" } else { " || ': ' || coalesce(CAST(${of_side(t, w, w.fault[0])} AS VARCHAR), 'NULL')" }}"
+        } else { fault = "$fault WHEN ${tests[k]} THEN NULL" }
+    }
+    pick = "$pick END"
+    let items: Vec<str> = [nr.clone(), "$pick AS \"\x01act\""]
+    let types: Vec<Type> = [t_big(), t_i32()]
+    // By item, the clauses that have a drawn value for it.
+    let late: Vec<str> = ["", ""]
+    for i in set {
+        let e = "CASE"
+        let own = ""
+        for k in 0..tests.len() {
+            let v = "$me.${quote(t.cols[i].name)}"
+            for (j, x) in sets[k] { if j == i { v = x.clone() } }
+            // Of a row that is dropped RETURNING shows what it was.
+            if ch.whens[k].act != .Update && ch.whens[k].act != .Delete { v = "NULL" }
+            if v.starts_with(DRAWN) {
+                own = "$own WHEN $k THEN ${cast_text(v, t.cols[i].ty)}"
+                v = "NULL"
+            }
+            e = "$e WHEN ${tests[k]} THEN ${cast_text(v, t.cols[i].ty)}"
+        }
+        items.push("$e END")
+        late.push(move own)
+        types.push(t.cols[i].ty.clone())
+    }
+    let adds = ch.whens.find_index({ w => w.act == .Insert }) is .Some(_)
+    let fill: Vec<(u64, Expr)> = []
+    let open: Vec<Vec<bool>> = []
+    let numbers: Vec<str> = []
+    // MERGE validates the table's defaults even if every clause supplies its own values or deletes rows.
+    for i in 0..t.cols.len() {
+        if t.cols[i].dflt == "" { continue }
+        let v = cast_explicit(cx.merge_default(t.cols[i].default_sql())?, t.cols[i].ty)?
+        if !adds || cx.cat.seqs.len() == 0 { continue }
+        let own: Vec<bool> = Vec.filled(tests.len(), false)
+        for k in 0..sets.len() { own[k] = ch.whens[k].act == .Insert && sets[k].find_index({ x => x.0 == i }) is .None }
+        if !own.contains(true) { continue }
+        // Deferred defaults skip the query optimizer. Use its sequence rules here too.
+        let env = cx.env()?
+        env.numbers = true
+        fold(mut v, env)
+        if open_in(v) { fail nextval_err() }
+        add_seqs(v, mut numbers)
+        fill.push((i, move v))
+        open.push(move own)
+    }
+    // When a default takes numbers, even defaults that don't must run in column order beside it.
+    if numbers.len() == 0 { fill = []; open = [] }
+    if adds { for i in 0..t.cols.len() {
+        let d = if fill.len() > 0 { "NULL" } else { t.cols[i].default_sql() }
+        let e = "CASE"
+        let some = false
+        let from = ""
+        for k in 0..tests.len() {
+            let v = "NULL"
+            if ch.whens[k].act == .Insert {
+                v = d.clone()
+                for (j, x) in sets[k] { if j == i { v = x.clone() } }
+            }
+            if v.starts_with(DRAWN) {
+                from = "$from WHEN $k THEN ${cast_text(v, t.cols[i].ty)}"
+                v = "NULL"
+            }
+            if v != "NULL" { some = true }
+            e = "$e WHEN ${tests[k]} THEN ${cast_text(v, t.cols[i].ty)}"
+        }
+        items.push(if some { "$e END" } else { cast_text("NULL", t.cols[i].ty) })
+        late.push(move from)
+        types.push(t.cols[i].ty.clone())
+    } }
+    let wide = items.len()
+    let faults = ch.whens.find_index({ w => w.fault.len() > 0 }) is .Some(_)
+    if faults {
+        items.push("$fault END")
+        types.push(t_str())
+        late.push("")
+    }
+    // Matching and filtering remove rows from the middle of a vector. Keep its number before either the filter or the sort.
+    let vectors = numbers.len() > 1 || numbers.len() > 0 && fill.len() > 1
+    if vectors {
+        items.push("(\"$OF_VECTOR\"() OVER () - 1) // $VECTOR")
+        types.push(t_big())
+        late.push("")
+    }
+    let act = "\"\x01act\""
+    let top = "*"
+    let split = fill.len() > 0 && ch.whens.filter({ w => w.act == .Insert }).len() > 1
+    let order = "1 ASC NULLS LAST"
+    if split && drawn.len() == 0 {
+        items[0] = "$nr AS \"\x01old\""
+        order = "$order, CASE WHEN \"\x01old\" IS NULL THEN $act END ASC"
+    }
+    if vectors { order = "$order, ${types.len()} ASC" }
+    if drawn.len() > 0 {
+        let all: Vec<str> = []
+        for k in 0..items.len() {
+            let name = if k == 1 { act.clone() } else { "\"\x01item_$k\"" }
+            if k != 1 { items[k] = "${items[k]} AS $name" }
+            all.push(if late[k] == "" { move name } else { "CASE $act${late[k]} ELSE $name END" })
+        }
+        top = std.text.join(all, ", ")
+        for d in move drawn { items.push(move d) }
+    }
+    let sql = "SELECT $top FROM (SELECT ${std.text.join(items, ", ")} FROM $joined) AS r WHERE $act IS NOT NULL"
+    let whole = top != "*" || draws([sql.clone()])
+    cx.merges = whole
+    // Changed rows come in the table's order, and new ones after them.
+    let a = c.query(mut cx, if whole { sql } else { "$sql ORDER BY $order" }, args)?
+    a.start()?
+    let threads = a.threads
+    let some = Batch { whole }
+    let count: u64 = 0
+    let want = ch.ret != ""
+    let next = Editing { r: t.bare() }
+    let was = Mem.size(t.id)
+    let more: u64 = 0
+    let edited = false
+    let drops = ch.whens.find_index({ w => w.act == .Delete }) is .Some(_)
+    // By clause, whether its rows go and come back.
+    let swaps: Vec<bool> = []
+    for l in sets { swaps.push(t.swaps(l.map({ x => x.0 }), want)) }
+    while !some.over {
+        let had = some.c.n
+        c.batch(mut a, types, mut some)?
+        let x = std.mem.replace(mut some.c, Chunk { n: 0, cols: [] })
+        // Sort out who is changed, who is dropped and who is new.
+        if faults { for i in 0..x.n { if x.cols[wide].is_ok(i) { fail Err { kind: "Constraint", msg: x.cols[wide].text(i) } } } }
+        let which = x.cols[1].clone().flat().i
+        let old: Vec<u32> = []
+        let new: Vec<u32> = []
+        for i in 0..x.n {
+            let act = ch.whens[which[i].to_u64()].act
+            if act == .Nothing { continue }
+            if i >= had { count += 1 }
+            if act == .Insert { new.push(i.to_u32()) } else { old.push(i.to_u32()) }
+        }
+        let all = if old.len() == x.n { std.mem.replace(mut x, Chunk { n: 0, cols: [] }) } else {
+            // Who is changed or dropped has nothing in the columns for new rows.
+            let few = Chunk { n: old.len(), cols: [] }
+            for k in 0..x.cols.len() { few.cols.push(if k < 2 + set.len() { x.cols[k].take(old) } else { Col.nulls(types[k], old.len()) }) }
+            few
+        }
+        if !edited {
+            let ids = all.give_ids()
+            // A row that one match drops and another one changes is gone, whichever comes last.
+            let goes: Vec<bool> = if drops && set.len() > 0 { all.cols[1].clone().flat().i.map({ w => ch.whens[w.to_u64()].act == .Delete }) } else { [] }
+            let sel = last_of_each(ids, goes)
+            all.cols[0].n = ids.len()
+            all.cols[0].i = move ids
+            let y = if sel is .Some(s) { all.take(s) } else { std.mem.replace(mut all, Chunk { n: 0, cols: [] }) }
+            let n = y.n
+            let by = std.mem.replace(mut y.cols[1], Col.new(t_i32())).flat()
+            let e = Edits.of(move y, 2, set)
+            let changed: Vec<u32> = []
+            if drops && set.len() > 0 { for w in by.i {
+                let gone = ch.whens[w.to_u64()].act == .Delete
+                if !gone { changed.push(e.gone.len().to_u32()) }
+                e.gone.push(gone)
+            } }
+            for k in 0..set.len() { if n > 0 && t.cols[set[k]].not_null && (if e.gone.len() > 0 { changed.len() > 0 && e.vals[k].take(changed).has_nulls() } else { e.vals[k].has_nulls() }) { fail Err { kind: "Constraint", msg: "NOT NULL constraint failed: ${t.name}.${t.cols[set[k]].name}" } } }
+            let from: u64 = 0
+            let shown = seen.len()
+            edited = some.over || new.len() > 0
+            let k = t.edit(mut next, e, edited, threads, want, mut seen)?
+            for q in shown..seen.len() {
+                let act = Col.new(t_str())
+                for z in from..from + seen[q].n { act.push_s(if e.goes(z) { "DELETE" } else { "UPDATE" }) }
+                from += seen[q].n
+                seen[q].cols.push(move act)
+            }
+            if c.struck.len() > 0 { for z in 0..k { if e.goes(z) { c.strikes(e.ids[z..z + 1], []) } else if swaps[by.i[z].to_u64()] { c.strikes(e.ids[z..z + 1], e.ids[z..z + 1]) } } }
+            if e.gone.len() == 0 && set.len() > 0 { for f in mut c.fresh { f.note(e.ids[0..k]) } } else { for z in 0..k { if !e.goes(z) { for f in mut c.fresh { f.note([e.ids[z]]) } } } }
+            if sel is .Some(_) { some.c = left_over(mut all, n, e, k) } else if k < n {
+                some.c = e.rest(k)
+                some.c.cols.insert(1, by.slice(k, n)) ?? ()
+                for q in 2 + set.len()..types.len() { some.c.cols.push(Col.nulls(types[q], n - k)) }
+            }
+            if want && k < all.n && sel is .Some(last) {
+                // A row that is dropped comes back once.
+                let stays: Vec<u8> = Vec.filled(all.n, 0)
+                for i in last { if i.to_u64() < all.n { stays[i.to_u64()] = 1 } }
+                let acts = all.cols[1].clone().flat().i
+                let stay: Vec<u32> = []
+                for i in 0..all.n { if ch.whens[acts[i].to_u64()].act != .Delete || stays[i] != 0 { stay.push(i.to_u32()) } }
+                let some = all.take(stay)
+                let types = t.types()
+                types.push(t_str())
+                again(mut seen, shown, types, e, some.cols[0], some.cols[2..2 + set.len()].to_vec())
+                let act = Col.new(t_str())
+                for i in stay { act.push_s(if ch.whens[acts[i.to_u64()].to_u64()].act == .Delete { "DELETE" } else { "UPDATE" }) }
+                let z = seen.len() - 1
+                seen[z].cols[types.len() - 1] = move act
+            }
+        }
+        if new.len() > 0 {
+            if split && whole { std.slice.sort_by(mut new, { a, b => if which[a.to_u64()] == which[b.to_u64()] { cmp_i(a.to_i64(), b.to_i64()) } else { cmp_i(which[a.to_u64()], which[b.to_u64()]) } }) }
+            let by: Vec<(u64, i64)> = []
+            if fill.len() > 0 {
+                let v = x.cols[types.len() - 1]
+                for i in new { by.push((which[i.to_u64()].to_u64(), if vectors { v.i[v.at(i.to_u64())] } else { 0 })) }
+                // A batch may end in the middle of a vector. Keep just that group for the next one.
+                if vectors && !some.over {
+                    let k = new.len() - 1
+                    while k > 0 && by[k - 1] == by[k] { k -= 1 }
+                    some.c = x.take(new[k..])
+                    new.truncate(k)
+                }
+            }
+            let fresh: Vec<Col> = []
+            for k in 2 + set.len()..wide { fresh.push(x.cols[k].take(new)) }
+            let z = Chunk { n: new.len(), cols: move fresh }
+            if fill.len() > 0 { c.number(mut z, fill, open, by, a.env)? }
+            t.check(z)?
+            let n = z.n
+            next.r.add(if want { z.clone() } else { std.mem.replace(mut z, Chunk { n: 0, cols: [] }) }, threads)?
+            if want {
+                let act = Col.new(t_str())
+                for _ in 0..n { act.push_s("INSERT") }
+                z.cols.push(move act)
+                seen.push(move z)
+            }
+        }
+        if !some.over { c.stored_more(a, cx.set, mut t, mut next, was, mut more)? }
+    }
+    if count == 0 { return 0 }
+    t = move next.r
+    count
+}

@@ -1,0 +1,359 @@
+namespace monodons
+
+/// `secret` marks columns a table has beyond its own, such as `rowid`: only their name finds them.
+/// `was` is a second name it answers to: `range(3) r` has a column `r` that is also `range`. `merged` marks what USING made of
+/// two columns; its bare name means that one, whatever other tables call theirs, and `full` that it is a value of both.
+pub struct Field {
+    name: str
+    was: str = ""
+    rel: str = ""
+    ty: Type
+    hidden: bool = false
+    secret: bool = false
+    merged: bool = false
+    full: bool = false
+    /// Which USING key this column belongs to, including earlier joins on that key.
+    using_id: u32 = 0
+    /// For the column USING makes of a RIGHT JOIN: how far on the right side's own column stands, which it is.
+    same: u64 = 0
+    /// For a column of a stored table read without an alias: the schema it is in, as the catalog calls it.
+    home: str = ""
+    /// Whether it is a column of a table or of what a table function gives, and not of a query.
+    table: bool = false
+    /// Whether another table of the same FROM goes by the same name.
+    twin: bool = false
+    /// Within a chain of joins: whether it stands before the comma in front of that chain, where ON, USING and NATURAL look last or not at all.
+    far: bool = false
+    /// The keys compare, but their bare name would require an invalid COALESCE.
+    unmixed: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum PK {
+    /// One row and no columns.
+    Single
+    /// Parquet: `path`, with `cols` naming the file columns read and `exprs` pushed-down filters.
+    Scan
+    /// `rows` of constants.
+    Values
+    Project, Filter, Agg, Join, Sort, Limit, Distinct, Window, SetOp
+    /// Adds one output column per list in `exprs`, a row per element.
+    Unnest
+    /// A shared or recursive common table expression, by `id`.
+    CteScan, RecCte
+    /// Adds the value of subplan `id` for each distinct tuple of `exprs`.
+    Apply
+    /// Joins the first input, whose columns start at slot `id`, to each of the others. `exprs` are conditions over the slots.
+    Star
+}
+
+pub struct Plan {
+    k: PK
+    fields: Vec<Field> = []
+    kids: Vec<Plan> = []
+    /// Project outputs, Filter conjuncts, Agg and Distinct keys, Join left keys, Unnest lists.
+    exprs: Vec<Expr> = []
+    /// Join right keys, over the right input's own columns.
+    rkeys: Vec<Expr> = []
+    /// Join condition beyond the keys, over both inputs' columns. Agg: what every row is asked for only because it may fail.
+    cond: Vec<Expr> = []
+    aggs: Vec<Expr> = []
+    sets: Vec<Vec<u64>> = []
+    sorts: Vec<Sort> = []
+    jk: JK = .Inner
+    /// A join that adds one boolean column saying whether each left row matched. `null_aware` gives it IN's nulls.
+    mark: bool = false
+    null_aware: bool = false
+    /// A left join that keeps one matching right row and fails on a second one. A shared part that nobody would miss, where `sets`
+    /// are columns in which no two of its rows are alike.
+    single: bool = false
+    asof: bool = false
+    /// Of stored rows that come equally near, an ASOF join takes the first and not the last.
+    first_tie: bool = false
+    limit: i64 = -1
+    /// Window: nobody asks for rows after the first `top` of each partition, or 0.
+    top: u64 = 0
+    /// A limit that could not be computed: why, which only matters if a row gets this far.
+    fail: str = ""
+    /// Where in the text what failed was written.
+    fail_at: i64 = -1
+    fail_to: i64 = -1
+    offset: i64 = 0
+    path: str = ""
+    cols: Vec<u64> = []
+    /// Scan: row groups that need no reading, since what they add is known.
+    skip: Vec<u64> = []
+    /// Scan: the share of its rows that pass its conditions, if some rows were looked at, else less than 0.
+    share: f64 = -1.0
+    /// Scan: how many keys its rows are grouped by, when text is among them.
+    keys: u64 = 0
+    id: u64 = 0
+    setop: SetOp = .Union
+    all: bool = false
+    outer: bool = false
+    rows: Vec<Vec<Expr>> = []
+    /// Star: how each further input joins on, and which slots anybody above reads.
+    steps: Vec<Spoke> = []
+    outs: Vec<bool> = []
+    /// Star: its rows are only added up, so they may come a few at a time.
+    adds: bool = false
+    /// Apply: the shared plan that stands for the table of all sets of values from outside, where the subquery reads those at once.
+    each: i64 = -1
+    /// Apply: the subquery fails for nobody and has one row at most, so that it may be asked for rows that nobody wants in the end.
+    harmless: bool = false
+    /// A WITH that says MATERIALIZED: made for itself, however often it is read.
+    whole: bool = false
+    /// An input without rows of which DuckDB finds out only when it moves conditions.
+    moved: bool = false
+    /// Nobody can tell in which order the rows come.
+    any_order: bool = false
+    /// Nobody can tell how often a row comes, as long as it does.
+    often: bool = false
+    /// What a profile knows this step by, or 0. A `Star` has a number for each input it joins after its own.
+    pid: u64 = 0
+}
+
+/// One stored input of a `Star`. Its columns fill the slots from `at`; a mark join's answer goes to `flag`.
+pub struct Spoke {
+    jk: JK
+    mark: bool = false
+    single: bool = false
+    null_aware: bool = false
+    /// Keys over the slots, the stored side's keys over its own columns, and further conditions over the slots.
+    keys: Vec<Expr> = []
+    rkeys: Vec<Expr> = []
+    cond: Vec<Expr> = []
+    at: u64 = 0
+    flag: u64 = 0
+    /// How many different keys there are to ask for, or 1 when no file says, and a guess at how many rows a row finds.
+    dom: f64 = 1.0
+    fan: f64 = 1.0
+}
+
+/// Whether two plans, as bound, are the same query with the same answer each time.
+pub fn same_plan(a: Plan, b: Plan) -> bool {
+    if a.k != b.k || a.fields.len() != b.fields.len() || a.kids.len() != b.kids.len() || a.rows.len() != b.rows.len() { return false }
+    if a.jk != b.jk || a.mark != b.mark || a.null_aware != b.null_aware || a.single != b.single || a.asof != b.asof || a.outer != b.outer { return false }
+    if a.limit != b.limit || a.offset != b.offset || a.fail != b.fail || a.path != b.path || a.id != b.id || a.setop != b.setop || a.all != b.all { return false }
+    if a.cols != b.cols || a.sets != b.sets { return false }
+    for i in 0..a.fields.len() { if a.fields[i].name != b.fields[i].name || !a.fields[i].ty.same(b.fields[i].ty) { return false } }
+    if !steady_same(a.exprs, b.exprs) || !steady_same(a.rkeys, b.rkeys) || !steady_same(a.cond, b.cond) || !steady_same(a.aggs, b.aggs) { return false }
+    if !same_sorts(a.sorts, b.sorts) { return false }
+    for i in 0..a.rows.len() { if !same_exprs(a.rows[i], b.rows[i]) { return false } }
+    for i in 0..a.kids.len() { if !same_plan(a.kids[i], b.kids[i]) { return false } }
+    true
+}
+
+fn steady_same(a: Vec<Expr>, b: Vec<Expr>) -> bool { same_exprs(a, b) && a.find_index({ e => facts(e).volatile }) is .None }
+
+pub fn Plan.width(p: Plan) -> u64 { p.fields.len() }
+/// Whether anybody reads column `i` of the input after a window or an unnest.
+fn Plan.passes(p: Plan, i: u64) -> bool { i >= p.outs.len() || p.outs[i] }
+pub fn Plan.types(p: Plan) -> Vec<Type> {
+    let out: Vec<Type> = []
+    for f in p.fields { out.push(f.ty.clone()) }
+    out
+}
+
+pub fn plan_1(k: PK, move child: Plan) -> Plan {
+    let fields = child.fields.clone()
+    let kids: Vec<Plan> = []
+    kids.push(move child)
+    Plan { k, fields, kids }
+}
+
+/// What a bound expression contains.
+pub struct Facts {
+    refs: Vec<u64> = []
+    outers: Vec<u64> = []
+    agg: bool = false
+    win: bool = false
+    sub: bool = false
+    unnest: bool = false
+    volatile: bool = false
+}
+
+pub fn facts(e: Expr) -> Facts {
+    let f = Facts {}
+    gather(e, mut f)
+    f
+}
+fn ever_new(name: str) -> bool { name == "random" || name == "sleep_ms" || name == "setseed" || name == "uuid" || name == "uuidv7" || name == "nextval" || name == "currval" || name == "setval" }
+pub fn gather_all(es: Vec<Expr>, mut f: Facts) { for e in es { gather(e, mut f) } }
+pub fn gather(e: Expr, mut f: Facts) {
+    match e.k {
+        .Ref => { if !f.refs.contains(e.idx) { f.refs.push(e.idx) } }
+        .Outer => { if !f.outers.contains(e.idx) { f.outers.push(e.idx) } }
+        .Scalar | .Exists | .InSub => { f.sub = true }
+        .Func => {
+            if e.over() { f.win = true } else if is_agg(e.name) { f.agg = true }
+            if e.name == "unnest" { f.unnest = true }
+            if ever_new(e.name) { f.volatile = true }
+        }
+        _ => {}
+    }
+    gather_all(e.kids, mut f)
+    if e.x.len() > 0 {
+        let x = e.x[0]
+        gather_all(x.filter, mut f)
+        gather_all(x.part, mut f)
+        gather_all(x.lo_e, mut f)
+        gather_all(x.hi_e, mut f)
+        for s in x.order { gather(s.e, mut f) }
+        for s in x.worder { gather(s.e, mut f) }
+    }
+}
+
+/// Renumbers input columns: column `i` becomes `m[i]`.
+pub fn remap(mut e: Expr, m: Vec<u64>) {
+    if e.k == .Ref { e.idx = m[e.idx] }
+    for k in mut e.kids { remap(mut k, m) }
+    for x in mut e.x {
+        for k in mut x.filter { remap(mut k, m) }
+        for k in mut x.part { remap(mut k, m) }
+        for k in mut x.lo_e { remap(mut k, m) }
+        for k in mut x.hi_e { remap(mut k, m) }
+        for s in mut x.order { remap(mut s.e, m) }
+        for s in mut x.worder { remap(mut s.e, m) }
+    }
+}
+pub fn remap_all(mut es: Vec<Expr>, m: Vec<u64>) {
+    if es.len() == 0 { return }
+    for i in 0..m.len() { if m[i] != i {
+        for e in mut es { remap(mut e, m) }
+        return
+    } }
+}
+
+pub fn identity(n: u64) -> Vec<u64> { shifted(n, 0) }
+pub fn shifted(n: u64, by: u64) -> Vec<u64> {
+    let m: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { m.push(i + by) }
+    m
+}
+
+/// Replaces each input column by the expression that computes it.
+pub fn inline_refs(mut e: Expr, es: Vec<Expr>) {
+    if e.k == .Ref {
+        let r = es[e.idx].clone()
+        e = move r
+        return
+    }
+    for k in mut e.kids { inline_refs(mut k, es) }
+    for x in mut e.x {
+        for k in mut x.filter { inline_refs(mut k, es) }
+        for k in mut x.part { inline_refs(mut k, es) }
+        for k in mut x.lo_e { inline_refs(mut k, es) }
+        for k in mut x.hi_e { inline_refs(mut k, es) }
+        for s in mut x.order { inline_refs(mut s.e, es) }
+        for s in mut x.worder { inline_refs(mut s.e, es) }
+    }
+}
+
+/// Replaces an outer query's columns by the given expressions.
+pub fn bind_outer(mut e: Expr, args: Vec<Expr>) {
+    if e.k == .Outer {
+        let r = args[e.idx].clone()
+        e = move r
+        return
+    }
+    for k in mut e.kids { bind_outer(mut k, args) }
+    for x in mut e.x {
+        for k in mut x.filter { bind_outer(mut k, args) }
+        for k in mut x.part { bind_outer(mut k, args) }
+        for k in mut x.lo_e { bind_outer(mut k, args) }
+        for k in mut x.hi_e { bind_outer(mut k, args) }
+        for s in mut x.order { bind_outer(mut s.e, args) }
+        for s in mut x.worder { bind_outer(mut s.e, args) }
+    }
+}
+/// Moves what `e` reads of outer queries into a subplan that gets those columns as `args`.
+pub fn hand_down(mut e: Expr, mut args: Vec<Expr>) {
+    if e.k == .Outer {
+        let at = args.len()
+        for i in 0..args.len() { if args[i].k == .Outer && args[i].idx == e.idx { at = i } }
+        if at == args.len() { args.push(e.clone()) }
+        e.idx = at
+        return
+    }
+    for k in mut e.kids { hand_down(mut k, mut args) }
+    for x in mut e.x {
+        for k in mut x.filter { hand_down(mut k, mut args) }
+        for s in mut x.order { hand_down(mut s.e, mut args) }
+    }
+}
+pub fn bind_plan_outer(mut p: Plan, args: Vec<Expr>) {
+    for k in mut p.kids { bind_plan_outer(mut k, args) }
+    for e in mut p.exprs { bind_outer(mut e, args) }
+    for e in mut p.rkeys { bind_outer(mut e, args) }
+    for e in mut p.cond { bind_outer(mut e, args) }
+    for e in mut p.aggs { bind_outer(mut e, args) }
+    for s in mut p.sorts { bind_outer(mut s.e, args) }
+    for s in mut p.steps {
+        for e in mut s.keys { bind_outer(mut e, args) }
+        for e in mut s.rkeys { bind_outer(mut e, args) }
+        for e in mut s.cond { bind_outer(mut e, args) }
+    }
+    for r in mut p.rows { for e in mut r { bind_outer(mut e, args) } }
+}
+
+/// What the expressions of a whole plan contain.
+pub fn gather_plan(p: Plan, mut f: Facts) {
+    gather_all(p.exprs, mut f)
+    gather_all(p.rkeys, mut f)
+    gather_all(p.cond, mut f)
+    gather_all(p.aggs, mut f)
+    for s in p.sorts { gather(s.e, mut f) }
+    for s in p.steps {
+        gather_all(s.keys, mut f)
+        gather_all(s.rkeys, mut f)
+        gather_all(s.cond, mut f)
+    }
+    for r in p.rows { gather_all(r, mut f) }
+    for k in p.kids { gather_plan(k, mut f) }
+}
+pub fn plan_has_outer(p: Plan) -> bool {
+    let f = Facts {}
+    gather_plan(p, mut f)
+    f.outers.len() > 0
+}
+
+/// Splits a condition at its top-level ANDs.
+pub fn conjuncts(move e: Expr, mut out: Vec<Expr>) {
+    if e.k == .Func && e.name == "and" {
+        for k in move e.kids { conjuncts(move k, mut out) }
+        return
+    }
+    // An unknown answer drops the row just as `false` does.
+    if e.k == .Func && e.name == "coalesce" && e.kids.len() == 2 && e.kids[1].k == .Const && e.kids[1].ty.k == .Bool && e.kids[1].lit[0].is_ok(0) && e.kids[1].lit[0].b[0] == 0 {
+        conjuncts(e.kids[0].clone(), mut out)
+        return
+    }
+    if e.k == .Func && e.name == "between" && facts(e.kids[0]).volatile == false {
+        out.push(typed(e_2(">=", e.kids[0].clone(), e.kids[1].clone()), t_bool()))
+        out.push(typed(e_2("<=", e.kids[0].clone(), e.kids[2].clone()), t_bool()))
+        return
+    }
+    out.push(move e)
+}
+pub fn typed(move e: Expr, ty: Type) -> Expr {
+    e.ty = ty.clone()
+    e
+}
+
+pub fn is_agg(name: str) -> bool {
+    match name {
+        "sum" | "count" | "count_star" | "min" | "max" | "avg" | "ordered_sum" | "ordered_avg" | "mean" | "median" | "quantile_cont" | "quantile_disc" | "quantile" | "reservoir_quantile" | "mode" | "stddev" | "stddev_samp" | "stddev_pop" | "variance" | "var_samp" | "var_pop" => true,
+        "string_agg" | "group_concat" | "listagg" | "list" | "array_agg" | "bool_or" | "bool_and" | "count_if" | "countif" | "arg_max" | "arg_min" | "max_by" | "min_by" | "argmax" | "argmin" | "first" | "any_value" | "arbitrary" | "last" => true,
+        "favg" | "histogram" | "json_group_object" | "json_group_array" | "regr_slope" | "regr_intercept" | "regr_r2" | "regr_count" | "corr" | "covar_pop" | "covar_samp" | "product" | "bit_or" | "bit_and" | "bit_xor" | "bitstring_agg" | "approx_count_distinct" | "approx_quantile" | "fsum" | "kahan_sum" | "favg" | "grouping" | "grouping_id" => true,
+        "arg_max_n" | "arg_min_n" | "arg_max_null" | "arg_min_null" | "arg_max_nulls_last" | "arg_min_nulls_last" | "approx_top_k" | "histogram_exact" | "entropy" | "kurtosis" | "kurtosis_pop" | "skewness" | "sem" | "mad" | "lttb" | "decimal_average" | "sumkahan" | "sum_no_overflow" => true,
+        "regr_avgx" | "regr_avgy" | "regr_sxx" | "regr_syy" | "regr_sxy" => true,
+        _ => false,
+    }
+}
+pub fn is_window_fn(name: str) -> bool {
+    match name {
+        "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "ntile" | "lag" | "lead" | "first_value" | "last_value" | "nth_value" => true,
+        _ => false,
+    }
+}

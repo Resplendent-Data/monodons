@@ -1,0 +1,55 @@
+namespace monodons
+
+/// How many rows of a stream are put in memory at most to be dealt out in pieces, and in how many.
+const DEALT_MOST: u64 = 1000000
+const PIECES_MOST: u64 = 4096
+/// From how many rows that joins make, about, it is asked how many each one becomes.
+const DEALT_FROM: f64 = 1000000.0
+
+/// Where joins make many rows of each one of a small stream, it is dealt out in pieces of which about one batch of rows comes. Rows leave in
+/// the order of the stream: of large pieces, all that the other workers make would wait in memory for the first one to be through,
+/// and of a few pieces most workers would get none.
+fn Run.in_pieces(mut r: Run, mut ps: Vec<Pipe>) needs { Store, std.tasks.Tasks } fails { Err } {
+    let rows: u64 = 0
+    let tail: Vec<u64> = []
+    let own: Vec<Pipe> = []
+    let late = false
+    for p in ps {
+        let .Some(z) = p.ops.find_index({ i => !(r.ops[i] is .Project(_)) && !(r.ops[i] is .Filter(_)) }) else { return }
+        let after = p.ops[z..p.ops.len()].to_vec()
+        if p.tells.len() > 0 || (own.len() > 0 && after != tail) { return }
+        tail = move after
+        match p.src {
+            .Tab(id) => { rows += r.tables[id].n }
+            .Scan { path: _, meta, groups, cols: _, filters: _, outs: _ } => { for g in groups { rows += r.g.metas[meta].group_rows(g) / p.cut } }
+            // Nobody knows yet how many groups or sorted rows there are.
+            .Late(_) => { late = true }
+            _ => { return }
+        }
+        let q = p.clone()
+        q.ops = p.ops[0..z].to_vec()
+        own.push(move q)
+    }
+    if tail.len() == 0 { return }
+    let .Star(s) = r.ops[tail[0]] else { return }
+    if late { rows = s.comes.to_u64() }
+    if rows > DEALT_MOST { return }
+    let types = s.types[s.at..s.at + s.w].to_vec()
+    let each = s.grows
+    if s.more > 0 || each < OF_EACH || rows.to_f64() * each < (total(ps) * BATCH * 2).to_f64() { return }
+    if r.lim.memory > 0 && rows * types.len() * 32 > r.room() / 16 { return }
+    let t = r.collect(own, types, -1)?
+    let step = (BATCH.to_f64() / each).to_u64().max_with(t.n / PIECES_MOST).max_with(1)
+    let all: Vec<Chunk> = []
+    for c in move std.mem.take(mut t.chunks) {
+        let at: u64 = 0
+        while at < c.n {
+            let to = (at + step).min_with(c.n)
+            all.push(c.rows(at, to))
+            at = to
+        }
+    }
+    t.chunks = move all
+    ps = r.tab(move t)
+    ps[0].ops = move tail
+}

@@ -1,0 +1,256 @@
+namespace monodons
+
+// Types people make: CREATE TYPE, ENUMs, and UUIDs.
+//
+// An ENUM is its labels, in order; a value is the place of its label. A UUID is text of 36 characters in lower case, which
+// sorts as its number does.
+
+/// A type with a name of its own. `s` is empty but for an ENUM's.
+pub struct UserType { db: str = "main", name: str, ty: Type, oid: i64 = 0 }
+
+/// A type that only the catalog can tell, as the parser leaves it.
+fn named_type(path: Vec<str>) -> Type { Type { k: .Named, names: path.clone() } }
+
+/// The type a query means, with the names of CREATE TYPE in it replaced.
+fn Cx.real(cx: Cx, ty: Type) -> Type fails { Err } {
+    if ty.k == .Named {
+        let n = ty.names.len()
+        let name = ty.names[n - 1]
+        let dbs = (try cx.places(ty.names[0..n - 1].to_vec(), name)).ok() ?? []
+        for db in dbs { for t in cx.cat.types { if t.db == db && eq_ci(t.name, name) { return t.ty.clone() } } }
+        fail Err { kind: "Catalog", msg: "Type with name $name does not exist!" }
+    }
+    if ty.kids.len() == 0 { return ty.clone() }
+    let r = ty.clone()
+    for i in 0..r.kids.len() { r.kids[i] = cx.real(ty.kids[i])? }
+    r
+}
+
+/// `CREATE TYPE name AS ..` after the word TYPE.
+fn parse_type_def(mut s: Parser, replace: bool, temp: bool) -> Stmt fails { Err } {
+    let quiet = s.kw2("if", "not")
+    if quiet { s.want_kw("exists")? }
+    let name = s.table_name()?
+    s.want_kw("as")?
+    let q: Vec<Query> = []
+    if s.is_kw("enum") && s.op_at(1, "(") && (s.kw_at(2, "select") || s.kw_at(2, "with") || s.kw_at(2, "from") || s.kw_at(2, "values")) {
+        s.p += 2
+        q.push(parse_query(mut s)?)
+        s.want_op(")")?
+        return .Type { name, ty: Type { k: .Enum }, q, replace, quiet, temp }
+    }
+    .Type { name, ty: parse_type(mut s)?, q, replace, quiet, temp }
+}
+/// The labels of `ENUM('a', 'b')` after the word ENUM.
+fn parse_labels(mut s: Parser) -> Type fails { Err } {
+    let t = Type { k: .Enum }
+    s.want_op("(")?
+    if s.op(")") { return t }
+    loop {
+        if s.is_kw("null") { fail bind_err("Type parameter ${t.names.len() + 1} for type \"ENUM\" cannot be NULL") }
+        if s.kind() != .Text { fail s.error() }
+        t.names.push(s.toks[s.p].text.clone())
+        s.p += 1
+        if s.closed()? { break }
+    }
+    different_labels(t.names)?
+    t
+}
+/// Whether a type is called so without anybody having made it.
+fn built_in_type(name: str) -> bool {
+    match low(name) {
+        "any" => false,
+        "struct" | "row" | "list" | "map" | "array" | "union" | "variant" | "geometry" | "bignum" | "null" | "enum" | "bit" | "bitstring" => true,
+        _ => {
+            let .Ok(s) = (try parser(quote_ident(name), [])) else { return false }
+            // A name nobody knows is a type that somebody may have made.
+            let .Ok(t) = (try parse_type(mut s)) else { return false }
+            t.k != .Named
+        }
+    }
+}
+fn different_labels(xs: Vec<str>) fails { Err } {
+    let seen: std.Set<str> = std.Set.new()
+    for x in xs { if !seen.insert(x.clone()) { fail Err { kind: "Invalid Input", msg: "Attempted to create ENUM type with duplicate value $x" } } }
+}
+
+fn Conn.make_type(mut c: Conn, name: Vec<str>, ty0: Type, q: Vec<Query>, replace: bool, quiet: bool, temp: bool, set: Settings, words: Vec<str>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let cx = c.cx(words, set)
+    let (db, plain) = c.home(cx, name, temp)?
+    writable(cx, db, "CREATE")?
+    if cx.cat.types.find_index({ t => t.db == db && eq_ci(t.name, plain) }) is .Some(_) {
+        if quiet { return done("Count") }
+        if !replace { fail Err { kind: "Catalog", msg: "Type with name \"$plain\" already exists!" } }
+    }
+    if built_in_type(plain) {
+        if quiet { return done("Count") }
+        fail Err { kind: "Catalog", msg: if replace { "Cannot drop entry \"$plain\" because it is an internal system entry" } else { "Type with name \"$plain\" already exists!" } }
+    }
+    let ty = cx.real(ty0)?
+    if q.len() > 0 {
+        let p = bind_query(mut cx, q[0])?
+        if p.width() != 1 { fail bind_err("The query must return a single column") }
+        if p.fields[0].ty.k != .Str && p.fields[0].ty.k != .Enum { fail bind_err("The query must return one varchar column") }
+        let a = c.open(mut cx, move p)?
+        for x in c.rest(mut a)? {
+            let v = cast_col(eval_col(e_ref(0, x.cols[0].ty), x, a.env)?, t_str(), false, a.env)?.flat()
+            for i in 0..x.n {
+                if !v.is_ok(i) { fail Err { kind: "Invalid Input", msg: "Attempted to create ENUM type with NULL value!" } }
+                ty.names.push(v.text(i))
+            }
+        }
+        // Several rows may well say the same.
+        let seen: std.Set<str> = std.Set.new()
+        ty.names.retain({ x => seen.insert(x.clone()) })
+    }
+    let t = UserType { db: db.clone(), name: plain.clone(), ty, oid: c.next_oid() }
+    if db == "temp" {
+        c.temp.types.retain({ x => !eq_ci(x.name, plain) })
+        c.temp.types.push(move t)
+        return done("Count")
+    }
+    let (lease, d) = c.take()
+    let kept = c.undo_copy(d.cat, db)
+    let saved = try {
+        c.claim(mut d, "type", db, plain)?
+        for x in d.cat.types { if x.db == db && eq_ci(x.name, plain) { unused_type(d.cat, cx, x, "")? } }
+        d.cat.types.retain({ x => !(x.db == db && eq_ci(x.name, plain)) })
+        d.cat.types.push(t.clone())
+        c.save(db, d.cat)?
+    }
+    finish_ddl(mut d, move kept, saved is .Err(_))
+    c.give(move lease, move d)
+    if saved is .Err(e) { fail e.clone() }
+    done("Count")
+}
+/// Refuses to let go of a type that a table has. Tables keep the type itself and not its name, so this goes by what it is.
+fn unused_type(cat: Catalog, cx: Cx, t: UserType, but: str) fails { Err } {
+    if t.ty.k != .Enum { return }
+    for x in cat.tabs { for k in x.cols { if x.db != but && cx.base(x.db) == cx.base(t.db) && has_type(k.ty, t.ty) { fail Err { kind: "Dependency", msg: "Cannot drop entry \"${t.name}\" because there are entries that depend on it.\ntable \"${x.name}\" depends on type \"${t.name}\"." } } } }
+}
+fn has_type(t: Type, x: Type) -> bool { t.same(x) || t.kids.find_index({ k => has_type(k, x) }) is .Some(_) }
+fn Conn.drop_type(mut c: Conn, cx: Cx, name: Vec<str>, quiet: bool, all: bool) -> Answer needs { Store, Mem, std.tasks.Tasks } fails { Err } {
+    let plain = name[name.len() - 1].clone()
+    let dbs = (try cx.places(name[0..name.len() - 1].to_vec(), plain)).ok() ?? []
+    let hit: Option<UserType> = .None
+    for db in dbs { for t in cx.cat.types { if hit is .None && t.db == db && eq_ci(t.name, plain) { hit = .Some(t.clone()) } } }
+    let .Some(t) = hit else {
+        if quiet { return done("Success") }
+        fail Err { kind: "Catalog", msg: "Type with name $plain does not exist!" }
+    }
+    writable(cx, t.db, "DROP")?
+    let (lease, d) = c.take()
+    let kept = c.undo_copy(d.cat, t.db)
+    let saved = try {
+        unused_type(d.cat, cx, t, "")?
+        if t.db == "temp" { c.temp.types.retain({ x => !eq_ci(x.name, plain) }) } else {
+            c.claim(mut d, "type", t.db, t.name)?
+            d.cat.types.retain({ x => !(x.db == t.db && eq_ci(x.name, plain)) })
+            c.save(t.db, d.cat)?
+        }
+    }
+    finish_ddl(mut d, move kept, saved is .Err(_))
+    c.give(move lease, move d)
+    if saved is .Err(e) { fail e.clone() }
+    if all { return done("Success") }
+    done("Success")
+}
+
+// ---------------------------------------------------------------- values
+
+/// The labels of an ENUM's values.
+fn labels_of(c: Col) -> Col {
+    let m = c.stored()
+    let r = Col.new(t_str())
+    for i in 0..m { if c.is_ok(i) { r.push_s(c.ty.names[c.i[i].to_u64()]) } else { r.push_null() } }
+    move r.like(c)
+}
+/// Text as an ENUM's values.
+fn as_labels(c: Col, to: Type, soft: bool) -> Col fails { Err } {
+    let at: std.Map<str, i64> = std.Map.new()
+    for i in 0..to.names.len() { let _ = at.insert(to.names[i].clone(), i.to_i64()) }
+    let r = Col.new(to)
+    for i in 0..c.stored() {
+        if !c.is_ok(i) {
+            r.push_null()
+            continue
+        }
+        let s = c.text(i)
+        if (try at.get(s)) is .Ok(k) { r.push_i(k) } else if soft { r.push_null() } else { fail no_convert(s, to) }
+    }
+    move r.like(c)
+}
+/// Casts from and to the types here, unless neither is one of them.
+fn cast_made(c: Col, to: Type, soft: bool, env: Env) -> Option<Col> fails { Err } {
+    let from = c.ty
+    if to.k == .Json && from.k == .Enum { return .None }
+    if from.k == .Enum {
+        let x = labels_of(c)
+        if to.k == .Str { return .Some(move x) }
+        if to.k != .Enum { return .Some(cast_col(x, to, soft, env)?) }
+        let r = as_labels(x, to, true)?
+        if !soft { for i in 0..x.stored() { if x.is_ok(i) && !r.is_ok(i) { fail conv_err("Type ${from.show()} with value ${x.text(i)} can't be cast to the destination type ${to.show()}") } } }
+        return .Some(move r)
+    }
+    let m = c.stored()
+    if from.k == .Uuid && to.k == .UHuge { return .Some(cast_uhuge(c, to, soft, env)?) }
+    if from.k != .Str && from.k != .Json || to.k != .Enum { return .None }
+    let x = Col.new(t_str())
+    if from.k == .Json {
+        for i in 0..m {
+            let t: Vec<u8> = []
+            let said = c.is_ok(i) && json_as_text(c.str_at(i), 0, mut t)
+            if said && json_kind(c.str_at(i), 0) != "VARCHAR" {
+                if !soft { fail conv_err("Unable to cast '${std.text.from_utf8_lossy(t)}' to ENUM") }
+                said = false
+            }
+            if said { x.push_s(t) } else { x.push_null() }
+        }
+        x = move x.like(c)
+    } else { x = c.clone() }
+    .Some(as_labels(x, to, soft)?)
+}
+
+/// The place of an ENUM's value among all of them, from one on, or `none` for a null.
+fn place_in_enum(e: Expr, none: i64) -> Expr fails { Err } {
+    if e.ty.k == .Null { return e_int(none) }
+    bind_fn("coalesce", [bind_fn("+", [cast_to(bind_enum_fn("enum_code", [e.clone()])?, t_big())?, e_int(1)])?, e_int(none)])?
+}
+/// `enum_range` and the like, which look at the type more than at the value.
+fn bind_enum_fn(name: str, kids: Vec<Expr>) -> Expr fails { Err } {
+    let t = kids[0].ty.clone()
+    if name == "enum_range_boundary" && t.k == .Null { t = kids[1].ty.clone() }
+    if t.k != .Enum || (kids.len() == 2 && kids[1].ty.k != .Null && !kids[1].ty.same(t)) { fail bind_err("This function needs an ENUM as an argument") }
+    let n = t.names.len()
+    match name {
+        "enum_code" => return call("enum_code", kids.clone(), if n < 256 { t_uint(8) } else if n < 65536 { t_uint(16) } else { t_uint(32) }),
+        "enum_first" => return whatever(if n == 0 { typed_null(t_str()) } else { e_str(t.names[0]) }, kids),
+        "enum_last" => return whatever(if n == 0 { typed_null(t_str()) } else { e_str(t.names[n - 1]) }, kids),
+        _ => {}
+    }
+    if name == "enum_range_boundary" && !(settled(kids[0]) && settled(kids[1])) {
+        return bind_fn("array_slice", [bind_enum_fn("enum_range", [typed_null(t)])?, place_in_enum(kids[0], 1)?, place_in_enum(kids[1], n.to_i64())?])?
+    }
+    let from: u64 = 0
+    let to = n
+    if name == "enum_range_boundary" && !(settled(kids[0]) && settled(kids[1])) {
+        let all: Vec<Expr> = []
+        for x in t.names { all.push(e_str(x)) }
+        let at: Vec<Expr> = [call("list_value", move all, t_list(t_str()))]
+        for i in 0..2u64 {
+            let end = e_int(if i == 0 { 1 } else { n.to_i64() })
+            at.push(if kids[i].ty.k == .Null { end } else { bind_fn("coalesce", [bind_fn("+", [cast_to(bind_enum_fn("enum_code", [kids[i].clone()])?, t_big())?, e_int(1)])?, end])? })
+        }
+        return bind_fn("list_slice", move at)?
+    }
+    if name == "enum_range_boundary" {
+        let a = eval_const(kids[0])?
+        let b = eval_const(kids[1])?
+        if kids[0].ty.k != .Null && a.is_ok(0) { from = a.i[0].to_u64() }
+        if kids[1].ty.k != .Null && b.is_ok(0) { to = b.i[0].to_u64() + 1 }
+    }
+    let all: Vec<Expr> = []
+    for i in from..to.max_with(from) { all.push(e_str(t.names[i])) }
+    if all.len() == 0 { return whatever(cast_to(bind_fn("list_value", [])?, t_list(t_str()))?, kids) }
+    whatever(call("list_value", move all, t_list(t_str())), kids)
+}

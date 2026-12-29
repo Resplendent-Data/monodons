@@ -1,0 +1,671 @@
+namespace monodons
+
+// Handing out a result as it is made, and the limits a query runs under.
+
+/// What one query may use; 0 means no limit.
+pub struct Limits {
+    /// Bytes of rows, keys and join tables held at once. Work on the few chunks in flight comes on top.
+    memory: u64 = 0
+    /// How many more may lie on disk in place of memory, see `c/heap.c`.
+    disk: u64 = 0
+    /// When to give up, on the clock of `std.perf.now_ns`.
+    until_ns: u64 = 0
+    /// The store that takes what does not fit in memory, or 0 for none.
+    temp: u64 = 0
+    /// Whether rows that nothing sorts may leave in any order.
+    loose: bool = false
+    /// A sequence takes numbers in batches of the rows handed out.
+    numbered: bool = false
+}
+
+// ---------------------------------------------------------------- memory
+
+fn Col.bytes(c: Col) -> u64 {
+    let n = c.ok.len() + c.b.len() + (c.i.len() + c.hi.len() + c.f.len()) * 8 + (c.off.len() + c.codes.len()) * 4
+    for k in c.kids { n += k.bytes() }
+    n
+}
+fn Chunk.bytes(c: Chunk) -> u64 {
+    let n: u64 = c.size
+    for x in c.cols { n += x.bytes() }
+    n
+}
+fn Table.bytes(t: Table) -> u64 {
+    let n: u64 = 0
+    for c in t.chunks { n += c.bytes() }
+    n
+}
+fn Join.bytes(j: Join) -> u64 {
+    let n = j.rows.bytes()
+    for s in j.shares { n += s.bytes() }
+    for d in j.dense { n += d.bytes() }
+    for k in j.keys { for c in k.own { n += c.bytes() } }
+    for x in j.near { n += x.y.bytes() }
+    for w in j.ways { n += w.bytes() }
+    n
+}
+fn Groups.bytes(g: Groups) -> u64 {
+    let n = (g.slots.len() + g.sure.slots.len() + g.first.len() + g.rows.len() + g.steps.len() * 2) * 8 + g.near.map.len() * 4
+    for k in g.keys { n += k.bytes() }
+    for a in g.aggs { n += a.bytes() }
+    n
+}
+fn Agg.bytes(a: Agg) -> u64 {
+    let n = (a.cnt.len() + a.i.len() + a.hi.len() + a.f.len() + a.f2.len() + a.f3.len() + a.f4.len() + a.seq.len() + a.known.len()) * 8 + (a.slot.len() + a.gid.len()) * 4 + a.places.bytes()
+    for c in a.rows { n += c.bytes() }
+    for b in a.bufs { n += b.cap() + 24 }
+    for s in a.set { n += s.bytes() }
+    for p in a.pairs { n += p.xs.cap() * 8 + (p.gs.cap() + p.slots.cap()) * 4 }
+    for s in a.piles { n += s.bytes() }
+    for q in a.queue {
+        n += q.xs.cap() * 8 + q.gs.cap() * 4
+        for t in q.texts { n += t.c.bytes() + t.hs.len() * 8 + t.gs.len() * 4 }
+    }
+    n
+}
+fn Latest.bytes(b: Latest) -> u64 {
+    let n = b.g.bytes() + (b.seq.len() + b.best.len()) * 8 + b.at.len() * 4
+    for c in b.rows { n += c.bytes() }
+    for c in b.keys { n += c.bytes() }
+    n
+}
+
+/// The most that a scan of a plan unpacks at once: a row group's columns, or a morsel of them where it is larger.
+fn scan_bytes(g: Program, p: Plan) -> u64 {
+    let n: u64 = 0
+    for k in p.kids { n = n.max_with(scan_bytes(g, k)) }
+    if p.k != .Scan { return n }
+    let .Some(i) = g.paths.find_index({ x => x == p.path }) else { return n }
+    let fm = g.metas[i]
+    if fm.groups() == 0 { return n }
+    let own: u64 = 0
+    // Columns of a file are read whole, but only unpacked as far as rows are made.
+    let packed: u64 = 0
+    for c in 0..p.width() {
+        let at = p.cols[c]
+        if fm.is_made(at) { continue }
+        if fm.inside { own += fm.mem[at].len[0] } else {
+            let leaves: Vec<u64> = []
+            fm.meta.nodes[at].leaves(mut leaves)
+            for k in leaves {
+                own += fm.meta.groups[0].parts[k].plain.to_u64()
+                if (try fm.meta.groups[0].parts[k].span(fm.size)) is .Ok(s) { packed += s.len }
+            }
+        }
+    }
+    let rows = fm.group_rows(0)
+    n.max_with(if rows > MORSEL { own / rows * MORSEL + packed / 3 } else { own })
+}
+
+/// Counts bytes as held. Whatever `exec` does ends with only its result still counted.
+fn Run.hold(r: Run, n: u64) fails { Err } {
+    let now = r.used.fetch_add(n, .Relaxed) + n
+    if now > r.peak.load(.Relaxed) { r.peak.store(now, .Relaxed) }
+    // What there is no memory for is on disk, see `c/heap.c`, so this only ends what could never be held.
+    if r.lim.memory > 0 && now > r.lim.memory + r.lim.disk { fail out_of_room(r.lim.memory) }
+    if flag_up(r.g.env.flag, false) { fail why_stop(r.g.env.flag, r.lim.memory) }
+}
+fn Run.give_back(r: Run, n: u64) {
+    let was = r.used.fetch_sub(n, .Relaxed)
+    if was < n { r.used.store(0, .Relaxed) }
+}
+/// Goes back to what was held before some work, plus whatever that stored to stay (or less what it gave up).
+fn Run.settle_at(r: Run, used: u64, kept: u64) {
+    let now = used + r.kept
+    r.used.store(if now > kept { now - kept } else { 0 }, .Relaxed)
+}
+/// Counts a structure that grew from `was` bytes to `to`, and returns `to`.
+fn Run.grown(r: Run, was: u64, to: u64) -> u64 fails { Err } {
+    if to > was { r.hold(to - was)? } else { r.give_back(was - to) }
+    to
+}
+
+/// Fails once the query was told to stop or ran out of time.
+fn Run.check(r: Run) needs { Store } fails { Err } {
+    if Store.stopped() { fail Err { kind: "INTERRUPT", msg: "Interrupted!" } }
+    if Store.over() { fail out_of_room(r.lim.memory) }
+    if r.lim.until_ns > 0 && std.perf.now_ns() > r.lim.until_ns { fail Err { kind: "INTERRUPT", msg: "the query ran out of time" } }
+}
+
+// ---------------------------------------------------------------- results a piece at a time
+
+/// One worker and what it made but could not hand out yet.
+struct Hand {
+    w: Walk
+    out: Vec<Part> = []
+    bad: Option<Err> = .None
+    /// The morsel it is at, how many rows that has made, from which share of it, and the share that is through altogether.
+    of: u64 = 0
+    rows: u64 = 0
+    share: f64 = 0.0
+    through: f64 = 0.0
+}
+
+/// A running query. Rows come in the same order however many workers there are.
+pub struct Cursor {
+    r: Run
+    pub types: Vec<Type>
+    ps: Vec<Pipe>
+    hands: Vec<Hand>
+    /// Finished chunks that wait for an earlier one.
+    early: Vec<Part> = []
+    ready: Vec<Chunk> = []
+    given: u64 = 0
+    /// A chunk too wide to hand out at once, and how many of its rows are out.
+    wide: Vec<Chunk> = []
+    cut: u64 = 0
+    /// The next morsel nobody took, and the first one not asked for.
+    at: u64 = 0
+    asked: u64 = 0
+    /// How many morsels for each worker a round goes through at most, and whether that may grow while they make few rows.
+    reach: u64 = 4
+    /// The most it grows to, and how many morsels of distant files to ask for ahead.
+    most: u64 = 4096
+    ahead: u64 = 0
+    grows: bool = false
+    skip: u64 = 0
+    left: i64 = -1
+    /// Whether one morsel seems to have all rows a LIMIT takes, so that a second worker would work for nothing.
+    alone: bool = false
+    over: bool = false
+    /// Steps made on the rows as they are handed out, the first one last, and how many rows went by.
+    steps: Vec<Plan> = []
+    gone: u64 = 0
+    /// Whether rows leave as soon as they are made, whatever comes before them.
+    loose: bool = false
+    /// The session that takes the rows as Arrow arrays, if one does, and whether it takes all of them at once.
+    whose: u64 = 0
+    all: bool = false
+    /// Whether it gets texts as views.
+    views: bool = false
+    /// What tells the rows of one file from those of the next while they are written.
+    fence: Fence = Fence {}
+    /// How many rows were made so far, how many of them are ready or gone, and how many of those were handed out or skipped.
+    made: u64 = 0
+    out: u64 = 0
+    sent: u64 = 0
+    /// The morsels that are through: how many, the sum of their numbers, and how many rows they had.
+    morsels: u64 = 0
+    places: u64 = 0
+    took: u64 = 0
+}
+/// Whether a plan only numbers its rows.
+fn only_counts(p: Plan) -> bool {
+    if p.k != .Window || p.fail != "" { return false }
+    for e in p.exprs { if e.name != "row_number" || e.distinct || e.x.len() == 0 || e.x[0].part.len() > 0 || e.x[0].worder.len() > 0 || e.x[0].order.len() > 0 || e.x[0].filter.len() > 0 { return false } }
+    true
+}
+/// How many projections lie over a plan that only numbers its rows, or `.None`.
+fn above_count(p: Plan) -> Option<u64> {
+    if only_counts(p) { return .Some(0) }
+    if p.k != .Project || p.fail != "" { return .None }
+    for e in p.exprs {
+        let f = facts(e)
+        if f.sub || f.unnest || f.outers.len() > 0 { return .None }
+    }
+    if above_count(p.kids[0]) is .Some(n) { .Some(n + 1) } else { .None }
+}
+
+/// Whether some order of the rows matters to a plan.
+fn sorts_rows(p: Plan) -> bool { p.k == .Sort || p.k == .Window || p.k == .Limit || p.sorts.len() > 0 || p.kids.find_index({ k => sorts_rows(k) }) is .Some(_) }
+
+pub fn Cursor.open(move g: Program, threads: u64, lim: Limits) -> Cursor needs { Store, std.tasks.Tasks } fails { Err } {
+    let done: Vec<u64> = Vec.filled(g.shared.len(), 0)
+    let pids = g.pids
+    // Only a report of what ran looks at it again.
+    let plan = if pids > 0 { g.plan.clone() } else { std.mem.replace(mut g.plan, Plan { k: .Single }) }
+    let began = if pids > 0 { Store.clock() } else { 0 }
+    let types = plan.types()
+    let r = Run { g, done, threads: threads.max_with(1), lim: lim.clone(), used: std.sync.Atomic.new(0u64), busy: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), others: std.sync.Atomic.new(0u64), prof: Prof.new(pids, began) }
+    if lim.memory > 0 && lim.memory < 4294967296 {
+        // Each worker has a row group unpacked, the rows made of it and what goes on from there.
+        let most = scan_bytes(r.g, plan)
+        for p in r.g.shared { most = most.max_with(scan_bytes(r.g, p)) }
+        for p in r.g.subs { most = most.max_with(scan_bytes(r.g, p)) }
+        let all = most * 3 * r.threads
+        r.hands = all - (lim.memory / 8).min_with(all)
+    }
+    let skip: u64 = 0
+    let left: i64 = -1
+    if plan.k == .Limit && plan.fail == "" && plan.kids[0].k != .Sort {
+        skip = plan.offset.to_u64()
+        left = plan.limit
+        plan = kid(mut plan)
+    }
+    let loose = lim.loose && left < 0 && skip == 0 && !sorts_rows(plan)
+    let steps: Vec<Plan> = []
+    while above_count(plan) is .Some(n) { for _ in 0..n + 1 {
+        let below = kid(mut plan)
+        steps.push(move plan)
+        plan = move below
+    } }
+    let new: Option<Table> = if left > 0 && plan.k == .Distinct { r.first_new(plan, left.to_u64() + skip)? } else { .None }
+    r.ends = steps.len() == 0
+    if left > 0 { r.few = left.to_u64() + skip }
+    let ps = if move new is .Some(t) { r.table_pipe(move t) } else { r.pipes(plan)? }
+    r.ends = false
+    let gone: u64 = 0
+    if left < 0 { ps = r.soon(ps, plan.types())? } else if left > 0 {
+        gone = r.only_some(mut ps, skip, left.to_u64(), r.part_left(plan))
+        skip -= gone
+    }
+    // One chunk that nobody else reads needs no copy to go out.
+    let ready: Vec<Chunk> = []
+    if pids == 0 && total(ps) == 1 && r.own_table(ps) is .Some(_) {
+        ready = r.finished(ps, plan.types())?.chunks
+        ps = []
+    }
+    let out: u64 = 0
+    for x in ready { out += x.n }
+    let hands: Vec<Hand> = []
+    for _ in r.crew(ps, total(ps), 0) {
+        let h = Hand { w: Walk.new() }
+        h.w.quiet = true
+        h.w.hasty = true
+        h.w.few = left > 0
+        hands.push(move h)
+    }
+    // Morsels that are fetched from far away or put together when their turn comes take memory before they make a row.
+    let grows = true
+    let waits = false
+    for p in ps { match p.src {
+        .Scan { .. } => {}
+        .Tab(_) => { waits = true }
+        _ => {
+            grows = false
+            waits = true
+        }
+    } }
+    let ahead = r.ahead(ps)
+    // Each round of a distant scan waits for its last answer, so there should be few.
+    let most = if ahead > 0 { (ahead / hands.len().max_with(1)).max_with(1) } else { 4096 }
+    let alone = left > 0 && ps.len() > 0 && est(r.g, plan) >= (left.to_u64() + skip).to_f64() * 2.0 * total(ps).to_f64()
+    Cursor { out, alone, ahead, most, r, types, ps, hands, skip, left, loose: loose && steps.len() == 0, steps, reach: if left >= 0 { 1 } else if waits { 2 } else { 4 }, grows, gone, over: ready.len() > 0, ready }
+}
+
+/// The next rows, or nothing at the end.
+pub fn Cursor.next(mut c: Cursor) -> Option<Chunk> needs { Store, std.tasks.Tasks } fails { Err } { if c.fence.on { c.fenced()? } else { c.go_on()? } }
+fn Cursor.go_on(mut c: Cursor) -> Option<Chunk> needs { Store, std.tasks.Tasks } fails { Err } {
+    // Millions of rows may be made already, which nobody wants who said stop.
+    if flag_up(c.r.g.env.flag, false) && Store.stopped() { fail Err { kind: "INTERRUPT", msg: "Interrupted!" } }
+    loop {
+        if c.wide.len() > 0 {
+            let from = c.cut
+            let n = c.wide[0].n
+            let to = c.wide[0].fits(from)
+            c.cut = to
+            let x = if from == 0 && to == n { std.mem.replace(mut c.wide[0], Chunk { n: 0, cols: [] }) } else { c.wide[0].rows(from, to) }
+            if to == n {
+                c.wide = []
+                c.cut = 0
+            }
+            c.sent += x.n
+            return .Some(move x)
+        }
+        if c.left == 0 {
+            c.r.unask(c.ps)
+            return .None
+        }
+        while c.given < c.ready.len() {
+            let x = std.mem.replace(mut c.ready[c.given], Chunk { n: 0, cols: [] })
+            c.given += 1
+            if x.out > 0 {
+                c.gone += x.n
+                c.sent += x.n
+                return .Some(move x)
+            }
+            c.r.give_back(x.bytes())
+            let first = c.gone + c.skip
+            c.gone += x.n
+            if c.skip >= x.n {
+                c.skip -= x.n
+                c.sent += x.n
+                continue
+            }
+            let n = x.n - c.skip
+            if c.left >= 0 && c.left.to_u64() < n { n = c.left.to_u64() }
+            if c.left >= 0 { c.left -= n.to_i64() }
+            c.sent += c.skip
+            if n < x.n {
+                let cols: Vec<Col> = []
+                for y in x.cols { cols.push(y.slice(c.skip, c.skip + n)) }
+                x = Chunk { n, cols }
+            }
+            c.skip = 0
+            for k in 0..c.steps.len() {
+                let p = c.steps[c.steps.len() - 1 - k]
+                if p.k == .Window {
+                    for _ in p.exprs {
+                        let ids = Col { ty: t_big(), n: x.n }
+                        for i in 0..x.n { ids.i.push((first + i).to_i64() + 1) }
+                        x.cols.push(move ids)
+                    }
+                } else {
+                    let cols: Vec<Col> = []
+                    for e in p.exprs { cols.push(eval_col(e, x, c.r.g.env)?) }
+                    x = Chunk { n: x.n, cols }
+                }
+            }
+            if x.fits(0) < x.n {
+                c.wide.push(move x)
+                break
+            }
+            c.sent += x.n
+            return .Some(move x)
+        }
+        if c.wide.len() > 0 { continue }
+        if c.over {
+            // Not where a LIMIT was enough.
+            if c.left != 0 { balanced("the answer", c.out, c.sent)? }
+            return .None
+        }
+        c.round()?
+    }
+}
+
+/// How many bytes to hand out at once when rows are wide: whoever takes them has them once more, with every repeated value
+/// written out, and Arrow's positions end at 2 GB.
+const OUT_MOST: u64 = 67108864
+/// Joining chunks writes out each value at its stored width. The check on a single row going to Arrow
+/// uses the width it has there. Count copies down through lists: even a list of bits needs its end to fit.
+fn Col.spread(c: Col, from: u64, to: u64, arrow: bool = false, copies: u64 = 1) -> u64 {
+    if from >= to { return 0 }
+    let rows = (to - from) * copies
+    if rows > 0x7FFFFFFF { return rows }
+    let (from, to, copies) = if c.konst { (0u64, 1u64, rows) } else { (from, to, copies) }
+    match c.ty.phys() {
+        .S => {
+            if c.codes.len() == 0 { return (c.off[to] - c.off[from]).to_u64() * copies + rows * 4 }
+            let n = rows * 4
+            for i in from..to { if c.is_ok(i) {
+                let k = c.codes[i].to_u64()
+                n += (c.off[k + 1] - c.off[k]).to_u64() * copies
+            } }
+            n
+        }
+        .L => rows * 4 + c.kids[0].spread(c.off[from].to_u64(), c.off[to].to_u64(), arrow, copies),
+        .T => {
+            let n: u64 = 0
+            for k in c.kids { n += k.spread(from, to, arrow, copies) }
+            n
+        }
+        .B => if arrow { (rows + 7) / 8 } else { rows },
+        .H | .V => rows * 16,
+        _ if arrow => {
+            let width: u64 = match arrow_kind(c.ty, "").1 { 'n' => 0, '1' => 1, '2' => 2, '4' | 'f' => 4, 'd' => 16, _ => 8 }
+            rows * width
+        }
+        _ => rows * 8,
+    }
+}
+fn Chunk.spread(c: Chunk, from: u64, to: u64, arrow: bool = false) -> u64 {
+    let n: u64 = 0
+    for x in c.cols { n += x.spread(from, to, arrow) }
+    n
+}
+/// At least as much as `spread` of all rows, without a look at each of them.
+fn Col.at_most(c: Col) -> u64 {
+    if c.codes.len() == 0 || c.ty.phys() != .S || c.konst { return c.spread(0, c.n) }
+    let long: u64 = 0
+    for k in 1..c.off.len() { long = long.max_with((c.off[k] - c.off[k - 1]).to_u64()) }
+    c.n * (4 + long)
+}
+fn Chunk.at_most(c: Chunk) -> u64 {
+    let n: u64 = 0
+    for x in c.cols { n += x.at_most() }
+    n
+}
+/// Where to stop when rows are handed out from `from` on.
+fn Chunk.fits(c: Chunk, from: u64) -> u64 {
+    let to = c.n
+    if from == 0 && c.at_most() <= OUT_MOST * 2 { return to }
+    while to - from > 1 && c.spread(from, to) > OUT_MOST * 2 { to = from + (to - from) / 2 }
+    to
+}
+
+/// How much a worker makes before the results so far are handed out. It goes on for longer while another has not got that far.
+const TURN: u64 = 4194304
+const LONG_TURN: u64 = 33554432
+/// How much all of them make then.
+const LONG_TURNS: u64 = 134217728
+
+/// How many bytes may wait for rows that come before them.
+const AHEAD_MOST: u64 = 536870912
+
+/// Whether a worker has the first morsel that is not done, or would take it. Such a one never waits for the others.
+fn Hand.leads(h: Hand, low: u64, next: u64) -> bool {
+    let at = h.w.place() >> 32
+    at == low || at == 0xFFFFFFFF && next <= low
+}
+/// Whether its morsel seems to have as many rows as are wanted, going by the part of it that is through.
+fn Hand.fills(h: Hand, want: u64) -> bool { h.rows.to_f64() >= want.to_f64() * h.share.max(0.001) }
+/// Whether the morsels from `low` up to a worker's own seem to have as many rows as are wanted: about as many each as its own, going by
+/// the part of that it has read. It then waits, since nobody might ask for its rows.
+fn Hand.enough_before(h: Hand, low: u64, want: u64) -> bool {
+    !h.w.idle() && h.of == h.w.morsel && h.of > low && h.rows.to_f64() * (h.of - low).to_f64() >= want.to_f64() * h.share.max(0.001)
+}
+fn Hand.count(mut h: Hand, n: u64) {
+    if h.of != h.w.morsel || h.w.off == n {
+        h.of = h.w.morsel
+        h.rows = 0
+        h.through = 0.0
+    }
+    h.rows += n
+    let read = if h.w.group is .Some(q) { q.row.to_f64() / q.end.max_with(1).to_f64() } else { 1.0 }
+    // What was read last may still be on its way.
+    if h.w.stack.len() == 0 { h.through = read }
+    h.share = if h.w.stack.len() == 0 { read } else { h.through + (read - h.through) * h.w.stack[0].done() }
+}
+/// Lets every worker go on for a while, then sorts out what is next in line.
+fn Cursor.round(mut c: Cursor) needs { Store, std.tasks.Tasks } fails { Err } {
+    let n = total(c.ps)
+    let low = c.frontier() >> 32
+    c.r.forget(c.ps, low)
+    // Nobody runs far ahead of the slowest worker, since those rows would have to wait in memory.
+    let whose = if c.steps.len() > 0 || c.left >= 0 || c.skip > 0 { 0 } else { c.whose }
+    let all = c.all && whose > 0
+    let cut = if low < n { c.ps[locate(c.ps, low).0].cut } else { 1 }
+    // What rows are from that wait in memory goes after each round, so none should be long.
+    let frees = low < n && match c.ps[locate(c.ps, low).0].src { .Late(_) | .Tab(_) => true, _ => false }
+    let end = n.min_with(low + c.hands.len() * (if all && !frees { c.reach.max_with(8) } else { c.reach }) * cut)
+    let soon = n.min_with(end + if c.left >= 0 { 0 } else { c.ahead })
+    for k in c.asked..soon { c.r.ask(c.ps, k) }
+    c.asked = c.asked.max_with(soon)
+    let next = Feed.new(c.at)
+    // A morsel can become any number of rows. When many wait for the one that comes first, its worker goes on alone.
+    let wait: u64 = 0
+    for x in c.early { if x.c.out == 0 || !all { wait += x.bytes } }
+    let full = !c.loose && wait > (if c.r.lim.memory > 0 { AHEAD_MOST.min_with((c.r.lim.memory - c.r.hands.min_with(c.r.lim.memory)) / 3) } else { AHEAD_MOST })
+    let first = c.frontier()
+    let hands = std.mem.take(mut c.hands)
+    let one = hands.find_index({ h => h.w.place() == first }) ?? 0
+    // Then again the first may wait for the room of others, which are partitions of the same join. Those have no order of their own,
+    // so what is there goes out, and everyone goes on.
+    let swaps: Option<u64> = .None
+    if full { if hands[one].w.due is .Some(k) { for h in hands { if h.w.open.len() > 0 && h.w.pipe == locate(c.ps, k).0 { swaps = .Some(h.w.pipe) } } } }
+    if swaps is .Some(_) { full = false }
+    for h in mut hands {
+        h.w.whose = whose
+        h.w.views = c.views
+        h.w.only = full || c.alone
+    }
+    let slow = std.sync.Atomic.new(hands.len())
+    // How many rows a LIMIT still takes, and how many there are, wherever they come.
+    let want: u64 = if c.left >= 0 { c.left.to_u64() + c.skip } else { 0 }
+    let ripe = std.sync.Atomic.new(0u64)
+    if c.left >= 0 { for x in c.early { let _ = ripe.fetch_add(x.c.n, .Relaxed) } }
+    let long = LONG_TURN.min_with(LONG_TURNS / hands.len().max_with(1))
+    if c.left >= 0 { long = 0 } else if c.r.lim.memory > 0 { long = long.min_with(c.r.lim.memory / 32) }
+    std.tasks.par_for_chunks_mut(mut hands, 1, { i, hs =>
+        at_work()
+        for h in mut hs {
+            if full && h.w.place() != first || c.alone && i != one {
+                let _ = slow.fetch_sub(1, .Relaxed)
+                continue
+            }
+            let made: u64 = 0
+            let rows: u64 = 0
+            let bad = try { while made < TURN || (made < long && slow.load(.Relaxed) > 0) {
+                // Not while it has room that the first may wait for.
+                if c.left >= 0 && h.w.open.len() == 0 && !h.leads(low, next.at.load(.Relaxed)) && (ripe.load(.Relaxed) >= want || h.enough_before(low, want)) { break }
+                let .Some(x) = c.r.pull(c.ps, next, end, mut h.w)? else { break }
+                let b = x.bytes()
+                if c.left >= 0 {
+                    let _ = ripe.fetch_add(x.n, .Relaxed)
+                    h.count(x.n)
+                }
+                c.r.hold(b)?
+                // Small chunks are joined before they go out. A constant then takes room for every row.
+                if x.out == 0 && x.n < FEW_ROWS && b < TURN / 4 { b = b.max_with(x.spread(0, x.n)) }
+                h.out.push(Part { at: h.w.seq, c: Chunk { n: 0, cols: [] }, bytes: b })
+                if whose > 0 && (x.out > 0 || (x.n >= FEW_ROWS && x.at_most() <= OUT_MOST * 2)) {
+                    if x.out == 0 {
+                        for y in x.cols { sure_maps(y)? }
+                        let at = Store.early(whose)
+                        chunk_out(at, x, h.w.views)
+                        x = Chunk { n: x.n, cols: [], out: at }
+                    }
+                    // A caller who takes every row holds them from here on.
+                    if all {
+                        Store.out_give(x.out)
+                        c.r.give_back(b)
+                        if !frees { b = 0 }
+                    }
+                }
+                if made < TURN && made + b >= TURN { let _ = slow.fetch_sub(1, .Relaxed) }
+                made += b
+                rows += x.n
+                h.out[h.out.len() - 1].c = move x
+                // These are enough, and nobody asks for those after them.
+                if c.left >= 0 && (rows >= want || c.alone && !h.fills(want)) { break }
+            } }
+            if made < TURN { let _ = slow.fetch_sub(1, .Relaxed) }
+            if bad is .Err(e) { h.bad = .Some(e.clone()) }
+        }
+    })
+    at_work()
+    c.hands = move hands
+    // This round may have gone less far than the one before: what somebody took then nobody takes again.
+    c.at = c.at.max_with(next.at.load(.Relaxed).min_with(end))
+    if c.alone { c.alone = c.hands[one].w.place() >> 32 == low && c.hands[one].fills(want) }
+    for h in c.hands { if h.bad is .Some(e) { fail e.clone() } }
+    let line = c.frontier()
+    let wait = std.mem.take(mut c.early)
+    for h in mut c.hands {
+        let made = std.mem.take(mut h.out)
+        for x in move made {
+            c.made += x.c.n
+            wait.push(move x)
+        }
+    }
+    std.slice.sort_by(mut wait, { a, b => cmp_i(a.at.to_i64(), b.at.to_i64()) })
+    c.ready = []
+    c.given = 0
+    // Rounds that make next to nothing cost more than they save.
+    let size: u64 = 0
+    for x in wait { size += x.bytes }
+    if c.grows && size < TURN / 4 && c.reach < c.most { c.reach = (c.reach * 4).min_with(c.most) }
+    let small: Vec<Chunk> = []
+    let rows: u64 = 0
+    let held: u64 = 0
+    for x in move wait {
+        if x.at >= line && !c.loose && !(swaps is .Some(i) && locate(c.ps, x.at >> 32).0 == i) {
+            c.early.push(move x)
+            continue
+        }
+        if x.c.out > 0 && !all { c.r.give_back(x.bytes) }
+        // Few rows at a time are handed out together: whoever takes them has as much work with one row as with thousands.
+        // Long ones are not few.
+        let many = x.c.n >= FEW_ROWS || x.bytes >= TURN / 4
+        if many || rows >= FEW_ROWS * 8 || held >= TURN {
+            c.r.together(mut c.ready, std.mem.take(mut small))?
+            rows = 0
+            held = 0
+        }
+        c.out += x.c.n
+        if many { c.ready.push(move x.c) } else {
+            rows += x.c.n
+            held += x.bytes
+            small.push(move x.c)
+        }
+    }
+    c.r.together(mut c.ready, move small)?
+    c.over = line == n << 32
+    if c.over { for h in mut c.hands { c.r.walk_ends(mut h.w, next)? } }
+    c.morsels += next.morsels.load(.Relaxed)
+    c.places += next.places.load(.Relaxed)
+    c.took += next.took.load(.Relaxed)
+    if c.over {
+        all_once(0, n, c.morsels, c.places)?
+        balanced("the answer", c.made, c.out)?
+        if c.r.rows_there(c.ps) is .Some(all) { balanced("the scans of the answer", all, c.took)? }
+    }
+}
+const FEW_ROWS: u64 = 2048
+/// Adds chunks to others as one.
+fn Run.together(r: Run, mut to: Vec<Chunk>, move cs: Vec<Chunk>) fails { Err } {
+    if cs.len() == 0 { return }
+    let was: u64 = 0
+    for x in cs { was += x.bytes() }
+    let types: Vec<Type> = []
+    for x in cs[0].cols { types.push(x.ty.clone()) }
+    let rows: u64 = 0
+    for x in cs { rows += x.n }
+    let one = merge_chunks(move cs, types)
+    balanced("the answer", rows, one.n)?
+    let _ = r.grown(was, one.bytes())?
+    to.push(move one)
+}
+/// Every row numbered below this is made.
+fn Cursor.frontier(c: Cursor) -> u64 {
+    let low = c.at << 32
+    for h in c.hands { low = low.min_with(h.w.place()) }
+    low
+}
+/// The number of the next row a worker makes, or the largest there is when it has nothing begun.
+fn Walk.place(w: Walk) -> u64 {
+    let at: u64 = if !w.idle() { (w.morsel << 32) + w.off } else if w.due is .Some(k) { k << 32 } else { 0xFFFFFFFFFFFFFFFF }
+    for x in w.parked { at = at.min_with((x.morsel << 32) + x.off) }
+    at
+}
+/// Gives up everything the query stored, once its last row is out.
+fn Cursor.clear(mut c: Cursor) {
+    c.over = true
+    c.ready = []
+    c.given = 0
+    c.early = []
+    c.hands = []
+    c.ps = []
+    c.r.ops = []
+    c.r.tables = []
+    c.r.late = []
+    c.r.shelved = []
+}
+/// The most memory the query held at once.
+pub fn Cursor.peak(c: Cursor) -> u64 { c.r.peak.load(.Relaxed) }
+
+/// Every row that is left.
+fn Cursor.rest(mut c: Cursor) -> Vec<Chunk> needs { Store, std.tasks.Tasks } fails { Err } {
+    let out: Vec<Chunk> = []
+    while c.next()? is .Some(x) {
+        c.r.hold(x.bytes())?
+        out.push(move x)
+    }
+    out
+}
+
+/// The same query, over, with these columns to report instead of its rows.
+fn Cursor.instead(move c: Cursor, move cols: Vec<Col>) -> Cursor {
+    c.types = []
+    for x in cols { c.types.push(x.ty.clone()) }
+    c.ready = []
+    let n = cols[0].n
+    c.ready.push(Chunk { n, cols })
+    c.out = n
+    c.sent = 0
+    c.given = 0
+    c.left = -1
+    c.skip = 0
+    c.over = true
+    c
+}

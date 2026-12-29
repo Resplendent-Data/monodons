@@ -1,0 +1,837 @@
+namespace monodons
+
+// Grouping: rows go to tables of groups, which become the rows of the answer.
+
+/// Aggregates the way the state wants them: ORDER BY keys follow the arguments.
+fn agg_args(a0: Expr) -> Expr {
+    let a = a0.clone()
+    if a.x.len() == 0 { return a }
+    match if counts_by_row(a) { "arg_max_n" } else { a.name } {
+        "sum" | "count" | "count_star" | "min" | "max" | "avg" | "count_if" | "bool_or" | "bool_and" => { a.x[0].order = [] }
+        _ => { for s in a0.x[0].order { a.kids.push(s.e.clone()) } }
+    }
+    a
+}
+
+/// How many different values the largest DISTINCT aggregate has, once that is many.
+fn Groups.values(g: Groups) -> u64 {
+    let n: u64 = 0
+    for a in g.aggs { if a.distinct && !a.pairing { n = n.max_with(a.kept()) } }
+    if n > 65536 { n } else { 0 }
+}
+
+/// Feeds a chunk to every aggregate.
+fn feed(mut g: Groups, aggs: Vec<Expr>, c: Chunk, ids: [u32], seq0: u64, seqs: [i64], env: Env) needs { Store } fails { Err } {
+    for k in 0..aggs.len() {
+        let a = aggs[k]
+        if no_state(a) { continue }
+        let vals: Vec<Val> = []
+        if g.aggs[k].bare {
+            for e in a.kids { vals.push(eval(e, c, env)?) }
+            if vals.len() == 0 || !vals[0].col(c).has_nulls() {
+                Agg.grow(mut g.aggs[k], g.n)
+                if vals.len() > 0 { Agg.update_bare(mut g.aggs[k], vals[0].col(c), ids) }
+                continue
+            }
+            vals.clear()
+            g.uncount(ids)
+            Agg.own_counts(mut g.aggs[k], g.rows)
+        }
+        Agg.grow(mut g.aggs[k], g.n.max_with(1))
+        if a.x.len() > 0 && a.x[0].filter.len() > 0 {
+            let keep = select_rows(a.x[0].filter, c, env)?
+            if keep is .Some(sel) {
+                // Only rows the filter accepts reach the arguments.
+                let sub = Chunk { n: sel.len(), cols: [] }
+                let f = facts_in(a.kids)
+                for i in 0..c.cols.len() { sub.cols.push(if f.refs.contains(i) { c.cols[i].take(sel) } else { Col.nulls(t_null(), sel.len()) }) }
+                for e in a.kids { vals.push(eval(e, sub, env)?) }
+                let gs: Vec<u32> = []
+                if ids.len > 0 { for s in sel { gs.push(ids[s.to_u64()]) } }
+                let at: Vec<i64> = if seqs.len > 0 { take_i(seqs, sel) } else { [] }
+                Agg.update_at(mut g.aggs[k], vals, sub, gs, seq0, at)?
+                continue
+            }
+        }
+        for e in a.kids { vals.push(eval(e, c, env)?) }
+        Agg.update_at(mut g.aggs[k], vals, c, ids, seq0, seqs)?
+    }
+    if !g.tallied && g.asks_rows() { g.count_rows(ids) }
+    g.tallied = false
+    g.taken += c.n
+}
+
+fn climbs(at: Vec<u64>) -> bool {
+    for i in 1..at.len().max_with(1) { if at[i - 1] > at[i] { return false } }
+    true
+}
+/// The order that sorts numbers; equal ones, which come from one thread's morsel, keep theirs. Once `flag` is up it may be any order.
+fn order_of(at: Vec<u64>, flag: u64) -> Vec<u32> {
+    let n = at.len()
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i.to_u32()) }
+    let varies: u64 = 0
+    for x in at { varies |= x ^ at[0] }
+    let next: Vec<u32> = Vec.filled(n, 0)
+    // From the lowest digit up, leaving out those all numbers share.
+    for d in 0..6u64 {
+        let by = d * 11
+        if (varies >> by) & 2047 == 0 { continue }
+        let count: Vec<u64> = Vec.filled(2049, 0)
+        for x in at { count[((x >> by) & 2047) + 1] += 1 }
+        for k in 0..2048u64 { count[k + 1] += count[k] }
+        let from: u64 = 0
+        while from < n {
+            if flag != 0 && from > 0 && flag_up(flag, false) { return order }
+            let end = (from + STRIDE).min_with(n)
+            for i in order[from..end] {
+                let k = (at[i.to_u64()] >> by) & 2047
+                next[count[k]] = i
+                count[k] += 1
+            }
+            from = end
+        }
+        std.mem.swap(mut order, mut next)
+    }
+    order
+}
+
+/// Rows in the order of their numbers, so an answer does not depend on which thread was quicker. Many are only put together as
+/// they are asked for, so there is never a second copy of them all.
+fn Run.in_order(mut r: Run, move made: Vec<Chunk>, move at: Vec<u64>, types: Vec<Type>, pid: u64) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let t = empty_table(types)
+    for x in move made {
+        t.n += x.n
+        t.chunks.push(move x)
+    }
+    let env = r.g.env
+    env.check(0)?
+    // Rows are taken by their places.
+    if at.len() > 0 { balanced("putting groups in order", t.n, at.len())? }
+    if climbs(at) { return r.tab(move t) }
+    if t.n < MANY { return r.tab(table_of(types, r.whole(move t)?.take(order_of(at, 0)))) }
+    let size: u64 = 0
+    for c in t.chunks { size += c.bytes() }
+    let how = laid_out(t.chunks, at, r.threads, env)
+    env.check(0)?
+    if how is .Some(how) {
+        let w = Laid { chunks: std.mem.take(mut t.chunks), rank: [], by: [], starts: [], types: types.clone(), n: t.n, each: size / t.n + 1 }
+        for (rank, by, starts) in move how {
+            size += (rank.len() + by.len() + starts.len()) * 4
+            w.rank.push(move rank)
+            w.by.push(move by)
+            w.starts.push(move starts)
+        }
+        let m = w.ranges()
+        return r.add_late(Late { laid: [move w] }, m, size, pid)
+    }
+    // The places become a column to sort by.
+    let all = types.clone()
+    all.push(t_big())
+    let from: u64 = 0
+    for c in mut t.chunks {
+        let p = Col { ty: t_big(), n: c.n, i: Vec.with_capacity(c.n) }
+        for x in at[from..from + c.n] { p.i.push(x.to_i64()) }
+        from += c.n
+        c.cols.push(move p)
+    }
+    at = []
+    let w = r.deal(move t.chunks, all, [Sort { e: e_ref(types.len(), t_big()) }], 1, .Keep, 0)?
+    w.width = types.len()
+    let m = w.ranges()
+    let bytes = w.bytes()
+    r.add_late(Late { order: [move w] }, m, bytes, pid)
+}
+
+/// How many rows are handed in together.
+const PILE: u64 = 8192
+/// How many rows a thread should have for each place of a table of its own where groups are found without a hash.
+const EACH: f64 = 6.0
+/// What `Run.hand_in` has to know about a grouping.
+struct Handing { flat: Vec<Expr>, ftypes: Vec<Type>, stypes: Vec<Type>, nk: u64, timed: bool, keeps: bool, first: bool }
+/// Takes in the rows of a chunk that `flat_chunk` made, in the worker's own table or in those of the nest, and as long as there is
+/// room for new groups; other rows go to the shelf. The places of rows from many chunks, `pile`d up, are in the last column, those
+/// of a single one come after `seq` and need not be in one. `seek` tells whether it is worth looking among the groups there are first.
+fn Run.hand_in(r: Run, x: Chunk, hs: Vec<u64>, pile: bool, seq: u64, vals: Vec<Val>, mut own: Latest, nest: Vec<std.sync.Mutex<Vec<Latest>>>, shared: bool, mut shelf: Vec<Shelf>, mut seek: bool, h: Handing, room: u64) needs { Store } fails { Err } {
+    let env = r.g.env
+    env.check(0)?
+    if shelf.len() > 0 && !seek {
+        shelf[0].add(x, hs)
+        return
+    }
+    let seqs: [i64] = if pile { x.cols[x.cols.len() - 1].i } else { [] }
+    let full = shelf.len() > 0
+    let to = h.ftypes.len() - 1
+    let gone: Vec<u32> = []
+    if !shared { own.g.take_known(vals, x, identity32(x.n), hs, seq, seqs, h.flat, h.nk, to, h.timed, env, mut gone)? } else { r.share(nest, hs, seq >> 32, { mut t, mine => try {
+        // Memory can run short halfway through a chunk.
+        if !full && !(if h.keeps { r.tight(0) } else { r.short(0, 0) }) {
+            if t.len() == 0 {
+                t.push(Latest.of(Groups.new(h.stypes, h.flat), h.first))
+                Groups.heed(mut t[0].g, env.flag)
+                Groups.expect(mut t[0].g, room)
+            }
+            t[0].g.take_rows(vals, x, mine, hs, seq, seqs, h.flat, h.nk, to, h.timed, env)?
+        } else if t.len() == 0 { gone.append_copy(mine.to_vec()) } else { t[0].g.take_known(vals, x, mine, hs, seq, seqs, h.flat, h.nk, to, h.timed, env, mut gone)? }
+    } })? }
+    // Better texts of known groups come after the ones they beat, so tables go on growing.
+    if full { seek = gone.len() * 8 < x.n * 7 && !r.crammed() }
+    if gone.len() == 0 { return }
+    if !full { shelf.push(Shelf.new(h.ftypes)) }
+    if gone.len() == x.n && x.cols.len() > to {
+        shelf[0].add(x, hs)
+        return
+    }
+    let some: Vec<u64> = Vec.with_capacity(gone.len())
+    for i in gone { some.push(hs[i.to_u64()]) }
+    let left = x.take(gone)
+    if left.cols.len() == to { left.cols.push(Col { ty: t_big(), n: gone.len(), i: places_of(gone, seq, true) }) }
+    shelf[0].add(left, some)
+}
+
+fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let p = p0.clone()
+    // Counted exactly here, so what is known about counting applies.
+    for a in mut p.aggs { if a.name == "approx_count_distinct" {
+        a.name = "count"
+        a.distinct = true
+    } }
+    let types = p.types()
+    let sets = p.sets.clone()
+    if sets.len() == 0 { sets.push(identity(p.exprs.len())) }
+    // Grouped histograms with bins that are not a small constant list keep their rows; mark that before any argument rewrite.
+    if sets.any({ s => s.len() > 0 }) { for a in mut p.aggs { if a.idx == SAME_BINS && !bins_const_small(a) { a.idx = 0 } } }
+    let aggs: Vec<Expr> = []
+    for a in p.aggs { aggs.push(agg_args(a)) }
+    let stypes: Vec<Vec<Type>> = []
+    for s in sets {
+        let ts: Vec<Type> = []
+        for k in s { ts.push(p.exprs[k].ty.clone()) }
+        stypes.push(move ts)
+    }
+    if r.stepwise(ps, p, aggs)? is .Some(qs) { return qs }
+    let n = total(ps)
+    let next = r.feed(ps, 0, n)
+    let env = r.g.env
+    let (flat, ftypes) = flat_aggs(aggs, p.exprs)
+    let timed = false
+    for a in aggs { if wants_place(a) { timed = true } }
+    let apart = takes_apart(p)
+    // What keeps every row grows with the rows, however few the groups. Those go to the shelves while there is still room
+    // to finish them.
+    let keeps = false
+    for a in aggs { if keeps_all(a) { keeps = true } }
+    let again = std.sync.Atomic.new(0u64)
+    // Whether groups seem to have a single row each, which is decided for all workers: 1 for no, 2 for most of them, 3 for nearly
+    // all. The first rows of one worker may be unlike all others, so as long as they can wait it takes what half of the workers
+    // say: how many have said something, and how many 2 or 3. Whoever finds nothing more to read before it had anything to say is
+    // not waited for: where a condition leaves rows in one of many row groups, that is nearly everybody.
+    let single = std.sync.Atomic.new(if pools_none(aggs) { 0u64 } else { 1 })
+    let small = sets.len() == 1 && aggs.all({ a => ends_well(a) })
+    let steady = !facts_in(p.exprs).volatile && !facts_in(aggs).volatile
+    // Where one grouping set has all the keys of the others (CUBE, ROLLUP), its groups are added up for those instead of the rows.
+    let widest: Option<u64> = if keeps { .None } else { widest_of(sets) }
+    // Hashes of texts, or of keys that are not there again before the end, are kept while there is room, and all where nearly
+    // every row is a group.
+    let hashed = !p.any_order || p.exprs.find_index({ e => e.ty.phys() != .I }) is .Some(_)
+    let said = std.sync.Atomic.new(0u64)
+    let silent = std.sync.Atomic.new(0u64)
+    let most = std.sync.Atomic.new(0u64)
+    let nearly = std.sync.Atomic.new(0u64)
+    let held0 = r.used.load(.Relaxed)
+    let nests: Vec<Vec<std.sync.Mutex<Vec<Latest>>>> = []
+    for s in sets { nests.push(if s.len() > 0 { new_nest() } else { [] }) }
+    let pools: Vec<Pool> = []
+    for ts in stypes { pools.push(Pool.new(aggs, ts)) }
+    let pairs = aggs.find_index({ a => a.distinct && Agg.new(a).may_pair() && a.kids[0].ty.phys() != .S }) is .Some(_)
+    // Without groups, numbers in memory need not be read to be added up.
+    let sums: Vec<Option<Sums>> = []
+    if sets.len() == 1 && sets[0].len() == 0 { for q in ps { sums.push(r.sums_of(q, aggs)) } }
+    let hands: Vec<Handing> = []
+    for ts in stypes { hands.push(Handing { flat: flat.clone(), ftypes: ftypes.clone(), stypes: ts.clone(), nk: p.exprs.len(), timed, keeps, first: wants_first(p) }) }
+    let more = (effort(p.exprs) + effort_aggs(aggs)) * sets.len()
+    let crew = if sums.len() == 0 || keeps { r.crew(ps, n, more) } else { r.light_crew(ps, n, if sums.find_index({ s => s is .None }) is .None { 0 } else { more }) }
+    let got = par_map(crew, { _ =>
+        at_work()
+        // A table for every grouping set, until its groups go to the nest.
+        let own: Vec<Latest> = []
+        for t in stypes { own.push(Latest.of(Groups.new(t, aggs), wants_first(p))) }
+        for x in mut own { Groups.heed(mut x.g, r.g.env.flag) }
+        for s in 0..sets.len() { for k in 0..aggs.len() { own[s].g.aggs[k].pairing = pools[s].piles[k].len() > 0 } }
+        let dealt: Vec<Dealing> = Vec.filled(sets.len(), Dealing {})
+        let shared: Vec<bool> = Vec.filled(sets.len(), false)
+        let grown: Vec<Growth> = Vec.filled(sets.len(), Growth {})
+        // How many groups to expect in each table of the nest.
+        let room: Vec<u64> = Vec.filled(sets.len(), 0)
+        // Rows of groups there is no room for. `seek` tells whether it is worth looking among the groups there are first.
+        let shelves: Vec<Vec<Shelf>> = Vec.filled(sets.len(), [])
+        let seek: Vec<bool> = Vec.filled(sets.len(), true)
+        // Rows that are looked up later, a partition at a time.
+        let deal = Dealer {}
+        // The only set that has got the rows so far. When it has too many groups all have what was read, and the rest goes to each.
+        let only = widest
+        // Rows that wait until there are enough for all the tables of the nest.
+        let gathers = sets.len() == 1
+        let pile = Chunk { n: 0, cols: [] }
+        let pile_hs: Vec<u64> = []
+        // The first rows, whose groups are given up if they turn out to be single rows.
+        let had: Vec<(Chunk, u64)> = []
+        let hold = sets.len() == 1 && sets[0].len() > 0 && steady && !keeps
+        let told = false
+        let (look, kept) = (FIRST_LOOK / 2, 0u64)
+        let rows: u64 = 0
+        let w = Walk.new()
+        let ids: Vec<u32> = []
+        let held: u64 = 0
+        // The rows to work on, how many of them are done, and how many there are at a time. Rows are stored once more on their
+        // way to other threads or to the shelves, and for every grouping set, so there they come in smaller pieces.
+        let (src, done, step) = (Chunk { n: 0, cols: [] }, 0u64, 0u64)
+        let bad = try { loop {
+            if done == src.n {
+                src = Chunk { n: 0, cols: [] }
+                done = 0
+                if sums.len() > 0 && w.idle() {
+                    r.check()?
+                    if !w.books.on { w.begins(next, r.ops.len()) }
+                    let k = next.at.fetch_add(1, .Relaxed)
+                    if k >= n {
+                        r.walk_ends(mut w, next)?
+                        break
+                    }
+                    let (i, m) = locate(ps, k)
+                    if sums[i] is .Some(s) { if r.add_sums(ps[i], m, s, mut own[0].g, k, mut w) {
+                        own[0].g.n = 1
+                        continue
+                    } }
+                    w.due = .Some(k)
+                }
+                let .Some(c) = r.pull(ps, next, n, mut w)? else {
+                    if !told { let _ = silent.fetch_add(1, .Relaxed) }
+                    break
+                }
+                step = if sets.len() > 1 && only is .None { FIRST_LOOK } else if pairs && own[0].g.aggs.find_index({ a => a.queue.len() > 0 }) is .Some(_) { HANDFUL } else { c.n }
+                if r.lim.memory > 0 { step = step.min_with((c.n.to_f64() * (r.room() / (r.threads * 4)).to_f64() / c.bytes().max_with(1).to_f64()).to_u64() + 1024) }
+                src = move c
+            }
+            if again.load(.Relaxed) > 0 { break }
+            let k = step.min_with(src.n - done)
+            if rows == 0 && k > FIRST_LOOK * 2 && (sets.len() > 1 || sets[0].len() > 0) { k = FIRST_LOOK }
+            if only is .Some(x) { if crowded(own[x].g.n, grown[x].more(k), r.threads) {
+                add_up_groups(mut own, sets, x, env)?
+                only = .None
+                step = step.min_with(FIRST_LOOK)
+                k = k.min_with(FIRST_LOOK)
+            } }
+            let seq = w.seq + done
+            let c = if k == src.n { std.mem.replace(mut src, Chunk { n: k, cols: [] }) } else { src.rows(done, done + k) }
+            done += k
+            let keys: Vec<Val> = []
+            for e in p.exprs { keys.push(eval(e, c, env)?) }
+            for e in p.cond { let _ = eval(e, c, env)? }
+            rows += c.n
+            let wide: Option<Chunk> = .None
+            for s in 0..sets.len() {
+                if only is .Some(x) { if s != x { continue } }
+                if sets[s].len() == 0 {
+                    own[s].g.n = 1
+                    feed(mut own[s].g, aggs, c, [], seq, [], env)?
+                    continue
+                }
+                let all = (rows + src.n - done).to_f64() / w.share(n)
+                if small && rows == c.n {
+                    let most = (all / crew.len().to_f64() / EACH).min(262144.0)
+                    if r.spares(most * (crew.len() * (20 + aggs.len() * 8)).to_f64()) { own[s].g.near.most = most.to_u64() }
+                }
+                // Groups that are found without a hash stay with the worker, as long as each has many rows.
+                let stays = own[s].g.near.on && own[s].g.near.map.len() <= own[s].g.near.most
+                let many = !stays && crowded(own[s].g.n, grown[s].more(c.n), r.threads)
+                // Whether most groups have one row shows soon.
+                let early = false
+                if !many && !stays && had.len() > 0 && !deal.on && all > (OWN * 2).to_f64() {
+                    early = single.load(.Relaxed) > 1
+                    if !early && rows - c.n >= look {
+                        look = (rows - c.n) * 2
+                        early = grown[s].likely(all) * 2.0 >= all
+                    }
+                }
+                let decides = !shared[s] && !deal.on && shelves[s].len() == 0 && (early || many)
+                let likely = if decides { grown[s].likely(all) } else { 0.0 }
+                if decides && !told {
+                    told = true
+                    if likely * 2.0 >= all { let _ = most.fetch_add(1, .Relaxed) }
+                    if likely * 10.0 >= all * 9.0 { let _ = nearly.fetch_add(1, .Relaxed) }
+                    let _ = said.fetch_add(1, .Relaxed)
+                }
+                if decides && (had.len() == 0 || single.load(.Relaxed) > 0 || said.load(.Relaxed) * 2 + silent.load(.Relaxed) >= crew.len()) {
+                    let some = grown[s].among(all)
+                    // Lists of all values are as large in tables as anywhere. Different ones may be few.
+                    if sets.len() == 1 && own[s].g.aggs.find_index({ a => a.keeps_rows() && a.set.len() + a.pairs.len() == 0 }) is .None {
+                        let lists: u64 = 0
+                        for a in own[s].g.aggs { if a.keeps_rows() { lists += a.bytes() } }
+                        let x = flat_chunk(aggs, keys, mut c, false, env)?
+                        deal.on = r.deals(x, ftypes.len() - 1, p.exprs.len(), timed || own[s].g.placed, all, likely, lists.to_f64() / (rows - c.n).max_with(1).to_f64())
+                        let _ = single.compare_exchange(0, if nearly.load(.Relaxed) * 2 >= said.load(.Relaxed) { 3 } else if most.load(.Relaxed) * 2 >= said.load(.Relaxed) { 2 } else { 1 }, .Relaxed, .Relaxed)
+                        if had.len() > 0 && single.load(.Relaxed) > 1 && r.spares(all * x.bytes().to_f64() / x.n.max_with(1).to_f64()) { deal.on = true }
+                        if deal.on {
+                            if single.load(.Relaxed) > 1 { deal.keep_hashes(hashed, single.load(.Relaxed) == 3, r.spares(all * 12.0)) }
+                            if single.load(.Relaxed) > 1 && had.len() > 0 { r.deal_again(shelves[s], mut had, mut own[s], mut deal, aggs, p, ftypes, timed)? }
+                        }
+                        wide = .Some(if deal.on { move x } else { with_place(move x, seq) })
+                    }
+                    if !deal.on && many {
+                        room[s] = r.modest(share_for(some), stypes[s].len() + aggs.len())
+                        Groups.settle_rows(mut own[s].g)
+                        r.deal_pairs(pools[s], mut own[s].g, mut dealt[s], true)?
+                        r.pour(nests[s], own[s], p, w.morsel, room[s])?
+                        let was = own[s].g.taken
+                        own[s] = own[s].like()
+                        own[s].g.taken = was
+                        shared[s] = true
+                    }
+                }
+                if !shared[s] && !deal.on && shelves[s].len() == 0 {
+                    let vals: Vec<Val> = []
+                    for q in sets[s] { vals.push(keys[q].clone()) }
+                    Groups.assign(mut own[s].g, vals, c, seq, mut ids)
+                    Growth.note(mut grown[s], ids, own[s].g.n)
+                    feed(mut own[s].g, aggs, c, ids, seq, [], env)?
+                    hold = hold && rows <= HOLD && own[s].g.n * 2 > rows && single.load(.Relaxed) != 1
+                    continue
+                }
+                let dealt_out = deal.on && shelves[s].len() == 0
+                let piles_up = shared[s] && gathers && (pile.n > 0 || c.n < PILE / 2) && shelves[s].len() == 0
+                if wide is .None {
+                    let x = flat_chunk(aggs, keys, mut c, gathers && !hold, env)?
+                    wide = .Some(if dealt_out || gathers && !piles_up && shelves[s].len() == 0 { move x } else { with_place(move x, seq) })
+                }
+                let vals: Vec<Val> = []
+                for q in sets[s] { vals.push(Val { at: q }) }
+                if dealt_out { if std.mem.replace(mut wide, .None) is .Some(x) {
+                    let hs = hashes(vals, x)
+                    deal.add(mut x, ftypes[0..ftypes.len() - 1], hs, seq, timed || own[s].g.placed)
+                    continue
+                } }
+                if wide is .Some(x) {
+                    let hs = hashes(vals, x)
+                    if piles_up {
+                        if pile.cols.len() == 0 { for z in ftypes { pile.cols.push(Col.new(z)) } }
+                        for q in 0..ftypes.len() { Col.append(mut pile.cols[q], x.cols[q]) }
+                        pile.n += x.n
+                        pile_hs.append_copy(hs)
+                        if pile.n < PILE { continue }
+                        r.hand_in(pile, pile_hs, true, seq, vals, mut own[s], nests[s], true, mut shelves[s], mut seek[s], hands[s], room[s])?
+                        for q in mut pile.cols { q.cut(0) }
+                        pile.n = 0
+                        pile_hs.clear()
+                        continue
+                    }
+                    r.hand_in(x, hs, false, seq, vals, mut own[s], nests[s], shared[s], mut shelves[s], mut seek[s], hands[s], room[s])?
+                }
+            }
+            if hold { kept += c.bytes() }
+            // Rows on the shelves are not in the tables that would be given up for them.
+            if deal.on || shared[0] || !hold || shelves[0].len() > 0 || (r.lim.memory > 0 && kept * r.threads * 16 > r.room()) {
+                had.clear()
+                kept = 0
+                hold = false
+            } else { had.push((move c, seq)) }
+            for s in 0..sets.len() { if !shared[s] { r.deal_pairs(pools[s], mut own[s].g, mut dealt[s], false)? } }
+            let size: u64 = 0
+            for b in own { size += b.bytes() }
+            for x in shelves { size += shelf_bytes(x) }
+            size += deal.bytes() + pile.bytes() + kept
+            let more = size - held.min_with(size)
+            // Lists and texts of a group lie in one column, however the groups are split up.
+            let short = if keeps { r.tight(more) } else {
+                let long: u64 = 0
+                for b in own { long = long.max_with(b.bytes() * 2) }
+                for x in shelves { for y in x { long = long.max_with(r.largest(y)) } }
+                r.short(more, long)
+            }
+            // Few groups with many different values each: those have to be split up instead.
+            if apart && !shared[0] && !deal.on && ((short && own[0].g.n < SPLIT * 4) || (own[0].g.n * 16 < rows && own[0].g.values() * 2 > rows)) {
+                again.store(1, .Relaxed)
+                break
+            }
+            let full = short || (keeps && r.lim.temp != 0 && r.lim.memory > 0 && r.used.load(.Relaxed) + size - held.min_with(size) > r.room() / 8)
+            if full { if only is .Some(x) {
+                add_up_groups(mut own, sets, x, env)?
+                only = .None
+                step = step.min_with(FIRST_LOOK)
+            } }
+            if full { for s in 0..sets.len() {
+                if sets[s].len() == 0 { continue }
+                if shelves[s].len() == 0 {
+                    shelves[s].push(Shelf.new(ftypes))
+                    seek[s] = !keeps
+                }
+                // A few rows at a time would be a great many small blocks.
+                if !short || shelf_bytes(shelves[s]) < r.room() / (r.threads * 8 * sets.len()) { continue }
+                size -= shelf_bytes(shelves[s])
+                r.put_away(mut shelves[s][0])?
+                size += shelf_bytes(shelves[s])
+            } }
+            held = r.grown(held, size)?
+        }
+        if only is .Some(x) { add_up_groups(mut own, sets, x, env)? }
+        if pile.n > 0 && again.load(.Relaxed) == 0 {
+            let vals: Vec<Val> = []
+            for q in sets[0] { vals.push(Val { at: q }) }
+            r.hand_in(pile, pile_hs, true, w.seq, vals, mut own[0], nests[0], true, mut shelves[0], mut seek[0], hands[0], room[0])?
+        }
+        for s in 0..sets.len() { if !shared[s] { r.deal_pairs(pools[s], mut own[s].g, mut dealt[s], true)? } }
+        for x in mut shelves { r.put_rest(mut x)? } }
+        for b in mut own { b.g.settle_rows() }
+        r.let_go(mut w)
+        // Whoever got few rows did not come to decide anything.
+        if !deal.on && had.len() > 0 && single.load(.Relaxed) > 1 && bad is .Ok(_) {
+            deal.on = true
+            deal.keep_hashes(hashed, single.load(.Relaxed) == 3, r.spares(0.0))
+            bad = try { r.deal_again(shelves[0], mut had, mut own[0], mut deal, aggs, p, ftypes, timed)? }
+        }
+        deal.deal(timed || own[0].g.placed)
+        (own, shared, shelves, deal, had, bad)
+    })
+    let by_set: Vec<Vec<Latest>> = []
+    let waits: Vec<Vec<Shelf>> = []
+    let used: Vec<bool> = Vec.filled(sets.len(), false)
+    for _ in sets {
+        by_set.push([])
+        waits.push([])
+    }
+    let why: Option<Err> = .None
+    let deals: Vec<Dealer> = []
+    // How many rows each grouping set has.
+    let sums: Vec<u64> = Vec.filled(sets.len(), 0)
+    for (own, shared, shelves, deal, had, bad) in move got {
+        if bad is .Err(e) { why = .Some(e.clone()) }
+        if !deal.on && had.len() > 0 && single.load(.Relaxed) > 1 && why is .None {
+            deal.on = true
+            deal.keep_hashes(hashed, single.load(.Relaxed) == 3, r.spares(0.0))
+            if try { r.deal_again(shelves[0], mut had, mut own[0], mut deal, aggs, p, ftypes, timed)? } is .Err(e) { why = .Some(e.clone()) }
+            deal.deal(timed || own[0].g.placed)
+        }
+        if deal.on { deals.push(move deal) }
+        let s: u64 = 0
+        for b in move own {
+            sums[s] += b.g.taken
+            if b.g.n > 0 { by_set[s].push(move b) }
+            if shared[s] { used[s] = true }
+            s += 1
+        }
+        s = 0
+        for x in move shelves {
+            for sh in move x { waits[s].push(move sh) }
+            s += 1
+        }
+    }
+    let tables: Vec<Vec<Vec<Latest>>> = []
+    for x in move nests { tables.push(end_nest(move x)) }
+    let k: u64 = 0
+    for pool in move pools {
+        if why is .None && again.load(.Relaxed) == 0 {
+            match try r.settle_pool(pool, mut by_set[k], aggs, !used[k] && !any_rows(waits[k]) && !any_decks(deals), wants_first(p)) {
+                .Ok(.Some(b)) => { by_set[k].push(move b) }
+                .Ok(.None) => {}
+                .Err(e) => { why = .Some(e.clone()) }
+            }
+        }
+        let _ = pool.end()
+        k += 1
+    }
+    if why is .Some(e) { fail e.clone() }
+    if again.load(.Relaxed) > 0 {
+        tables.clear()
+        by_set.clear()
+        waits.clear()
+        r.used.store(held0, .Relaxed)
+        return r.each_value(ps, p)?
+    }
+    r.all_read(next, ps)?
+    let all = next.gave.load(.Relaxed)
+    for k in 0..sets.len() {
+        sums[k] += shelf_rows(waits[k])
+        for x in tables[k] { for b in x { sums[k] += b.g.taken } }
+        for d in deals { for x in d.decks { sums[k] += x.n } }
+        balanced("the grouping", all, sums[k])?
+    }
+    // What joins store may be wanted once more.
+    r.read_out(ps)
+    let pipes: Vec<Pipe> = []
+    let s: u64 = 0
+    for nest in move tables {
+        let at = s
+        s += 1
+        let own = std.mem.take(mut by_set[at])
+        let shelves = std.mem.take(mut waits[at])
+        let more: Vec<Pipe> = []
+        if any_rows(shelves) || any_decks(deals) {
+            let bytes = shelf_bytes(shelves)
+            for d in deals { bytes += d.size }
+            let decks = all_decks(std.mem.take(mut deals))
+            let away: u64 = 0
+            for x in shelves { away += x.all - x.bytes() }
+            for x in nest { bytes += held_by(x) }
+            for b in own { bytes += b.bytes() }
+            let split = par_map(identity(own.len()), { i => at_work(); own[i].g.scatter() })
+            let in_turn = one_by_one(decks)
+            let lone = single.load(.Relaxed) > 1 && own.len() == 0 && !any_rows(shelves) && nest.find_index({ x => x.len() > 0 }) is .None
+            let ones: Vec<AggWork> = []
+            ones.push(AggWork { nest, own, split, shelves, decks, rows: all, lone, hashed: decks.find_index({ d => d.hs.len() < d.n }) is .None, in_turn, timed, p: p.clone(), aggs: aggs.clone(), flat: flat.clone(), set: sets[at].clone(), keys: stypes[at].clone() })
+            let made: Option<Vec<Pipe>> = .None
+            if lone && ones[0].decks.all({ d => d.plain }) { made = r.singles(mut ones, types, p.pid)? }
+            if lone && made is .None && !p.any_order { made = r.lone_parts(mut ones, types, p.pid)? }
+            if made is .Some(qs) {
+                for q in qs { pipes.push(q.clone()) }
+                continue
+            }
+            let work = Late { agg: move ones }
+            // Held until now, so counted already.
+            more = if p.any_order || r.tight(away) { r.add_late(move work, SPLIT, bytes, p.pid) } else { r.all_parts(types, work, p.pid)? }
+        } else {
+            if sets[at].len() == 0 {
+                if own.len() == 0 { own.push(Latest.of(Groups.new([], aggs), false)) }
+                own[0].g.n = 1
+            }
+            let (made, seen) = r.settle_nest(move nest, move own, used[at], p, aggs, sets[at], all)?
+            more = r.in_order(move made, move seen, types, p.pid)?
+        }
+        for q in move more { pipes.push(move q) }
+    }
+    pipes
+}
+
+/// The grouping set that has every key of all others, if there are any.
+fn widest_of(sets: Vec<Vec<u64>>) -> Option<u64> {
+    if sets.len() < 2 { return .None }
+    let x: u64 = 0
+    for s in 1..sets.len() { if sets[s].len() > sets[x].len() { x = s } }
+    for s in sets { for k in s { if !sets[x].contains(k) { return .None } } }
+    if sets[x].len() > 0 { .Some(x) } else { .None }
+}
+/// Adds the groups of set `x` to those of all other sets.
+fn add_up_groups(mut own: Vec<Latest>, sets: Vec<Vec<u64>>, x: u64, env: Env) fails { Err } {
+    let o = std.mem.replace(mut own[x].g, Groups { keys: [] })
+    o.settle_rows()
+    let keys = std.mem.take(mut o.keys)
+    let js = identity32(o.n)
+    for s in 0..sets.len() {
+        if s == x { continue }
+        o.keys = []
+        for k in sets[s] { if sets[x].find_index({ y => y == k }) is .Some(z) { o.keys.push(keys[z].clone()) } }
+        let to: Vec<u32> = []
+        let had = own[s].g.folded
+        Groups.absorb(mut own[s].g, o, js, Scatter {}, env, mut to)
+        balanced("adding up groups", o.n, own[s].g.folded - had)?
+        // The rows behind them were taken for this set, too.
+        own[s].g.taken += o.taken
+    }
+    o.keys = move keys
+    own[x].g = move o
+}
+
+/// Finishes what is in a nest, together with what workers still have to themselves: rows for each partition that has any,
+/// and the places they are ordered by. Each partition goes as soon as it is done. All of it is from `rows` rows.
+fn Run.settle_nest(r: Run, move nest: Vec<Vec<Latest>>, move own: Vec<Latest>, shared: bool, p: Plan, aggs: Vec<Expr>, set: Vec<u64>, rows: u64) -> (Vec<Chunk>, Vec<u64>) needs { std.tasks.Tasks } fails { Err } {
+    let env = r.g.env
+    let made: Vec<Chunk> = []
+    let at: Vec<u64> = []
+    let sum: u64 = 0
+    let kept: u64 = 0
+    for b in own {
+        sum += b.g.n
+        for a in b.g.aggs { kept += a.kept() + (if a.piles.len() > 0 { a.piles[0].all } else { 0 }) }
+    }
+    let alone = own.len() > 0 && own[0].g.keys.len() == 0
+    if alone || !shared && (own.len() < 2 && kept < 200000 || sum < 20000 && (kept < 200000 || sum < 2)) {
+        own.reverse()
+        let .Some(b) = own.try_pop() else { return (made, at) }
+        let last: u64 = 0
+        for o in own {
+            let to: Vec<u32> = []
+            b.fold(o, identity32(o.g.n), Scatter {}, p, env, mut to)
+            env.hear(mut last)?
+        }
+        let many = b.g.counted()
+        let (c, seen) = b.finish(p, aggs, set, env)?
+        if many is .Some(k) { if set.len() > 0 { balanced("the grouping", rows, k)? } }
+        if c.n > 0 { made.push(move c) }
+        return (made, seen)
+    }
+    let near: Option<Vec<Scatter>> = if shared || kept > 0 { .None } else { by_place(own) }
+    let split = near ?? par_map(identity(own.len()), { i => at_work(); own[i].g.scatter() })
+    let cells: Vec<std.sync.Mutex<Vec<Latest>>> = []
+    for x in move nest { cells.push(std.sync.Mutex.new(move x)) }
+    while cells.len() < SPLIT { cells.push(std.sync.Mutex.new([])) }
+    // How many groups the tables have, each of which goes into one of them all share, if it is not there yet.
+    let there: u64 = 0
+    for b in own { there += b.g.n }
+    for m in 0..cells.len() { there += std.sync.Mutex.with(cells[m], { mut y => if y.len() > 0 { y[0].g.n } else { 0 } }) }
+    let went = std.sync.Atomic.new(0u64)
+    let came = std.sync.Atomic.new(0u64)
+    let blind = std.sync.Atomic.new(0u64)
+    let groups = std.sync.Atomic.new(0u64)
+    let done = unlace(par_map(lanes(r.threads, SPLIT), { ms =>
+        at_work()
+        let out: Vec<Result<(Chunk, Vec<u64>), Err>> = []
+        let to: Vec<Vec<u32>> = Vec.filled(own.len(), [])
+        for m in ms {
+            let x = std.sync.Mutex.with(cells[m], { mut x => std.mem.take(mut x) })
+            let sum = if x.len() > 0 { x[0].g.n } else { 0 }
+            for i in 0..own.len() {
+                let js = split[i].part(m)
+                if js.len == 0 { continue }
+                sum += js.len
+                if x.len() == 0 { x.push(own[i].like()) }
+                Latest.fold(mut x[0], own[i], js, split[i], p, env, mut to[i])
+            }
+            let _ = went.fetch_add(sum, .Relaxed)
+            if x.try_pop() is .Some(b) {
+                let _ = groups.fetch_add(b.g.n, .Relaxed)
+                if b.g.counted() is .Some(k) { let _ = came.fetch_add(k, .Relaxed) } else { blind.store(1, .Relaxed) }
+                out.push(try b.finish(p, aggs, set, env))
+            } else { out.push(.Ok((Chunk { n: 0, cols: [] }, []))) }
+        }
+        out
+    }))
+    let _ = end_nest(move cells)
+    for x in move done {
+        match move x {
+            .Ok((c, seen)) => { if c.n > 0 {
+                at.append_copy(seen)
+                made.push(move c)
+            } }
+            .Err(e) => fail e.clone(),
+        }
+    }
+    balanced("the groups of all workers", there, went.load(.Relaxed))?
+    if blind.load(.Relaxed) == 0 { balanced("the grouping", rows, came.load(.Relaxed))? }
+    balanced("the groups that were made", groups.load(.Relaxed), chunk_rows(made))?
+    (made, at)
+}
+/// The rows of a step made from what is known of each key, and their places.
+fn Latest.finish(move b: Latest, p: Plan, aggs: Vec<Expr>, set: Vec<u64>, env: Env) -> (Chunk, Vec<u64>) fails { Err } {
+    // What was put together may have been cut short.
+    env.check(0)?
+    if p.k != .Agg { return b.done() }
+    let at = std.mem.take(mut b.g.first)
+    let g = std.mem.replace(mut b.g, Groups { keys: [] })
+    let c = finish_groups(move g, p, aggs, set, at, env)?
+    (c, if set.len() > 0 && !p.any_order { at } else { [] })
+}
+
+fn finish_groups(move g: Groups, p: Plan, aggs: Vec<Expr>, set: Vec<u64>, at: [u64], env: Env) -> Chunk fails { Err } {
+    env.check(0)?
+    g.settle_rows()
+    let cols: Vec<Col> = []
+    for k in 0..p.exprs.len() {
+        let z: i64 = -1
+        for i in 0..set.len() { if set[i] == k { z = i.to_i64() } }
+        cols.push(if z < 0 { Col.nulls(p.exprs[k].ty, g.n) } else { std.mem.replace(mut g.keys[z.to_u64()], Col { ty: t_null() }) })
+    }
+    for k in 0..aggs.len() {
+        if aggs[k].name == "first_place" {
+            let c = Col { ty: t_big(), n: g.n, i: Vec.with_capacity(g.n) }
+            for x in at { c.i.push(x.to_i64()) }
+            cols.push(move c)
+            continue
+        }
+        if aggs[k].name == "grouping" {
+            let v: i64 = 0
+            for e in aggs[k].kids { v = v * 2 + (if set.contains(e.idx) { 0 } else { 1 }) }
+            let c = Col.new(t_big())
+            c.push_i(v)
+            c.konst = true
+            c.n = g.n
+            cols.push(move c)
+            continue
+        }
+        if g.aggs[k].bare {
+            Agg.grow(mut g.aggs[k], g.n)
+            if Agg.finish_bare(mut g.aggs[k], g.rows, g.n, env) is .Some(c) {
+                cols.push(c)
+                continue
+            }
+            Agg.own_counts(mut g.aggs[k], g.rows)
+        }
+        cols.push(Agg.finish(mut g.aggs[k], g.n, env)?)
+    }
+    Chunk { n: g.n, cols }
+}
+
+/// How often each row comes on the right side of INTERSECT or EXCEPT.
+struct Counted { g: Groups, n: Vec<i64> = [], vals: Vec<Val> = [], rows: u64 = 0 }
+fn Counted.new(types: Vec<Type>) -> Counted {
+    let c = Counted { g: Groups.new(types, []) }
+    for i in 0..types.len() { c.vals.push(Val { at: i }) }
+    c
+}
+fn Counted.add(mut w: Counted, c: Chunk, env: Env) fails { Err } {
+    let ids: Vec<u32> = []
+    let from: u64 = 0
+    while from < c.n {
+        env.check(0)?
+        let to = if c.n - from <= STRIDE { c.n } else { from + STRIDE }
+        if from == 0 && to == c.n { w.g.assign(w.vals, c, 0, mut ids) } else { w.g.assign(w.vals, c.rows(from, to), 0, mut ids) }
+        while w.n.len() < w.g.n { w.n.push(0) }
+        for i in ids { w.n[i.to_u64()] += 1 }
+        from = to
+    }
+    w.rows += c.n
+}
+/// The rows of the left side that INTERSECT or EXCEPT keeps, with ALL counting repeats.
+fn Counted.pick(mut w: Counted, a: Chunk, op: SetOp, all: bool, env: Env) -> Chunk fails { Err } {
+    env.check(0)?
+    let there: i64 = 0
+    for x in w.n { there += x }
+    balanced("INTERSECT or EXCEPT", w.rows, there.to_u64())?
+    let ids: Vec<u32> = []
+    let used: Vec<bool> = []
+    let sel: Vec<u32> = []
+    let from: u64 = 0
+    while from < a.n {
+        env.check(0)?
+        let to = if a.n - from <= STRIDE { a.n } else { from + STRIDE }
+        if from == 0 && to == a.n { w.g.assign(w.vals, a, 0, mut ids) } else { w.g.assign(w.vals, a.rows(from, to), 0, mut ids) }
+        while w.n.len() < w.g.n { w.n.push(0) }
+        while used.len() < w.g.n { used.push(false) }
+        for i in 0..ids.len() {
+            let k = ids[i].to_u64()
+            let there = w.n[k] > 0
+            if all {
+                if there { w.n[k] -= 1 }
+                if there == (op == .Intersect) { sel.push((from + i).to_u32()) }
+            } else if !used[k] && there == (op == .Intersect) {
+                used[k] = true
+                sel.push((from + i).to_u32())
+            }
+        }
+        from = to
+    }
+    let cols: Vec<Col> = []
+    for x in a.cols { cols.push(x.pick(sel, env.flag)) }
+    env.check(0)?
+    Chunk { n: sel.len(), cols }
+}
+
+/// How many rows a worker holds on to until it is clear whether most groups have one row.
+const HOLD: u64 = 131072
+/// Whether no aggregate counts different values with all threads at once.
+fn pools_none(aggs: Vec<Expr>) -> bool { aggs.find_index({ a => a.distinct }) is .None }
+/// Deals out rows that a worker has put in a table of its own, which is empty then. None of them may lie on its `shelf` as well.
+fn Run.deal_again(r: Run, shelf: Vec<Shelf>, mut had: Vec<(Chunk, u64)>, mut own: Latest, mut deal: Dealer, aggs: Vec<Expr>, p: Plan, ftypes: Vec<Type>, timed: bool) needs { Store } fails { Err } {
+    assert !any_rows(shelf)
+    let env = r.g.env
+    let placed = timed || own.g.placed
+    let vals: Vec<Val> = []
+    for k in 0..p.exprs.len() { vals.push(Val { at: k }) }
+    let all = std.mem.take(mut had)
+    for (c, seq) in move all {
+        let keys: Vec<Val> = []
+        for e in p.exprs { keys.push(eval(e, c, env)?) }
+        let x = flat_chunk(aggs, keys, mut c, true, env)?
+        let hs = hashes(vals, x)
+        deal.add(mut x, ftypes[0..ftypes.len() - 1], hs, seq, placed)
+    }
+    own = own.like()
+}

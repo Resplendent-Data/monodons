@@ -1,0 +1,653 @@
+namespace monodons
+
+// Taking CSV files apart byte by byte, with the states DuckDB's reader has: a file it cuts one way is cut the same way here.
+
+/// How a CSV file is written. A byte of 0 stands for none.
+struct Style { by: str = ",", quote: u8 = '"', esc: u8 = '"', note: u8 = 0, ends: u8 = 0, strict: bool = true }
+/// What ends a line.
+const ENDS_N: u8 = 1
+const ENDS_R: u8 = 2
+const ENDS_RN: u8 = 3
+
+/// Where in a line the last byte was.
+const IN_TEXT: u8 = 0
+const AT_COMMA: u8 = 1
+const AT_COMMA_1: u8 = 2
+const AT_COMMA_2: u8 = 3
+const AT_COMMA_3: u8 = 4
+const AT_END: u8 = 5
+const AT_CR: u8 = 6
+const IN_QUOTES: u8 = 7
+const OUT_QUOTES: u8 = 8
+const AT_ESC: u8 = 9
+const BROKEN: u8 = 10
+const UNSET: u8 = 11
+const QUOTED_END: u8 = 12
+const AT_SPACE: u8 = 13
+const IN_NOTE: u8 = 14
+const FRESH_LINE: u8 = 15
+const TEXT_ESC: u8 = 16
+const ESC_CR: u8 = 17
+const MAYBE_QUOTED: u8 = 18
+
+/// The next state for each state and byte.
+fn Style.steps(o: Style) -> Vec<u8> {
+    let t: Vec<u8> = Vec.filled(19 * 256, IN_TEXT)
+    for st in 0..19u64 {
+        let k = st.to_u8()
+        let to = if k == MAYBE_QUOTED || k == IN_QUOTES || k == QUOTED_END || k == AT_ESC { IN_QUOTES } else if k == OUT_QUOTES { if o.strict { BROKEN } else { OUT_QUOTES } } else if k == IN_NOTE { IN_NOTE } else if k == AT_CR && o.strict { BROKEN } else { IN_TEXT }
+        if to != IN_TEXT { for b in 0..256u64 { t[st * 256 + b] = to } }
+    }
+    let by: [u8] = o.by
+    let b0: u8 = if by.len > 0 { by[0] } else { 0 }
+    let first = if by.len > 1 { AT_COMMA_1 } else { AT_COMMA }
+    let cr = if o.ends == ENDS_RN { AT_CR } else { AT_END }
+    let loose = !o.strict && o.quote != o.esc && o.esc != 0
+    for st in [IN_TEXT, BROKEN, FRESH_LINE] {
+        set_step(mut t, st, b0, first)
+        let other = if o.strict { BROKEN } else { AT_END }
+        if o.ends == ENDS_RN {
+            set_step(mut t, st, '\r', AT_CR)
+            set_step(mut t, st, '\n', if st == FRESH_LINE { IN_TEXT } else { other })
+        } else {
+            set_step(mut t, st, '\n', if o.ends == ENDS_R { other } else { AT_END })
+            set_step(mut t, st, '\r', if o.ends == ENDS_N { other } else { AT_END })
+        }
+        if o.note != 0 { set_step(mut t, st, o.note, IN_NOTE) }
+        if loose { set_step(mut t, st, o.esc, TEXT_ESC) }
+    }
+    if o.quote != 0 { set_step(mut t, AT_COMMA, o.quote, IN_QUOTES) }
+    if b0 != ' ' { set_step(mut t, AT_COMMA, ' ', AT_SPACE) }
+    for st in [AT_COMMA, AT_COMMA_1, AT_COMMA_2, AT_COMMA_3] {
+        set_step(mut t, st, b0, first)
+        set_step(mut t, st, '\n', AT_END)
+        set_step(mut t, st, '\r', cr)
+        if o.note != 0 { set_step(mut t, AT_COMMA, o.note, IN_NOTE) }
+    }
+    if by.len == 2 { set_step(mut t, AT_COMMA_1, by[1], AT_COMMA) } else if by.len == 3 {
+        if b0 == by[1] { set_step(mut t, AT_COMMA_2, by[1], AT_COMMA_2) }
+        set_step(mut t, AT_COMMA_1, by[1], AT_COMMA_2)
+        set_step(mut t, AT_COMMA_2, by[2], AT_COMMA)
+    } else if by.len == 4 {
+        if b0 == by[2] { set_step(mut t, AT_COMMA_3, by[1], AT_COMMA_2) }
+        if b0 == by[1] && by[1] == by[2] { set_step(mut t, AT_COMMA_3, by[1], AT_COMMA_3) }
+        set_step(mut t, AT_COMMA_1, by[1], AT_COMMA_2)
+        set_step(mut t, AT_COMMA_2, by[2], AT_COMMA_3)
+        set_step(mut t, AT_COMMA_3, by[3], AT_COMMA)
+    }
+    if loose { set_step(mut t, AT_COMMA, o.esc, TEXT_ESC) }
+    for st in [AT_END, AT_CR, UNSET, AT_SPACE] {
+        if st != AT_CR { set_step(mut t, st, b0, first) }
+        set_step(mut t, st, '\n', AT_END)
+        set_step(mut t, st, '\r', if st == AT_CR { if o.strict { BROKEN } else { AT_CR } } else { cr })
+        if o.quote != 0 { set_step(mut t, st, o.quote, IN_QUOTES) }
+        if b0 != ' ' && st != AT_SPACE { set_step(mut t, st, ' ', AT_SPACE) }
+        if o.note != 0 { set_step(mut t, st, o.note, IN_NOTE) }
+        if loose { set_step(mut t, st, o.esc, TEXT_ESC) }
+    }
+    if o.strict && o.ends != 0 {
+        set_step(mut t, AT_END, if o.ends == ENDS_N { '\r' } else { '\n' }, BROKEN)
+    }
+    set_step(mut t, IN_QUOTES, o.quote, OUT_QUOTES)
+    set_step(mut t, IN_QUOTES, '\n', QUOTED_END)
+    set_step(mut t, IN_QUOTES, '\r', QUOTED_END)
+    if o.quote != o.esc && o.esc != 0 { set_step(mut t, IN_QUOTES, o.esc, AT_ESC) }
+    set_step(mut t, OUT_QUOTES, '\n', AT_END)
+    set_step(mut t, OUT_QUOTES, '\r', cr)
+    set_step(mut t, OUT_QUOTES, b0, first)
+    if o.quote == o.esc { set_step(mut t, OUT_QUOTES, o.quote, IN_QUOTES) }
+    if o.strict {
+        if o.ends != 0 { set_step(mut t, OUT_QUOTES, if o.ends == ENDS_N { '\r' } else { '\n' }, BROKEN) }
+    } else { set_step(mut t, OUT_QUOTES, o.quote, if o.esc == 0 { MAYBE_QUOTED } else { IN_QUOTES }) }
+    if o.note != 0 { set_step(mut t, OUT_QUOTES, o.note, IN_NOTE) }
+    if b0 != ' ' && o.quote != ' ' && o.esc != ' ' && o.note != ' ' { set_step(mut t, OUT_QUOTES, ' ', OUT_QUOTES) }
+    set_step(mut t, QUOTED_END, o.quote, OUT_QUOTES)
+    if o.quote != o.esc && o.esc != 0 { set_step(mut t, QUOTED_END, o.esc, AT_ESC) }
+    set_step(mut t, IN_NOTE, '\n', AT_END)
+    set_step(mut t, IN_NOTE, '\r', cr)
+    if loose {
+        if o.ends == ENDS_RN { set_step(mut t, TEXT_ESC, '\r', ESC_CR) }
+        set_step(mut t, ESC_CR, b0, AT_COMMA)
+        set_step(mut t, ESC_CR, '\r', cr)
+        if o.note != 0 { set_step(mut t, ESC_CR, o.note, IN_NOTE) }
+        set_step(mut t, ESC_CR, o.esc, TEXT_ESC)
+    }
+    set_step(mut t, MAYBE_QUOTED, o.quote, MAYBE_QUOTED)
+    set_step(mut t, MAYBE_QUOTED, '\n', AT_END)
+    set_step(mut t, MAYBE_QUOTED, '\r', cr)
+    set_step(mut t, MAYBE_QUOTED, b0, first)
+    t
+}
+
+/// What a line was found to have. `hollow`: all lines from here on end in an empty value.
+@derive(Copy)
+struct LineKind { cols: u64 = 0, hollow: bool = true, note: bool = false, mid: bool = false, empty: u64 = 0 }
+
+/// What there is to say about the values of a file beside how it is written.
+struct CsvRule {
+    none: Vec<str> = [""]
+    /// Whether lines of several rows have to be told apart from those inside of quotes, which DuckDB cannot do for short rows.
+    split: bool = false
+    /// Columns nobody asks for.
+    idle: Vec<bool> = []
+    /// Whether a value in quotes can be NULL too.
+    quoted_none: bool = true
+    /// Lines may be short.
+    pad: bool = false
+    ignore: bool = false
+    longest: u64 = 2000000
+    /// The flag that goes up when the query is told to stop.
+    flag: u64 = 0
+    /// Columns in which there is no NULL, and those whose values are no text and so cannot have an escape.
+    full: Vec<bool> = []
+    bare: Vec<bool> = []
+}
+
+/// What is wrong with a line.
+const TOO_FEW: u8 = 1
+const TOO_MANY: u8 = 2
+const NO_QUOTE: u8 = 3
+const TOO_LONG: u8 = 4
+const NO_CAST: u8 = 5
+const NO_UTF8: u8 = 6
+
+/// What to do with the lines met: skip them, count their values, or take the values.
+const SKIPS: u8 = 0
+const NO_END: u64 = 0xFFFFFFFFFFFFFFFF
+const COUNTS: u8 = 1
+const TAKES: u8 = 2
+
+/// A value of the line at hand: NULL, a stretch of the file, or one of `own`.
+@derive(Copy)
+struct CsvCell { kind: u8, from: u64, to: u64 }
+
+/// A walk over the bytes of a file.
+struct CsvWalk {
+    job: u8
+    o: Style
+    steps: Vec<u8>
+    at: u64 = 0
+    was: u8 = UNSET
+    now: u8 = UNSET
+    /// Whether everything was read, and whether nothing more is to come.
+    over: bool = false
+    done: bool = false
+    line: u64 = 0
+    saw_quote: bool = false
+    saw_escape: bool = false
+    /// Whether something was taken that is not written as it should be.
+    loose: bool = false
+    /// Whether a value of this line goes on over several.
+    spread: bool = false
+    quoted: bool = false
+    unquoted: bool = false
+    escaped: bool = false
+    quote_at: u64 = 0
+    note: bool = false
+    note_first: bool = false
+    /// How many lines to go at once, and how many there are.
+    most: u64 = 2048
+    n: u64 = 0
+    /// Skipping stops with the first line that ends from here on.
+    cut: u64 = NO_END
+    /// Where the value at hand starts.
+    last: u64 = 0
+    lines: Vec<LineKind> = []
+    cols: u64 = 0
+    hollow: u64 = 0
+    failed: bool = false
+    /// How many lines have so many values.
+    by_cols: Vec<(u64, u64)> = []
+    /// What a file was found to be like with this style.
+    skip: u64 = 0
+    width: u64 = 1
+    until: u64 = 0
+    head: bool = false
+    dates: str = ""
+    stamps: str = ""
+    /// Taking values.
+    rule: CsvRule = CsvRule {}
+    sniffs: bool = false
+    cur: u64 = 0
+    cells: Vec<CsvCell> = []
+    own: Vec<u8> = []
+    from: u64 = 0
+    to: u64 = 0
+    before: u64 = 0
+    bad: bool = false
+    faults: Vec<(u8, u64)> = []
+    /// Kinds of all that was wrong in the lines left out.
+    seen: Vec<u8> = []
+    out: Vec<Col> = []
+    /// From where on to look at the flag again.
+    look: u64 = 0
+}
+
+fn CsvWalk.new(job: u8, o: Style, rule: CsvRule) -> CsvWalk { CsvWalk { job, steps: o.steps(), o: o.clone(), rule: rule.clone() } }
+fn CsvWalk.finished(w: CsvWalk, s: [u8]) -> bool { w.over || w.at + 1 == s.len }
+fn CsvWalk.fault(mut w: CsvWalk, kind: u8, col: u64) {
+    w.bad = true
+    if !w.rule.ignore { w.faults.push((kind, col)) }
+}
+
+/// Goes on up to the end of the file, a broken line, or the last line wanted at once.
+fn CsvWalk.run(mut w: CsvWalk, s: [u8]) fails { Err } {
+    let escapes = w.o.esc != 0
+    while w.at < s.len {
+        if w.at >= w.look {
+            if w.rule.flag != 0 && flag_up(w.rule.flag, false) { fail why_stop(w.rule.flag, 0) }
+            w.look = w.at + 4194304
+        }
+        w.was = w.now
+        w.now = w.steps[w.now.to_u64() * 256 + s[w.at].to_u64()]
+        if w.now == IN_TEXT {
+            w.at += 1
+            // The long way for most bytes.
+            while w.at + 1 < s.len && w.steps[s[w.at].to_u64()] == IN_TEXT { w.at += 1 }
+            continue
+        }
+        if w.now == AT_COMMA {
+            if w.job == COUNTS { w.cols += 1 } else if w.job == TAKES { w.value(s, w.at)? }
+        } else if w.now == AT_END || w.now == AT_CR {
+            let stop = false
+            if w.was == AT_END || w.was == UNSET { stop = w.empty_line() } else if w.was != AT_CR { stop = if w.note { w.end_note(s, w.at)? } else { w.end_row(s, w.at)? } }
+            w.line += 1
+            if stop {
+                w.at += 1
+                return
+            }
+        } else if w.now == IN_QUOTES {
+            if (w.was == OUT_QUOTES || w.was == MAYBE_QUOTED) && escapes {
+                w.saw_escape = true
+                w.escaped = true
+            }
+            if (w.was == AT_ESC || w.was == ESC_CR || w.was == TEXT_ESC) && (s[w.at] == w.o.quote || !w.o.strict) {
+                w.saw_escape = true
+                if w.was == TEXT_ESC { w.loose = true }
+            }
+            w.saw_quote = true
+            if !w.quoted { w.quote_at = w.at }
+            w.quoted = true
+            w.unquoted = true
+        } else if w.now == OUT_QUOTES {
+            if w.was == MAYBE_QUOTED {
+                w.saw_escape = true
+                w.escaped = true
+            }
+            if w.was == OUT_QUOTES && escapes { w.escaped = true }
+            w.quoted = true
+        } else if w.now == QUOTED_END { w.spread = true } else if w.now == AT_ESC || w.now == ESC_CR { w.escaped = true } else if w.now == TEXT_ESC {
+            w.escaped = true
+            w.loose = true
+        } else if w.now == IN_NOTE {
+            if w.job == TAKES { if !w.note { w.before = w.at } } else if w.was == IN_NOTE { if w.at + 1 == s.len { w.note_first = true } } else if w.was != IN_TEXT && !(w.job == COUNTS && w.was == AT_COMMA) { w.note_first = true }
+            w.note = true
+        } else if w.now == BROKEN {
+            if w.job == COUNTS {
+                w.n = 0
+                w.failed = true
+            } else if w.job == TAKES { w.broken(s)? }
+            w.at += 1
+            return
+        }
+        w.at += 1
+    }
+}
+
+/// The end of a line. Whether this was the last one wanted.
+fn CsvWalk.end_row(mut w: CsvWalk, s: [u8], at: u64) -> bool fails { Err } {
+    if w.job == SKIPS {
+        w.n += 1
+        return w.n >= w.most || w.at >= w.cut
+    }
+    if w.job == TAKES {
+        if w.last <= at {
+            if w.quoted { w.quoted_value(s, at)? } else if w.escaped { w.any_value(s, w.last, at - w.last, at == w.last)? } else { w.push(s, 1, w.last, at)? }
+            w.last = at + (if w.o.ends == ENDS_RN && w.now != AT_END { 2 } else { 1 })
+        }
+        return w.end_values(s)?
+    }
+    if at + 1 > w.last && at + 1 - w.last > w.rule.longest {
+        w.seen.push(TOO_LONG)
+        w.failed = true
+    }
+    w.count_row(at)
+    w.n >= w.most
+}
+fn CsvWalk.count_row(mut w: CsvWalk, at: u64) {
+    let cols = w.cols + 1
+    if w.n >= w.lines.len() { w.lines.push(LineKind {}) }
+    w.lines[w.n].cols = cols
+    w.lines[w.n].empty = w.hollow
+    if w.by_cols.find_index({ x => x.0 == cols }) is .Some(k) { w.by_cols[k].1 += 1 } else { w.by_cols.push((cols, 1)) }
+    w.cols = 0
+    w.last = at + 1
+    let empty_last = w.was == AT_COMMA && (w.now == AT_END || w.now == AT_CR || w.now == AT_COMMA) || w.was == IN_TEXT && w.now == AT_COMMA
+    if !empty_last {
+        let k = w.n + 1
+        while k > 0 && w.lines[k - 1].hollow {
+            k -= 1
+            w.lines[k].hollow = false
+        }
+    }
+    w.n += 1
+}
+
+/// The end of a line with a comment in it.
+fn CsvWalk.end_note(mut w: CsvWalk, s: [u8], at: u64) -> bool fails { Err } {
+    let stop = false
+    if w.job == SKIPS {
+        if !w.note_first { stop = w.end_row(s, at)? }
+        w.note = false
+        w.note_first = false
+        return stop
+    }
+    if w.job == COUNTS {
+        stop = w.end_row(s, at)?
+        if w.note_first { w.lines[w.n - 1].note = true } else { w.lines[w.n - 1].mid = true }
+        w.note = false
+        w.note_first = false
+        return stop
+    }
+    if w.last < w.before {
+        // Spaces alone before it make the line a comment. Behind other values they are the last one: there DuckDB loses the line, and values of the next.
+        let blank = w.cur == 0
+        for i in w.last..w.before { if s[i] != ' ' { blank = false } }
+        if !blank { stop = w.end_row(s, w.before)? }
+    } else if w.cur != 0 { stop = w.end_row(s, w.before)? }
+    w.note = false
+    w.last = at + (if w.o.ends == ENDS_RN { 2 } else { 1 })
+    w.from = w.to
+    w.to = w.at
+    w.cur = 0
+    w.cells.clear()
+    stop
+}
+
+/// A line without anything, which is a value where there is but one column.
+fn CsvWalk.empty_line(mut w: CsvWalk) -> bool {
+    if w.job == SKIPS {
+        w.n += 1
+        return w.n >= w.most || w.at >= w.cut
+    }
+    if w.job == COUNTS {
+        w.hollow += 1
+        return false
+    }
+    w.last = w.at + 1
+    if w.now == AT_CR && w.o.ends == ENDS_RN { w.last += 1 }
+    if w.width != 1 { return false }
+    if is_none("", w.rule.none) {
+        if w.rule.full.len() > 0 && w.rule.full[0] { Col.push_s(mut w.out[0], "") } else { Col.push_null(mut w.out[0]) }
+        w.n += 1
+    }
+    w.n >= w.most
+}
+
+fn CsvWalk.broken(mut w: CsvWalk, s: [u8]) fails { Err } {
+    // DuckDB leaves out the rest of the file then, without a word.
+    if w.rule.ignore && !w.sniffs { fail unsupported("ignore_errors for a CSV file with quotes that do not end where a value does (line ${w.line + 1})") }
+    if w.quoted { w.fault(NO_QUOTE, w.cur) } else { fail w.say(s, 0, w.cur) }
+}
+
+/// The value that ends at `at`.
+fn CsvWalk.value(mut w: CsvWalk, s: [u8], at: u64) fails { Err } {
+    if w.last > at { return }
+    let more = if w.o.by.len() > 1 { w.o.by.len() - 1 } else { 0 }
+    if w.quoted { w.quoted_value(s, at - more)? } else {
+        let size = if at < w.last + more { 0 } else { at - w.last - more }
+        if w.escaped { w.any_value(s, w.last, size, false)? } else { w.push(s, 1, w.last, w.last + size)? }
+    }
+    w.last = at + 1
+}
+fn CsvWalk.quoted_value(mut w: CsvWalk, s: [u8], at: u64) fails { Err } {
+    if !w.unquoted { w.fault(NO_QUOTE, w.cur) }
+    let from = w.quote_at + 1
+    if at <= from { w.any_value(s, from, 0, at < w.last + 2)? } else {
+        let size = at - from
+        let o = w.o
+        let trims = !o.by.starts_with(" ") && o.quote != ' ' && o.esc != ' ' && o.note != ' '
+        while size > 0 && trims && s[from + size - 1] == ' ' { size -= 1 }
+        if size == 0 { w.any_value(s, from, 0, true)? } else { w.any_value(s, from, size - 1, at < w.last + 2)? }
+    }
+    w.quoted = false
+}
+/// A value that may have escapes in it.
+fn CsvWalk.any_value(mut w: CsvWalk, s: [u8], from: u64, size: u64, empty: bool) fails { Err } {
+    if w.escaped {
+        if w.cur >= w.width && !w.o.strict {
+            w.loose = true
+            return
+        }
+        if !w.too_many(s, from, from + size) {
+            if w.cur < w.rule.bare.len() && w.rule.bare[w.cur] {
+                // It is no number and the like, which matters if anybody asks for the column.
+                let at = w.own.len()
+                w.own.push_str("a value with escapes: ")
+                w.own.push_bytes(s[w.last.min_with(from)..from + size])
+                w.cells.push(CsvCell { kind: 2, from: at, to: w.own.len() })
+                w.cur += 1
+            } else {
+                let at = w.own.len()
+                let just = false
+                for i in from..from + size {
+                    let c = s[i]
+                    if c == w.o.esc && !just { just = true } else {
+                        if c != w.o.quote || just || !w.o.strict { w.own.push(c) }
+                        just = false
+                    }
+                }
+                w.push(s, 2, at, w.own.len())?
+            }
+        }
+    } else if empty { w.push(s, 1, from.min_with(s.len), from.min_with(s.len))? } else { w.push(s, 1, from, from + size)? }
+    w.escaped = false
+}
+/// Whether the line has a value too many: NULL does not count.
+fn CsvWalk.too_many(mut w: CsvWalk, s: [u8], from: u64, to: u64) -> bool {
+    if w.cur < w.width { return false }
+    if !w.o.strict {
+        w.loose = true
+        return false
+    }
+    if w.cur == w.width && (!w.quoted || w.rule.quoted_none) && is_none(s[from..to], w.rule.none) { return true }
+    w.fault(TOO_MANY, w.cur)
+    w.cur += 1
+    true
+}
+fn CsvWalk.push(mut w: CsvWalk, s: [u8], kind: u8, from: u64, to: u64) fails { Err } {
+    if w.cur >= w.width {
+        let own = w.own.clone()
+        let _ = if kind == 2 { w.too_many(own, from, to) } else { w.too_many(s, from, to) }
+        return
+    }
+    let c = CsvCell { kind, from, to }
+    if !w.quoted || w.rule.quoted_none {
+        let lone = !w.o.strict && w.escaped && !w.quoted && to - from == 1
+        for x in w.rule.none {
+            let v = if kind == 2 { w.own[from..to] } else { s[from..to] }
+            let b: [u8] = x
+            let hit = if b.len == 2 && b[0] == w.o.esc { lone && b[1] == v[0] } else { !lone && std.slice.eq(v, b) }
+            if hit {
+                if w.cur < w.rule.full.len() && w.rule.full[w.cur] { c = CsvCell { kind: 1, from: 0, to: 0 } } else { c = CsvCell { kind: 0, from: 0, to: 0 } }
+                break
+            }
+        }
+    }
+    if w.sniffs && c.kind != 0 && !std.bytes.is_valid_utf8(if c.kind == 2 { w.own[c.from..c.to] } else { s[c.from..c.to] }) {
+        if !w.rule.ignore { fail w.say(s, NO_UTF8, w.cur) }
+        w.fault(NO_UTF8, w.cur)
+    }
+    w.cells.push(c)
+    w.cur += 1
+}
+
+/// The end of a line's values. Whether that makes as many lines as are wanted at once.
+fn CsvWalk.end_values(mut w: CsvWalk, s: [u8]) -> bool fails { Err } {
+    let size = if w.at > w.to { w.at - w.to } else { 0 }
+    w.from = w.to
+    w.to = w.at
+    if size > w.rule.longest { w.fault(TOO_LONG, 1) }
+    if !w.rule.pad { for c in w.cur..w.width { w.fault(TOO_FEW, c) } }
+    if w.spread && w.rule.pad && w.rule.split && !w.over { fail unsupported("CSV Error on Line: ${w.line}\nThe parallel scanner does not support null_padding in conjunction with quoted new lines. Please disable the parallel csv reader with parallel=false") }
+    w.spread = false
+    if w.left_out(s)? { return false }
+    while w.cells.len() < w.width { w.cells.push(CsvCell { kind: if w.cells.len() < w.rule.full.len() && w.rule.full[w.cells.len()] { 1 } else { 0 }, from: 0, to: 0 }) }
+    for i in 0..w.width {
+        let c = w.cells[i]
+        if c.kind == 0 || w.rule.idle.len() > i && w.rule.idle[i] { Col.push_null(mut w.out[i]) } else if c.kind == 1 { Col.push_s(mut w.out[i], s[c.from..c.to]) } else { Col.push_s(mut w.out[i], w.own[c.from..c.to]) }
+    }
+    w.cells.clear()
+    w.own.clear()
+    w.cur = 0
+    w.n += 1
+    w.n >= w.most
+}
+/// Whether something is wrong with the line, so that it is no row.
+fn CsvWalk.left_out(mut w: CsvWalk, s: [u8]) -> bool fails { Err } {
+    if !w.bad { return false }
+    for (kind, col) in w.faults { if w.sniffs { if !w.rule.ignore { w.seen.push(kind) } } else { fail w.say(s, kind, col) } }
+    w.faults.clear()
+    w.bad = false
+    w.cells.clear()
+    w.own.clear()
+    w.cur = 0
+    true
+}
+fn CsvWalk.say(w: CsvWalk, s: [u8], kind: u8, col: u64) -> Err {
+    let from = w.from
+    while from < w.to && (s[from] == '\n' || s[from] == '\r') { from += 1 }
+    let to = w.to.max_with(from).min_with(s.len).min_with(from + 200)
+    let what = match kind {
+        1 => "Expected Number of Columns: ${w.width} Found: ${col + 1}",
+        2 => "Expected Number of Columns: ${w.width} Found: ${col + 1}",
+        3 => "Value with unterminated quote found.",
+        4 => "Maximum line size of ${w.rule.longest} bytes exceeded.",
+        5 => "Could not convert a value with escapes in it",
+        6 => "Invalid unicode (byte sequence mismatch) detected. This file is not utf-8 encoded.",
+        _ => "The CSV Parser state machine reached an invalid state.\nThis can happen when is not possible to parse your CSV File with the given options, or the CSV File is not RFC 4180 compliant ",
+    }
+    let msg = "CSV Error on Line: ${w.line + 1}\nOriginal Line: ${std.text.from_utf8_lossy(s[from..to])}\n$what"
+    if kind == NO_CAST { conv_err(msg) } else { bad_input(msg) }
+}
+
+/// Nothing more to read: what stands at the end of the file is a line too.
+fn CsvWalk.end_file(mut w: CsvWalk, s: [u8]) fails { Err } {
+    w.over = true
+    if w.now == AT_END || w.now == AT_CR || w.now == UNSET {
+        w.cur = 0
+        w.cells.clear()
+        return
+    }
+    if (w.now == IN_QUOTES || w.now == QUOTED_END) && w.o.strict {
+        w.from = w.to
+        w.to = w.at
+        w.fault(NO_QUOTE, w.cur)
+        if !w.sniffs { let _ = w.left_out(s)? }
+        return
+    }
+    if w.now == AT_COMMA { w.value(s, s.len)? }
+    if w.note { let _ = w.end_note(s, w.at)? } else {
+        if w.quoted && w.now >= AT_COMMA_1 && w.now <= AT_COMMA_3 && w.o.strict { w.fault(NO_QUOTE, w.cur) }
+        let _ = w.end_row(s, s.len)?
+    }
+    w.line += 1
+}
+
+/// Takes the next lines, as many as are wanted at once.
+fn CsvWalk.take(mut w: CsvWalk, s: [u8]) fails { Err } {
+    for c in mut w.out { c = Col.new(t_str()) }
+    w.n = 0
+    w.cur = 0
+    w.cells.clear()
+    w.own.clear()
+    w.faults.clear()
+    w.bad = false
+    if w.done { return }
+    if !w.over { w.run(s)? }
+    if w.n >= w.most { return }
+    while !w.finished(s) && w.n < w.most { if w.at >= s.len { w.end_file(s)? } else { w.run(s)? } }
+    w.done = w.finished(s)
+}
+/// Counts the values of the next lines.
+fn CsvWalk.count(mut w: CsvWalk, s: [u8]) fails { Err } {
+    w.n = 0
+    if w.done { return }
+    if !w.over { w.run(s)? }
+    while !w.finished(s) && w.n < w.most && !w.failed {
+        if w.at < s.len {
+            w.run(s)?
+            continue
+        }
+        w.over = true
+        if (w.now == IN_QUOTES || w.now == QUOTED_END) && w.was != OUT_QUOTES {
+            w.failed = true
+            return
+        }
+        if w.now == AT_END || w.now == AT_CR || w.now == UNSET { return }
+        // The end of the file is no end of a line, whose length would be checked.
+        w.last = s.len
+        if w.note { let _ = w.end_note(s, s.len)? } else { let _ = w.end_row(s, s.len)? }
+    }
+}
+/// Where a file goes on after `rows` lines, and whether there is nothing after them.
+fn past_lines(s: [u8], o: Style, rows: u64, crlf: bool) -> (u64, bool) fails { Err } {
+    if rows == 0 { return (0, false) }
+    let w = CsvWalk.new(SKIPS, o, CsvRule {})
+    w.most = rows
+    w.run(s)?
+    if !w.finished(s) && w.n < w.most { w.over = true }
+    if crlf && w.now == AT_CR { w.at += 1 }
+    (w.at, w.n < rows)
+}
+/// Where to cut a file after its first `rows` lines so that each piece holds whole lines of about `size` bytes: how far a piece goes, and
+/// how many lines come before it.
+fn csv_cuts(s: [u8], o: Style, rows: u64, size: u64, flag: u64) -> Vec<(u64, u64)> fails { Err } {
+    let out: Vec<(u64, u64)> = [(0, 0)]
+    if s.len > size {
+        let (at, done) = past_lines(s, o, rows, o.ends == ENDS_RN)?
+        if !done && at < s.len {
+            let w = CsvWalk.new(SKIPS, o, CsvRule {})
+            w.at = at
+            w.line = rows
+            w.most = 1u64 << 62
+            w.rule.flag = flag
+            let from: u64 = 0
+            while w.at < s.len {
+                if flag_up(flag, false) { fail why_stop(flag, 0) }
+                w.cut = from + size
+                w.run(s)?
+                if w.now != AT_END && w.now != AT_CR { break }
+                if w.now == AT_CR && w.at < s.len && s[w.at] == '\n' { w.at += 1 }
+                w.now = AT_END
+                from = w.at
+                let k = out.len() - 1
+                out[k].0 = w.at
+                out.push((w.at, w.line))
+            }
+        }
+    }
+    let k = out.len() - 1
+    if k > 0 && out[k].0 == s.len { let _ = out.try_pop() } else { out[k].0 = s.len }
+    out
+}
+/// A walk that takes the values of `width` columns after `rows` lines.
+fn CsvWalk.taking(s: [u8], o: Style, rule: CsvRule, width: u64, rows: u64, crlf: bool, sniffs: bool, start: bool) -> CsvWalk fails { Err } {
+    let (at, done) = past_lines(s, o, rows, crlf)?
+    let w = CsvWalk.new(TAKES, o, rule)
+    w.width = width
+    w.sniffs = sniffs
+    for _ in 0..width { w.out.push(Col.new(t_str())) }
+    if done && sniffs { at = 0 } else if done {
+        // DuckDB takes nothing more from the file, whatever comes after.
+        for i in at..s.len { if s[i] != '\r' && s[i] != '\n' { fail bad_input("CSV Error: one of the $rows lines to skip has a value in quotes that ends in the midst of it, so there is no telling where they end. Possible solutions: say how the file is quoted, or strict_mode=false") } }
+        w.done = true
+    } else if at >= s.len { w.done = true }
+    if start && rows == 0 && s.len >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF { at = 3 }
+    w.at = at
+    w.last = at
+    w.from = at
+    w.to = at
+    w
+}
+fn set_step(mut t: Vec<u8>, state: u8, b: u8, to: u8) { t[state.to_u64() * 256 + b.to_u64()] = to }

@@ -1,0 +1,178 @@
+namespace monodons
+
+// Generated columns. They are not kept: whoever reads the table gets them worked out from the columns that are.
+
+/// Such a column, and its place among all columns of its table. What it is worked out from is `c.gen`.
+pub struct Derived { at: u64, c: ColDef }
+
+/// All columns in their order, those that are not kept among them.
+fn Tab.all_cols(t: Tab) -> Vec<ColDef> {
+    if t.made.len() == 0 { return t.cols.clone() }
+    let out: Vec<ColDef> = []
+    let next: u64 = 0
+    for i in 0..t.cols.len() + t.made.len() {
+        if t.made.find_index({ m => m.at == i }) is .Some(k) { out.push(t.made[k].c.clone()) } else if next < t.cols.len() {
+            out.push(t.cols[next].clone())
+            next += 1
+        }
+    }
+    out
+}
+/// All columns of the table that a name was found to be, if some of them are not kept.
+fn made_there(cx: Cx, at: Option<(bool, u64)>) -> Vec<ColDef> { if at is .Some((false, i)) { if cx.cat.tabs[i].made.len() > 0 { cx.cat.tabs[i].all_cols() } else { [] } } else { [] } }
+fn Tab.made_as(t: Tab, name: str) -> Option<u64> { t.made.find_index({ m => eq_ci(m.c.name, name) }) }
+/// Puts those of `cols` aside that are not to be kept.
+fn part_made(mut cols: Vec<ColDef>) -> Vec<Derived> {
+    let out: Vec<Derived> = []
+    for i in 0..cols.len() { if cols[i].gen != "" { out.push(Derived { at: i, c: cols[i].clone() }) } }
+    if out.len() > 0 { cols.retain({ c => c.gen == "" }) }
+    out
+}
+/// What a generated column is, with the cast to its type, as DuckDB writes it.
+fn ColDef.formula(c: ColDef) -> str { match (try value_of_text(c.gen)) { .Ok(e) => "CAST(${show(e)} AS ${c.ty.show()})", .Err(_) => c.gen.clone() } }
+/// What stands in DuckDB's lists as a column's default.
+fn ColDef.given(c: ColDef) -> str { if c.gen == "" { dflt_text(c) } else { c.formula() } }
+/// The names of the columns an expression reads.
+fn names_in(text: str) -> Vec<str> fails { Err } {
+    let named: Vec<Expr> = []
+    read_columns(value_of_text(text)?, mut named)
+    named.map({ x => x.path[0].clone() })
+}
+/// The generated column that reads the column `name`.
+fn Tab.reader_of(t: Tab, name: str) -> Option<str> {
+    for m in t.made { if ((try names_in(m.c.gen)).ok() ?? []).find_index({ n => eq_ci(n, name) }) is .Some(_) { return .Some(m.c.name.clone()) } }
+    .None
+}
+
+/// `( expression ) [VIRTUAL]` after AS.
+fn parse_made(mut s: Parser, name: str) -> str fails { Err } {
+    s.want_op("(")?
+    let at = s.p
+    let e = parse_expr(mut s)?
+    let text = s.text(at, s.p)
+    s.want_op(")")?
+    if s.kw("stored") { fail Err { kind: "Invalid Input", msg: "Can not create a STORED generated column!" } }
+    let _ = s.kw("virtual")
+    if has_sub(e) { fail parse_err("Expression of generated column \"$name\" contains a subquery, which isn't allowed") }
+    let named: Vec<Expr> = []
+    read_columns(e, mut named)
+    if !uses_lambda(e) && named.find_index({ x => x.path.len() > 1 }) is .Some(_) { fail parse_err("Qualified (tbl.name) column references are not allowed inside of generated column expressions") }
+    text
+}
+
+fn calls(e: Expr, name: str) -> bool { e.k == .Func && eq_ci(e.name, name) || parts_of(e).find_index({ k => calls(k, name) }) is .Some(_) }
+/// Settles the types of a new table's generated columns, or says why it cannot have them.
+fn check_made(cx: Cx, db: str, mut cols: Vec<ColDef>, cons: Vec<Con>) needs { Store } fails { Err } {
+    if cols.find_index({ c => c.gen != "" }) is .None { return }
+    for k in cons {
+        if k.is_link() { continue }
+        let read = if k.kind == "CHECK" { names_in(k.text)? } else { k.cols.clone() }
+        for c in cols { if c.gen != "" && read.find_index({ n => eq_ci(n, c.name) }) is .Some(_) { fail bind_err("Constraints on generated columns are not supported yet") } }
+    }
+    for c in cols { if c.gen != "" && c.not_null { fail bind_err("Constraints on generated columns are not supported yet") } }
+    if cols.find_index({ c => c.gen == "" }) is .None { fail bind_err("Creating a table without physical (non-generated) columns is not supported") }
+    for c in cols { if c.gen != "" {
+        let e = value_of_text(c.gen)?
+        if uses_lambda(e) { fail unsupported("Lambda functions are currently not supported in generated columns.") }
+        if has_star(e) || e.k == .Star { fail bind_err("STAR expression is not supported here") }
+        for n in names_in(c.gen)? { if cols.find_index({ x => eq_ci(x.name, n) }) is .None { fail bind_err("Column \"$n\" referenced by generated column does not exist") } }
+    } }
+    let _ = made_in_turn(cols)?
+    for c in cols { if c.gen != "" {
+        let e = value_of_text(c.gen)?
+        if first_call(e, { x => is_agg(canon(low(x.name))) && !x.over() }) is .Some(_) { fail bind_err("Aggregate functions are not supported here") }
+        if first_call(e, { x => x.over() }) is .Some(_) { fail bind_err("Window functions are not supported here") }
+        if first_call(e, { x => low(x.name) == "unnest" }) is .Some(_) { fail bind_err("UNNEST not supported here") }
+        if first_call(e, { x => let n = low(x.name); n == "nextval" || n == "currval" || n == "setval" }) is .Some(_) { fail unsupported("a generated column with numbers of a sequence") }
+        for m in cx.cat.macros { if !m.table() && calls(e, m.name) { fail unsupported("the macro \"${m.name}\" in a generated column") } }
+    } }
+    let kept: Vec<Field> = []
+    for c in cols { if c.gen == "" { kept.push(Field { name: c.name.clone(), ty: c.ty.clone() }) } }
+    let probe = cx.clone()
+    let p = work_out(mut probe, Plan { k: .Values, fields: kept }, cols, db)?
+    for i in 0..cols.len() { if cols[i].gen != "" && cols[i].ty.k == .Null { cols[i].ty = p.fields[i].ty.clone() } }
+}
+/// The generated columns in groups: each reads only columns that are kept and those of the groups before.
+fn made_in_turn(cols: Vec<ColDef>) -> Vec<Vec<u64>> fails { Err } {
+    let out: Vec<Vec<u64>> = []
+    let open: Vec<u64> = []
+    for i in 0..cols.len() { if cols[i].gen != "" { open.push(i) } }
+    while open.len() > 0 {
+        let now: Vec<u64> = []
+        for i in open {
+            let read = names_in(cols[i].gen)?
+            if open.find_index({ j => read.find_index({ n => eq_ci(n, cols[j].name) }) is .Some(_) }) is .None { now.push(i) }
+        }
+        if now.len() == 0 { fail Err { kind: "Invalid Input", msg: "Circular dependency encountered when resolving generated column expressions" } }
+        open.retain({ i => !now.contains(i) })
+        out.push(move now)
+    }
+    out
+}
+/// Puts the generated ones of `cols` between the columns `p` has, which are the others and then what a table hides.
+fn work_out(mut cx: Cx, move p: Plan, cols: Vec<ColDef>, db: str) -> Plan needs { Store } fails { Err } {
+    let had = p.fields.len()
+    // Where each column is by now.
+    let place: Vec<u64> = []
+    let next: u64 = 0
+    for c in cols { if c.gen == "" {
+        place.push(next)
+        next += 1
+    } else { place.push(0) } }
+    // They mean the same whatever the query around them has: its columns, its names, and macros called like a function.
+    let scopes = std.mem.replace(mut cx.scopes, [Scope { fields: [] }])
+    let ctes = std.mem.take(mut cx.ctes)
+    let lams = std.mem.take(mut cx.lams)
+    let macros = std.mem.take(mut cx.cat.macros)
+    let search = cx.search.clone()
+    let near = cx.near.clone()
+    cx.seek_from(db)
+    cx.near = if db == "temp" { "" } else { cx.base(db) }
+    let r = p
+    for step in made_in_turn(cols)? {
+        let w = Plan { k: .Project, fields: r.fields.clone() }
+        for i in 0..r.fields.len() { w.exprs.push(e_ref(i, r.fields[i].ty)) }
+        for i in step {
+            let e = bind_over(mut cx, r.fields.clone(), value_of_text(cols[i].gen)?)?
+            if facts(e).volatile { fail unsupported("a generated column that is another each time it is read") }
+            if cols[i].ty.k != .Null { e = cast_to(move e, cols[i].ty)? }
+            place[i] = w.exprs.len()
+            w.fields.push(Field { name: cols[i].name.clone(), ty: e.ty.clone() })
+            w.exprs.push(move e)
+        }
+        w.kids.push(move r)
+        r = w
+    }
+    cx.scopes = move scopes
+    cx.ctes = move ctes
+    cx.lams = move lams
+    cx.cat.macros = move macros
+    cx.search = move search
+    cx.near = move near
+    let w = Plan { k: .Project }
+    for i in next..had { place.push(i) }
+    for i in place {
+        w.fields.push(r.fields[i].clone())
+        w.exprs.push(e_ref(i, r.fields[i].ty))
+    }
+    w.kids.push(move r)
+    w
+}
+
+/// Fails if a generated column cannot be worked out for one of the rows from number `first` on.
+fn Conn.try_made(mut c: Conn, cx: Cx, t: Tab, first: i64) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let own = cx.clone()
+    let i = own.cat.tabs.find_index({ y => y.db == t.db && y.name == t.name }) ?? 0
+    own.cat.tabs[i] = t.clone()
+    own.files = []
+    for m in t.made {
+        let r = try {
+            let a = c.query(mut own, "SELECT ${quote(m.c.name)} FROM ${cx.sql(t)} WHERE ${quote(t.row_name())} >= $first", [])?
+            loop { if c.pull(mut a)? is .None { break } }
+        }
+        if r is .Err(e) {
+            if e.kind != "Conversion" && e.kind != "Out of Range" && e.kind != "Invalid Input" { fail e.clone() }
+            fail Err { kind: "Constraint", msg: "Incorrect value for generated column '${m.c.name} ${m.c.ty.show()} AS (${m.c.formula()})' : ${e.msg.split(" when casting from source column ")[0]}" }
+        }
+    }
+}

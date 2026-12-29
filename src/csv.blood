@@ -1,0 +1,80 @@
+namespace monodons
+
+// Text files of values between commas.
+
+const JSON_ASKS: str = " maximum_object_size ignore_errors array case_insensitive_keys convert_strings_to_integers sample_size maximum_sample_files maximum_depth map_inference_threshold field_appearance_threshold records format compression dateformat date_format timestampformat timestamp_format "
+/// The texts that stand for NULL: one, or a list of them.
+fn null_words(e: Expr) -> Vec<str> fails { Err } {
+    if e.str_const() is .Some(s) { return [s.clone()] }
+    let one = bind_err("CSV Reader function option \"nullstr\" requires a string or a list as input")
+    if facts(e).refs.len() > 0 || first_call(e, { x => x.name != "list_value" && x.name != "row" }) is .Some(_) { fail one }
+    let parts: Vec<Expr> = if e.k == .Func { e.kids.clone() } else { fail one }
+    if parts.len() == 0 { fail bind_err("CSV Reader function option \"nullstr\" requires a non-empty list of possible null strings (varchar) as input") }
+    let out: Vec<str> = []
+    for k in parts {
+        let .Some(s) = k.str_const() else { fail bind_err(if k.is_null_const() { "CSV Reader function option \"nullstr\" does not accept NULL values as a valid nullstr option" } else { "CSV Reader function option \"nullstr\" requires a non-empty list of possible null strings (varchar) as input" }) }
+        out.push(s.clone())
+    }
+    out
+}
+fn is_none(s: [u8], none: Vec<str>) -> bool {
+    for x in none { if std.slice.eq(s, x) { return true } }
+    false
+}
+/// An option that is on or off. Written alone it is on.
+fn turned_on(e: Expr) -> bool {
+    if e.k != .Const || !e.lit[0].is_ok(0) { return true }
+    match e.ty.phys() {
+        .S => eq_ci(e.lit[0].text(0), "true") || e.lit[0].text(0) == "1",
+        .B => e.lit[0].b[0] != 0,
+        .I => e.lit[0].i[0] != 0,
+        _ => true,
+    }
+}
+/// `COPY t FROM 'file'` as the INSERT it stands for.
+fn load_sql(t: Tab, table: Vec<str>, cols: Vec<str>, path: str, kind: str, opts: Vec<(str, Expr)>) -> str fails { Err } {
+    let into: Vec<str> = []
+    for n in table { into.push(quote(n)) }
+    let names: Vec<str> = []
+    let types: Vec<str> = []
+    let kinds: Vec<Type> = []
+    for d in t.cols {
+        if cols.len() == 0 {
+            kinds.push(d.ty.clone())
+            names.push(quote(d.name))
+            types.push("${quote(d.name)}: ${e_text(d.ty.show())}")
+        }
+    }
+    for n in cols {
+        let .Some(i) = t.col(n) else {
+            let all: Vec<str> = []
+            for x in t.cols { all.push(x.name.clone()) }
+            if t.made_as(n) is .Some(_) { fail no_target(t, n) }
+            fail bind_err("Table \"${t.name}\" does not have a column with name \"${n.replace("\"", "\"\"")}\"${suggest_near("\n\nDid you mean", all, n)}")
+        }
+        names.push(quote(t.cols[i].name))
+        kinds.push(t.cols[i].ty.clone())
+        types.push("${quote(t.cols[i].name)}: ${e_text(t.cols[i].ty.show())}")
+    }
+    let head = "INSERT INTO ${std.text.join(into, ".")} (${std.text.join(names, ", ")}) "
+    if kind == "parquet" {
+        for (n, _) in opts { if n != "format" { fail unsupported("COPY .. FROM option $n for parquet") } }
+        let bytes = ""
+        for i in 0..names.len() { if kinds[i].k == .Blob { bytes.push(", \"$BYTES_AT\" = $i") } }
+        return "$head SELECT * FROM read_parquet(${e_text(path)}$bytes)"
+    }
+    if kind == "json" {
+        // The table says what the columns are, whatever else is asked for.
+        let asks = ", records = true"
+        for (n, e) in opts {
+            if n == "format" || n == "columns" || n == "auto_detect" { continue }
+            if n == "filename" || n == "hive_partitioning" || n == "union_by_name" || n == "hive_types" || n == "hive_types_autocast" || !JSON_ASKS.contains(" $n ") { fail Err { kind: "Not implemented", msg: "Unsupported option for COPY FROM: \"$n\"" } }
+            if n == "records" { asks = "" }
+        }
+        for (n, e) in opts { if n != "format" && n != "columns" && n != "auto_detect" { asks.push(", ${quote(n)} = ${show(e)}") } }
+        return "$head SELECT * FROM read_json(${e_text(path)}, columns = {${std.text.join(types, ", ")}}$asks)"
+    }
+    let more = ""
+    for (n, e) in opts { if n != "format" { more.push(", ${quote(n)} = ${show(e)}") } }
+    "$head SELECT * FROM read_csv(${e_text(path)}, columns = {${std.text.join(types, ", ")}}$more)"
+}

@@ -1,0 +1,1040 @@
+namespace monodons
+
+/// What a statement returned: columns and a stream of rows. `kind` is the statement's kind, by DuckDB's names.
+pub struct Answer {
+    names: Vec<str>
+    types: Vec<Type>
+    /// The running query, or none before anybody asked for rows, when it waits in `soon` or `plan`.
+    rows: Vec<Cursor> = []
+    soon: Vec<Soon> = []
+    plan: Vec<Program> = []
+    threads: u64 = 1
+    lim: Limits = Limits {}
+    env: Env
+    only: Vec<str> = []
+    kind: str = "SELECT"
+    /// Rows handed out so far.
+    given: u64 = 0
+    /// Select lists over the plan's rows that number them; see `Conn.pull`.
+    late: Vec<Stage> = []
+    /// See the same in `Cursor`.
+    whose: u64 = 0
+    all: bool = false
+    /// Whether texts go out as views: see `Conn.schema_out`.
+    views: bool = false
+    /// Whether it is that of a statement which has no rows to give.
+    over: bool = false
+}
+/// What a finished query cost, if somebody asked for that: see `Cursor.profile`.
+fn Answer.cost(a: Answer, made: str, rows: u64) -> Option<str> needs { Store } { if a.rows.len() > 0 && a.rows[0].r.g.pids > 0 { .Some(a.rows[0].profile(made, rows)) } else { .None } }
+/// A bound query. Many are only asked what columns they have, so no work goes into how to run it before that is wanted.
+struct Soon { cx: Cx, p: Plan, room: u64, steps: bool }
+fn Answer.ready(mut a: Answer) needs { Store, std.sys.Fs } fails { Err } {
+    let .Some(s) = (try a.soon.pop()).ok() else { return }
+    let Soon { cx, p, room, steps } = move s
+    let g = cx.program(move p)?
+    g.env.room = room
+    g.env.disk = a.lim.disk
+    if steps { number_steps(mut g) }
+    if deal(mut g) { a.threads = 1 }
+    a.env = g.env.clone()
+    a.plan.push(move g)
+}
+fn Answer.start(mut a: Answer) needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    if a.rows.len() > 0 || a.over { return }
+    a.ready()?
+    a.lim.numbered = a.late.len() > 0
+    a.rows.push(Cursor.open(a.plan.pop() ?? empty_program(), a.threads, a.lim)?)
+}
+fn Answer.next(mut a: Answer) -> Option<Chunk> needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    if a.over { return .None }
+    a.ready()?
+    a.start()?
+    a.rows[0].whose = a.whose
+    a.rows[0].all = a.all
+    a.rows[0].views = a.views
+    a.rows[0].next()?
+}
+/// Says who takes the rows as Arrow arrays, and whether all of them at once.
+fn Answer.out_for(mut a: Answer, whose: u64, all: bool) {
+    if a.late.len() > 0 { return }
+    a.whose = whose
+    a.all = all
+    if a.rows.len() > 0 {
+        a.rows[0].whose = whose
+        a.rows[0].all = all
+    }
+}
+fn Answer.rest(mut a: Answer) -> Vec<Chunk> needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    if a.over { return [] }
+    a.start()?
+    a.rows[0].rest()?
+}
+fn empty_program() -> Program { Program { plan: Plan { k: .Single }, shared: [], uses: [], subs: [], metas: [], paths: [], env: Env.utc() } }
+
+fn load_env(tz: str, now: i64) -> Env needs { Store } fails { Err } {
+    let env = Env.utc()
+    env.now_us = now
+    env.atlas = Store.atlas()
+    env.dice = Store.dice()
+    env.tz = env.sure_zone(tz)?.1
+    env.tz_name = tz.clone()
+    env
+}
+/// Turns a bound query into a program ready to run.
+fn Cx.program(mut cx: Cx, move p: Plan) -> Program needs { Store, std.sys.Fs } fails { Err } {
+    let env = cx.env()?
+    let paths: Vec<str> = []
+    let metas: Vec<FileMeta> = []
+    for f in move std.mem.take(mut cx.files) {
+        let FileSchema { path, meta } = move f
+        paths.push(move path)
+        metas.push(move meta)
+    }
+    let g = Program { plan: move p, shared: std.mem.take(mut cx.shared), uses: [], subs: std.mem.take(mut cx.subs), metas, paths, env }
+    cx.scopes = []
+    cx.uses = []
+    optimize(mut g)?
+    g
+}
+
+fn Cx.ask_first(mut cx: Cx, mut p: Plan) needs { Store } fails { Err } {
+    let g = Program { plan: lifted(mut p), shared: std.mem.take(mut cx.shared), uses: [], subs: std.mem.take(mut cx.subs), metas: [], paths: [], env: cx.env()? }
+    ask_first(mut g, cx.merges)
+    if cx.ret == "returning statements" { for e in mut g.plan.exprs {
+        trim_numbers(mut e, g.env)
+        cx.returning_writes(e)?
+    } }
+    p = lifted(mut g.plan)
+    cx.shared = std.mem.take(mut g.shared)
+    cx.subs = std.mem.take(mut g.subs)
+}
+
+/// What COPY's options ask for.
+fn copy_opts(opts: Vec<(str, Expr)>) -> WriteOpts fails { Err } {
+    let o = WriteOpts {}
+    let level = false
+    for (name, e) in opts {
+        let text = e.str_const() ?? ""
+        match name {
+            "format" => { if !eq_ci(text, "parquet") { fail unsupported("COPY to $text") } }
+            "compression" | "codec" => { match low(text) {
+                "zstd" => { o.codec = ZSTD }
+                "snappy" => { o.codec = SNAPPY }
+                "gzip" => { o.codec = GZIP }
+                "lz4" | "lz4_raw" => { o.codec = LZ4 }
+                "uncompressed" => { o.codec = 0 }
+                "brotli" => fail unsupported("brotli compression"),
+                _ => fail bind_err("Expected \"$name\" argument to be any of [uncompressed, brotli, gzip, snappy, lz4, lz4_raw or zstd]"),
+            } }
+            "compression_level" => {
+                if e.k != .Const || e.ty.phys() != .I || e.lit[0].i[0] < -131072 || e.lit[0].i[0] > 22 { fail bind_err("Compression level must be between -131072 and 22") }
+                level = true
+            }
+            // Values are encoded the same way in both, which version 2 allows.
+            "parquet_version" => { match low(text) {
+                "v1" => {}
+                "v2" => { o.version = 2 }
+                _ => fail bind_err("Expected parquet_version 'V1' or 'V2'"),
+            } }
+            "row_group_size" | "chunk_size" => {
+                if e.k != .Const || e.ty.phys() != .I || e.lit[0].i[0] < 1 { fail bind_err("ROW_GROUP_SIZE has to be a positive number") }
+                o.group_rows = e.lit[0].i[0].to_u64()
+            }
+            "row_group_size_bytes" => {
+                let n = if e.k == .Const && e.ty.phys() == .I { e.lit[0].i[0].to_u64() } else { byte_size(text) ?? 0 }
+                if n == 0 { fail bind_err("ROW_GROUP_SIZE_BYTES has to be a size such as '64MB'") }
+                o.group_bytes = n
+            }
+            "kv_metadata" => { for k in e.kids {
+                if k.k != .Named || k.kids[0].str_const() is .None { fail bind_err("KV_METADATA takes text values") }
+                o.meta.push((k.name.clone(), k.kids[0].str_const() ?? ""))
+            } }
+            "use_tmp_file" | "overwrite" | "overwrite_or_ignore" | "preserve_order" => {}
+            _ => fail Err { kind: "Not implemented", msg: "Unrecognized option for parquet: $name" },
+        }
+    }
+    if level && o.codec != ZSTD { fail bind_err("Compression level is only supported for the ZSTD compression codec") }
+    o
+}
+/// A size such as `512MB`, `1.5 GiB` or `800`.
+pub fn byte_size(s: str) -> Option<u64> {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len && (digit(b[i]) || b[i] == '.') { i += 1 }
+    let unit = low(std.text.from_utf8_lossy(b[i..b.len]).trim())
+    let x = std.num.parse_f64(std.text.from_utf8_lossy(b[0..i])) ?? -1.0
+    if x < 0.0 { return .None }
+    let m: f64 = match unit {
+        "" | "b" | "bytes" => 1.0,
+        "kb" => 1000.0,
+        "mb" => 1000000.0,
+        "gb" => 1000000000.0,
+        "tb" => 1000000000000.0,
+        "kib" => 1024.0,
+        "mib" => 1048576.0,
+        "gib" => 1073741824.0,
+        "tib" => 1099511627776.0,
+        _ => return .None,
+    }
+    .Some((x * m).to_u64())
+}
+
+/// An answer without a query behind it.
+fn fixed(names: Vec<str>, move cols: Vec<Col>) -> Answer needs { Store, std.tasks.Tasks } fails { Err } {
+    let types: Vec<Type> = []
+    for c in cols { types.push(c.ty.clone()) }
+    let q = Cursor.open(empty_program(), 1, Limits {})?
+    Answer { names: names.clone(), types, rows: [q.instead(move cols)], env: Env.utc() }
+}
+fn count_answer(n: u64) -> Answer needs { Store, std.tasks.Tasks } fails { Err } {
+    let c = Col.new(t_big())
+    c.push_i(n.to_i64())
+    fixed(["Count"], [c])?
+}
+/// The same with the names of the files that were written.
+fn files_answer(n: u64, files: Vec<str>) -> Answer needs { Store, std.tasks.Tasks } fails { Err } {
+    let c = Col.new(t_big())
+    c.push_i(n.to_i64())
+    let l = Col.new(t_list(t_str()))
+    for f in files { l.kids[0].push_s(f) }
+    l.end_list()
+    fixed(["Count", "Files"], [c, l])?
+}
+/// The answer of a statement that only did something.
+fn done(name: str) -> Answer { Answer { names: [name.clone()], types: [if name == "Count" { t_big() } else { t_bool() }], env: Env.utc(), over: true } }
+
+// ---------------------------------------------------------------- connections
+
+/// What every connection to one database shares.
+pub struct Db {
+    cat: Catalog = Catalog {}, set: Settings = Settings {}, users: u64 = 1, age: u64 = 0, claims: Vec<Claim> = [], oids: i64 = FIRST_OID
+    /// A counter stays shared until the last transaction that saw its sequence ends, even after DROP.
+    counters: Vec<(Sequence, Vec<u64>)> = []
+}
+/// The last number DuckDB gives to something of its own. Those of its functions and types are in our lists.
+const FIRST_OID: i64 = 22947
+/// The next number for something people make.
+fn Db.oid(mut d: Db) -> i64 { one_up(mut d.oids) }
+fn Conn.next_oid(c: Conn) -> i64 needs { Mem } {
+    let (lease, d) = db_take(c.db)
+    let n = d.oid()
+    std.hot.box_restore(move lease, move d)
+    n
+}
+/// How much more than its limit a database may have for what no query counts: the chunks in flight and what files say about themselves.
+fn spare_room(threads: u64) -> u64 { 16777216 + threads * 4194304 }
+
+/// One connection: its own temporary objects and time zone, and the statement it is running.
+pub struct Conn {
+    db: u64
+    /// Its account, which says what of the database's memory it asked for, see `c/heap.c`.
+    pays: u32 = 0
+    temp: Catalog = Catalog {}
+    tz: str = "UTC"
+    /// Which databases names without one mean, when somebody said.
+    path: Vec<str> = []
+    /// Those of them that were given without their database's name.
+    loose: Vec<str> = []
+    /// Those of them that are other databases.
+    abroad: Vec<str> = []
+    /// Variables and their values.
+    vars: Vec<(str, Expr)> = []
+    prepared: Vec<Prepared> = []
+    ses: u64 = 0
+    /// Goes up when it shall stop, for work that needs no service; see `FLAG`.
+    flag: u64 = 0
+    /// What `setseed` began, see `Rolls`.
+    rolls: u64 = 0
+    live: Vec<Answer> = []
+    /// Stores whose tables a running statement reads, so that nobody frees them meanwhile.
+    held: Vec<u64> = []
+    /// What the changes in a WITH clause gave back, as tables that only the statement they are in finds.
+    aside: Vec<Tab> = []
+    /// The number of the open transaction, or 0; its copy of the shared catalog, or for a moment the shared one itself; and the
+    /// temporary catalog from before it.
+    tx: u64 = 0
+    /// The database that the open transaction has written to.
+    wrote: str = ""
+    wrote_oid: i64 = 0
+    /// Whether that transaction may only read.
+    ro: bool = false
+    mine: Vec<Catalog> = []
+    was: Vec<Catalog> = []
+    /// Whether a statement of the transaction failed, so that it can only be undone.
+    broken: bool = false
+    /// Whether the last conflict was with a statement that is over, so that trying again helps.
+    raced: bool = false
+    /// The rows a change of a table with foreign keys strikes, while somebody notes them, and what else it relies on.
+    struck: Vec<Struck> = []
+    /// The rows an UPDATE gives other keys, while somebody notes them.
+    fresh: Vec<Fresh> = []
+    relies: Vec<Rely> = []
+    /// What `now()` means instead of the time, when not 0.
+    now: i64 = 0
+    /// When the open transaction began, which is what `now()` says all through it.
+    began: i64 = 0
+    /// What the last statements were, for their errors.
+    sql: str = ""
+    /// Which of them runs.
+    nth: u64 = 0
+    /// The kind of statement that runs, as errors about a read-only database name it; empty when no read-only file is attached.
+    kind: str = ""
+    /// Answers with the plan of a query rather than its rows.
+    explain: bool = false
+    /// The format in which the statement at hand is only to be explained: it goes no further than its plan, which an error of the kind `PLANNED` brings.
+    planned: str = ""
+    /// What the last profiled query cost, as JSON.
+    profile: str = ""
+}
+
+priv const DB: std.hot.BoxKey<Db> = std.hot.box_key<Db>()
+
+/// Takes the shared part for a moment. Whoever has it gives it back with `box_restore`.
+fn db_take(id: u64) -> (std.hot.BoxLease<Db>, Db) needs { Mem } {
+    // Nobody keeps it for longer than a moment, unless a fault cut them off.
+    let start = Mem.clock()
+    loop {
+        match std.hot.try_box_lease<Db>(id, DB) {
+            .Claimed(x) => return move x,
+            .Invalid => { assert false }
+            .Busy => {
+                Mem.nap()
+                // An internal error on another connection left the database locked.
+                assert Mem.clock() - start < 10000000000
+            }
+        }
+    }
+}
+
+/// What a database goes by when it is opened from this file.
+fn name_of(path: str) -> str {
+    let b: [u8] = path
+    let from: u64 = 0
+    for i in 0..b.len { if b[i] == '/' { from = i + 1 } }
+    while from < b.len && b[from] == '.' { from += 1 }
+    let to = from
+    while to < b.len && b[to] != '.' { to += 1 }
+    let stem: str = path[from..to].clone()
+    if stem == "main" || stem == "temp" || stem == "system" { "${stem}_db" } else { stem }
+}
+/// Opens a database: a file, or one in memory when `path` is empty.
+pub fn Conn.start(path: str, set: Settings) -> Conn needs { Web, Mem } fails { Err } {
+    let db = Db { set: set.clone() }
+    if path != "" && path != ":memory:" {
+        let ro = low(set.get("access_mode")) == "read_only"
+        let c = Catalog { own: name_of(path) }
+        let id = load_file(path, "main", ro, mut c)?
+        c.files.push(DbFile { name: "main", path: path.clone(), id, read_only: ro })
+        // 0 is for a table that is not there yet.
+        db.age = 1
+        for t in mut c.tabs { t.age = 1 }
+        c.number(mut db.oids)
+        db.cat = move c
+    }
+    db.cat.home = 20744
+    db.cat.oid = 20746
+    let tz = set.get("timezone")
+    let ses = web_open(set.access())
+    let pays = Mem.account(0)
+    if pays == 0 {
+        web_close(ses)
+        release(db.cat)
+        fail too_many()
+    }
+    let temp = Catalog { oid: db.oid(), home: db.oid() }
+    Conn { db: std.hot.box_new_shared<Db>(move db), pays, tz, ses, flag: Web.tied(ses), rolls: rolls_new(), temp }
+}
+fn too_many() -> Err { Err { kind: "Connection", msg: "Too many connections: a process can have 16383 open at a time, cursors included" } }
+/// Another connection to the same database.
+pub fn Conn.cursor(c: Conn) -> Conn needs { Web, Mem } fails { Err } {
+    let pays = Mem.account(c.pays)
+    if pays == 0 { fail too_many() }
+    let (lease, d) = db_take(c.db)
+    d.users += 1
+    let temp = Catalog { oid: d.oid(), home: d.oid() }
+    let a = d.set.access()
+    let tz = d.set.get("timezone")
+    std.hot.box_restore(move lease, move d)
+    let ses = web_open(a)
+    Conn { db: c.db, pays, tz, ses, flag: Web.tied(ses), rolls: rolls_new(), now: c.now, temp }
+}
+/// Ends the connection. With `save`, the last one also retries dirty sequence numbers left by an explicit COMMIT or ROLLBACK.
+pub fn Conn.close(mut c: Conn, save: bool = true) needs { Web, Mem } fails { Err } {
+    c.finish()
+    let failed: Option<Err> = .None
+    if c.tx != 0 { if (try c.end(true)) is .Err(e) { failed = .Some(e.clone()) } }
+    for t in c.temp.tabs { Mem.drop(t.id) }
+    c.temp = Catalog {}
+    web_close(c.ses)
+    rolls_drop(c.rolls)
+    let (lease, d) = db_take(c.db)
+    d.users -= 1
+    if d.users > 0 {
+        std.hot.box_restore(move lease, move d)
+        Mem.account_shut(c.pays)
+    } else {
+        // Retry a previous COMMIT or ROLLBACK, but never repeat an ambiguous write during the same close.
+        if save && failed is .None {
+            for f in d.cat.files { if f.drew {
+                if (try save_changes(f.name, d.cat)) is .Err(e) { if failed is .None { failed = .Some(e.clone()) } }
+            } }
+        }
+        reuse_files(d.cat, true)
+        release(d.cat)
+        Mem.account_shut(c.pays)
+        std.hot.box_retire(move lease)
+    }
+    if failed is .Some(e) { fail e.clone() }
+}
+fn release(c: Catalog) needs { Mem } {
+    for t in c.tabs { Mem.drop(t.id) }
+    for f in c.files { Mem.drop(f.id) }
+}
+/// Lets go of the last statement and the files it read.
+pub fn Conn.finish(mut c: Conn) needs { Web, Mem } {
+    c.live = []
+    with_rolls(c.rolls, { mut r => r.calls = [] })
+    c.let_go()
+}
+
+/// A number that changes with what a query of this connection would find: what is in its database, and the files of the last one.
+pub fn Conn.mark(c: Conn, first: bool) -> u64 needs { Web, Mem } {
+    let (lease, d) = db_take(c.db)
+    let age = d.age
+    // What waits was bound while other files could be read.
+    let old = c.live.len() > 0 && c.live[0].only != d.set.only()
+    std.hot.box_restore(move lease, move d)
+    if old { return 0 }
+    std.hash.mix64(std.hash.mix64(age) ^ Web.mark(c.ses, if first { 1 } else { 0 })) ^ Web.stopped(c.ses).to_u64()
+}
+
+/// How long ago in milliseconds a file may have been looked at to make a view of it without asking again.
+const TRUST: u32 = 1000
+
+/// Runs statements in order. The last one's answer waits in `live`.
+pub fn Conn.run(mut c: Conn, sql: str, args: Vec<(str, Expr)>) needs { Web, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    Mem.work_for(c.pays, c.flag)
+    defer Mem.work_for(0, 0)
+    c.sql = sql.clone()
+    match (try c.run_all(sql, args)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            c.finish()
+            // Nothing at all undoes nothing.
+            if e.msg != "No statement to execute" { c.broken = c.tx != 0 }
+            fail c.told(e)
+        }
+    }
+}
+/// The error the way this connection's settings want it.
+fn Conn.told(c: Conn, e: Err) -> Err needs { Mem } {
+    let (lease, d) = db_take(c.db)
+    let json = d.set.on("errors_as_json")
+    std.hot.box_restore(move lease, move d)
+    e.told(c.sql, json)
+}
+fn Conn.run_all(mut c: Conn, sql: str, args: Vec<(str, Expr)>) needs { Web, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    // First of all, so that no interrupt after this is lost, however long it takes to let go of the last answer.
+    web_begin(c.ses, false)
+    c.finish()
+    let (sts, words) = parse_script(sql, args)?
+    c.reach()
+    // A view reads no rows, and whoever makes one has often looked at its files just before that.
+    let trusts = sts.find_index({ s => match s { .View { .. } => false, _ => true } }) is .None && Web.trust(c.ses, TRUST) != 0
+    // Not before a setting that says how to get there.
+    if sql.contains("://") && sts.find_index({ s => match s { .Set { .. } | .Reset { .. } => true, _ => false } }) is .None {
+        // Every footer a distant store will be asked for, all at once.
+        let (lease, d) = db_take(c.db)
+        let only = d.set.only()
+        std.hot.box_restore(move lease, move d)
+        provide { Store.Open(c.ses, only) } { ask_footers(sql)? }
+    }
+    if sts.len() == 0 { fail Err { kind: "Invalid Input", msg: "No statement to execute" } }
+    let n = sts.len()
+    let k: u64 = 0
+    for st in move sts {
+        c.nth = k
+        k += 1
+        // What the last statement wrote is there for this one.
+        Web.forget(c.ses)
+        let (lease, d) = db_take(c.db)
+        let set = d.set.clone()
+        let ro = if c.mine.len() > 0 { c.mine[0].files.any({ f => f.read_only }) } else { d.cat.files.any({ f => f.read_only }) }
+        std.hot.box_restore(move lease, move d)
+        c.kind = if ro { stmt_kind(st) } else { "" }
+        if k > 1 { c.reach() }
+        Mem.account_limit(c.pays, set.room(), spare_room(set.threads()), set.temp_dir(), set.temp_most(), set.temp_said(), c.flag)
+        let only = set.only()
+        if c.broken { match st {
+            .End { .. } => {}
+            _ => fail Err { kind: "TransactionContext", msg: "Current transaction is aborted (please ROLLBACK)" },
+        } }
+        // Only what may still have rows to read needs its files any longer.
+        let reads = match st { .Select { .. } | .Call { .. } | .Execute { .. } | .Explain { .. } | .Change { .. } => true, _ => false }
+        let asks = match st { .Select { .. } | .Explain { .. } => true, _ => false }
+        provide { Store.Open(c.ses, only.clone()), OnAccount(c.pays, c.flag) } {
+            let again: Vec<Stmt> = if trusts { [st.clone()] } else { [] }
+            let made = try c.step(st, args, set, words)
+            // The file may have another version by now, in which nothing is wrong.
+            if made is .Err(e) && again.len() > 0 && e.kind != "INTERRUPT" {
+                Web.trust(c.ses, 0)
+                trusts = false
+                made = try c.step(again[0], args, set, words)
+            }
+            let a = made?
+            if !asks { c.now_older() }
+            a.only = only
+            // An earlier statement still has to happen in full.
+            if k < n { while c.pull(mut a)? is .Some(_) {} } else { c.live.push(move a) }
+        }
+        // What an earlier one held, tables and what it put on disk, would otherwise wait for the end of the script and count against the rest.
+        if k < n { c.let_go() } else if !reads { Web.forget(c.ses) }
+    }
+    if c.live[0].over { c.let_go() }
+}
+/// Whatever a statement changed beside the rows of tables, which say so themselves, is another database for `Conn.mark`.
+fn Conn.now_older(c: Conn) needs { Mem } {
+    let (lease, d) = db_take(c.db)
+    d.age += 1
+    std.hot.box_restore(move lease, move d)
+}
+/// Nothing more is read, so tables and files may go.
+fn Conn.let_go(mut c: Conn) needs { Web, Mem } {
+    Web.rest(c.ses)
+    Web.forget(c.ses)
+    for id in c.held { Mem.drop(id) }
+    c.held = []
+}
+
+/// Tells what reads distant files how to get there now, and how much memory it may take for that.
+fn Conn.reach(c: Conn) needs { Web, Mem } {
+    let (lease, d) = db_take(c.db)
+    let cfg = d.set.access()
+    let only = ""
+    for f in d.set.only() { only.push("$f\0") }
+    let room = d.set.room()
+    std.hot.box_restore(move lease, move d)
+    Web.setup(c.ses, cfg)
+    Web.only(c.ses, only)
+    Web.room(c.ses, c.db, (room / 8).max_with(16777216).min_with(268435456), (room / 2).max_with(16777216))
+}
+fn ask_footers(sql: str) needs { Store } fails { Err } {
+    let ts = lex(sql)?
+    for i in 2..ts.len() { if ts[i].k == .Text && ts[i - 1].text == "(" && (ts[i - 2].low == "read_parquet" || ts[i - 2].low == "parquet_scan") && !(bucket_of(ts[i].text) is .Some(_) && has_glob(ts[i].text)) { Store.ask_tail(ts[i].text, 1) } }
+}
+/// The same for the files that the views a statement names read. They are there from before, but each of them may have changed.
+fn ask_views(cx: Cx, words: Vec<str>) needs { Store } {
+    if cx.cat.views.len() == 0 { return }
+    let names: std.Set<str> = std.Set.new()
+    for w in words { let _ = names.insert(w.clone()) }
+    // Some statements, such as DESCRIBE, get all views there are.
+    let all = wants_all(names)
+    for v in cx.cat.views { if v.text.contains("://") && (!all || names.contains_str(low(v.name))) { let _ = try ask_footers(v.text) } }
+}
+
+/// The next rows of the last statement, or nothing at the end.
+pub fn Conn.next(mut c: Conn) -> Option<Chunk> needs { Web, Mem, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    Mem.work_for(c.pays, c.flag)
+    defer Mem.work_for(0, 0)
+    if c.live.len() == 0 { return .None }
+    let only = c.live[0].only.clone()
+    provide { Store.Open(c.ses, only), OnAccount(c.pays, c.flag) } {
+        let r = if c.live[0].late.len() == 0 { try c.live[0].next() } else {
+            let a = c.live.pop() ?? Answer { names: [], types: [], env: Env.utc() }
+            let x = try c.pull(mut a)
+            c.live.push(move a)
+            x
+        }
+        match r {
+            .Ok(x) => {
+                if x is .Some(y) { c.live[0].given += y.n } else if c.live[0].cost("", c.live[0].given) is .Some(s) { c.profile = s }
+                if x is .None {
+                    if c.live[0].rows.len() > 0 { c.live[0].rows[0].clear() }
+                    c.let_go()
+                }
+                move x
+            }
+            .Err(e) => {
+                c.finish()
+                c.broken = c.tx != 0
+                fail c.told(e)
+            }
+        }
+    }
+}
+
+/// Whether a statement with these names in it calls a function, or a default of its tables does.
+fn asks_for(names: std.Set<str>, tabs: Vec<Tab>, w: str) -> bool { names.contains_str(w) || tabs.find_index({ t => t.cols.find_index({ d => d.dflt != "" && low(d.dflt).contains(w) }) is .Some(_) }) is .Some(_) }
+/// A binder that sees what the words name.
+fn Conn.cx(mut c: Conn, words: Vec<str>, set: Settings) -> Cx needs { std.sys.Clock, Mem, std.tasks.Tasks } {
+    let names: std.Set<str> = std.Set.new()
+    for w in words { let _ = names.insert(w.clone()) }
+    let cx = Cx { tz: c.tz.clone(), set: set.clone(), room: set.room(), cores: set.threads(), long: Mem.long(), flag: c.flag, rolls: c.rolls, now: c.time() }
+    cx.nth = c.nth
+    cx.kind = c.kind.clone()
+    cx.who = c.pays.to_u64()
+    let (lease, d) = c.take()
+    if c.tx == 0 { reuse_files(d.cat, false) }
+    loop {
+        let known = names.len()
+        c.temp.pick(mut names, mut cx.cat)
+        d.cat.pick(mut names, mut cx.cat)
+        // A default can call a macro that the INSERT or ALTER itself never mentions.
+        if c.temp.macros.len() + d.cat.macros.len() > 0 && names.contains_str(KIN) {
+            let before = names.len()
+            for t in cx.cat.tabs { for col in t.cols { if col.dflt != "" {
+                for w in (try words_of(col.dflt)).ok() ?? [] { let _ = names.insert(w.clone()) }
+            } } }
+            if names.len() != before { cx.cat = Catalog {}; continue }
+        }
+        // What a shared view reads may be temporary, and that may read more again.
+        if names.len() == known || c.temp.views.len() + c.temp.macros.len() == 0 { break }
+        cx.cat = Catalog {}
+    }
+    // Asked for here or in a view, macro or default: the text of a script may be long, and who asks for a number gets one that no other statement has.
+    if asks_for(names, cx.cat.tabs, "current_query") { cx.script = c.sql.clone() }
+    if ["txid_current", "current_transaction_id", "current_query_id"].find_index({ w => asks_for(names, cx.cat.tabs, w) }) is .Some(_) { d.age += 1 }
+    cx.turn = d.age
+    cx.tx = if c.tx != 0 { c.tx } else { d.age }
+    cx.cat.own = d.cat.own.clone()
+    cx.cat.oid = d.cat.oid
+    cx.cat.home = d.cat.home
+    cx.temp_oid = c.temp.oid
+    cx.temp_home = c.temp.home
+    cx.kept = in_memory(d.cat.tabs) + in_memory(c.temp.tabs)
+    let all = c.temp.tabs.len() > 0 && wants_all(names)
+    for t in c.temp.tabs { if (all && !t.name.starts_with("\x01arrow_") || names.contains_str(low(t.name))) && cx.cat.tabs.find_index({ x => x.db == "temp" && x.name == t.name }) is .None { cx.cat.tabs.push(t.clone()) } }
+    for t in c.aside { cx.cat.tabs.push(t.clone()) }
+    for t in cx.cat.tabs {
+        Mem.keep(t.id)
+        c.held.push(t.id)
+    }
+    c.give(move lease, move d)
+    cx.path = c.path.clone()
+    for x in c.abroad { if cx.cat.files.find_index({ f => f.name == x }) is .None { cx.lost = x.clone() } }
+    cx.loose = c.loose.clone()
+    cx.vars = c.vars.clone()
+    cx.seek(c.path)
+    cx
+}
+fn Conn.time(c: Conn) -> i64 needs { std.sys.Clock } { if c.now != 0 { c.now } else if c.tx != 0 && c.began != 0 { c.began } else { std.sys.Clock.wall().ns / 1000 } }
+
+/// `currval` where no `nextval` moves it is a number like any other.
+fn Conn.lasts(c: Conn, mut cx: Cx, mut p: Plan) fails { Err } {
+    if !cx.numbered || !never_takes(p) || cx.shared.find_index({ q => !never_takes(q) }) is .Some(_) || cx.subs.find_index({ q => !never_takes(q) }) is .Some(_) { return }
+    know_last(mut p)?
+    for q in mut cx.shared { know_last(mut q)? }
+    for q in mut cx.subs { know_last(mut q)? }
+}
+/// Which subqueries run by themselves. Those that became part of the plan around them are still in the list.
+fn live_subs(p: Plan, subs: Vec<Plan>, mut out: Vec<bool>) {
+    if p.k == .Apply && !out[p.id] {
+        out[p.id] = true
+        live_subs(subs[p.id], subs, mut out)
+    }
+    for k in p.kids { live_subs(k, subs, mut out) }
+}
+/// Takes the numbers a statement draws from sequences, once, before it is opened. `held` puts every one in a table, for a reader such as
+/// COPY that writes rows without the late stages of `Conn.pull`; otherwise the main query keeps its late stages.
+fn Conn.prepare_numbers(mut c: Conn, mut cx: Cx, mut p: Plan, held: bool) -> Vec<Stage> needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let late: Vec<Stage> = []
+    if !cx.numbered { return late }
+    cx.ask_first(mut p)?
+    let use: Vec<u64> = Vec.filled(cx.shared.len(), 0)
+    let live: Vec<bool> = Vec.filled(cx.subs.len(), false)
+    for q in cx.shared { live_subs(q, cx.subs, mut live) }
+    live_subs(p, cx.subs, mut live)
+    count_uses(p, mut use)
+    for q in cx.shared { count_uses(q, mut use) }
+    for i in 0..cx.subs.len() { if live[i] { count_uses(cx.subs[i], mut use) } }
+    for i in 0..cx.shared.len() {
+        if use[i] == 0 && !cx.shared[i].whole { continue }
+        let q = cx.shared[i].clone()
+        c.settle(mut q)?
+        c.hold_numbers(mut cx, mut q)?
+        cx.shared[i] = move q
+    }
+    for i in 0..cx.subs.len() { if live[i] {
+        let q = cx.subs[i].clone()
+        // One that reads the rows around it takes a number for each of them.
+        let all: Vec<Expr> = []
+        plan_exprs(q, mut all)
+        if !never_takes(q) && facts_in(all).outers.len() > 0 { fail nextval_err() }
+        c.settle(mut q)?
+        c.hold_numbers(mut cx, mut q)?
+        cx.subs[i] = move q
+    } }
+    if held {
+        c.settle(mut p)?
+        c.hold_numbers(mut cx, mut p)?
+    } else { late = c.split_late(mut cx, mut p)? }
+    late
+}
+/// Starts a bound query.
+fn Conn.open(mut c: Conn, mut cx: Cx, move p: Plan) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    if c.planned != "" { fail Err { kind: "PLANNED", msg: shown_plan(cx.program(move p)?, c.planned) } }
+    let names: Vec<str> = []
+    for f in p.fields { names.push(f.name.clone()) }
+    let types = p.types()
+    let set = cx.set.clone()
+    let most = set.room()
+    // Tables count against the limit too.
+    if most > 0 { most = most - cx.kept.min_with(most - 1) }
+    // A RETURNING expression may fail. Finish it before publishing the change; plain columns can stream.
+    let shown = if cx.ret == "returning statements" && p.exprs.any({ e => e.k != .Ref && e.k != .Const }) { p.fields.clone() } else { [] }
+    c.lasts(mut cx, mut p)?
+    let late = c.prepare_numbers(mut cx, mut p, false)?
+    if shown.len() > 0 { c.hold_result(mut cx, mut p, move shown, std.mem.take(mut late))? }
+    let env = Env.utc()
+    env.tz_name = cx.tz.clone()
+    env.flag = cx.flag
+    env.long = cx.long
+    let own = Cx { tz: cx.tz.clone(), now: cx.now, set: cx.set.clone(), long: cx.long, flag: cx.flag, rolls: cx.rolls, files: std.mem.take(mut cx.files), shared: std.mem.take(mut cx.shared), subs: std.mem.take(mut cx.subs) }
+    cx.scopes = []
+    cx.uses = []
+    let soon = Soon { cx: move own, p: move p, room: most, steps: set.get("enable_profiling") != "" }
+    // Every worker reads a row group of its own, so where there is little room fewer of them get further.
+    let threads = if most == 0 { set.threads() } else { set.threads().min_with((most / 16777216).max_with(1)) }
+    let temp = if most == 0 || set.temp_dir() == "" { 0 } else { Mem.temp(set.temp_dir(), set.temp_said(), c.db) }
+    if temp != 0 {
+        Mem.heed(temp, c.ses)
+        c.held.push(temp)
+    }
+    Answer { names, types, soon: [soon], threads, lim: Limits { memory: most, disk: Mem.disk_room(set.temp_dir(), set.temp_most()), temp, loose: !set.on("preserve_insertion_order") }, env, late }
+}
+fn Conn.query(mut c: Conn, mut cx: Cx, sql: str, args: Vec<(str, Expr)>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let bound = try {
+        let q = parse_text(sql, args)?
+        q.ctes = cx.with.clone()
+        bind_query(mut cx, q)?
+    }
+    match move bound {
+        .Ok(p) => c.open(mut cx, move p)?,
+        .Err(e) => fail e.among(sql, c.sql),
+    }
+}
+
+/// A plan in one of the formats of EXPLAIN.
+fn shown_plan(g: Program, form: str) -> str { if form == "no_output" { "" } else if form == "json" { plan_json(g) } else { explain(g) } }
+
+/// The plan of a statement that is not a query, which nothing is changed for.
+fn Conn.plan_of(mut c: Conn, st: Stmt, form: str, args: Vec<(str, Expr)>, set: Settings, words: Vec<str>) -> str needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let name = match st {
+        .Table { q, .. } => if q.len() > 0 { "CREATE_TABLE_AS" } else { "CREATE_TABLE" },
+        .Let { .. } => "SET_VARIABLE",
+        .Reset { .. } => "RESET",
+        _ => stmt_kind(st),
+    }
+    let below = ""
+    match st {
+        .Select { .. } | .Call { .. } | .Change { .. } | .Copy { .. } | .Load { .. } | .Execute { .. } | .Table { .. } | .View { .. } | .Macro { .. } | .Type { .. } | .Sequence { .. } | .Index { .. } | .Alter { .. } | .Drop { .. } | .Schema { .. } => {
+            // What only touches the catalog has no plan: it is done and undone.
+            let undone = match st { .View { .. } | .Macro { .. } | .Type { .. } | .Sequence { .. } | .Index { .. } | .Alter { .. } | .Drop { .. } | .Schema { .. } => true, .Table { q, .. } => q.len() == 0, _ => false }
+            if undone {
+                if c.tx != 0 { fail unsupported("EXPLAIN of this statement inside a transaction") }
+                c.begin()?
+            } else { c.planned = if form == "" { "text" } else { form.clone() } }
+            let r = try c.step(st, args, set, words)
+            c.planned = ""
+            if undone { c.end(true)? }
+            if r is .Err(e) { if e.kind == "PLANNED" { below = e.msg.clone() } else if !(name.starts_with("CREATE") && e.msg.contains("already exists")) { fail e.clone() } }
+        }
+        .Checkpoint { .. } | .Tidy { .. } => { let _ = c.step(st, args, set, words)? }
+        .Prepare { .. } => {
+            let had = c.prepared.clone()
+            let r = try c.step(st, args, set, words)
+            c.prepared = move had
+            let _ = r?
+        }
+        _ => {}
+    }
+    if form == "no_output" { return "" }
+    if form == "json" { return "[{\"name\":\"$name\",\"children\":${if below == "" { "[]" } else { below.clone() }},\"extra_info\":{}}]" }
+    let out = "$name\n"
+    for l in below.split("\n") { if l != "" { out.push("  $l\n") } }
+    out
+}
+
+fn Conn.step(mut c: Conn, st: Stmt, args: Vec<(str, Expr)>, set: Settings, words: Vec<str>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    if c.planned != "" { match st {
+        .Select { .. } | .Call { .. } | .Change { .. } | .Copy { .. } | .Load { .. } | .Execute { .. } | .Table { .. } => {}
+        _ => {
+            let form = std.mem.replace(mut c.planned, "")
+            fail Err { kind: "PLANNED", msg: c.plan_of(st, form, args, set, words)? }
+        }
+    } }
+    if asks(st) {
+        let whole = c.answered(st, set, words)?
+        return c.step(whole, args, set, words)?
+    }
+    if with_changes(st) { return c.in_steps(st, args, set, words)? }
+    match st {
+        .Select { q } | .Call { q } => {
+            let cx = c.cx(words, set)
+            ask_views(cx, words)
+            let p = bind_query(mut cx, q)?
+            if c.explain { return text_answer("plan", explain(cx.program(move p)?))? }
+            c.open(mut cx, move p)?
+        }
+        .Explain { q, run, form } => {
+            let cx = c.cx(words, set)
+            ask_views(cx, words)
+            let p = bind_query(mut cx, q)?
+            let a = Col.new(t_str())
+            a.push_s(if run { "analyzed_plan" } else { "physical_plan" })
+            let b = Col.new(t_str())
+            b.push_s(if run {
+                let x = c.open(mut cx, move p)?
+                if x.soon.len() > 0 { x.soon[0].steps = true }
+                let n: u64 = 0
+                loop {
+                    match (if x.late.len() > 0 { c.pull(mut x)? } else { x.next()? }) {
+                        .Some(y) => { n += y.n }
+                        .None => break,
+                    }
+                }
+                if form == "no_output" { "" } else if x.rows.len() == 0 { "{}" } else if form == "json" { x.rows[0].profile("EXPLAIN_ANALYZE", n) } else { x.rows[0].costs(n) }
+            } else {
+                shown_plan(cx.program(move p)?, form)
+            })
+            let r = fixed(["explain_key", "explain_value"], [a, b])?
+            r.kind = "EXPLAIN"
+            r
+        }
+        .Explained { of, run, form } => {
+            let text = if run {
+                let x = c.step(of[0], args, set, words)?
+                let steps = x.soon.len() > 0
+                if steps { x.soon[0].steps = true }
+                let n: u64 = 0
+                while c.pull(mut x)? is .Some(y) { n += y.n }
+                if form == "no_output" { "" } else if steps && x.rows.len() > 0 { if form == "json" { x.rows[0].profile("EXPLAIN_ANALYZE", n) } else { x.rows[0].costs(n) } } else if form == "json" { "{}" } else { "${stmt_kind(of[0])}\n" }
+            } else { c.plan_of(of[0], form, args, set, words)? }
+            let r = fixed(["explain_key", "explain_value"], [e_str(if run { "analyzed_plan" } else { "physical_plan" }).lit[0].clone(), e_str(text).lit[0].clone()])?
+            r.kind = "EXPLAIN"
+            r
+        }
+        .Copy { q, path, opts } => {
+            if path == "" { fail Err { kind: "Invalid Input", msg: "COPY needs a file name" } }
+            Store.may(path)?
+            let cx = c.cx(words, set)
+            ask_views(cx, words)
+            let homes = cx.db_disks()
+            no_home(homes, path)?
+            let (way, own) = way_opts(mut cx, opts, copy_kind(mut cx, opts, path)?)?
+            let csv = csv_opts(mut cx, own, path)?
+            let o = if csv is .Some(_) { WriteOpts {} } else { copy_opts(own)? }
+            if csv is .Some(x) { if way.on() {
+                let how = x.clone()
+                if own.find_index({ y => y.0 == "compression" }) is .None { how.how = packed_how("auto", "x.${way.ext}")? }
+                let end = match how.how { "gzip" => ".gz", "zstd" => ".zst", _ => "" }
+                if !way.ext.ends_with(end) { way.ext.push(end) }
+                csv = .Some(move how)
+            } }
+            let p = bind_query(mut cx, q)?
+            c.lasts(mut cx, mut p)?
+            // Rows that go to several files, or to none, are told apart by a column of their own.
+            let fenced = way.every || way.by.len() > 0 || !way.empty
+            if fenced {
+                let (json, day, time) = if csv is .Some(x) { if x.json { (true, x.day.clone(), x.time.clone()) } else { (false, "", "") } } else { (false, "", "") }
+                p = way_plan(mut cx, move p, way, json, day, time)?
+            }
+            if csv is .Some(how) { if !how.json { p = csv_shaped(move p, how)? } }
+            if cx.numbered {
+                // COPY writes the rows without Conn.pull, so hold the numbers first and let Conn.open know it is done.
+                let _ = c.prepare_numbers(mut cx, mut p, true)?
+                cx.numbered = false
+            }
+            let a = c.open(mut cx, move p)?
+            a.start()?
+            let env = load_env(c.tz, c.time())?
+            env.flag = c.flag
+            env.rolls = c.rolls
+            let names: Vec<str> = []
+            for i in 0..a.names.len() { if i > 0 || !fenced { names.push(a.names[i].clone()) } }
+            let n: u64 = 0
+            let files: Vec<str> = []
+            if way.on() {
+                let got = write_dir(mut a.rows[0], names, path, way, csv, o, homes, env)?
+                n = got.0
+                files = got.1.clone()
+            } else if !fenced || a.rows[0].turn()? is .Some(_) {
+                n = write_file(mut a.rows[0], names, path, csv, o, env)?
+                files.push(path.clone())
+            }
+            if a.cost("COPY_TO_FILE", n) is .Some(s) { c.profile = s }
+            let r = if way.tell { files_answer(n, files)? } else { count_answer(n)? }
+            r.kind = "COPY"
+            r
+        }
+        .Load { table, cols, path, opts } => {
+            if path == "" { fail Err { kind: "Invalid Input", msg: "COPY needs a file name" } }
+            set.sure_open([path.clone()])?
+            let cx = c.cx(words, set)
+            let kind = copy_kind(mut cx, opts, path)?
+            let s = parser(load_sql(target(cx, table, "COPY")?, table, cols, path, kind, opts)?, [])?
+            let r = c.step(parse_stmt(mut s)?, args, set, words)?
+            r.kind = "COPY"
+            r
+        }
+        .Set { name, values } => {
+            set.may_move(name)?
+            if eq_ci(name, "timezone") {
+                if values.len() == 0 { fail Err { kind: "Invalid Input", msg: "TimeZone needs a name" } }
+                // Checks that settings may still change.
+                let probe = set.clone()
+                probe.put("timezone", values)?
+                c.tz = load_env("UTC", 0)?.sure_zone(values[0])?.0
+                return done("Success")
+            }
+            if setting_key(name) == "search_path" {
+                c.set_path(low(name), std.text.join(values, ","), set)?
+                return done("Success")
+            }
+            let (lease, d) = db_take(c.db)
+            let bad = try Settings.put(mut d.set, name, values)
+            let now = d.set.clone()
+            std.hot.box_restore(move lease, move d)
+            if bad is .Err(e) { fail e.clone() }
+            if setting_key(name) == "memory_limit" { c.make_fit(now)? }
+            done("Success")
+        }
+        .Let { name, e } => c.let_variable(name, e, set, words)?,
+        .Unlet { name } => {
+            c.vars.retain({ x => !eq_ci(x.0, name) })
+            done("Success")
+        }
+        .Prepare { name, text } => c.prepare(name, text, set)?,
+        .Execute { name, args: given } => c.execute(name, given, set, words)?,
+        .Deallocate { name } => {
+            c.prepared.retain({ x => !eq_ci(x.name, name) })
+            done("Success")
+        }
+        .Reset { name } => {
+            set.may_move(name)?
+            let key = setting_key(name)
+            let probe = set.clone()
+            probe.reset(name)?
+            if key == "timezone" { c.tz = set.get(key) } else if key == "search_path" {
+                c.path = []
+                c.loose = []
+                c.abroad = []
+            } else {
+                let (lease, d) = db_take(c.db)
+                let bad = try Settings.reset(mut d.set, name)
+                std.hot.box_restore(move lease, move d)
+                if bad is .Err(e) { fail e.clone() }
+            }
+            done("Success")
+        }
+        .Skip => done("Success"),
+        .Elsewhere { what, path } => {
+            if what == "EXPORT" || what == "IMPORT" {
+                set.sure_open([path.clone()])?
+                fail unsupported("$what DATABASE")
+            }
+            let own = match low(path) { "json" | "parquet" | "icu" | "core_functions" => what == "LOAD", _ => false }
+            if set.only().len() > 0 && !own { fail Err { kind: "Permission", msg: "Loading external extensions is disabled through configuration" } }
+            done("Success")
+        }
+        .Checkpoint { db } => {
+            let cx = c.cx([], set)
+            if eq_ci(db, "system") || eq_ci(db, "temp") { fail bind_err("Cannot checkpoint database \"$db\": it does not have storage") }
+            if db != "" && !eq_ci(db, cx.cat.own) && cx.cat.files.find_index({ f => f.name != "main" && eq_ci(f.name, db) }) is .None { fail bind_err("Database \"$db\" not found") }
+            done("Success")
+        }
+        .Tidy { f, cols } => {
+            if f.name == "" { return done("Success") }
+            let q = all_of(f.clone())
+            if cols.len() > 0 {
+                q.body[0].select[0].items = []
+                for x in cols { q.body[0].select[0].items.push(Expr { k: .Col, path: [x.clone()] }) }
+            }
+            let cx = c.cx(words, set)
+            let _ = bind_query(mut cx, q)?
+            done("Success")
+        }
+        .Type { name, ty, q, replace, quiet, temp } => c.make_type(name, ty, q, replace, quiet, temp, set, words)?,
+        .Macro { name, m, replace, quiet, temp, params, stable } => {
+            c.check_parameters(params, args)?
+            // A default, too, would lose the argument or take another value on reopen.
+            if params.len() > 0 { fail bind_err("Parameter expressions within macro's are not supported!") }
+            c.make_macro(name, m, replace, quiet, temp, set, words, stable)?
+        }
+        .View { name, v, replace, quiet, temp, params, stable } => {
+            c.check_parameters(params, args)?
+            c.make_view(name, v, replace, quiet, temp, set, words, params.len() > 0 && args.len() > 0, stable)?
+        }
+        .Table { name, cols, cons, names, q, replace, quiet, temp } => c.make_table(name, cols, cons, names, q, replace, quiet, temp, set, words)?,
+        .Sequence { name, q, replace, quiet, temp } => c.make_sequence(name, q, replace, quiet, temp, set)?,
+        .Change { c: ch } => {
+            // Somebody else's statement may finish between reading the table and changing it.
+            let tries: u64 = 0
+            loop {
+                c.raced = false
+                match (try c.change(ch, args, set, words)) {
+                    .Ok(a) => break move a,
+                    .Err(e) => if !c.raced || c.tx != 0 || tries > 1000 { fail e.clone() },
+                }
+                tries += 1
+                for id in c.held { Mem.drop(id) }
+                c.held = []
+            }
+        }
+        .Alter { table, quiet, a } => c.alter(table, quiet, a, set, words)?,
+        .Index { name, table, unique, quiet, keys } => c.make_index(name, table, unique, quiet, keys, set, words)?,
+        .Drop { what, name, quiet, all } => if what == "schema" { c.drop_schema(c.cx(words, set), name, quiet, all)? } else { c.drop_object(what, name, quiet, all, set, words)? },
+        .Schema { path, quiet, replace } => c.make_schema(c.cx(words, set), path, quiet, replace)?,
+        .Note { what, path, text } => c.comment(what, path, text, set, words)?,
+        .Attach { path, alias, read_only, quiet, more } => c.attach(path, alias, read_only, quiet, more, set)?,
+        .Detach { alias, quiet } => c.detach(c.cx(words, set), alias, quiet)?,
+        .Begin { ro } => {
+            c.began = c.time()
+            c.begin()?
+            c.ro = ro
+            done("Success")
+        }
+        .End { undo } => {
+            c.end(undo)?
+            done("Success")
+        }
+    }
+}
+/// `SET schema = 'x'` and `SET search_path = 'a.main,b.main'`.
+fn Conn.set_path(mut c: Conn, name: str, text: str, set: Settings) needs { std.sys.Clock, Mem, std.tasks.Tasks } fails { Err } {
+    let probe = set.clone()
+    probe.put(name, [text.clone()])?
+    let cx = c.cx([], set)
+    let path: Vec<str> = []
+    // What comes without its database's name keeps to the one that is first on the path now, if that has been named.
+    let named = c.path.len() > 0 && !c.loose.contains(c.path[0])
+    let loose: Vec<str> = []
+    let s = parser(text, [])?
+    while s.kind() != .End {
+        let part = s.table_name()?
+        let at = cx.spot(part)
+        if at is .None { fail Err { kind: "Catalog", msg: "SET $name: No catalog + schema named \"${std.text.join(part, ".")}\" found." } }
+        if at is .Some(x) {
+            if !x.1 && !named && !loose.contains(x.0) { loose.push(x.0.clone()) }
+            path.push(x.0.clone())
+        }
+        if !s.op(",") { break }
+    }
+    if s.kind() != .End { fail s.error() }
+    if name == "schema" && path.len() != 1 { fail parse_err("Failed to convert entry \"$text\" to CatalogSearchEntry - expected a single entry") }
+    if path.len() > 0 && cx.base(path[0]) != cx.base(cx.search[1]) { loose = [] }
+    c.abroad = [cx.base(x) for x in path if cx.base(x) != "main"]
+    c.path = move path
+    c.loose = move loose
+}
+fn held_copy(c: Catalog) -> Catalog needs { Mem } {
+    for t in c.tabs { Mem.keep(t.id) }
+    for f in c.files { Mem.keep(f.id) }
+    c.clone()
+}
+fn text_answer(name: str, s: str) -> Answer needs { Store, std.tasks.Tasks } fails { Err } {
+    let r = Col.new(t_str())
+    r.push_s(s)
+    fixed([name.clone()], [r])?
+}

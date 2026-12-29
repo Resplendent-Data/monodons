@@ -1,0 +1,1085 @@
+namespace monodons
+
+// Typed loops over whole columns.
+
+/// The combined validity of two operands: empty when neither has a null.
+pub fn both_ok(a: Col, b: Col, m: u64) -> Vec<u8> {
+    if a.ok.len() == 0 && b.ok.len() == 0 { return [] }
+    if b.ok.len() == 0 && !a.konst { return a.ok.clone() }
+    if a.ok.len() == 0 && !b.konst { return b.ok.clone() }
+    let out: Vec<u8> = Vec.filled(m, 0)
+    let to = out.slice_mut(0, m)
+    if !a.konst && !b.konst {
+        let xs = a.ok[0..m]
+        let ys = b.ok[0..m]
+        for i in 0..m { to[i] = xs[i] & ys[i] }
+        return out
+    }
+    // Beside a constant, what counts is the other, if the constant is there at all.
+    if a.konst != b.konst {
+        let k: view Col = if a.konst { a } else { b }
+        let x: view Col = if a.konst { b } else { a }
+        if !k.is_ok(0) { return out }
+        if x.ok.len() > 0 { return x.ok.clone() }
+        return []
+    }
+    for i in 0..m { to[i] = if a.is_ok(i) && b.is_ok(i) { 1 } else { 0 } }
+    out
+}
+
+fn mm(xs: [i64]) -> (i64, i64) {
+    let lo: i64 = 0
+    let hi: i64 = 0
+    for x in xs {
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+    }
+    (lo, hi)
+}
+
+/// How many rows a kernel computes, and whether they stand for a constant.
+fn shape(a: Col, b: Col) -> (u64, bool) { if a.konst && b.konst { (1, true) } else { (a.n, false) } }
+
+/// Rows a kernel handles at a time, few enough that a repeated constant stays in cache. It writes to slices of a known
+/// length, which the compiler turns into vector code.
+const BLOCK: u64 = 1024
+
+@inline(always)
+fn zip_i(a: Col, b: Col, m: u64, f: |i64, i64| -> i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled(m, 0)
+    let ka: Vec<i64> = if a.konst { Vec.filled(m.min_with(BLOCK), a.i[0]) } else { [] }
+    let kb: Vec<i64> = if b.konst { Vec.filled(m.min_with(BLOCK), b.i[0]) } else { [] }
+    let at: u64 = 0
+    while at < m {
+        let n = (m - at).min_with(BLOCK)
+        let xs: [i64] = if a.konst { ka[0..n] } else { a.i[at..at + n] }
+        let ys: [i64] = if b.konst { kb[0..n] } else { b.i[at..at + n] }
+        let to = out.slice_mut(at, at + n)
+        for i in 0..n { to[i] = f(xs[i], ys[i]) }
+        at += n
+    }
+    out
+}
+@inline(always)
+fn zip_f(a: Col, b: Col, m: u64, f: |f64, f64| -> f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(m, 0.0)
+    let ka: Vec<f64> = if a.konst { Vec.filled(m.min_with(BLOCK), a.f[0]) } else { [] }
+    let kb: Vec<f64> = if b.konst { Vec.filled(m.min_with(BLOCK), b.f[0]) } else { [] }
+    let at: u64 = 0
+    while at < m {
+        let n = (m - at).min_with(BLOCK)
+        let xs: [f64] = if a.konst { ka[0..n] } else { a.f[at..at + n] }
+        let ys: [f64] = if b.konst { kb[0..n] } else { b.f[at..at + n] }
+        let to = out.slice_mut(at, at + n)
+        for i in 0..n { to[i] = f(xs[i], ys[i]) }
+        at += n
+    }
+    out
+}
+
+fn finish(move r: Col, a: Col, b: Col) -> Col {
+    if a.konst && b.konst {
+        r.konst = true
+        r.n = a.n
+    } else { r.n = a.n }
+    r
+}
+
+fn overflow(op: str, ty: Type, a: Col, b: Col, i: u64) -> Err {
+    let what = if op == "+" { "addition" } else if op == "-" { "subtraction" } else if op == "*" { "multiplication" } else { "division" }
+    if op == "//" { return Err { kind: "Out of Range", msg: "Overflow in division of ${val_text(a, i)} / ${val_text(b, i)}" } }
+    Err { kind: "Out of Range", msg: "Overflow in $what of ${if ty.k == .Dec { "DECIMAL(18)" } else { type_label(ty) }} (${val_text(a, i)} $op ${val_text(b, i)})!" }
+}
+
+/// The upper halves of numbers that fit in 64 bits.
+fn signs(xs: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled(xs.len, 0)
+    let to = out.slice_mut(0, xs.len)
+    for i in 0..xs.len { to[i] = xs[i] >> 63 }
+    out
+}
+/// The upper half of a product.
+@inline(always)
+@overflow(wrap)
+fn upper_half(x: i64, y: i64) -> i64 { std.u64.mul_hi(x.to_u64(), y.to_u64()).to_i64() - (y & (x >> 63)) - (x & (y >> 63)) }
+/// Whether every value of a column of whole numbers fits in 64 bits with its sign.
+fn Col.narrow(c: Col) -> bool {
+    if c.ty.phys() == .I { return !(c.ty.k == .Int && c.ty.s == 0 && c.ty.p == 64) }
+    if c.ty.phys() != .H { return false }
+    let xs = c.i[0..c.hi.len()]
+    let hs = c.hi[0..c.hi.len()]
+    let bad: i64 = 0
+    for i in 0..hs.len { bad = bad | (hs[i] ^ (xs[i] >> 63)) }
+    bad == 0
+}
+
+/// What is left when numbers are divided by `y`, which is above 1, or how often it goes into them: found by multiplying with
+/// 2^(64 + s) / y, rounded up, as in Hacker's Delight, for dividing takes several times as long.
+@overflow(wrap)
+fn over_const(xs: [i64], y: i64, rest: bool) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled(xs.len, 0)
+    let to = out.slice_mut(0, xs.len)
+    let (m, s) = goes_into(y)
+    if rest {
+        for i in 0..xs.len {
+            let x = xs[i]
+            to[i] = x - over(x, m, s) * y
+        }
+    } else { for i in 0..xs.len { to[i] = over(xs[i], m, s) } }
+    out
+}
+/// The `m` and `s` of `over` for dividing by `y`, which is above 1.
+@overflow(wrap)
+fn goes_into(y: i64) -> (u64, i64) {
+    let s = 63 - (y - 1).to_u64().leading_zeros().to_i64()
+    let d = y.to_u64()
+    let q: u64 = 0
+    let left: u64 = 1
+    for _ in 0..64 + s {
+        q = q << 1
+        left = left << 1
+        if left >= d {
+            left -= d
+            q += 1
+        }
+    }
+    (q + 1, s)
+}
+/// `x * m >> 64 + s`, rounded towards zero. As an unsigned number a negative `x` is 2^64 too large, so `m` too much comes out.
+@inline(always)
+@overflow(wrap)
+fn over(x: i64, m: u64, s: i64) -> i64 {
+    let below = x >> 63
+    ((std.u64.mul_hi(m, x.to_u64()) - (m & below.to_u64())).to_i64() >> s) - below
+}
+fn modulo(x: i64, y: i64) -> i64 { if y == 0 || y == -1 { 0 } else { x % y } }
+
+/// `+ - * % //` over numbers of the type the binder chose.
+pub fn arith_col(op: str, a: Col, b: Col, ty: Type) -> Col fails { Err } {
+    let (m, _) = shape(a, b)
+    let r = Col { ty: ty.clone(), ok: both_ok(a, b, m) }
+    if ty.phys() == .F {
+        r.f = match op {
+            "+" => zip_f(a, b, m, { x, y => x + y }),
+            "-" => zip_f(a, b, m, { x, y => x - y }),
+            "*" => zip_f(a, b, m, { x, y => x * y }),
+            _ => zip_f(a, b, m, { x, y => f_mod(x, y) }),
+        }
+        if ty.p == 32 { for x in mut r.f { x = x.to_f32().to_f64() } }
+        return finish(move r, a, b)
+    }
+    if op == "%" || op == "//" {
+        // A zero divisor makes the row null.
+        let zero = false
+        for i in 0..b.stored() { if b.big(i).is_zero() { zero = true } }
+        if zero {
+            if r.ok.len() == 0 { r.ok = Vec.filled(m, 1) }
+            for i in 0..m { if b.big(i).is_zero() { r.ok[i] = 0 } }
+        }
+    }
+    if ty.phys() == .I && a.ty.phys() == .I && b.ty.phys() == .I && !(ty.k == .Int && ty.s == 0 && ty.p == 64) {
+        let safe = true
+        if op != "%" && op != "//" {
+            let (al, ah) = mm(a.i)
+            let (bl, bh) = mm(b.i)
+            // A little less than what fits, for a double does not tell numbers of this size from their neighbours.
+            let lim = if ty.k == .Dec { pow10f(ty.p.to_u64()) * 0.999 } else { 9.2e18 }
+            let x = al.to_f64().abs().max(ah.to_f64())
+            let y = bl.to_f64().abs().max(bh.to_f64())
+            safe = (if op == "*" { x * y } else { x + y }) < lim
+        } else if op == "//" { safe = (b.konst && b.i[0] != -1) || mm(a.i).0 != std.i64.MIN }
+        if safe {
+            r.i = if b.konst && !a.konst && b.i[0] > 1 && (op == "%" || op == "//") { over_const(a.i[0..m], b.i[0], op == "%") } else { match op {
+                "+" => zip_i(a, b, m, { x, y => x.wrapping_add(y) }),
+                "-" => zip_i(a, b, m, { x, y => x.wrapping_sub(y) }),
+                "*" => zip_i(a, b, m, { x, y => x.wrapping_mul(y) }),
+                "%" => zip_i(a, b, m, { x, y => modulo(x, y) }),
+                _ => zip_i(a, b, m, { x, y => if y == 0 { 0 } else if y == -1 { x.wrapping_mul(-1) } else { x / y } }),
+            } }
+            let (lo, hi) = if ty.k == .Int && ty.p < 64 { mm(r.i) } else { (0i64, 0i64) }
+            if ty.k == .Int && ty.p < 64 && !(int_fits(lo, ty) && int_fits(hi, ty)) {
+                for i in 0..m { if !int_fits(r.i[i], ty) && r.is_ok(i) { fail overflow(op, ty, a, b, i) } }
+            }
+            return finish(move r, a, b)
+        }
+    }
+    let h = ty.phys() == .H
+    if h && (op == "+" || op == "-" || op == "*") && a.narrow() && b.narrow() {
+        // Wide types often hold small values, which 64 bits are enough for.
+        let (al, ah) = mm(a.i)
+        let (bl, bh) = mm(b.i)
+        let x = al.to_f64().abs().max(ah.to_f64())
+        let y = bl.to_f64().abs().max(bh.to_f64())
+        let most = if op == "*" { x * y } else { x + y }
+        if most < 9.2e18 && (ty.k != .Dec || most < pow10f(ty.p.to_u64())) {
+            r.i = match op {
+                "+" => zip_i(a, b, m, { x, y => x.wrapping_add(y) }),
+                "-" => zip_i(a, b, m, { x, y => x.wrapping_sub(y) }),
+                _ => zip_i(a, b, m, { x, y => x.wrapping_mul(y) }),
+            }
+            r.hi = signs(r.i)
+            return finish(move r, a, b)
+        }
+        // The product of two numbers of 64 bits always fits in 128, though maybe not in the digits of a decimal.
+        if op == "*" && (ty.k != .Dec || most < pow10f(ty.p.to_u64()) * 0.999) {
+            r.i = zip_i(a, b, m, { x, y => x.wrapping_mul(y) })
+            r.hi = zip_i(a, b, m, { x, y => upper_half(x, y) })
+            return finish(move r, a, b)
+        }
+    }
+    r.i = Vec.with_capacity(m)
+    if h { r.hi = Vec.with_capacity(m) }
+    let uns = ty.k == .Int && ty.s == 0
+    for i in 0..m {
+        let v = I128.of(0)
+        if r.ok.len() == 0 || r.ok[i] != 0 {
+            let x = if uns { I128.of_u(a.i[a.at(i)].to_u64()) } else { a.big(i) }
+            let y = if uns { I128.of_u(b.i[b.at(i)].to_u64()) } else { b.big(i) }
+            v = match op {
+                "+" => {
+                    let s = x.add(y)
+                    if past(x.hi, y.hi, s.hi) < 0 { fail overflow(op, ty, a, b, i) }
+                    s
+                }
+                "-" => {
+                    let s = x.sub(y)
+                    if past(s.hi, y.hi, x.hi) < 0 { fail overflow(op, ty, a, b, i) }
+                    s
+                }
+                "*" => {
+                    let .Ok(z) = (try x.mul(y)) else { fail overflow(op, ty, a, b, i) }
+                    z
+                }
+                "%" => x.divrem(y).1,
+                _ => {
+                    if y.hi == -1 && y.lo == 0xFFFFFFFFFFFFFFFF && x.hi == std.i64.MIN && x.lo == 0 { fail overflow(op, ty, a, b, i) }
+                    x.divrem(y).0
+                }
+            }
+            if !big_fits(v, ty) { fail overflow(op, ty, a, b, i) }
+        }
+        r.i.push(v.lo.to_i64())
+        if h { r.hi.push(v.hi) }
+    }
+    finish(move r, a, b)
+}
+
+pub fn f_mod(x: f64, y: f64) -> f64 {
+    if y == 0.0 { return std.f64.NAN }
+    let r = x % y
+    // A result of nothing keeps the sign of what was divided.
+    if r == 0.0 && x.to_bits() >> 63 == 1 { -0.0 } else { r }
+}
+
+pub fn div_col(a: Col, b: Col, ty: Type) -> Col {
+    let (m, _) = shape(a, b)
+    let r = Col { ty: ty.clone(), ok: both_ok(a, b, m), f: zip_f(a, b, m, { x, y => x / y }) }
+    if ty.p == 32 { for x in mut r.f { x = x.to_f32().to_f64() } }
+    finish(move r, a, b)
+}
+
+@inline(always)
+fn cmp_i_loop(a: Col, b: Col, m: u64, f: |i64, i64| -> bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(m, 0)
+    let ka: Vec<i64> = if a.konst { Vec.filled(m.min_with(BLOCK), a.i[0]) } else { [] }
+    let kb: Vec<i64> = if b.konst { Vec.filled(m.min_with(BLOCK), b.i[0]) } else { [] }
+    let at: u64 = 0
+    while at < m {
+        let n = (m - at).min_with(BLOCK)
+        let xs: [i64] = if a.konst { ka[0..n] } else { a.i[at..at + n] }
+        let ys: [i64] = if b.konst { kb[0..n] } else { b.i[at..at + n] }
+        let to = out.slice_mut(at, at + n)
+        for i in 0..n { to[i] = bit(f(xs[i], ys[i])) }
+        at += n
+    }
+    out
+}
+@inline(always)
+fn cmp_f_loop(a: Col, b: Col, m: u64, f: |f64, f64| -> bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(m, 0)
+    let ka: Vec<f64> = if a.konst { Vec.filled(m.min_with(BLOCK), a.f[0]) } else { [] }
+    let kb: Vec<f64> = if b.konst { Vec.filled(m.min_with(BLOCK), b.f[0]) } else { [] }
+    let at: u64 = 0
+    while at < m {
+        let n = (m - at).min_with(BLOCK)
+        let xs: [f64] = if a.konst { ka[0..n] } else { a.f[at..at + n] }
+        let ys: [f64] = if b.konst { kb[0..n] } else { b.f[at..at + n] }
+        let to = out.slice_mut(at, at + n)
+        for i in 0..n { to[i] = bit(f(xs[i], ys[i])) }
+        at += n
+    }
+    out
+}
+@inline(always)
+pub fn bit(x: bool) -> u8 { if x { 1 } else { 0 } }
+
+fn holds(op: str, o: Ordering) -> bool {
+    match op {
+        "=" => o == .Equal,
+        "<>" => o != .Equal,
+        "<" => o == .Less,
+        "<=" => o != .Greater,
+        ">" => o == .Greater,
+        _ => o != .Less,
+    }
+}
+
+/// Whether each text is `s`, or when `want` is not set, whether it is another one.
+@overflow(wrap)
+fn equals_text(c: Col, s: [u8], want: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(c.n, 0)
+    let to = out.slice_mut(0, c.n)
+    let from = c.off[0..c.n]
+    let end = c.off[1..c.n + 1]
+    let n = s.len.to_u32()
+    for i in 0..to.len { to[i] = bit((end[i] - from[i] == n) == want) }
+    if n == 0 { return out }
+    // Those of the same length are looked at.
+    let other = bit(!want)
+    for i in 0..to.len { if to[i] != other { if !std.bytes.eq(c.b.view_range(from[i].to_u64(), end[i].to_u64()), s) { to[i] = other } } }
+    out
+}
+@inline(always)
+fn bits_loop(a: Col, b: Col, m: u64, f: |u8, u8| -> u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(m, 0)
+    let ka: Vec<u8> = if a.konst { Vec.filled(m.min_with(BLOCK), a.b[0]) } else { [] }
+    let kb: Vec<u8> = if b.konst { Vec.filled(m.min_with(BLOCK), b.b[0]) } else { [] }
+    let at: u64 = 0
+    while at < m {
+        let n = (m - at).min_with(BLOCK)
+        let xs: [u8] = if a.konst { ka[0..n] } else { a.b[at..at + n] }
+        let ys: [u8] = if b.konst { kb[0..n] } else { b.b[at..at + n] }
+        let to = out.slice_mut(at, at + n)
+        for i in 0..n { to[i] = f(xs[i], ys[i]) }
+        at += n
+    }
+    out
+}
+/// `= <> < <= > >=` over two columns of one type.
+pub fn cmp_col(op: str, a: Col, b: Col) -> Col {
+    let (m, _) = shape(a, b)
+    let r = Col { ty: t_bool(), ok: both_ok(a, b, m) }
+    let p = a.ty.phys()
+    let uns = a.ty.k == .Int && a.ty.s == 0 && a.ty.p == 64
+    if p == .I && !uns {
+        r.b = match op {
+            "=" => cmp_i_loop(a, b, m, { x, y => x == y }),
+            "<>" => cmp_i_loop(a, b, m, { x, y => x != y }),
+            "<" => cmp_i_loop(a, b, m, { x, y => x < y }),
+            "<=" => cmp_i_loop(a, b, m, { x, y => x <= y }),
+            ">" => cmp_i_loop(a, b, m, { x, y => x > y }),
+            _ => cmp_i_loop(a, b, m, { x, y => x >= y }),
+        }
+        return finish(move r, a, b)
+    }
+    if p == .B {
+        // Both are 0 or 1.
+        r.b = match op {
+            "=" => bits_loop(a, b, m, { x, y => x ^ y ^ 1 }),
+            "<>" => bits_loop(a, b, m, { x, y => x ^ y }),
+            "<" => bits_loop(a, b, m, { x, y => (x ^ 1) & y }),
+            "<=" => bits_loop(a, b, m, { x, y => (x ^ 1) | y }),
+            ">" => bits_loop(a, b, m, { x, y => x & (y ^ 1) }),
+            _ => bits_loop(a, b, m, { x, y => x | (y ^ 1) }),
+        }
+        return finish(move r, a, b)
+    }
+    if p == .F {
+        // NaN is above every number and equal to itself.
+        r.b = match op {
+            "=" => cmp_f_loop(a, b, m, { x, y => x == y || (x != x && y != y) }),
+            "<>" => cmp_f_loop(a, b, m, { x, y => !(x == y || (x != x && y != y)) }),
+            "<" => cmp_f_loop(a, b, m, { x, y => x < y || (x == x && y != y) }),
+            "<=" => cmp_f_loop(a, b, m, { x, y => x <= y || y != y }),
+            ">" => cmp_f_loop(a, b, m, { x, y => x > y || (x != x && y == y) }),
+            _ => cmp_f_loop(a, b, m, { x, y => x >= y || x != x }),
+        }
+        return finish(move r, a, b)
+    }
+    if p == .S && (op == "=" || op == "<>") && a.konst != b.konst && !a.dict && !b.dict && (a.ok.len() == 0 || !a.konst) && (b.ok.len() == 0 || !b.konst) {
+        r.b = if b.konst { equals_text(a, b.str_at(0), op == "=") } else { equals_text(b, a.str_at(0), op == "=") }
+        return finish(move r, a, b)
+    }
+    r.b = Vec.with_capacity(m)
+    if p == .S && (op == "=" || op == "<>") {
+        let want = op == "="
+        for i in 0..m { r.b.push(bit(std.bytes.eq(a.str_at(i), b.str_at(i)) == want)) }
+        return finish(move r, a, b)
+    }
+    for i in 0..m { r.b.push(if r.ok.len() != 0 && r.ok[i] == 0 { 0 } else { bit(holds(op, cmp_how(a, i, b, i, false))) }) }
+    finish(move r, a, b)
+}
+
+/// `IS [NOT] DISTINCT FROM`: never null.
+pub fn same_col(a: Col, b: Col, want: bool) -> Col {
+    let (m, _) = shape(a, b)
+    let r = Col { ty: t_bool(), b: Vec.with_capacity(m) }
+    for i in 0..m { r.b.push(bit(same_val(a, i, b, i) == want)) }
+    finish(move r, a, b)
+}
+
+/// Three-valued AND and OR. `stop` is the value that decides alone.
+pub fn logic_col(a: Col, b: Col, stop: u8) -> Col {
+    let (m, _) = shape(a, b)
+    let r = Col { ty: t_bool() }
+    if a.ok.len() == 0 && b.ok.len() == 0 && !a.konst && !b.konst {
+        r.b = Vec.filled(m, 0)
+        let to = r.b.slice_mut(0, m)
+        let xs = a.b[0..m]
+        let ys = b.b[0..m]
+        if stop == 0 { for i in 0..m { to[i] = xs[i] & ys[i] } } else { for i in 0..m { to[i] = xs[i] | ys[i] } }
+        return finish(move r, a, b)
+    }
+    r.b = Vec.with_capacity(m)
+    if a.ok.len() == 0 && b.ok.len() == 0 {
+        for i in 0..m {
+            let x = a.b[a.at(i)]
+            let y = b.b[b.at(i)]
+            r.b.push(if stop == 0 { x & y } else { x | y })
+        }
+        return finish(move r, a, b)
+    }
+    r.ok = Vec.filled(m, 0)
+    r.b = Vec.filled(m, 0)
+    let one: Vec<u8> = Vec.filled(BLOCK, 1)
+    let ka: Vec<u8> = if a.konst { Vec.filled(BLOCK, a.b[0]) } else { [] }
+    let kb: Vec<u8> = if b.konst { Vec.filled(BLOCK, b.b[0]) } else { [] }
+    let na: Vec<u8> = if a.konst && a.ok.len() > 0 { Vec.filled(BLOCK, a.ok[0]) } else { [] }
+    let nb: Vec<u8> = if b.konst && b.ok.len() > 0 { Vec.filled(BLOCK, b.ok[0]) } else { [] }
+    let at: u64 = 0
+    while at < m {
+        let to = (at + BLOCK).min_with(m)
+        let k = to - at
+        let u: [u8] = if a.konst { ka[0..k] } else { a.b[at..to] }
+        let v: [u8] = if b.konst { kb[0..k] } else { b.b[at..to] }
+        let x: [u8] = if a.ok.len() == 0 { one[0..k] } else if a.konst { na[0..k] } else { a.ok[at..to] }
+        let y: [u8] = if b.ok.len() == 0 { one[0..k] } else if b.konst { nb[0..k] } else { b.ok[at..to] }
+        let val = r.b.slice_mut(at, to)
+        let ok = r.ok.slice_mut(at, to)
+        // `flip` makes the value that decides a 1.
+        let flip = 1 - stop
+        for i in 0..k {
+            let sure = (x[i] & (u[i] ^ flip)) | (y[i] & (v[i] ^ flip))
+            val[i] = sure ^ flip
+            ok[i] = (x[i] & y[i]) | sure
+        }
+        at = to
+    }
+    finish(move r, a, b)
+}
+
+/// Writes a choice's values to the rows that made it: one value for all, those that lie at the same places, or the next each.
+@inline(always)
+fn lay<T: Copy>(from: [T], one: bool, next: bool, pick: [u32], me: u32, mut to: [T]) { if one { lay_one(from, pick, me, mut to) } else if next { lay_next(from, pick, me, mut to) } else { lay_same(from, pick, me, mut to) } }
+fn lay_one<T: Copy>(from: [T], pick: [u32], me: u32, mut to: [T]) {
+    let v = from[0]
+    let ps = pick[0..to.len]
+    for i in 0..to.len { to[i] = if ps[i] == me { v } else { to[i] } }
+}
+fn lay_same<T: Copy>(from: [T], pick: [u32], me: u32, mut to: [T]) {
+    let ps = pick[0..to.len]
+    let xs = from[0..to.len]
+    for i in 0..to.len { to[i] = if ps[i] == me { xs[i] } else { to[i] } }
+}
+fn lay_next<T: Copy>(from: [T], pick: [u32], me: u32, mut to: [T]) {
+    let ps = pick[0..to.len]
+    let j: u64 = 0
+    for i in 0..to.len { if ps[i] == me {
+        to[i] = from[j]
+        j += 1
+    } }
+}
+/// Gives the rows with choice `other` where `c` is true the choice `me`, and says how many those are.
+@overflow(wrap)
+fn choose(c: Col, other: u32, me: u32, mut pick: [u32]) -> u64 {
+    let bs = c.b[0..pick.len]
+    let hits: u64 = 0
+    let at: u64 = 0
+    while at < pick.len {
+        let to = (at + BLOCK).min_with(pick.len)
+        let some: u32 = 0
+        if c.ok.len() == 0 { for i in at..to {
+            let hit = bs[i] != 0 && pick[i] == other
+            pick[i] = if hit { me } else { pick[i] }
+            some += if hit { 1 } else { 0 }
+        } } else {
+            let ok = c.ok[0..pick.len]
+            for i in at..to {
+                let hit = (bs[i] & ok[i]) != 0 && pick[i] == other
+                pick[i] = if hit { me } else { pick[i] }
+                some += if hit { 1 } else { 0 }
+            }
+        }
+        hits += some.to_u64()
+        at = to
+    }
+    hits
+}
+
+/// Builds a column whose row `i` comes from column `pick[i]`. A compact part holds only its own rows, in order.
+pub fn blend(ty: Type, parts: Vec<Val>, compact: Vec<bool>, pick: [u32], c: Chunk) -> Col {
+    let n = pick.len
+    let at: Vec<u64> = Vec.filled(parts.len(), 0)
+    // A choice between constants and small dictionaries is a dictionary.
+    if ty.phys() == .S {
+        let words: u64 = 0
+        let all = true
+        let nulls = false
+        for p in parts {
+            let x = p.col(c)
+            if x.konst { nulls = nulls || !x.is_ok(0) } else if x.has_words() && ty.k != .Enum && x.ty.k != .Enum {
+                words += x.off.len()
+                nulls = nulls || x.ok.len() > 0
+            } else { all = false }
+        }
+        if all && words * 2 <= n {
+            let r = Col { ty: ty.clone(), n, dict: true }
+            // The first word of each part, and whether a constant is one.
+            let first: Vec<u32> = []
+            let there: Vec<u8> = []
+            r.off.push(0)
+            for p in parts {
+                let x = p.col(c)
+                let was = r.b.len()
+                first.push((r.off.len() - 1).to_u32())
+                there.push(bit(!x.konst || x.is_ok(0)))
+                if x.konst {
+                    if x.is_ok(0) { r.b.push_bytes(x.str_at(0)) }
+                    r.off.push(place(r.b.len()))
+                } else {
+                    r.b.push_bytes(x.b[0..x.off[x.off.len() - 1].to_u64()])
+                    for o in x.off[1..x.off.len()] { r.off.push(place(was + o.to_u64())) }
+                }
+            }
+            if words == 0 { r.codes = pick.to_vec() } else {
+                r.codes = Vec.with_capacity(n)
+                for k in pick { r.codes.push(first[k.to_u64()]) }
+            }
+            if nulls { for k in pick { r.ok.push(there[k.to_u64()]) } }
+            for k in 0..parts.len() {
+                let x = parts[k].col(c)
+                if x.konst { continue }
+                let own: Vec<u32> = Vec.with_capacity(x.codes.len())
+                for w in x.codes { own.push(w + first[k]) }
+                lay(own, false, compact[k], pick, k.to_u32(), mut r.codes.slice_mut(0, n))
+                if x.ok.len() > 0 { lay(x.ok, false, compact[k], pick, k.to_u32(), mut r.ok.slice_mut(0, n)) }
+            }
+            return r
+        }
+    }
+    let ph = ty.phys()
+    if ph == .I || ph == .F || ph == .B {
+        // One pass per choice over plain values.
+        let r = Col { ty: ty.clone(), n }
+        if ph == .I { r.i = Vec.filled(n, 0) } else if ph == .F { r.f = Vec.filled(n, 0.0) } else { r.b = Vec.filled(n, 0) }
+        let used: Vec<bool> = Vec.filled(parts.len(), false)
+        if parts.len() == 2 {
+            let ones: u64 = 0
+            for k in pick { ones += k.to_u64() }
+            used[0] = ones < n
+            used[1] = ones > 0
+        } else { for k in pick { used[k.to_u64()] = true } }
+        for k in 0..parts.len() { if used[k] && parts[k].col(c).ok.len() > 0 { r.ok = Vec.filled(n, 1) } }
+        if parts.len() == 2 && used[0] && used[1] && r.ok.len() == 0 && !compact[0] && !compact[1] && ph != .B {
+            let a = parts[0].col(c)
+            let b = parts[1].col(c)
+            if !(a.konst && b.konst) {
+                // The second everywhere, and then the first where it was chosen.
+                if ph == .I {
+                    r.i = if b.konst { Vec.filled(n, b.i[0]) } else { b.i[0..n].to_vec() }
+                    lay(a.i, a.konst, false, pick, 0, mut r.i.slice_mut(0, n))
+                } else {
+                    r.f = if b.konst { Vec.filled(n, b.f[0]) } else { b.f[0..n].to_vec() }
+                    lay(a.f, a.konst, false, pick, 0, mut r.f.slice_mut(0, n))
+                }
+                return r
+            }
+        }
+        for k in 0..parts.len() {
+            if !used[k] { continue }
+            let p = parts[k].col(c)
+            let me = k.to_u32()
+            if r.ok.len() > 0 { if p.konst { if !p.is_ok(0) {
+                lay_one([0u8], pick, me, mut r.ok.slice_mut(0, n))
+                continue
+            } } else if p.ok.len() > 0 { if compact[k] { lay_next(p.ok, pick, me, mut r.ok.slice_mut(0, n)) } else { lay_same(p.ok, pick, me, mut r.ok.slice_mut(0, n)) } } }
+            match ph {
+                .I => { lay(p.i, p.konst, compact[k], pick, me, mut r.i.slice_mut(0, n)) }
+                .F => { lay(p.f, p.konst, compact[k], pick, me, mut r.f.slice_mut(0, n)) }
+                _ => { lay(p.b, p.konst, compact[k], pick, me, mut r.b.slice_mut(0, n)) }
+            }
+        }
+        return r
+    }
+    if ph == .S {
+        let whole = true
+        for p in parts { if p.col(c).kids.len() > 0 { whole = false } }
+        if whole { return blend_texts(ty, parts, compact, pick, c) }
+    }
+    let r = Col.new(ty)
+    for i in 0..n {
+        let k = pick[i].to_u64()
+        let p = parts[k].col(c)
+        if compact[k] {
+            r.push_from(p, at[k])
+            at[k] += 1
+        } else { r.push_from(p, i) }
+    }
+    r
+}
+
+fn blend_texts(ty: Type, parts: Vec<Val>, compact: Vec<bool>, pick: [u32], c: Chunk) -> Col {
+    let n = pick.len
+    // Where each row's text is in its part, how long it is, and where it goes.
+    let from: Vec<u32> = Vec.filled(n, 0)
+    let ends: Vec<u32> = Vec.filled(n + 1, 0)
+    let r = Col { ty: ty.clone(), n }
+    for k in 0..parts.len() { if parts[k].col(c).ok.len() > 0 { r.ok = Vec.filled(n, 1) } }
+    for k in 0..parts.len() {
+        let p = parts[k].col(c)
+        let next: u64 = 0
+        for i in 0..n { if pick[i].to_u64() == k {
+            let j = if p.konst { 0 } else if compact[k] { next } else { i }
+            next += 1
+            if p.ok.len() > 0 && p.ok[j] == 0 {
+                r.ok[i] = 0
+                continue
+            }
+            let t = if p.dict { p.codes[j].to_u64() } else { j }
+            from[i] = p.off[t]
+            ends[i + 1] = p.off[t + 1] - p.off[t]
+        } }
+    }
+    let size: u64 = 0
+    for i in 0..n {
+        size += ends[i + 1].to_u64()
+        ends[i + 1] = place(size)
+    }
+    let out: Vec<u8> = Vec.filled(size + 32, 0)
+    // In the order of the rows: a copy may spill over what comes after it.
+    for i in 0..n { copy_text(parts[pick[i].to_u64()].col(c).b, from[i].to_u64(), (ends[i + 1] - ends[i]).to_u64(), mut out, ends[i].to_u64()) }
+    out.truncate(size)
+    r.off = move ends
+    r.b = move out
+    r
+}
+
+/// Row numbers where a boolean column is true.
+pub fn true_rows(c: Col) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.konst {
+        if c.is_ok(0) && c.b[0] != 0 { for i in 0..c.n { out.push(i.to_u32()) } }
+        return out
+    }
+    let xs = c.b[0..c.n]
+    let ys: [u8] = if c.ok.len() == 0 { c.b[0..c.n] } else { c.ok[0..c.n] }
+    let n = count_true(xs, ys)
+    if n == 0 { return out }
+    out = Vec.filled(n, 0)
+    {
+        let to = out.slice_mut(0, n)
+        let _ = mark_rows(xs, ys, mut to)
+    }
+    out
+}
+@overflow(wrap)
+fn count_true(xs: [u8], ok: [u8]) -> u64 {
+    let n: u64 = 0
+    let ys = ok[0..xs.len]
+    for i in 0..xs.len { n += (xs[i] & ys[i] & 1).to_u64() }
+    n
+}
+/// Those of the rows `s` for which a condition holds.
+@overflow(wrap)
+fn true_among(c: Col, s: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.konst {
+        if c.is_ok(0) && c.b[0] != 0 { out = s.to_vec() }
+        return out
+    }
+    out = Vec.filled(s.len, 0)
+    let k = 0u64
+    {
+        let to = out.slice_mut(0, s.len)
+        let nulls = c.ok.len() > 0
+        for x in s {
+            let i = x.to_u64()
+            if k < to.len { to[k] = x }
+            k += (c.b[i] & (if nulls { c.ok[i] } else { 1 }) & 1).to_u64()
+        }
+    }
+    out.truncate(k)
+    out
+}
+/// Writes the numbers of the rows that count, looking at 32 at a time, and returns how many there are.
+@overflow(wrap)
+fn mark_rows(xs: [u8], ok: [u8], mut to: [u32]) -> u64 {
+    let k: u64 = 0
+    let ys = ok[0..xs.len]
+    let at: u64 = 0
+    let one = std.simd.u8x32.splat(1)
+    while at + 32 <= xs.len {
+        let bits = ((std.simd.u8x32.load(xs, at) & std.simd.u8x32.load(ys, at) & one) == one).bitmask()
+        if bits == std.u32.MAX {
+            // There are never more rows found than looked at, so all 32 have room.
+            if k + 32 <= to.len { for i in 0..32 { to[k + i] = (at + i).to_u32() } }
+            k += 32
+        } else {
+            while bits != 0 {
+                if k < to.len { to[k] = at.to_u32() + bits.trailing_zeros() }
+                k += 1
+                bits = bits & (bits - 1)
+            }
+        }
+        at += 32
+    }
+    for i in at..xs.len {
+        if k < to.len { to[k] = i.to_u32() }
+        k += (xs[i] & ys[i] & 1).to_u64()
+    }
+    k
+}
+
+/// A hash table of a column's values: where each is, plus one, at or after the place its hash names. A column that serves
+/// as a set many times over keeps it in `codes`.
+fn value_slots(items: Col) -> Vec<u32> {
+    let cap: u64 = 16
+    while cap < items.n * 2 { cap = cap * 2 }
+    let slots: Vec<u32> = Vec.filled(cap, 0)
+    for j in 0..items.n {
+        if !items.is_ok(j) { continue }
+        let h = hash_val(items, j) & (cap - 1)
+        while slots[h] != 0 { h = (h + 1) & (cap - 1) }
+        slots[h] = j.to_u32() + 1
+    }
+    slots
+}
+/// A number that texts which are the same share, and few others: made of how long one is and its last eight bytes.
+@inline @overflow(wrap)
+fn mark_of(d: [u8]) -> u64 {
+    let n = d.len
+    let w = if n >= 8 { std.bytes.load_u64_le(d, n - 8) } else if n >= 4 { (std.bytes.load_u32_le(d, 0).to_u64() << 32) | std.bytes.load_u32_le(d, n - 4).to_u64() } else if n > 0 { (d[0].to_u64() << 16) | (d[n / 2].to_u64() << 8) | d[n - 1].to_u64() } else { 0 }
+    (w ^ n * 0xE7037ED1A0B428DB) * 0x9E3779B97F4A7C15
+}
+/// At least sixteen bits for each text, of which the one that the upper end of its mark says is set.
+@overflow(wrap)
+fn text_marks(items: Col) -> Vec<i64> {
+    let words: u64 = 16
+    while words * 4 < items.n { words = words * 2 }
+    let up = (64 - 6 - words.trailing_zeros()).to_u32()
+    let out: Vec<i64> = Vec.filled(words, 0)
+    for j in 0..items.n { if items.is_ok(j) {
+        let h = mark_of(items.str_at(j)) >> up
+        out[h >> 6] = out[h >> 6] | (1i64 << (h & 63).to_i64())
+    } }
+    out
+}
+/// The rows of a column of texts that may have one of those with these marks.
+@overflow(wrap)
+fn marked_rows(a: Col, m: u64, marks: [i64]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(m, 0)
+    let k: u64 = 0
+    let up = (64 - 6 - marks.len.trailing_zeros()).to_u32()
+    {
+        let to = out.slice_mut(0, m)
+        let off = a.off[0..m + 1]
+        let b: [u8] = a.b
+        for i in 0..m {
+            let h = mark_of(b[off[i].to_u64()..off[i + 1].to_u64()]) >> up
+            to[k] = i.to_u32()
+            k += ((marks[h >> 6] >> (h & 63).to_i64()) & 1).to_u64()
+        }
+    }
+    out.truncate(k)
+    out
+}
+/// A bit for each number from the least to the greatest of `ys`, if those take no more than `room` words: the least, how far
+/// it is to the greatest, and then the bits. The last word stays empty, for all that lies outside.
+@overflow(wrap)
+fn number_bits(ys: [i64], room: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if ys.len == 0 { return out }
+    let lo = most_i(ys, [], false)
+    let span = (most_i(ys, [], true) - lo).to_u64()
+    if span / 64 > room { return out }
+    out = Vec.filled(span / 64 + 4, 0)
+    out[0] = lo
+    out[1] = span.to_i64()
+    let words = out.slice_mut(2, span / 64 + 4)
+    for y in ys {
+        let d = (y - lo).to_u64()
+        words[d >> 6] = words[d >> 6] | (1i64 << (d & 63).to_i64())
+    }
+    out
+}
+/// How many words of bits are worth it for `n` numbers. A hash table takes two words or more for each, and longer to look at.
+fn bit_room(n: u64) -> u64 { n * 4 + 16384 }
+/// Gets a column of constants ready to be looked at many times over: bits in `hi`, or else a hash table in `codes`. Numbers get
+/// marks of their hashes in `b` then, which tell most others apart, and a few of them are put in order.
+fn Col.ready_set(mut c: Col) {
+    if c.n <= 16 || c.dict || c.hi.len() > 0 || c.codes.len() > 0 { return }
+    let plain = c.ty.phys() == .I && !c.has_nulls()
+    if plain && signed(c) { c.hi = number_bits(c.i[0..c.n], bit_room(c.n)) }
+    if c.hi.len() > 0 { return }
+    if plain {
+        if c.n <= KEYS { c.i.sort() }
+        c.b = hash_marks(c.i[0..c.n])
+    }
+    if c.ty.phys() == .S { c.hi = text_marks(c) }
+    c.codes = value_slots(c)
+}
+/// Sixteen bits for each number, of which the one that its hash says is set.
+@overflow(wrap)
+fn hash_marks(ys: [i64]) -> Vec<u8> {
+    let size: u64 = 128
+    while size < ys.len * 2 { size = size * 2 }
+    let up = (64 - 3 - size.trailing_zeros()).to_u32()
+    let out: Vec<u8> = Vec.filled(size, 0)
+    for y in ys {
+        let h = (y.to_u64() * 0x9E3779B97F4A7C15) >> up
+        out[h >> 3] = out[h >> 3] | (1u8 << (h & 7).to_u8())
+    }
+    out
+}
+/// How many rows are looked at together, to see whether any of a set can be among them.
+const NEAR: u64 = 256
+/// Marks the numbers that are among `items`, which has no nulls. Numbers close together get a bit each.
+@overflow(wrap)
+fn hits_in(xs: [i64], items: Col, mut to: [u8]) {
+    // Large sets may come as their bits alone.
+    let ys = items.i[0..items.i.len()]
+    let new: Vec<i64> = if items.hi.len() == 0 && items.codes.len() == 0 { number_bits(ys, xs.len + ys.len) } else { [] }
+    let bits: [i64] = if new.len() > 0 { new } else { items.hi }
+    let made: Vec<u32> = if bits.len == 0 && items.codes.len() == 0 { value_slots(items) } else { [] }
+    let slots: [u32] = if made.len() > 0 { made } else { items.codes }
+    let sorted = items.b.len() > 0 && ys.len <= KEYS
+    // Where neighbours are alike, most of them are settled by the least and the greatest. That is given up where it does not help.
+    let tries: u64 = if bits.len > 0 || sorted { 4 } else { 0 }
+    let from: u64 = 0
+    while from < to.len {
+        let end = if tries > 0 { (from + NEAR).min_with(to.len) } else { to.len }
+        let some = xs[from..end]
+        if tries > 0 {
+            let lo = most_i(some, [], false)
+            let hi = most_i(some, [], true)
+            if if bits.len > 0 { none_near(bits, lo, hi) } else { few_near(some, ys, lo, hi, mut to[from..end]) } {
+                tries = 4
+                from = end
+                continue
+            }
+            tries -= 1
+        }
+        if bits.len > 0 { hits_bits(some, bits, mut to[from..end]) } else { hits_slots(some, ys, items.b, slots, mut to[from..end]) }
+        from = end
+    }
+}
+fn also(xs: [i64], y: i64, mut to: [u8]) { for i in 0..to.len { to[i] = to[i] | bit(xs[i] == y) } }
+/// Marks the numbers that are among a few.
+fn few_in(xs: [i64], ys: [i64], mut to: [u8]) {
+    let tries: u64 = if ys.len > 2 { 4 } else { 0 }
+    let from: u64 = 0
+    while from < to.len {
+        let end = if tries > 0 { (from + NEAR).min_with(to.len) } else { to.len }
+        let some = xs[from..end]
+        let lo = if tries > 0 { most_i(some, [], false) } else { std.i64.MIN }
+        let hi = if tries > 0 { most_i(some, [], true) } else { std.i64.MAX }
+        let n: u64 = 0
+        for y in ys { if y >= lo && y <= hi {
+            also(some, y, mut to[from..end])
+            n += 1
+        } }
+        if n * 2 < ys.len { tries = tries.max_with(4) } else if tries > 0 { tries -= 1 }
+        from = end
+    }
+}
+/// Whether no bit is set for the numbers from `lo` to `hi`, if that is seen at once.
+@overflow(wrap)
+fn none_near(bits: [i64], lo: i64, hi: i64) -> bool {
+    let end = bits[0] + bits[1]
+    if hi < bits[0] || lo > end { return true }
+    ((if hi < end { hi } else { end }) - (if lo > bits[0] { lo } else { bits[0] })).to_u64() < 4096 && !any_bit(bits, lo, hi)
+}
+/// Marks the rows of `xs`, which are from `lo` to `hi`, when at most four of the sorted `ys` are there too.
+fn few_near(xs: [i64], ys: [i64], lo: i64, hi: i64, mut to: [u8]) -> bool {
+    let a: u64 = 0
+    let b = ys.len
+    while a < b {
+        let m = (a + b) / 2
+        if ys[m] < lo { a = m + 1 } else { b = m }
+    }
+    if a + 4 < ys.len && ys[a + 4] <= hi { return false }
+    while a < ys.len && ys[a] <= hi {
+        also(xs, ys[a], mut to)
+        a += 1
+    }
+    true
+}
+@overflow(wrap)
+fn hits_bits(xs: [i64], bits: [i64], mut to: [u8]) {
+    let lo = bits[0]
+    let span = bits[1].to_u64()
+    let words = bits[2..bits.len]
+    let none = (span / 64 + 1) * 64
+    for i in 0..to.len {
+        let d = (xs[i] - lo).to_u64()
+        let k = if d <= span { d } else { none }
+        to[i] = ((words[k >> 6] >> (k & 63).to_i64()) & 1).to_u8()
+    }
+}
+@overflow(wrap)
+fn hits_slots(xs: [i64], ys: [i64], marks: [u8], slots: [u32], mut to: [u8]) {
+    let mask = slots.len - 1
+    if marks.len > 0 {
+        let up = (64 - 3 - marks.len.trailing_zeros()).to_u32()
+        let last = marks.len - 1
+        for i in 0..to.len {
+            let h = (xs[i].to_u64() * 0x9E3779B97F4A7C15) >> up
+            to[i] = (marks[(h >> 3) & last] >> (h & 7).to_u8()) & 1
+        }
+    } else { for i in 0..to.len { to[i] = 1 } }
+    for i in 0..to.len { if to[i] != 0 {
+        to[i] = 0
+        let h = mix(1, xs[i].to_u64()) & mask
+        while slots[h] != 0 {
+            if ys[slots[h].to_u64() - 1] == xs[i] {
+                to[i] = 1
+                break
+            }
+            h = (h + 1) & mask
+        }
+    } }
+}
+/// `x IN (constants)`: `items` is one column holding the list.
+pub fn in_col(a: Col, items: Col) -> Col {
+    let m = a.stored()
+    let r = Col { ty: t_bool(), ok: a.ok.clone(), n: a.n, konst: a.konst }
+    let has_null = items.has_nulls()
+    if a.ty.phys() == .I && items.n <= 16 && !has_null {
+        r.b = Vec.filled(m, 0)
+        few_in(a.i[0..m], items.i[0..items.n], mut r.b.slice_mut(0, m))
+        return r
+    }
+    if a.ty.phys() == .I && items.ty.phys() == .I && !has_null && items.n > 0 {
+        r.b = Vec.filled(m, 0)
+        hits_in(a.i[0..m], items, mut r.b.slice_mut(0, m))
+        for i in 0..r.ok.len() { r.b[i] = r.b[i] & r.ok[i] }
+        return r
+    }
+    let made: Vec<u32> = if items.dict || items.codes.len() == 0 { value_slots(items) } else { [] }
+    let slots: [u32] = if made.len() > 0 { made } else { items.codes }
+    let cap = slots.len
+    if a.ty.phys() == .S && !a.dict && !a.konst && !has_null {
+        // Few rows have one of them, as a rule, and to see that one has not is far less work than to look it up.
+        r.b = Vec.filled(m, 0)
+        let marks: Vec<i64> = if items.dict || items.hi.len() == 0 { text_marks(items) } else { [] }
+        let known: [i64] = if marks.len() > 0 { marks } else { items.hi }
+        for x in marked_rows(a, m, known) {
+            let i = x.to_u64()
+            if !a.is_ok(i) { continue }
+            if items.n <= 8 {
+                for k in 0..items.n { if same_val(a, i, items, k) {
+                    r.b[i] = 1
+                    break
+                } }
+                continue
+            }
+            let h = hash_val(a, i) & (cap - 1)
+            while slots[h] != 0 {
+                if same_val(a, i, items, slots[h].to_u64() - 1) {
+                    r.b[i] = 1
+                    break
+                }
+                h = (h + 1) & (cap - 1)
+            }
+        }
+        return r
+    }
+    r.b.reserve(m)
+    for i in 0..m {
+        let hit = false
+        if a.is_ok(i) {
+            let h = hash_val(a, i) & (cap - 1)
+            while slots[h] != 0 {
+                if same_val(a, i, items, slots[h].to_u64() - 1) {
+                    hit = true
+                    break
+                }
+                h = (h + 1) & (cap - 1)
+            }
+        }
+        r.b.push(bit(hit))
+        if !hit && has_null {
+            if r.ok.len() == 0 { r.ok = Vec.filled(m, 1) }
+            r.ok[i] = 0
+        }
+    }
+    r
+}
+
+/// Whether a column holds whole numbers that compare as signed ones.
+fn signed(c: Col) -> bool { c.ty.phys() == .I && !(c.ty.k == .Int && c.ty.s == 0 && c.ty.p == 64) }
+
+/// The greater or lesser of two numbers of one type in each row. A null gives way to the other.
+fn extreme_col(a: Col, b: Col, most: bool) -> Option<Col> {
+    if a.dict || b.dict || !a.ty.same(b.ty) { return .None }
+    let (m, _) = shape(a, b)
+    let r = Col { ty: a.ty.clone() }
+    if signed(a) { r.i = if most { zip_i(a, b, m, { x, y => if x >= y { x } else { y } }) } else { zip_i(a, b, m, { x, y => if x <= y { x } else { y } }) } } else if a.ty.phys() == .F {
+        // NaN is above every number. Of two that are equal the first stays.
+        r.f = if most { zip_f(a, b, m, { x, y => if x >= y || x != x { x } else { y } }) } else { zip_f(a, b, m, { x, y => if x <= y || y != y { x } else { y } }) }
+    } else { return .None }
+    if a.ok.len() > 0 || b.ok.len() > 0 {
+        r.ok = Vec.filled(m, 1)
+        for i in 0..m {
+            let x = a.is_ok(i)
+            let y = b.is_ok(i)
+            if x && y { continue }
+            if !x && !y { r.ok[i] = 0 } else if r.i.len() > 0 { r.i[i] = if x { a.i[a.at(i)] } else { b.i[b.at(i)] } } else { r.f[i] = if x { a.f[a.at(i)] } else { b.f[b.at(i)] } }
+        }
+    }
+    .Some(finish(move r, a, b))
+}
+
+/// `& | xor << >>` over whole numbers of up to 64 bits, unless a shift goes too far for some row.
+@overflow(wrap)
+fn bits_col(op: str, a: Col, b: Col, ty: Type) -> Option<Col> {
+    if a.dict || b.dict || a.ty.phys() != .I || b.ty.phys() != .I || ty.k != .Int { return .None }
+    let (m, _) = shape(a, b)
+    let r = Col { ty: ty.clone(), ok: both_ok(a, b, m) }
+    if op == "<<" || op == ">>" {
+        let (low, high) = mm(b.i)
+        if ty.s == 0 || low < 0 || high >= ty.p.to_i64() { return .None }
+        if op == "<<" {
+            let (least, most) = mm(a.i)
+            if least < 0 || most > ((std.i64.MAX >> (64 - ty.p.to_i64())) >> high) { return .None }
+        }
+    }
+    r.i = match op {
+        "&" => zip_i(a, b, m, { x, y => x & y }),
+        "|" => zip_i(a, b, m, { x, y => x | y }),
+        "xor" => zip_i(a, b, m, { x, y => x ^ y }),
+        "<<" => zip_i(a, b, m, { x, y => x << (y & 63) }),
+        _ => zip_i(a, b, m, { x, y => x >> (y & 63) }),
+    }
+    .Some(finish(move r, a, b))
+}
+
+/// Whole numbers or small decimals from floats, unless one does not fit. `scale` is what they are multiplied by.
+fn ints_from_floats(xs: [f64], scale: f64, ty: Type) -> Option<Vec<i64>> {
+    // The first numbers that are too large and too small: those are doubles, while their neighbours need not be.
+    let end = if ty.k == .Dec { pow10f(ty.p.to_u64()) } else if ty.p == 64 { 9.0e18 } else if ty.s == 0 { (1u64 << ty.p.to_u64()).to_f64() } else { (1u64 << (ty.p.to_u64() - 1)).to_f64() }
+    let below = if ty.k == .Dec { 0.0 - end } else if ty.s == 0 { -1.0 } else { 0.0 - end - 1.0 }
+    let out: Vec<i64> = Vec.filled(xs.len, 0)
+    let to = out.slice_mut(0, xs.len)
+    let bad: u64 = 0
+    if ty.k == .Dec { for i in 0..xs.len {
+        let y = (xs[i] * scale).round()
+        bad = bad | (if y > below && y < end { 0 } else { 1 })
+        to[i] = y.to_i64()
+    } } else { for i in 0..xs.len {
+        let y = xs[i].round_ties_even()
+        bad = bad | (if y > below && y < end { 0 } else { 1 })
+        to[i] = y.to_i64()
+    } }
+    if bad != 0 { .None } else { .Some(out) }
+}

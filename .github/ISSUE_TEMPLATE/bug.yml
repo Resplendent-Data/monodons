@@ -1,0 +1,37 @@
+name: Wrong answer, error or crash
+description: Something returned a wrong result, refused a query it should run, or crashed.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use made-up data only. Do not post private queries, data, credentials or logs. Report security problems privately, as SECURITY.md describes.
+  - type: textarea
+    id: example
+    attributes:
+      label: Smallest example that shows it
+      description: Python, SQL or Blood that runs as it is, including the made-up data.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+      description: If DuckDB 2.0.1 answers differently, paste its result.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: The result, or the complete error message.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and platform
+      description: Output of `python -c "import monodons, platform, sys; print(monodons.__version__, sys.version.split()[0], platform.platform())"`
+    validations:
+      required: true

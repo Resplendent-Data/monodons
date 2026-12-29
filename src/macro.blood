@@ -1,0 +1,385 @@
+namespace monodons
+
+// Macros: how a call finds the definition that takes its arguments, and what then stands in its place.
+
+/// One way to call a macro: its parameters with their types (NULL for any), defaults for the last ones, and the
+/// expression or the query it stands for.
+pub struct Shape { params: Vec<str> = [], types: Vec<Type> = [], dflts: Vec<Expr> = [], body: Vec<Expr> = [], q: Vec<Query> = [] }
+
+/// `words` are the names its text mentions, and `text` is all that follows its name.
+pub struct Macro { db: str = "main", name: str = "", forms: Vec<Shape>, words: Vec<str> = [], text: str = "", oid: i64 = 0, old_arrays: bool = false }
+/// Whether it stands for a table.
+fn Macro.table(m: Macro) -> bool { m.forms[0].q.len() > 0 }
+
+/// `(a, b := 1) AS a + b, (a) AS ..`
+fn parse_macro(mut s: Parser, name: str) -> Macro fails { Err } {
+    let from = s.p
+    let forms: Vec<Shape> = []
+    s.kept = true
+    loop {
+        let f = Shape {}
+        s.want_op("(")?
+        while !s.op(")") {
+            if f.params.len() > 0 {
+                s.want_op(",")?
+                if s.op(")") { break }
+            }
+            let name = s.ident()?
+            if f.params.find_index({ p => eq_ci(p, name) }) is .Some(_) { fail parse_err("Duplicate parameter \"$name\" in macro definition") }
+            f.params.push(move name)
+            f.types.push(if s.is_op(",") || s.is_op(")") || s.is_op(":=") { t_null() } else { parse_type(mut s)? })
+            if s.op(":=") {
+                let d = parse_expr(mut s)?
+                if reads_other(d) { fail bind_err("Default value for parameter \"${f.params[f.params.len() - 1]}\" cannot contain column names") }
+                f.dflts.push(move d)
+            } else if f.dflts.len() > 0 { fail parse_err("Parameter without a default follows parameter with a default") }
+        }
+        s.want_kw("as")?
+        if s.kw("table") { f.q.push(parse_query(mut s)?) } else { f.body.push(parse_expr(mut s)?) }
+        for g in forms {
+            if g.q.len() != f.q.len() { fail parse_err("Cannot mix table and scalar functions in the same macro definition") }
+            if same_types(g.types, f.types) { fail bind_err("Ambiguity in macro overloads - macro $name() has multiple definitions with the same parameters") }
+        }
+        forms.push(move f)
+        if !s.op(",") { break }
+    }
+    s.kept = false
+    if s.asks { fail no_open_pivot("macro") }
+    Macro { name: name.clone(), forms, text: s.text(from, s.p) }
+}
+
+fn same_types(a: Vec<Type>, b: Vec<Type>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !a[i].same(b[i]) { return false } }
+    true
+}
+
+fn Shape.show(f: Shape, name: str) -> str {
+    let out: Vec<str> = []
+    let bare = f.params.len() - f.dflts.len()
+    for i in 0..f.params.len() { out.push("${f.params[i]}${if f.types[i].k == .Null { "" } else { " ${f.types[i].show()}" }}${if i < bare { "" } else { " := ${show(f.dflts[i - bare])}" }}") }
+    "$name(${std.text.join(out, ", ")})"
+}
+/// The arguments in the order of the parameters, if this form takes that many and those names, and which of them the call gave.
+fn Shape.seat(f: Shape, kids: Vec<Expr>) -> Option<(Vec<Expr>, Vec<u64>)> {
+    let bare = f.params.len() - f.dflts.len()
+    let at: Vec<u64> = Vec.filled(f.params.len(), 0)
+    let named = false
+    for i in 0..kids.len() {
+        let to = i
+        if kids[i].k == .Named {
+            named = true
+            to = f.params.find_index({ p => eq_ci(p, kids[i].name) }) ?? at.len()
+        } else if named { return .None }
+        if to >= at.len() || at[to] > 0 { return .None }
+        at[to] = i + 1
+    }
+    let out: Vec<Expr> = []
+    for i in 0..at.len() {
+        if at[i] == 0 && i < bare { return .None }
+        out.push(if at[i] == 0 { called(f.dflts[i - bare]) } else if kids[at[i] - 1].k == .Named { kids[at[i] - 1].kids[0].clone() } else { kids[at[i] - 1].clone() })
+    }
+    .Some((out, at))
+}
+/// A default whose words like `user` are calls, which no column of the query can hide.
+fn called(e: Expr) -> Expr {
+    if e.k == .Col { return e_func(low(e.path[0]), []) }
+    let r = e.clone()
+    for k in mut r.kids { k = called(k) }
+    r
+}
+/// What it costs to hand a value to a parameter of a type, or -1 where it takes a cast.
+fn cost_in(from: Type, to: Type) -> i64 {
+    if from.k == .Json && to.k == .Str { return 1 }
+    if to.k == .Json && from.k != .Json { return match from.k { .Null | .Str => 150, .Enum => 100, _ => 0 } }
+    cost_to(from, to)
+}
+/// The form a call is of, and its arguments in the order of the parameters.
+fn choose_form(mut cx: Cx, name: str, forms: Vec<Shape>, kids: Vec<Expr>) -> (Shape, Vec<Expr>) needs { Store } fails { Err } {
+    let best: Option<(u64, u64, Vec<Expr>)> = .None
+    let ties = false
+    for i in 0..forms.len() {
+        if forms[i].seat(kids) is .Some((args, given)) {
+            let far: u64 = 0
+            let fits = true
+            let args = args.clone()
+            for j in 0..args.len() {
+                let ty = cx.real(forms[i].types[j])?
+                // Without a type it takes anything, but comes last. A default costs nothing.
+                let d = if given[j] == 0 { 0 } else if ty.k == .Null { 1000 } else { cost_in(bind_expr(mut cx, args[j])?.ty, ty) }
+                if d < 0 {
+                    fits = false
+                    break
+                }
+                far += d.to_u64()
+                if ty.k != .Null { args[j] = e_cast(args[j].clone(), ty) }
+            }
+            if !fits { continue }
+            if best is .Some(b) {
+                if far == b.0 { ties = true }
+                if far >= b.0 { continue }
+            }
+            ties = false
+            best = .Some((far, i, args))
+        }
+    }
+    let all = ""
+    for f in forms { all.push("\n\t${f.show(name)}") }
+    if ties { fail bind_err("Macro ${quote_ident(name)}() has multiple overloads that match the supplied arguments.\nIn order to select one, please supply all arguments by name, and/or add explicit type casts.\nCandidate macros:$all") }
+    if best is .Some(b) { return (forms[b.1].clone(), b.2.clone()) }
+    fail bind_err("Macro ${quote_ident(name)}() does not support the supplied arguments. You might need to add explicit type casts.\nCandidate macros:$all")
+}
+
+/// Whether this is the macro of that name in `db`. A table macro and another one may share it.
+fn Macro.is(m: Macro, db: str, name: str, table: bool) -> bool { m.db == db && m.table() == table && eq_ci(m.name, name) }
+/// Which macro a name means, by the schemas it is looked for in.
+fn Cx.macro_at(cx: Cx, dbs: Vec<str>, name: str, table: bool) -> Option<u64> {
+    for db in dbs { if cx.cat.macros.find_index({ m => m.is(db, name, table) }) is .Some(i) { return .Some(i) } }
+    .None
+}
+
+/// Puts what a macro stands for in the place of a call.
+fn bind_macro(mut cx: Cx, e: Expr, name: str, forms: Vec<Shape>, kids: Vec<Expr>) -> Expr needs { Store } fails { Err } {
+    let (f, args) = choose_form(mut cx, name, forms, kids)?
+    let body = f.body[0].clone()
+    let over = e.over()
+    if !over && (e.distinct || e.x.len() > 0) { fail bad_input("Function \"$name\" is a Macro Function. \"DISTINCT\", \"FILTER\", and \"ORDER BY\" are only applicable to window and aggregate functions.") }
+    if over && !mark_agg(mut body) { fail bind_err("Window function macro bodies must contain exactly one aggregate function") }
+    let into = Fill { params: f.params.clone(), args, scope: cx.scopes.len() - 1, vars: cx.lams.len() }
+    into.expr(mut body)
+    if over { widen_agg(mut body, e)? }
+    cx.depth += 1
+    if cx.depth > 200 { fail bind_err("Max expression depth limit of 1000 exceeded") }
+    let r = bind_expr(mut cx, body)?
+    cx.depth -= 1
+    r
+}
+/// The table macros DuckDB has. Its own text asks for the type of `min(col_name)`, which is that of the column; so what is not wanted falls away before anything is worked out.
+/// It also puts the bins beside every row, where the aggregate would keep them for each.
+fn known_table(name: str) -> Option<str> {
+    let texts = "NOT (can_cast_implicitly(#, NULL::BIGINT) OR can_cast_implicitly(#, NULL::DOUBLE) OR can_cast_implicitly(#, NULL::TIMESTAMP)) AND technique = 'auto' OR technique = 'sample'"
+    let head = "(source, col_name, bin_count := 10, technique := 'auto') AS TABLE "
+    match name {
+        "histogram_values" => {
+            let few = texts.replace("#", "col_name")
+            .Some("$head WITH bins AS (SELECT CASE WHEN $few THEN approx_top_k(col_name, bin_count) WHEN technique = 'equi-height' THEN quantile(col_name, [x / bin_count::DOUBLE FOR x IN generate_series(1, bin_count)]) WHEN technique = 'equi-width' THEN equi_width_bins(min(col_name), max(col_name), bin_count, false) WHEN technique = 'equi-width-nice' OR technique = 'auto' THEN equi_width_bins(min(col_name), max(col_name), bin_count, true) ELSE error(concat('Unrecognized technique ', technique)) END AS bins FROM query_table(source::VARCHAR)) SELECT unnest(map_keys(histogram)) AS bin, unnest(map_values(histogram)) AS count FROM (SELECT CASE WHEN $few THEN histogram_exact(col_name, (SELECT bins FROM bins)) ELSE histogram(col_name, (SELECT bins FROM bins)) END AS histogram FROM query_table(source::VARCHAR))")
+        }
+        "histogram" => {
+            let few = texts.replace("#", "bin")
+            .Some("$head SELECT CASE WHEN is_histogram_other_bin(bin) THEN '(other values)' WHEN $few THEN bin::VARCHAR WHEN row_number() OVER () = 1 THEN concat('x <= ', bin::VARCHAR) ELSE concat(lag(bin::VARCHAR) OVER (), ' < x <= ', bin::VARCHAR) END AS bin, count, bar(count, 0, max(count) OVER ()) AS bar FROM histogram_values(source, col_name, bin_count := bin_count, technique := technique)")
+        }
+        _ => .None,
+    }
+}
+/// The query a call of a table macro stands for. Its arguments stand in it as they were written, and read what is there.
+fn table_macro(mut cx: Cx, f: From) -> Option<From> needs { Store } fails { Err } {
+    if f.func.len() == 0 { return .None }
+    let c = f.func[0]
+    let dbs = if f.quals.len() == 0 { cx.search.clone() } else { (try cx.places(f.quals, c.name)).ok() ?? [] }
+    let forms = if cx.macro_at(dbs, c.name, true) is .Some(i) { cx.cat.macros[i].forms.clone() } else if known_table(c.name) is .Some(text) && (f.quals.len() == 0 || low(f.quals[f.quals.len() - 1]) == "main") {
+        let p = parser(text, [])?
+        parse_macro(mut p, c.name)?.forms
+    } else { return .None }
+    let (form, args) = choose_form(mut cx, c.name, forms, c.kids)?
+    let q = form.q[0].clone()
+    let into = Fill { params: form.params.clone(), args, scope: 0, vars: 0, as_is: true }
+    into.query(mut q)
+    let out = f.clone()
+    out.func = []
+    out.quals = []
+    out.sub.push(move q)
+    .Some(out)
+}
+
+/// Marks the only aggregate of an expression. False when there is none, or another, or a window.
+fn mark_agg(mut e: Expr) -> bool {
+    let n: u64 = 0
+    let bad = false
+    mark_aggs(mut e, mut n, mut bad)
+    n == 1 && !bad
+}
+fn mark_aggs(mut e: Expr, mut n: u64, mut bad: bool) {
+    if e.over() { bad = true }
+    if e.k == .Func && is_agg(e.name) && !e.over() {
+        n += 1
+        if e.x.len() == 0 { e.x.push(Ext {}) }
+        e.x[0].wname = "\0"
+        return
+    }
+    for k in mut e.kids { mark_aggs(mut k, mut n, mut bad) }
+}
+/// Gives the marked aggregate the window of the call.
+fn widen_agg(mut e: Expr, call: Expr) fails { Err } {
+    if e.k == .Func && e.x.len() > 0 && e.x[0].wname == "\0" {
+        let own = std.mem.replace(mut e.x[0], call.x[0].clone())
+        if own.filter.len() > 0 && call.x[0].filter.len() > 0 || own.order.len() > 0 && call.x[0].order.len() > 0 { fail unsupported("FILTER or ORDER BY both in a macro and in its call") }
+        if own.filter.len() > 0 { e.x[0].filter = own.filter.clone() }
+        if own.order.len() > 0 { e.x[0].order = own.order.clone() }
+        if call.distinct { e.distinct = true }
+        return
+    }
+    for k in mut e.kids { widen_agg(mut k, call)? }
+}
+
+/// What to put in the place of parameters. A name in an argument means what it does where the call stands, in scope `scope`
+/// and among the first `vars` variables of lambdas: inside a subquery or a lambda the argument remembers that.
+/// With `as_is` nothing is remembered.
+struct Fill { params: Vec<str>, args: Vec<Expr>, scope: u64, vars: u64, deep: bool = false, rels: Vec<str> = [], as_is: bool = false }
+fn Fill.find(f: Fill, e: Expr) -> Option<u64> {
+    if e.path.len() > 1 && f.rels.find_index({ r => eq_ci(r, e.path[0]) }) is .Some(_) { return .None }
+    f.params.find_index({ p => eq_ci(p, e.path[0]) })
+}
+fn Fill.exprs(f: Fill, mut es: Vec<Expr>) { for e in mut es { f.expr(mut e) } }
+/// A term of ORDER BY, GROUP BY or DISTINCT ON, where a number would be a place in the select list.
+fn Fill.term(f: Fill, mut e: Expr) {
+    let plain = e.k == .Col
+    f.expr(mut e)
+    if plain && !f.as_is && e.k == .Const { e = Expr { k: .Arg, idx: f.scope * 65536 + f.vars, kids: [e.clone()] } }
+}
+fn Fill.terms(f: Fill, mut es: Vec<Expr>) { for e in mut es { f.term(mut e) } }
+fn Fill.sorts(f: Fill, mut ss: Vec<Sort>) { for s in mut ss { f.expr(mut s.e) } }
+fn Fill.expr(f: Fill, mut e: Expr) {
+    if e.k == .Col {
+        if f.find(e) is .Some(i) {
+            let r = f.args[i].clone()
+            if f.deep && !f.as_is && r.k != .Const { r = Expr { k: .Arg, idx: f.scope * 65536 + f.vars, kids: [r.clone()], at: r.at, to: r.to } }
+            for j in 1..e.path.len() { r = e_2("struct_extract", move r, e_str(e.path[j])) }
+            r.alias = e.alias.clone()
+            e = move r
+        }
+        return
+    }
+    if e.k == .Lambda {
+        // Its own variables hide parameters of the same name.
+        let g = f.clone()
+        g.deep = true
+        for p in mut g.params { if e.path.find_index({ v => eq_ci(v, p) }) is .Some(_) { p = "\0" } }
+        g.exprs(mut e.kids)
+        return
+    }
+    f.exprs(mut e.kids)
+    for x in mut e.x { f.ext(mut x) }
+}
+fn Fill.ext(f: Fill, mut x: Ext) {
+    f.exprs(mut x.filter)
+    f.sorts(mut x.order)
+    f.exprs(mut x.part)
+    f.sorts(mut x.worder)
+    f.exprs(mut x.lo_e)
+    f.exprs(mut x.hi_e)
+    f.exprs(mut x.replace)
+    if x.sub.len() > 0 {
+        let g = f.clone()
+        g.deep = true
+        for q in mut x.sub { g.query(mut q) }
+    }
+}
+fn Fill.query(f: Fill, mut q: Query) {
+    for c in mut q.ctes { f.query(mut c.q) }
+    for b in mut q.body {
+        for s in mut b.select { f.select(mut s) }
+        for l in mut b.l { f.query(mut l) }
+        for r in mut b.r { f.query(mut r) }
+    }
+    for o in mut q.order { f.term(mut o.e) }
+    f.exprs(mut q.limit)
+    f.exprs(mut q.offset)
+}
+fn Fill.select(f: Fill, mut s: Select) {
+    let g = f.clone()
+    g.rels = []
+    for x in s.from { rels_of(x, mut g.rels) }
+    for x in mut s.from { g.from(mut x) }
+    // A parameter that is also a column of these tables would be read as the wrong one of the two by half its readers.
+    if !f.as_is { for p in g.params { if reads_name(s.items, p) || reads_name(s.wher, p) || reads_name(s.group, p) || reads_name(s.having, p) || reads_name(s.qualify, p) || reads_name(s.distinct_on, p) || on_reads(s.from, p) { s.given.push(p.clone()) } } }
+    g.terms(mut s.distinct_on)
+    g.exprs(mut s.items)
+    g.exprs(mut s.wher)
+    g.terms(mut s.group)
+    g.exprs(mut s.having)
+    g.exprs(mut s.qualify)
+    for r in mut s.values { g.exprs(mut r) }
+}
+fn Fill.from(f: Fill, mut x: From) {
+    f.exprs(mut x.func)
+    for q in mut x.sub { f.query(mut q) }
+    for l in mut x.l { f.from(mut l) }
+    for r in mut x.r { f.from(mut r) }
+    f.exprs(mut x.on)
+    for p in mut x.piv {
+        f.exprs(mut p.aggs)
+        for b in mut p.by {
+            f.exprs(mut b.es)
+            f.exprs(mut b.entries)
+        }
+    }
+}
+/// Whether these read a column by just this name, not counting what subqueries read.
+fn reads_name(es: Vec<Expr>, name: str) -> bool {
+    for e in es {
+        if e.k == .Col && e.path.len() == 1 && eq_ci(e.path[0], name) { return true }
+        if e.k == .Lambda && e.path.find_index({ v => eq_ci(v, name) }) is .Some(_) { continue }
+        if reads_name(parts_of(e), name) { return true }
+    }
+    false
+}
+
+fn on_reads(fs: Vec<From>, name: str) -> bool {
+    for f in fs { if reads_name(f.on, name) || on_reads(f.l, name) || on_reads(f.r, name) { return true } }
+    false
+}
+
+/// Refuses a definition that names what is not there. What depends on the types of its arguments shows when it is called.
+fn check_macro(cx: Cx, m: Macro) needs { Store } fails { Err } {
+    for f in m.forms {
+        let own = cx.clone()
+        own.vars = []
+        own.scopes.push(Scope { fields: [] })
+        let args: Vec<Expr> = []
+        for t in f.types { args.push(if t.k == .Null { e_null() } else { e_cast(e_null(), t) }) }
+        let into = Fill { params: f.params.clone(), args, scope: 0, vars: 0, as_is: m.table() }
+        let bad = try {
+            if m.table() {
+                let q = f.q[0].clone()
+                into.query(mut q)
+                let _ = bind_nested(mut own, q)?
+            } else {
+                let e = f.body[0].clone()
+                into.expr(mut e)
+                let _ = bind_expr(mut own, e)?
+            }
+        }
+        if bad is .Err(e) {
+            if e.kind == "Invalid Input" && e.msg.ends_with("which is attached in read-only mode!") { fail e.clone() }
+            if e.msg.starts_with("Values were not provided") { fail bind_err("Parameter expressions within macro's are not supported!") }
+            if e.kind == "Catalog" || e.msg.starts_with("Referenced ") || e.msg.starts_with("Conflicting column") { fail e.clone() }
+        }
+    }
+}
+
+/// Binds an argument of a macro where the macro was called, and passes its value in to where it stands.
+fn bind_arg(mut cx: Cx, e: Expr) -> Expr needs { Store } fails { Err } {
+    let inner = cx.scopes[e.idx / 65536 + 1..].to_vec()
+    let vars = cx.lams[e.idx % 65536..].to_vec()
+    cx.scopes.truncate(e.idx / 65536 + 1)
+    cx.lams.truncate(e.idx % 65536)
+    let a = bind_expr(mut cx, e.kids[0])?
+    for v in move vars { cx.lams.push(move v) }
+    let had = facts(a)
+    let fixed = had.refs.len() == 0 && had.outers.len() == 0 && !had.agg && !had.sub && !reads_var(a)
+    if !fixed && inner.len() > 0 && reads_var(a) { fail unsupported("a lambda's variable in a subquery") }
+    for sc in move inner {
+        cx.scopes.push(move sc)
+        if !fixed { a = passed(mut cx, move a) }
+    }
+    a
+}
+fn reads_var(e: Expr) -> bool { e.k == .Var || e.kids.find_index({ k => reads_var(k) }) is .Some(_) }
+/// Hands an expression of the scope before the last one to the last one, and gives what it is there.
+fn passed(mut cx: Cx, move a: Expr) -> Expr {
+    let level = cx.scopes.len() - 1
+    let ty = a.ty.clone()
+    let idx = cx.scopes[level].args.find_index({ x => same_expr(x, a) }) ?? cx.scopes[level].args.len()
+    if idx == cx.scopes[level].args.len() { cx.scopes[level].args.push(move a) }
+    Expr { k: .Outer, idx, ty }
+}

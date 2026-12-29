@@ -1,0 +1,65 @@
+namespace monodons
+
+// Which side of a join without an equality leads. `a CROSS JOIN b` makes each row of `b` for each of `a`, whichever way, but not for the
+// same work: when the few lead, a run of many rows shares all that comes of one of them, and an ORDER BY over their columns sorts
+// the few instead of all that comes of them. A plan lets the many lead, since what looks like a few rows is mostly one, and
+// then there is nothing to win and the many would have to be stored. How many there are is known once they are stored, and
+// then the two change places. Slots stay what they are.
+
+/// From how many rows on, and how many joined ones, that is worth it where nobody sorts by them.
+const TURN_FROM: u64 = 16
+const TURN_ROWS: f64 = 1000000.0
+
+/// Who takes the rows of a star: anybody, a grouping, or one that looks at the star before anything is done ahead of its last joins.
+enum Taker { Any, Groups, Weights }
+
+fn taker_of(p: Plan) -> Taker {
+    if p.k != .Agg { return .Any }
+    if may_weigh(p) { return .Weights }
+    if p.aggs.find_index({ a => !ignores_order(a) || a.x.len() > 0 && a.x[0].order.len() > 0 }) is .Some(_) { .Any } else { .Groups }
+}
+
+/// Sorted by, the stored rows had better lead even where they are not the fewer: they are sorted instead of all that is joined.
+/// A grouping only wins by its runs being longer.
+fn worth_turning(many: u64, few: u64, sorted: bool) -> bool { many >= (if sorted { 8 } else { few * 8 }) && many.to_f64() * few.to_f64() >= TURN_ROWS }
+
+/// Star `p` with the stored input that only multiplies its rows for a stream, and the stream stored in its place, when that is
+/// better. `by` is what its rows are sorted by.
+fn Run.turn(mut r: Run, mut ps: Vec<Pipe>, mut builds: Vec<Table>, outs: Vec<Option<Outside>>, p: Plan, by: Vec<Sort>) -> Option<Plan> needs { Store, std.tasks.Tasks } fails { Err } {
+    if ps.len() == 0 || p.often { return .None }
+    let at: Option<u64> = .None
+    for i in 0..p.steps.len() {
+        let t = p.steps[i]
+        if t.keys.len() + t.cond.len() > 0 || t.mark || t.single || t.null_aware || (t.jk != .Inner && t.jk != .Cross) || builds[i].n < 2 { continue }
+        if at is .Some(_) { return .None }
+        at = .Some(i)
+    }
+    let .Some(i) = at else { return .None }
+    let few = builds[i].n
+    if outs[i] is .Some(_) || p.kids[i + 1].width() == 0 || builds[i].types.len() != p.kids[i + 1].width() { return .None }
+    let to = p.steps[i].at
+    let w = p.kids[i + 1].width()
+    if by.len() == 0 && few < TURN_FROM { return .None }
+    for s in by { if !steady(s.e) || over_only(s.e, to, w) is .None { return .None } }
+    // A condition on both of them picks from the pairs, and others may know better ways to do that.
+    for e in p.exprs { if any_in(facts(e).refs, to, to + w) && any_in(facts(e).refs, p.id, p.id + p.kids[0].width()) { return .None } }
+    let .Some(most) = r.source_rows(ps) else { return .None }
+    if !worth_turning(most, few, by.len() > 0) || r.lim.memory > 0 && heft(most.to_f64(), p.kids[0]) > r.room().to_f64() / 8.0 { return .None }
+    let t = r.packed(r.collect(ps, p.kids[0].types(), -1)?, read_by(p, p.id, p.kids[0].width()))?
+    r.used_up(ps)
+    if !worth_turning(t.n, few, by.len() > 0) {
+        let m = slices(t)
+        ps = tab_pipe(r.add_table(move t), m)
+        return .None
+    }
+    let q = p.clone()
+    q.id = to
+    q.kids[0] = p.kids[i + 1].clone()
+    q.kids[i + 1] = p.kids[0].clone()
+    q.steps[i].at = p.id
+    q.steps[i].fan = t.n.to_f64()
+    let few = std.mem.replace(mut builds[i], move t)
+    let m = slices(few)
+    ps = tab_pipe(r.add_table(move few), m)
+    .Some(move q)
+}

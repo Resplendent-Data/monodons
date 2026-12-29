@@ -1,0 +1,239 @@
+namespace monodons
+
+// Groups all workers share. While there are few, every worker has a table of its own. Past `OWN` of them rows go by their
+// hash to one of `SPLIT` tables, each behind a lock. So a group is held once however many threads there are, rows are never
+// stored just to be grouped later, and each table is small enough for the processor's cache.
+
+/// How many groups a worker keeps to itself.
+const OWN: u64 = 32768
+
+/// How many rows a worker looks at before it decides whether to keep its groups to itself.
+const FIRST_LOOK: u64 = 16384
+/// Whether a worker with `groups`, to which the next rows add `more`, had better go to the nest for those.
+fn crowded(groups: u64, more: u64, threads: u64) -> bool {
+    // Many workers would have the same groups many times over.
+    let own = (OWN * 4 / threads).min_with(OWN)
+    groups > own || groups + more > own * 2
+}
+
+/// A nest's tables by partition, each made when its first row comes.
+fn new_nest() -> Vec<std.sync.Mutex<Vec<Latest>>> {
+    let out: Vec<std.sync.Mutex<Vec<Latest>>> = Vec.with_capacity(SPLIT)
+    for _ in 0..SPLIT { out.push(std.sync.Mutex.new([])) }
+    out
+}
+fn end_nest(move nest: Vec<std.sync.Mutex<Vec<Latest>>>) -> Vec<Vec<Latest>> {
+    let out: Vec<Vec<Latest>> = Vec.with_capacity(nest.len())
+    for m in move nest { out.push(std.sync.Mutex.into_inner(move m)) }
+    out
+}
+
+/// Gives every partition its rows of a chunk whose hashes are `hs`. Partitions somebody else works on come last.
+fn Run.share(r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, hs: [u64], turn: u64, f: (mut Vec<Latest>, [u32]) -> Result<(), Err>) fails { Err } {
+    let (sel, from) = by_part(hs)
+    let all: [u32] = sel
+    // Workers go through the tables in orders of their own, or they would keep running into each other.
+    let by = (turn * 0x9E3779B1 >> 16) * 2 + 1
+    let left: Vec<u64> = Vec.with_capacity(SPLIT)
+    for q in 0..SPLIT {
+        let p = (turn * 37 + q * by) % SPLIT
+        if from[p] < from[p + 1] { left.push(p) }
+    }
+    // A table somebody else is busy with comes later. Only when that has been of no use for a while is it waited for.
+    let idle: u64 = 0
+    let done: u64 = 0
+    while left.len() > 0 {
+        let wait: Vec<u64> = []
+        for p in left {
+            let mine = all[from[p]..from[p + 1]]
+            let got = if idle < 3 { std.sync.Mutex.try_with(nest[p], { mut x =>
+                let was = held_by(x)
+                let bad = f(mut x, mine)
+                (was, held_by(x), bad)
+            }) } else { Option.Some(std.sync.Mutex.with(nest[p], { mut x =>
+                let was = held_by(x)
+                let bad = f(mut x, mine)
+                (was, held_by(x), bad)
+            })) }
+            if move got is .Some((was, now, bad)) {
+                idle = 0
+                if bad is .Err(e) { fail e.clone() }
+                done += mine.len
+                r.grown(was, now)?
+            } else { wait.push(p) }
+        }
+        if wait.len() == left.len() { idle += 1 }
+        left = move wait
+    }
+    balanced("tables that all workers share", hs.len, done)?
+}
+fn held_by(x: Vec<Latest>) -> u64 { if x.len() > 0 { x[0].bytes() } else { 0 } }
+
+/// Whether an aggregate has to know where its rows came.
+fn wants_place(a: Expr) -> bool {
+    match a.name {
+        "sum" | "count" | "count_star" | "min" | "max" | "avg" | "count_if" | "bool_or" | "bool_and" | "bit_or" | "bit_and" | "bit_xor" | "bitstring_agg" | "grouping" | "first_place" | "stddev_samp" | "stddev_pop" | "var_samp" | "var_pop" | "sem" | "product" | "fsum" | "kurtosis" | "kurtosis_pop" | "skewness" => a.distinct || a.kids.len() > 1,
+        _ => true,
+    }
+}
+
+/// The columns of a flat chunk an aggregate may read, those up to `to`, for the rows `mine`; the keys stay empty.
+fn some_args(x: Chunk, mine: [u32], nk: u64, to: u64) -> Chunk {
+    let y = Chunk { n: mine.len, cols: [] }
+    for k in 0..to { y.cols.push(if k < nk { Col { ty: t_null(), n: mine.len } } else { x.cols[k].take(mine) }) }
+    y
+}
+/// Which row of all a row of a chunk is: by `seqs`, or the one after the other from `seq0` on where that is empty.
+@inline
+fn place_at(seq0: u64, seqs: [i64], i: u64) -> u64 { if seqs.len > 0 { seqs[i].to_u64() } else { seq0 + i } }
+/// The places of rows of a chunk, if they are wanted.
+fn places_of(mine: [u32], seq0: u64, timed: bool) -> Vec<i64> {
+    if !timed { return [] }
+    let out: Vec<i64> = Vec.with_capacity(mine.len)
+    for i in mine { out.push((seq0 + i.to_u64()).to_i64()) }
+    out
+}
+/// Takes in some rows of a chunk that `flat_chunk` made.
+fn Groups.take_rows(mut g: Groups, vals: Vec<Val>, x: Chunk, mine: [u32], hs: [u64], seq0: u64, seqs: [i64], flat: Vec<Expr>, nk: u64, to: u64, timed: bool, env: Env) needs { Store } fails { Err } {
+    let ids: Vec<u32> = []
+    let at: Vec<i64> = if seqs.len > 0 && (timed || g.placed) { take_i(seqs, mine) } else { [] }
+    g.assign_rows(vals, x, mine, false, true, take_u64(hs, mine), seq0, at, mut ids)
+    if flat.len() == 0 {
+        g.taken += mine.len
+        return
+    }
+    // Plain columns are read where they are.
+    if flat.all({ a => no_state(a) || a.kids.len() == 0 || a.kids.len() == 1 && a.kids[0].k == .Ref && !x.cols[a.kids[0].idx].konst && !x.cols[a.kids[0].idx].has_nulls() }) && g.aggs.all({ a => a.bare }) {
+        for k in 0..flat.len() { if !no_state(flat[k]) {
+            Agg.grow(mut g.aggs[k], g.n)
+            if flat[k].kids.len() > 0 { Agg.update_some(mut g.aggs[k], x.cols[flat[k].kids[0].idx], mine, ids) }
+        } }
+        if !g.tallied && g.asks_rows() { g.count_rows(ids) }
+        g.tallied = false
+        g.taken += mine.len
+        return
+    }
+    feed(mut g, flat, some_args(x, mine, nk, to), ids, seq0, if timed && at.len() > 0 { move at } else { places_of(mine, seq0, timed) }, env)?
+}
+/// The same, but rows without a group are only added to `gone`.
+fn Groups.take_known(mut g: Groups, vals: Vec<Val>, x: Chunk, mine: [u32], hs: [u64], seq0: u64, seqs: [i64], flat: Vec<Expr>, nk: u64, to: u64, timed: bool, env: Env, mut gone: Vec<u32>) needs { Store } fails { Err } {
+    let ids: Vec<u32> = []
+    g.seek(vals, x, mine, hs, mut ids)
+    let here: Vec<u32> = []
+    let at: Vec<u32> = []
+    for j in 0..mine.len {
+        if ids[j] == SKIP {
+            gone.push(mine[j])
+            continue
+        }
+        here.push(mine[j])
+        at.push(ids[j])
+        let k = ids[j].to_u64()
+        g.before(k, place_at(seq0, seqs, mine[j].to_u64()), vals, x, mine[j].to_u64())
+    }
+    if here.len() > 0 { feed(mut g, flat, some_args(x, here, nk, to), at, seq0, if timed && seqs.len > 0 { take_i(seqs, here) } else { places_of(here, seq0, timed) }, env)? }
+}
+/// Looks for the groups of some rows; one whose group is not there gets `SKIP`.
+fn Groups.seek(mut g: Groups, vals: Vec<Val>, c: Chunk, rows: [u32], hs: [u64], mut ids: Vec<u32>) {
+    ids.clear()
+    ids.reserve(rows.len)
+    g.enter()
+    let mask = g.slots.len() - 1
+    for row in rows {
+        let i = row.to_u64()
+        let h = hs[i]
+        let p = (h >> g.by) & mask
+        let id = SKIP
+        while g.slots[p] != 0 {
+            if (g.slots[p] ^ h) & g.tag == 0 {
+                let k = (g.slots[p] & ~g.tag) - 1
+                let same = true
+                for j in 0..vals.len() { if !same_val(g.keys[j], k, vals[j].col(c), i) { same = false } }
+                if same {
+                    id = k.to_u32()
+                    break
+                }
+            }
+            p = (p + 1) & mask
+        }
+        ids.push(id)
+    }
+}
+
+/// Hands a worker's own groups over to the nest.
+fn Run.pour(r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, b: Latest, p: Plan, turn: u64, room: u64) fails { Err } {
+    let s = b.g.scatter()
+    let to: Vec<u32> = []
+    r.share(nest, s.hs, turn, { mut x, js =>
+        if x.len() == 0 {
+            x.push(b.like())
+            Groups.expect(mut x[0].g, room)
+        }
+        Latest.fold(mut x[0], b, js, s, p, r.g.env, mut to)
+        .Ok(())
+    })?
+}
+
+/// The groups of a table by partition, and the rows each aggregate keeps by the partition of their group.
+struct Scatter { hs: Vec<u64> = [], sel: Vec<u32> = [], from: Vec<u64> = [], rows: Vec<(Vec<u32>, Vec<u64>)> = [] }
+fn Groups.scatter(g: Groups) -> Scatter {
+    let hs = g.hashes()
+    let (sel, from) = by_part(hs)
+    let out = Scatter { sel, from }
+    for a in g.aggs {
+        let of: Vec<u64> = Vec.with_capacity(a.kept())
+        for r in 0..a.kept() { of.push(hs[a.kept_by(r).to_u64()]) }
+        out.rows.push(if of.len() > 0 { by_part(of) } else { ([], []) })
+    }
+    out.hs = move hs
+    out
+}
+/// The same for tables that all find their groups by the place of one key and keep no rows: a partition is a range of the key,
+/// and there is nothing to hash.
+@overflow(wrap)
+fn by_place(own: Vec<Latest>) -> Option<Vec<Scatter>> {
+    let (lo, hi) = (std.i64.MAX, std.i64.MIN)
+    for b in own {
+        if !b.g.near.on || b.g.near.w.len() != 1 { return .None }
+        if b.g.near.w[0] == 0 { continue }
+        let top = b.g.near.lo[0] + (b.g.near.w[0] - 1).to_i64()
+        if b.g.near.lo[0] < lo { lo = b.g.near.lo[0] }
+        if top > hi { hi = top }
+    }
+    if lo > hi || (hi - lo).to_u64() > 1 << 40 { return .None }
+    let wide = (hi - lo).to_u64() / SPLIT + 1
+    let out: Vec<Scatter> = []
+    for b in own {
+        let s = Scatter { sel: Vec.with_capacity(b.g.n), from: [0] }
+        let map: [u32] = b.g.near.map
+        // The first place is that of NULL.
+        let less = if b.g.near.w[0] == 0 { 0 } else { (b.g.near.lo[0] - lo).to_u64() }
+        let p: u64 = 0
+        for m in 1..SPLIT + 1 {
+            let end = (m * wide).max_with(less) - less + 1
+            while p < end && p < map.len {
+                if map[p] != 0 { s.sel.push(map[p] - 1) }
+                p += 1
+            }
+            s.from.push(s.sel.len())
+        }
+        out.push(move s)
+    }
+    .Some(out)
+}
+/// The groups of partition `m`.
+fn Scatter.part(s: Scatter, m: u64) -> [u32] from { s } {
+    let all: [u32] = s.sel
+    all[s.from[m]..s.from[m + 1]]
+}
+/// The rows aggregate `k` keeps for the groups of partition `m`.
+fn Scatter.of(s: Scatter, k: u64, m: u64) -> [u32] from { s } {
+    let all: [u32] = s.rows[k].0
+    if all.len == 0 { return all }
+    all[s.rows[k].1[m]..s.rows[k].1[m + 1]]
+}
+fn take_u64(xs: [u64], sel: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(sel.len)
+    for i in sel { out.push(xs[i.to_u64()]) }
+    out
+}

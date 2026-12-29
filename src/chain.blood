@@ -1,0 +1,353 @@
+namespace monodons
+
+// Windows one above another, as from `SELECT *, sum(w) OVER (…) FROM (SELECT *, lag(x) OVER (…) w …)`, take along only the
+// columns they read and the number of each row. All others are fetched once, by that number, after the last window.
+
+/// How many columns have to come along for nothing before that is worth it.
+const RIDERS: u64 = 3
+const GONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// How many steps lead from `p` to below the lowest window of its chain, and how many of them are windows.
+fn chain(p: Plan) -> (u64, u64) {
+    if p.k != .Window && p.k != .Project && p.k != .Filter { return (0, 0) }
+    let (n, w) = chain(p.kids[0])
+    if p.k != .Window && w == 0 { return (0, 0) }
+    (n + 1, if p.k == .Window { w + 1 } else { w })
+}
+/// How many columns and about how many rows come from `n` steps below.
+fn from_below(g: Program, p: Plan, n: u64) -> (u64, f64) { if n == 0 { (p.width(), est(g, p)) } else { from_below(g, p.kids[0], n - 1) } }
+
+/// The pipes of a window above others, or nothing when they had better take all columns along.
+fn Run.thin(mut r: Run, p: Plan) -> Option<Vec<Pipe>> needs { Store, std.tasks.Tasks } fails { Err } {
+    let (n, wins) = chain(p)
+    if wins < 2 { return .None }
+    let (w, rows) = from_below(r.g, p, n)
+    if w < RIDERS || rows < MANY.to_f64() { return .None }
+    // The steps from the lowest window up.
+    let steps: Vec<Plan> = []
+    let base = p.clone()
+    for _ in 0..n {
+        let f = facts_in(base.exprs)
+        if f.sub || f.unnest || f.volatile || f.outers.len() > 0 || base.fail != "" { return .None }
+        let next = kid(mut base)
+        steps.push(std.mem.replace(mut base, move next))
+    }
+    steps.reverse()
+    if base.k == .CteScan && r.plain.contains(base.id) { return .None }
+    if steps[0].top > 0 { return .None }
+    // Which column of the base each column is, and which of those somebody reads on the way.
+    let from = identity(w)
+    let need: Vec<bool> = Vec.filled(w, false)
+    for s in steps {
+        let read: Vec<bool> = Vec.filled(from.len(), false)
+        let next: Vec<u64> = []
+        if s.k == .Project {
+            for e in s.exprs {
+                if e.k == .Ref { next.push(from[e.idx]) } else {
+                    mark_refs([e.clone()], mut read)
+                    next.push(GONE)
+                }
+            }
+        } else {
+            mark_refs(s.exprs, mut read)
+            next = from.clone()
+            if s.k == .Window { for _ in s.exprs { next.push(GONE) } }
+        }
+        for i in 0..read.len() { if read[i] && from[i] != GONE { need[from[i]] = true } }
+        from = move next
+    }
+    let ride: Vec<bool> = Vec.filled(w, false)
+    let riders: u64 = 0
+    for i in 0..from.len() { if from[i] != GONE && p.passes(i) && !need[from[i]] && !ride[from[i]] {
+        ride[from[i]] = true
+        riders += 1
+    } }
+    if riders < RIDERS || riders * (wins - 1) < 4 { return .None }
+    let used = r.used.load(.Relaxed)
+    let kept = r.kept
+    let types = base.types()
+    let ps = r.pipes(base)?
+    if r.own_table(ps) is .None { ps = r.stash(ps, types, base.pid)? }
+    r.settle_at(used, kept)
+    let late: Option<(u64, u64, u64)> = .None
+    if ps[0].src is .Late(id) {
+        let rows: u64 = 0
+        for b in r.late[id].as_is[0].blocks { rows += b.n }
+        late = .Some((id, ps[0].morsels, rows))
+    }
+    let t = empty_table(types)
+    if late is .None {
+        t = r.finished(ps, types)?
+        r.settle_at(used, kept)
+    }
+    if late is .Some(_) || (r.lim.memory > 0 && r.used.load(.Relaxed) + t.bytes() * 2 > r.room()) {
+        // They would be in the way of whoever wants room, so each window takes its rows itself.
+        let id = r.done.len()
+        if late is .Some((from, m, rows)) {
+            r.far.push((id, from, m))
+            r.done.push(0)
+            r.g.sizes.push(rows.to_f64())
+            r.g.costs.push(0.0)
+        } else { id = r.keep_table(move t) }
+        r.plain.push(id)
+        return .Some(r.win_pipes(rebased(p, n, Plan { k: .CteScan, id, fields: base.fields.clone(), pid: base.pid }))?)
+    }
+    // What is read goes into a table of its own, with the numbers of the rows.
+    let map: Vec<u64> = Vec.filled(w, GONE)
+    let slot: Vec<u64> = Vec.filled(w, GONE)
+    let at = Plan { k: .CteScan, pid: base.pid }
+    let b = Back { here: [], starts: [0], nr: 0, types: [], dicts: [], cols: [] }
+    for z in 0..w {
+        if need[z] {
+            map[z] = at.fields.len()
+            at.fields.push(base.fields[z].clone())
+        } else if ride[z] {
+            slot[z] = b.types.len()
+            b.types.push(types[z].clone())
+        }
+    }
+    let nr = at.fields.len()
+    at.fields.push(Field { name: "", ty: t_big() })
+    let lean = empty_table(at.types())
+    for c in move t.chunks {
+        if c.n == 0 { continue }
+        let a = Chunk { n: c.n, cols: Vec.with_capacity(nr + 1) }
+        let o = Chunk { n: c.n, cols: Vec.with_capacity(b.types.len()) }
+        for z in 0..w {
+            let x = std.mem.replace(mut c.cols[z], Col { ty: t_null() })
+            if need[z] { a.cols.push(move x) } else if ride[z] { o.cols.push(move x) }
+        }
+        let i = Col { ty: t_big(), n: c.n, i: Vec.with_capacity(c.n) }
+        for k in lean.n..lean.n + c.n { i.i.push(k.to_i64()) }
+        a.cols.push(move i)
+        lean.n += c.n
+        lean.chunks.push(move a)
+        b.starts.push(lean.n)
+        b.here.push(move o)
+    }
+    b.one_dict(lean.n)
+    r.kept += b.bytes()
+    at.id = r.keep_table(move lean)
+    r.settle_at(used, kept)
+    for s in move steps {
+        let next: Vec<u64> = []
+        let q = Plan { k: s.k, fail: "" }
+        if s.k == .Project {
+            q = s.clone()
+            q.exprs = []
+            q.fields = []
+            for i in 0..s.exprs.len() {
+                if s.exprs[i].k == .Ref && map[s.exprs[i].idx] == GONE {
+                    next.push(GONE)
+                    continue
+                }
+                next.push(q.exprs.len())
+                q.exprs.push(s.exprs[i].clone())
+                q.fields.push(s.fields[i].clone())
+            }
+            remap_all(mut q.exprs, map)
+            q.exprs.push(e_ref(nr, t_big()))
+            nr = q.fields.len()
+            q.fields.push(Field { name: "", ty: t_big() })
+        } else {
+            q = s.clone()
+            remap_all(mut q.exprs, map)
+            q.fields = at.fields.clone()
+            next = map.clone()
+            if s.k == .Window {
+                q.outs = Vec.filled(at.fields.len(), true)
+                for i in 0..map.len() { if map[i] != GONE && !s.passes(i) { q.outs[map[i]] = false } }
+                for i in 0..s.exprs.len() {
+                    next.push(q.fields.len())
+                    q.fields.push(s.fields[map.len() + i].clone())
+                    q.outs.push(s.passes(map.len() + i))
+                }
+            }
+        }
+        q.kids = [move at]
+        at = move q
+        map = move next
+    }
+    b.nr = nr
+    for i in 0..map.len() {
+        b.cols.push(if !p.passes(i) { .Nothing(p.fields[i].ty.clone()) } else if map[i] != GONE { .Late(map[i]) } else { .Here(slot[from[i]]) })
+    }
+    let out = r.win_pipes(at)?
+    r.add_op(mut out, p.pid, Op.Back(move b))
+    .Some(move out)
+}
+/// The plan with another one `n` steps below it.
+fn rebased(p: Plan, n: u64, move to: Plan) -> Plan {
+    if n == 0 { return to }
+    let q = p.clone()
+    q.kids = [rebased(p.kids[0], n - 1, move to)]
+    q
+}
+
+/// The columns that stayed behind, those of each chunk of rows and where that begins. A row says in column `nr` which one it was.
+struct Back { here: Vec<Chunk>, starts: Vec<u64>, nr: u64, types: Vec<Type>, dicts: Vec<Option<Col>>, cols: Vec<Found> }
+fn Back.bytes(b: Back) -> u64 {
+    let n: u64 = 0
+    for c in b.here { n += c.bytes() }
+    n
+}
+/// Gives the chunks of a text column one dictionary, where they have some and that is small.
+fn Back.one_dict(mut b: Back, n: u64) {
+    for z in 0..b.types.len() {
+        let d: Option<Col> = .None
+        if b.types[z].phys() == .S && b.here.len() > 0 { if common_dict(b.here, z, n) is .Some((words, maps)) {
+            for k in 0..b.here.len() {
+                let last = maps[k].len() - 1
+                let x = Col { ty: b.types[z].clone(), n: b.here[k].n, dict: true, codes: Vec.with_capacity(b.here[k].n), ok: b.here[k].cols[z].ok.clone() }
+                for i in b.here[k].cols[z].codes { x.codes.push(maps[k][i.to_u64().min_with(last)]) }
+                b.here[k].cols[z] = move x
+            }
+            d = .Some(words.clone())
+        } }
+        b.dicts.push(move d)
+    }
+}
+@inline(always)
+fn scatter<T: Copy>(xs: [T], sel: [u32], to: [u32], mut out: Vec<T>) { for j in 0..sel.len { out[to[j].to_u64()] = xs[sel[j].to_u64()] } }
+
+/// Rows of one chunk: which one, and from where to where they are in the lists that say which rows they are and where they go.
+struct Same { k: u64, lo: u64, hi: u64 }
+fn Back.add(b: Back, move c: Chunk) -> Chunk {
+    let n = c.n
+    let of: Vec<u32> = Vec.with_capacity(n)
+    let next: Vec<u64> = Vec.filled(b.here.len() + 1, 0)
+    let rows: Vec<u64> = Vec.with_capacity(n)
+    let k: u64 = 0
+    for i in 0..n {
+        let row = c.cols[b.nr].i[c.cols[b.nr].at(i)].to_u64()
+        if row < b.starts[k] || row >= b.starts[k + 1] { k = lower_place(b.starts, row + 1) - 1 }
+        of.push(k.to_u32())
+        rows.push(row - b.starts[k])
+        next[k + 1] += 1
+    }
+    let sets: Vec<Same> = []
+    for k in 0..b.here.len() {
+        next[k + 1] += next[k]
+        if next[k + 1] > next[k] { sets.push(Same { k, lo: next[k], hi: next[k + 1] }) }
+    }
+    let sel: Vec<u32> = Vec.filled(n, 0)
+    let to: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n {
+        let j = next[of[i].to_u64()]
+        next[of[i].to_u64()] += 1
+        sel[j] = rows[i].to_u32()
+        to[j] = i.to_u32()
+    }
+    let out = Chunk { n, cols: Vec.with_capacity(b.cols.len()) }
+    for q in b.cols { out.cols.push(match q {
+        .Late(k) => std.mem.replace(mut c.cols[k], Col { ty: t_null() }),
+        .Nothing(t) => Col.nulls(t, n),
+        .Here(z) => b.fetch(z, n, sets, sel, to),
+    }) }
+    out
+}
+fn Back.fetch(b: Back, z: u64, n: u64, sets: Vec<Same>, sel: Vec<u32>, to: Vec<u32>) -> Col {
+    let ty = b.types[z]
+    let p = ty.phys()
+    let r = Col { ty: ty.clone(), n }
+    let odd = p == .L || p == .T
+    let nulls = false
+    for s in sets {
+        let x = b.here[s.k].cols[z]
+        if x.kids.len() > 0 || (x.ty.phys() != p && !x.konst) { odd = true }
+        if x.ok.len() > 0 { nulls = true }
+    }
+    if odd {
+        let all = Col.new(ty)
+        for s in sets { Col.append_sel(mut all, b.here[s.k].cols[z], sel[s.lo..s.hi]) }
+        let back: Vec<u32> = Vec.filled(n, 0)
+        for j in 0..n { back[to[j].to_u64()] = j.to_u32() }
+        return all.take(back)
+    }
+    if nulls {
+        r.ok = Vec.filled(n, 1)
+        for s in sets {
+            let x = b.here[s.k].cols[z]
+            if x.ok.len() == 0 { continue }
+            if x.konst { for i in to[s.lo..s.hi] { r.ok[i.to_u64()] = x.ok[0] } } else { scatter(x.ok, sel[s.lo..s.hi], to[s.lo..s.hi], mut r.ok) }
+        }
+    }
+    // Where each row's text is: its chunk, or 0 with a dictionary for all, and from where to where there.
+    let texts: Vec<(u32, u32, u32)> = []
+    match p {
+        .B => { r.b = Vec.filled(n, 0) }
+        .F => { r.f = Vec.filled(n, 0.0) }
+        .S => { if b.dicts[z] is .Some(_) { r.codes = Vec.filled(n, 0) } else { texts = Vec.filled(n, (0, 0, 0)) } }
+        _ => {
+            r.i = Vec.filled(n, 0)
+            if p != .I { r.hi = Vec.filled(n, 0) }
+        }
+    }
+    for s in sets {
+        let x = b.here[s.k].cols[z]
+        let from = sel[s.lo..s.hi]
+        let into = to[s.lo..s.hi]
+        if x.konst {
+            if !x.is_ok(0) { continue }
+            for i in into { match p {
+                .B => { r.b[i.to_u64()] = x.b[0] }
+                .F => { r.f[i.to_u64()] = x.f[0] }
+                .S => {
+                    let e = if x.dict { x.codes[0].to_u64() } else { 0 }
+                    texts[i.to_u64()] = (s.k.to_u32(), x.off[e], x.off[e + 1])
+                }
+                _ => {
+                    r.i[i.to_u64()] = x.i[0]
+                    if p != .I { r.hi[i.to_u64()] = x.hi[0] }
+                }
+            } }
+            continue
+        }
+        match p {
+            .B => { scatter(x.b, from, into, mut r.b) }
+            .F => { scatter(x.f, from, into, mut r.f) }
+            .S => {
+                if b.dicts[z] is .Some(_) { scatter(x.codes, from, into, mut r.codes) } else {
+                    for j in 0..from.len {
+                        let q = from[j].to_u64()
+                        if !x.is_ok(q) { continue }
+                        let e = if x.dict { x.codes[q].to_u64() } else { q }
+                        texts[into[j].to_u64()] = (s.k.to_u32(), x.off[e], x.off[e + 1])
+                    }
+                }
+            }
+            _ => {
+                scatter(x.i, from, into, mut r.i)
+                if p != .I { scatter(x.hi, from, into, mut r.hi) }
+            }
+        }
+    }
+    if p != .S { return r }
+    if b.dicts[z] is .Some(d) {
+        if (d.off.len() - 1) * 2 <= n + 64 {
+            r.dict = true
+            r.off = d.off.clone()
+            r.b = d.b.clone()
+            return r
+        }
+        texts = Vec.with_capacity(n)
+        for i in 0..n { texts.push(if r.ok.len() > 0 && r.ok[i] == 0 { (0, 0, 0) } else { (0, d.off[r.codes[i].to_u64()], d.off[r.codes[i].to_u64() + 1]) }) }
+        r.codes = []
+    }
+    let bytes: u64 = 0
+    for (_, a, e) in texts { bytes += (e - a).to_u64() }
+    let _ = place(bytes)
+    let to_b: Vec<u8> = Vec.filled(bytes + 32, 0)
+    r.off = Vec.with_capacity(n + 1)
+    r.off.push(0)
+    let done: u64 = 0
+    for (k, a, e) in texts {
+        let len = (e - a).to_u64()
+        if len > 0 { if b.dicts[z] is .Some(d) { copy_text(d.b, a.to_u64(), len, mut to_b, done) } else { copy_text(b.here[k.to_u64()].cols[z].b, a.to_u64(), len, mut to_b, done) } }
+        done += len
+        r.off.push(done.to_u32())
+    }
+    to_b.truncate(done)
+    r.b = move to_b
+    r
+}

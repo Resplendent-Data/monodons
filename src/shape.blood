@@ -1,0 +1,393 @@
+namespace monodons
+
+// What the values of a JSON file have in common, and the types that follow from it: DuckDB's steps in its order, so that the same
+// file has the same columns here.
+
+const J_NULL: u8 = 0
+const J_BOOL: u8 = 1
+/// Whole numbers with a sign, without one, and both.
+const J_BIG: u8 = 2
+const J_PLUS: u8 = 3
+const J_HUGE: u8 = 4
+const J_DOUBLE: u8 = 5
+const J_TEXT: u8 = 6
+const J_LIST: u8 = 7
+const J_OBJECT: u8 = 8
+
+fn t_map(move key: Type, move value: Type) -> Type {
+    let kids: Vec<Type> = []
+    kids.push(move key)
+    kids.push(move value)
+    Type { k: .Map, kids }
+}
+
+/// What a text may be more than text, the likeliest last.
+const T_UUID: u8 = 1
+const T_BIG: u8 = 2
+const T_STAMP: u8 = 3
+const T_ZONED: u8 = 4
+const T_DATE: u8 = 5
+const T_TIME: u8 = 6
+
+/// Whether times said how far they are from UTC: none seen yet, all, none, or some.
+const Z_NONE: u8 = 0
+const Z_WITH: u8 = 1
+const Z_WITHOUT: u8 = 2
+const Z_MIXED: u8 = 3
+
+/// Everything that stood at one place: how often, and what kinds of values. `tried` says that texts were looked at.
+struct Seen { key: str = "", count: u64 = 0, nulls: u64 = 0, tried: bool = false, kinds: Vec<Kind> = [] }
+struct Kind {
+    no: u8
+    kids: Vec<Seen> = []
+    at: Map<str, u64> = Map.new()
+    /// Past the end of BIGINT.
+    large: bool = false
+    /// For texts: what they can still be, whether times have a zone, and the texts of the rows looked at last.
+    tries: Vec<u8> = []
+    zone: u8 = Z_NONE
+    texts: Col
+}
+fn Kind.of(no: u8) -> Kind { Kind { no, texts: Col.new(t_str()) } }
+fn j_number(no: u8) -> bool { no >= J_BIG && no <= J_DOUBLE }
+
+/// Takes in one more kind of value: which of `kinds` it is.
+fn Seen.kind(mut n: Seen, no: u8) -> u64 {
+    if n.kinds.len() == 0 {
+        n.kinds.push(Kind.of(no))
+        return 0
+    }
+    if n.kinds.len() == 1 && n.kinds[0].no == J_NULL {
+        n.kinds[0].no = no
+        return 0
+    }
+    if no == J_NULL { return n.kinds.len() - 1 }
+    for i in 0..n.kinds.len() {
+        let own = n.kinds[i].no
+        if own == no { return i }
+        if j_number(own) && j_number(no) {
+            n.kinds[i].no = if own == J_DOUBLE || no == J_DOUBLE { J_DOUBLE } else { J_HUGE }
+            return i
+        }
+    }
+    n.kinds.push(Kind.of(no))
+    n.kinds.len() - 1
+}
+/// The place for the values of a key.
+fn Kind.kid(mut k: Kind, key: str, guess: u64, ci: bool) -> u64 {
+    if guess < k.kids.len() && k.kids[guess].key == key { return guess }
+    let name = if ci { low(key) } else { key.clone() }
+    if (try k.at.get(name)) is .Ok(i) { return i }
+    k.at.insert(name, k.kids.len())
+    k.kids.push(Seen { key: key.clone() })
+    k.kids.len() - 1
+}
+
+const JSON_DEEPEST: u64 = 128
+/// Takes in the value at `at` and moves past it. The text was validated.
+fn Seen.see(mut n: Seen, s: [u8], mut at: u64, depth: u64, ci: bool) fails { Err } {
+    if depth >= JSON_DEEPEST { fail bad_input("JSON exceeds maximum recursion depth of $JSON_DEEPEST") }
+    jspace(s, mut at)
+    n.count += 1
+    let c = s[at]
+    if c == '{' {
+        let k = n.kind(J_OBJECT)
+        at += 1
+        let nth: u64 = 0
+        loop {
+            jspace(s, mut at)
+            if at >= s.len || s[at] == '}' { break }
+            if s[at] == ',' {
+                at += 1
+                continue
+            }
+            let key: Vec<u8> = []
+            json_text(s, mut at, mut key)
+            jspace(s, mut at)
+            at += 1
+            let i = Kind.kid(mut n.kinds[k], std.text.from_utf8_lossy(key), nth, ci)
+            Seen.see(mut n.kinds[k].kids[i], s, mut at, depth + 1, ci)?
+            nth = i + 1
+        }
+        at += 1
+        return
+    }
+    if c == '[' {
+        let k = n.kind(J_LIST)
+        if n.kinds[k].kids.len() == 0 { Vec.push(mut n.kinds[k].kids, Seen {}) }
+        at += 1
+        loop {
+            jspace(s, mut at)
+            if at >= s.len || s[at] == ']' { break }
+            if s[at] == ',' {
+                at += 1
+                continue
+            }
+            Seen.see(mut n.kinds[k].kids[0], s, mut at, depth + 1, ci)?
+        }
+        at += 1
+        return
+    }
+    if c == '"' {
+        let k = n.kind(J_TEXT)
+        json_text(s, mut at, mut n.kinds[k].texts.b)
+        Col.end_s(mut n.kinds[k].texts)
+        return
+    }
+    let no = match json_kind(s, at) { "BOOLEAN" => J_BOOL, "NULL" => J_NULL, "BIGINT" => J_BIG, "UBIGINT" => J_PLUS, _ => J_DOUBLE }
+    if no == J_NULL { n.nulls += 1 }
+    let k = n.kind(no)
+    if no == J_PLUS && json_large(s, at) { n.kinds[k].large = true }
+    let _ = json_skip(s, mut at, 0)
+}
+/// Whether a whole number without a sign is past the end of BIGINT.
+fn json_large(s: [u8], at: u64) -> bool {
+    let to = json_end(s, at)
+    let fits: Option<i64> = try std.num.parse_i64(std.text.from_utf8_lossy(s[at..to]))
+    fits is .None
+}
+
+/// What the query says about types.
+struct ShapeAsk {
+    deepest: u64 = 18446744073709551615
+    rare: f64 = 0.1
+    maps: u64 = 200
+    whole: bool = false
+    ci: bool = false
+    /// The query gives a format for timestamps.
+    stamped: bool = false
+    dates: Vec<Form> = []
+    stamps: Vec<Form> = []
+}
+fn Seen.has_text(n: Seen) -> bool { n.kinds.len() == 1 && (n.kinds[0].no == J_TEXT || n.kinds[0].kids.find_index({ k => k.has_text() }) is .Some(_)) }
+/// Narrows down what the texts of the last rows can be, and forgets them.
+fn Seen.narrow(mut n: Seen, a: ShapeAsk, depth: u64, on: bool, env: Env) needs { Store } fails { Err } {
+    let one = on && n.kinds.len() == 1
+    for i in 0..n.kinds.len() {
+        if n.kinds[i].no == J_TEXT {
+            if one && depth < a.deepest && !n.tried {
+                n.tried = true
+                n.kinds[i].tries.push(T_UUID)
+                if a.whole { Vec.push(mut n.kinds[i].tries, T_BIG) }
+                Vec.push(mut n.kinds[i].tries, T_STAMP)
+                if !a.stamped { Vec.push(mut n.kinds[i].tries, T_ZONED) }
+                Vec.push(mut n.kinds[i].tries, T_DATE)
+                Vec.push(mut n.kinds[i].tries, T_TIME)
+            }
+            if one && n.kinds[i].tries.len() > 0 { Kind.sift(mut n.kinds[i], a, env)? }
+            n.kinds[i].texts = Col.new(t_str())
+        }
+        for k in 0..n.kinds[i].kids.len() { Seen.narrow(mut n.kinds[i].kids[k], a, depth + 1, one, env)? }
+    }
+}
+fn Kind.sift(mut k: Kind, a: ShapeAsk, env: Env) needs { Store } fails { Err } {
+    let n = k.texts.n
+    if n == 0 { return }
+    // Most texts are nothing else, as the first of them shows.
+    let first = false
+    for t in k.tries { if t == T_ZONED && zone_said(k.texts.str_at(0)) == Z_WITH || t != T_ZONED && looks_like(k.texts.str_at(0), t, a, env)? { first = true } }
+    if !first {
+        k.tries = []
+        return
+    }
+    if !a.stamped {
+        for i in 0..n { k.zone = zones_of(k.zone, zone_said(k.texts.str_at(i))) }
+        if k.zone == Z_MIXED {
+            k.tries = []
+            return
+        }
+    }
+    while k.tries.len() > 0 {
+        let t = k.tries[k.tries.len() - 1]
+        let fit = false
+        if t == T_DATE || t == T_STAMP {
+            let forms = if t == T_DATE { a.dates.clone() } else { a.stamps.clone() }
+            if forms.len() == 0 { fit = all_like(k.texts, t, a, env)? }
+            let f = forms.len()
+            while f > 0 && !fit {
+                f -= 1
+                fit = true
+                for i in 0..n {
+                    let miss = Miss {}
+                    if forms[f].parse(k.texts.str_at(i), env, mut miss)? is .None {
+                        fit = false
+                        break
+                    }
+                }
+            }
+        } else if t == T_ZONED { fit = k.zone == Z_WITH && all_like(k.texts, t, a, env)? } else { fit = all_like(k.texts, t, a, env)? }
+        if fit { return }
+        let _ = k.tries.try_pop()
+    }
+}
+fn all_like(c: Col, t: u8, a: ShapeAsk, env: Env) -> bool needs { Store } fails { Err } {
+    for i in 0..c.n { if !looks_like(c.str_at(i), t, a, env)? { return false } }
+    true
+}
+/// Whether a text can be taken for a value of the type `t`.
+fn looks_like(s: [u8], t: u8, a: ShapeAsk, env: Env) -> bool needs { Store } fails { Err } {
+    match t {
+        T_TIME => fits(std.text.from_utf8_lossy(s), Guess { no: G_TIME, ty: t_k(.Time) }, "", "", CsvAsk {}, env)?,
+        T_BIG => fits(std.text.from_utf8_lossy(s), Guess { no: G_BIG, ty: t_big() }, "", "", CsvAsk {}, env)?,
+        T_UUID => uuid_strict(s),
+        T_ZONED => {
+            // Names of zones do not count.
+            let c = Col.new(t_k(.TsTz))
+            read_text(mut c, s, json_env(env))?
+        }
+        _ => {
+            let forms: [Form] = if t == T_DATE { a.dates } else { a.stamps }
+            for f in forms {
+                let miss = Miss {}
+                if f.parse(s, env, mut miss)? is .Some(_) { return true }
+            }
+            let c = Col.new(t_k(if t == T_DATE { .Date } else { .Ts }))
+            (if t == T_DATE { a.dates.len() } else { a.stamps.len() }) == 0 && read_text(mut c, s, env)?
+        }
+    }
+}
+fn zones_of(a: u8, b: u8) -> u8 { if a == Z_NONE { b } else if b == Z_NONE || a == b { a } else { Z_MIXED } }
+/// Whether a timestamp says how far it is from UTC; nothing for other texts, and for names of zones.
+fn zone_said(s: [u8]) -> u8 {
+    let .Some(r) = scan_stamp(s) else { return Z_NONE }
+    if r.off is .None { return if r.from == r.to || low(std.text.from_utf8_lossy(s[r.from..r.to])) == "utc" { Z_WITHOUT } else { Z_NONE } }
+    let at = 0u64
+    while at < s.len && s[at] != 'T' && s[at] != ' ' { at += 1 }
+    for i in at + 1..s.len {
+        if s[i] == 'Z' { return Z_WITH }
+        if s[i] == '+' || s[i] == '-' { return if i + 1 < s.len && dig(s[i + 1]) { Z_WITH } else { Z_NONE } }
+    }
+    Z_NONE
+}
+
+/// Adds what another place holds.
+fn Seen.merge(mut n: Seen, more: Seen, ci: bool) {
+    n.count += more.count
+    n.nulls += more.nulls
+    for k in more.kinds {
+        let i = n.kind(k.no)
+        if k.no == J_LIST {
+            if n.kinds[i].kids.len() == 0 { Vec.push(mut n.kinds[i].kids, Seen {}) }
+            for x in k.kids { Seen.merge(mut n.kinds[i].kids[0], x, ci) }
+            continue
+        }
+        if k.no == J_OBJECT {
+            for x in k.kids {
+                let j = Kind.kid(mut n.kinds[i], x.key, n.kinds[i].kids.len(), ci)
+                Seen.merge(mut n.kinds[i].kids[j], x, ci)
+            }
+            continue
+        }
+        if k.large { n.kinds[i].large = true }
+        if n.kinds[i].no != J_TEXT || !more.tried || n.kinds.len() != 1 { continue }
+        n.kinds[i].zone = zones_of(n.kinds[i].zone, k.zone)
+        if n.kinds[i].zone == Z_MIXED { n.kinds[i].tries = [] } else if !n.tried { n.kinds[i].tries = k.tries.clone() } else if (last_try(n.kinds[i].tries)) != last_try(k.tries) { n.kinds[i].tries = [] }
+        n.tried = true
+    }
+}
+fn last_try(t: Vec<u8>) -> u8 { if t.len() == 0 { 0 } else { t[t.len() - 1] } }
+
+/// The type for all values of a place.
+fn Seen.ty(n: Seen, a: ShapeAsk, depth: u64) -> Type {
+    let json = t_k(.Json)
+    if depth >= a.deepest || n.kinds.len() != 1 { return json }
+    let k = n.kinds[0]
+    match k.no {
+        J_NULL => t_null(),
+        J_BOOL => t_bool(),
+        J_BIG => t_big(),
+        J_PLUS => if k.large { Type { k: .Huge, s: 1 } } else { t_big() },
+        J_HUGE => Type { k: .Huge, s: 1 },
+        J_DOUBLE => t_f64(),
+        J_TEXT => match last_try(k.tries) { T_UUID => t_k(.Uuid), T_BIG => t_big(), T_STAMP => t_k(.Ts), T_ZONED => t_k(.TsTz), T_DATE => t_k(.Date), T_TIME => t_k(.Time), _ => t_str() },
+        J_LIST => t_list(k.kids[0].ty(a, depth + 1)),
+        _ => n.object_type(a, depth),
+    }
+}
+const NO_MAPS: u64 = 18446744073709551615
+fn Seen.object_type(n: Seen, a: ShapeAsk, depth: u64) -> Type {
+    let k = n.kinds[0]
+    if k.kids.len() == 0 { return if a.maps == NO_MAPS { t_k(.Json) } else { t_map(t_str(), t_k(.Json)) } }
+    // A field needs a name.
+    let hollow = k.kids.find_index({ x => x.key == "" }) is .Some(_)
+    if hollow && a.maps == NO_MAPS { return t_k(.Json) }
+    if !hollow && a.maps != NO_MAPS {
+        // Keys that most objects do not have are values themselves.
+        let all: f64 = 0.0
+        for x in k.kids { all += x.count.to_f64() / (n.count - n.nulls).to_f64() }
+        hollow = all / k.kids.len().to_f64() < a.rare
+    }
+    if hollow { return t_map(t_str(), n.values_type(a, depth + 1)) }
+    let r = t_k(.Struct)
+    for x in k.kids {
+        r.names.push(x.key.clone())
+        r.kids.push(x.ty(a, depth + 1))
+    }
+    if k.kids.len() >= a.maps {
+        let v = n.values_type(a, depth + 1)
+        let all: f64 = 0.0
+        for x in r.kids {
+            let one = likeness(v, x, a.deepest, depth + 1)
+            if one < 0.0 { return r }
+            all += one
+        }
+        if all / r.kids.len().to_f64() >= 0.8 { return t_map(t_str(), move v) }
+    }
+    r
+}
+/// The type for the values of all keys together.
+fn Seen.values_type(n: Seen, a: ShapeAsk, depth: u64) -> Type {
+    let all = Seen {}
+    for x in n.kinds[0].kids { all.merge(x, a.ci) }
+    all.ty(a, depth + 1)
+}
+/// How much of the type `all` a value of the type `t` has, from 0 to 1, or -1 when it does not go there.
+fn likeness(all: Type, t: Type, deepest: u64, depth: u64) -> f64 {
+    if depth >= deepest || all.k == .Null || t.k == .Null { return 1.0 }
+    if all.k == .Json { return -1.0 }
+    if t.k == .Json || all.same(t) { return 1.0 }
+    if all.k == .Struct {
+        if t.k == .Map { return fields_like(t, all, true, deepest, depth) }
+        if t.k != .Struct { return -1.0 }
+        let sum: f64 = 0.0
+        for i in 0..t.kids.len() {
+            let .Some(j) = all.names.find_index({ x => eq_ci(x, t.names[i]) }) else { return -1.0 }
+            let one = likeness(all.kids[j], t.kids[i], deepest, depth + 1)
+            if one < 0.0 { return one }
+            sum += one
+        }
+        return sum / all.kids.len().to_f64()
+    }
+    if all.k == .Map {
+        if t.k == .Map { return likeness(all.kids[1], t.kids[1], deepest, depth + 1) }
+        return if t.k == .Struct { fields_like(all, t, false, deepest, depth) } else { -1.0 }
+    }
+    if all.k == .List { return if t.k == .List { likeness(all.kids[0], t.kids[0], deepest, depth + 1) } else { -1.0 } }
+    1.0
+}
+fn fields_like(m: Type, t: Type, turned: bool, deepest: u64, depth: u64) -> f64 {
+    let sum: f64 = 0.0
+    for x in t.kids {
+        let one = if turned { likeness(x, m.kids[1], deepest, depth + 1) } else { likeness(m.kids[1], x, deepest, depth + 1) }
+        if one < 0.0 { return one }
+        sum += one
+    }
+    sum / t.kids.len().to_f64()
+}
+/// Fails on fields whose names differ only in case, or leaves out all but the first of them.
+fn once_named(t: Type, ignore: bool) -> Type fails { Err } {
+    let r = t.clone()
+    r.names = []
+    r.kids = []
+    for i in 0..t.kids.len() {
+        if t.k == .Struct {
+            if r.names.find_index({ x => eq_ci(x, t.names[i]) }) is .Some(_) {
+                if ignore { continue }
+                fail Err { kind: "Not implemented", msg: "Duplicate name \"${t.names[i]}\" in struct auto-detected in JSON, try ignore_errors=true" }
+            }
+            r.names.push(t.names[i].clone())
+        }
+        r.kids.push(once_named(t.kids[i], ignore)?)
+    }
+    r
+}

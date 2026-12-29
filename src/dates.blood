@@ -1,0 +1,956 @@
+namespace monodons
+
+// Calendar arithmetic. A DATE is days since 1970-01-01, a TIMESTAMP microseconds since then.
+
+pub const DAY_US: i64 = 86_400_000_000
+const HOUR_US: i64 = 3_600_000_000
+const MIN_US: i64 = 60_000_000
+const SEC_US: i64 = 1_000_000
+
+/// What evaluation needs from outside the data: the session time zone and one clock reading.
+pub struct Env {
+    now_us: i64 = 0
+    tz_name: str = "UTC"
+    tz: time.TimeZone
+    /// Whether text can name no zone, and where the zones are that were read so far.
+    nameless: bool = false
+    atlas: u64 = 0
+    /// Where the next number for `random()` comes from, see `throw`.
+    dice: u64 = 0
+    /// Where it comes from once `setseed` was asked, see `Rolls`.
+    rolls: u64 = 0
+    /// Whether whole numbers divided by zero are an error rather than null.
+    zero_fails: bool = false
+    /// The most bytes one value may grow to, or 0 for any number.
+    room: u64 = 0
+    /// How much more may lie on disk in place of memory.
+    disk: u64 = 0
+    /// Whether what only counts for some rows is worked out for just those at once. Working it out for all of them is faster until
+    /// it fails, and trying that again inside of what failed would double the work with every level.
+    careful: bool = false
+    /// How many bits C's `long double` keeps where this runs; see `mean_of`.
+    long: u64 = 53
+    /// Whether a plan is only made ready to give out the numbers of a sequence, so that its conditions may go no further than in DuckDB.
+    numbers: bool = false
+    /// The flag that goes up when the query shall stop, or 0; see `Env.quits`.
+    flag: u64 = 0
+    /// Whether `sleep_ms` may keep the thread busy for as long as it takes; see `NAP`.
+    awake: bool = false
+}
+/// Whether the query was told to stop, looked up every 2 ms: `last` is when that was. Work that takes long on one value or one chunk
+/// then ends early with any rows at all, since `eval_call` fails before anybody sees them.
+fn Env.quits(env: Env, mut last: u64) -> bool {
+    if env.flag == 0 { return false }
+    let now = std.perf.now_ns()
+    if now < last + 2000000 { return false }
+    last = now
+    flag_up(env.flag, false)
+}
+fn Env.hear(env: Env, mut last: u64) fails { Err } { if env.quits(mut last) { fail why_stop(env.flag, env.room) } }
+/// Hears while a large sort goes on, whose comparisons may each wait for the disk. Once it says yes the order means nothing any more.
+struct Ear { flag: u64, n: std.sync.Atomic<u64> }
+const HEARD: u64 = 0x4000000000000000
+fn hearing(flag: u64, n: u64) -> Ear { Ear { flag: if n > 65536 { flag } else { 0 }, n: std.sync.Atomic.new(0u64) } }
+@inline
+fn Ear.over(e: Ear) -> bool {
+    if e.flag == 0 { return false }
+    let n = e.n.fetch_add(1, .Relaxed)
+    if n >= HEARD { return true }
+    if n % 1024 != 1023 || !flag_up(e.flag, false) { return false }
+    e.n.store(HEARD, .Relaxed)
+    true
+}
+/// Fails if a sort was cut short.
+fn Ear.end(e: Ear, env: Env) fails { Err } { if e.flag != 0 { env.check(0)? } }
+/// Fails when what started at `since` took long and may have been cut short.
+fn Env.check(env: Env, since: u64) fails { Err } { if env.flag != 0 && std.perf.now_ns() > since + 2000000 && flag_up(env.flag, true) { fail why_stop(env.flag, env.room) } }
+fn Env.wary(env: Env) -> Env {
+    let e = env.clone()
+    e.careful = true
+    e
+}
+fn no_room_for(n: f64) -> Err { Err { kind: "Out of Memory", msg: "a value of ${(n / 1048576.0).to_i64()} MB does not fit in memory" } }
+/// Refuses to build something of `n` bytes that could not be held.
+fn Env.fits(env: Env, n: f64) fails { Err } {
+    // One column holds at most 4 GB of text.
+    let most: f64 = if env.room > 0 { (env.room + env.disk).min_with(4294967295).to_f64() } else { 4294967295.0 }
+    if n > most { fail no_room_for(n) }
+    // One that grows a row at a time asks before each.
+    if n > 16777216.0 { env.check(0)? }
+}
+pub fn Env.utc() -> Env { Env { tz: time.TimeZone.utc() } }
+
+pub fn div_floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+pub fn mod_floor(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r != 0 && (r < 0) != (b < 0) { r + b } else { r }
+}
+
+/// The furthest a clock may be from UTC in a TIME WITH TIME ZONE: a second less than 16 hours.
+const FAR_OFF: i64 = 57599
+/// A TIME WITH TIME ZONE as one number: the time in UTC, then how far the clock is behind the easternmost one. So numbers in order are
+/// times in order, of the same instant the eastern one first, and two are equal when both parts are.
+fn zoned_time(us: i64, off: i64) -> i64 { (us + (FAR_OFF - off) * SEC_US) << 24 | (FAR_OFF - off) }
+/// What its clock shows, and the seconds that clock is ahead of UTC.
+fn time_of(z: i64) -> i64 { (z >> 24) - (z & 0xFFFFFF) * SEC_US }
+fn off_of(z: i64) -> i64 { FAR_OFF - (z & 0xFFFFFF) }
+/// The time of day in UTC, which may lie up to 16 hours before or after that day.
+fn utc_of(z: i64) -> i64 { (z >> 24) - FAR_OFF * SEC_US }
+/// The number DuckDB has for it, which orders by what the clock shows and not by when that is.
+fn shown_time(z: i64) -> i64 { z - ((z & 0xFFFFFF) * SEC_US << 24) }
+/// How far the session's clock is ahead of UTC now.
+fn Env.off_now(env: Env) -> i64 { env.tz.offset_at(div_floor(env.now_us, SEC_US)).offset_secs.to_i64() }
+
+@derive(Copy)
+pub struct Ymd { y: i64, m: i64, d: i64 }
+
+/// Neri and Schneider's way, over days counted from far enough back that none is negative.
+@inline @overflow(wrap)
+pub fn civil(days: i64) -> Ymd {
+    let n = (days + 3652425000000 + 719468).to_u64() * 4 + 3
+    let c = n / 146097
+    let p = (n % 146097 / 4 * 4 + 3) * 2939745
+    let ny = (p & 0xFFFFFFFF) / 2939745 / 4
+    let q = 2141 * ny + 197913
+    let m = (q >> 16).to_i64()
+    let y = (100 * c + (p >> 32)).to_i64() - 10000000000
+    if ny >= 306 { Ymd { y: y + 1, m: m - 12, d: ((q & 0xFFFF) / 2141).to_i64() + 1 } } else { Ymd { y, m, d: ((q & 0xFFFF) / 2141).to_i64() + 1 } }
+}
+@inline @overflow(wrap)
+pub fn days_of(y0: i64, m0: i64, d: i64) -> i64 {
+    let y = (y0 + 10000000000 - (if m0 <= 2 { 1 } else { 0 })).to_u64()
+    let m = (if m0 <= 2 { m0 + 12 } else { m0 }).to_u64()
+    let c = y / 100
+    (1461 * y / 4 - c + c / 4 + (979 * m - 2919) / 32).to_i64() + d - 1 - 719468 - 3652425000000
+}
+pub fn is_leap(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+pub fn month_len(y: i64, m: i64) -> i64 {
+    // From August on it is the even ones that are long.
+    if m == 2 { if is_leap(y) { 29 } else { 28 } } else { 30 + ((m + (m >> 3)) & 1) }
+}
+pub fn valid_date(y: i64, m: i64, d: i64) -> bool { m >= 1 && m <= 12 && d >= 1 && (d <= 28 || d <= month_len(y, m)) }
+
+/// ISO day of week: Monday is 1.
+pub fn isodow(days: i64) -> i64 { mod_floor(days + 3, 7) + 1 }
+pub fn iso_week(days: i64) -> (i64, i64) {
+    let thu = days - isodow(days) + 4
+    let y = civil(thu).y
+    (y, (thu - days_of(y, 1, 1)) / 7 + 1)
+}
+
+@inline
+pub fn add_months(days: i64, n: i64) -> i64 {
+    let c = civil(days)
+    let t = c.y * 12 + c.m - 1 + n
+    let y = div_floor(t, 12)
+    let m = mod_floor(t, 12) + 1
+    days_of(y, m, if c.d > month_len(y, m) { month_len(y, m) } else { c.d })
+}
+
+/// The infinities: a date and a timestamp as they are stored.
+const INF_DAY: i64 = 2147483647
+const INF_US: i64 = 9223372036854775807
+/// The last day a timestamp reaches.
+const LAST_DAY: i64 = 106751991
+
+/// `us` past the start of a day, or nothing where no timestamp reaches. The first day begins before the first timestamp.
+fn day_and(day: i64, us: i64) -> Option<i64> {
+    if day > LAST_DAY || day < -1 - LAST_DAY { return .None }
+    let (from, more) = if day < 0 { ((day + 1) * DAY_US, us - DAY_US) } else { (day * DAY_US, us) }
+    (try std.i64.checked_add(from, more)).ok()
+}
+
+fn late() -> Err { conv_err("Date and time not in timestamp range") }
+fn plus(a: i64, b: i64) -> i64 fails { Err } { match (try std.i64.checked_add(a, b)) { .Ok(x) => x, .Err(_) => fail late() } }
+/// The start of a day as a timestamp.
+pub fn day_us(days: i64) -> i64 fails { Err } {
+    if days > LAST_DAY || days < 0 - LAST_DAY { fail late() }
+    days * DAY_US
+}
+fn small(n: i64) -> i32 fails { Err } {
+    if n > 2147483647 || n < -2147483648 { fail Err { kind: "Out of Range", msg: "Interval value out of range" } }
+    n.to_i32()
+}
+/// `n` times `by`, for lengths of time.
+fn many(n: i64, by: i64) -> i64 fails { Err } { match (try std.i64.checked_mul(n, by)) { .Ok(x) => x, .Err(_) => fail Err { kind: "Out of Range", msg: "Interval value out of range" } } }
+
+/// `a + b` or, with a sign of -1, `a - b`.
+fn add_ivs(a: Iv, b: Iv, sign: i64) -> Iv fails { Err } {
+    let .Ok(us) = (try std.i64.checked_add(a.us, many(b.us, sign)?)) else { fail Err { kind: "Out of Range", msg: "Interval value out of range" } }
+    Iv { mo: small(a.mo.to_i64() + b.mo.to_i64() * sign)?, d: small(a.d.to_i64() + b.d.to_i64() * sign)?, us }
+}
+
+pub fn add_iv(us: i64, v: Iv, sign: i64) -> i64 fails { Err } {
+    let r = us
+    if v.mo != 0 || v.d != 0 {
+        let days = day_of(us)
+        let rest = time_in(us)
+        if v.mo != 0 { days = add_months(days, v.mo.to_i64() * sign) }
+        r = day_and(days + v.d.to_i64() * sign, rest) ?? fail late()
+    }
+    if v.us == std.i64.MIN && sign < 0 { fail late() }
+    finite(plus(r, v.us * sign)?)?
+}
+/// A timestamp worked out from others, which must not pass for an infinity.
+fn finite(us: i64) -> i64 fails { Err } { if us == INF_US || us == 0 - INF_US { fail late() } else { us } }
+
+fn month_step(us: i64, mo: i64, tz: time.TimeZone) -> i64 fails { Err } {
+    if mo == 0 { return us }
+    let (d, t) = clock_in(us, tz)
+    from_local(day_and(add_months(d, mo), t) ?? fail late(), tz)?
+}
+/// Days on, with clocks showing the same time where they show it that day. Of a time they show twice it is the one a
+/// whole number of 24 hours away, and one they skip moves past the gap.
+fn day_step(us: i64, d: i64, tz: time.TimeZone) -> i64 fails { Err } {
+    let r = day_and(day_of(us) + d, time_in(us)) ?? fail late()
+    let was = tz.offset_at(div_floor(us, SEC_US)).offset_secs.to_i64()
+    let now = tz.offset_at(div_floor(r, SEC_US)).offset_secs.to_i64()
+    if was == now { return r }
+    // Samoa once left out a day, which is not to be made up for.
+    let by = (was - now) % 86400
+    if by == 0 { return r }
+    let there = plus(r, by * SEC_US)?
+    if by < 0 && clock_in(there, tz).1 != clock_in(us, tz).1 { r } else { there }
+}
+/// An instant with an interval added in a zone. The time of day goes last, or first when any part is negative. ICU's calendar only knows
+/// milliseconds: what both have beside them is added up on its own and carries at most one, before anything else, which can already begin the next day.
+fn zoned_add(us: i64, mo: i64, d: i64, more: i64, tz: time.TimeZone) -> i64 fails { Err } {
+    let back = mo < 0 || d < 0 || more < 0
+    let bit = us % 1000 + more % 1000
+    let whole = us - us % 1000
+    // There is no room for that in the first and the last millisecond of time, neither of which is near a midnight.
+    let carry: i64 = if whole == INF_US / 1000 * 1000 || whole == INF_US / 1000 * -1000 { 0 } else if bit >= 1000 { 1000 } else if bit < 0 { -1000 } else { 0 }
+    let from = whole + carry
+    let far = more - more % 1000
+    let r = if back { day_step(month_step(plus(from, far)?, mo, tz)?, d, tz)? } else { plus(day_step(month_step(from, mo, tz)?, d, tz)?, far)? }
+    finite(plus(r, bit - carry)?)?
+}
+
+// ---------------------------------------------------------------- time zones
+
+pub fn to_local(us: i64, tz: time.TimeZone) -> i64 fails { Err } {
+    if us == INF_US || us == 0 - INF_US { return us }
+    let (d, t) = clock_in(us, tz)
+    past_ends(d, t)?
+}
+/// The day and the time of day on clocks in a zone, which may be past the last timestamp.
+fn clock_in(us: i64, tz: time.TimeZone) -> (i64, i64) {
+    let t = time_in(us) + tz.offset_at(div_floor(us, SEC_US)).offset_secs.to_i64() * SEC_US
+    (day_of(us) + div_floor(t, DAY_US), mod_floor(t, DAY_US))
+}
+fn past_ends(d: i64, t: i64) -> i64 fails { Err } {
+    match (try std.i64.checked_mul(d, DAY_US)) {
+        .Ok(x) => match (try std.i64.checked_add(x, t)) { .Ok(us) => if us == INF_US || us == 0 - INF_US { fail off_end() } else { us }, .Err(_) => fail off_end() },
+        // The first day began before the first timestamp.
+        .Err(_) => if d < 0 && t > 0 { past_ends(d + 1, t - DAY_US)? } else { fail off_end() },
+    }
+}
+fn off_end() -> Err { conv_err("ICU date overflows timestamp range") }
+/// A repeated wall-clock time means its later occurrence, and a skipped one moves past the gap, as ICU does.
+pub fn from_local(us: i64, tz: time.TimeZone) -> i64 fails { Err } {
+    if us == INF_US || us == 0 - INF_US { return us }
+    let off: i64 = 0
+    match tz.resolve_local(div_floor(us, SEC_US)) {
+        .Unique(z) => { off = z.offset_secs.to_i64() }
+        .Ambiguous { later, .. } => { off = later.offset_secs.to_i64() }
+        .Gap { before, .. } => { off = before.offset_secs.to_i64() }
+    }
+    let t = time_in(us) - off * SEC_US
+    past_ends(day_of(us) + div_floor(t, DAY_US), mod_floor(t, DAY_US))?
+}
+pub fn no_zone(name: str) -> Err { Err { kind: "Not implemented", msg: "Unknown TimeZone '$name'!" } }
+
+// ---------------------------------------------------------------- parts
+
+@derive(Copy, Eq)
+pub enum U { Year, Month, Day, Quarter, Hour, Minute, Second, Milli, Micro, Dow, Isodow, Doy, Week, Isoyear, Yearweek, Decade, Century, Millennium, Era, Epoch, EpochMs, EpochUs, EpochNs, Julian, Zone, ZoneHour, ZoneMinute, Nano }
+
+pub fn u_named(name: str) -> Option<U> {
+    match unit_of(name) {
+        "year" => .Some(.Year),
+        "month" => .Some(.Month),
+        "day" => .Some(.Day),
+        "quarter" => .Some(.Quarter),
+        "hour" => .Some(.Hour),
+        "minute" => .Some(.Minute),
+        "second" => .Some(.Second),
+        "millisecond" => .Some(.Milli),
+        "microsecond" => .Some(.Micro),
+        "dow" => .Some(.Dow),
+        "isodow" => .Some(.Isodow),
+        "doy" => .Some(.Doy),
+        "week" => .Some(.Week),
+        "isoyear" => .Some(.Isoyear),
+        "yearweek" => .Some(.Yearweek),
+        "decade" => .Some(.Decade),
+        "century" => .Some(.Century),
+        "millennium" => .Some(.Millennium),
+        "era" => .Some(.Era),
+        "epoch" => .Some(.Epoch),
+        "epoch_ms" => .Some(.EpochMs),
+        "epoch_us" => .Some(.EpochUs),
+        "epoch_ns" => .Some(.EpochNs),
+        "julian" => .Some(.Julian),
+        "timezone" => .Some(.Zone),
+        "timezone_hour" => .Some(.ZoneHour),
+        "timezone_minute" => .Some(.ZoneMinute),
+        "nanosecond" => .Some(.Nano),
+        _ => .None,
+    }
+}
+
+/// One field of a local timestamp. `is_iv` fields are read by `iv_part` instead.
+pub fn ts_part(unit: U, us: i64) -> i64 fails { Err } {
+    match unit {
+        // To the closest one, and away from 0 in the middle.
+        .EpochMs => us / 1000 + us % 1000 / 500,
+        .EpochUs => us,
+        .EpochNs => {
+            if us > NS_MOST || us < 0 - NS_MOST { fail conv_err("Could not convert TIMESTAMP to nanoseconds: the value is out of range") }
+            us * 1000
+        }
+        _ => day_part(unit, div_floor(us, DAY_US), mod_floor(us, DAY_US))?,
+    }
+}
+/// A part of a day and the time in it, which is 24 hours for TIME '24:00:00'. Days reach further than timestamps.
+pub fn day_part(unit: U, days: i64, t: i64) -> i64 fails { Err } {
+    match unit {
+        .Year => civil(days).y,
+        .Month => civil(days).m,
+        .Day => civil(days).d,
+        .Quarter => (civil(days).m - 1) / 3 + 1,
+        .Hour => t / HOUR_US,
+        .Minute => t / MIN_US % 60,
+        .Second => t / SEC_US % 60,
+        .Milli => t % MIN_US / 1000,
+        .Micro => t % MIN_US,
+        .Dow => isodow(days) % 7,
+        .Isodow => isodow(days),
+        .Doy => days - days_of(civil(days).y, 1, 1) + 1,
+        .Week => iso_week(days).1,
+        .Isoyear => iso_week(days).0,
+        .Yearweek => {
+            let (y, w) = iso_week(days)
+            y * 100 + (if y > 0 { w } else { 0 - w })
+        }
+        .Decade => civil(days).y / 10,
+        .Century => if civil(days).y > 0 { (civil(days).y - 1) / 100 + 1 } else { civil(days).y / 100 - 1 },
+        .Millennium => if civil(days).y > 0 { (civil(days).y - 1) / 1000 + 1 } else { civil(days).y / 1000 - 1 },
+        .Nano => t % MIN_US * 1000,
+        .Era => if civil(days).y > 0 { 1 } else { 0 },
+        .EpochMs => days * 86400000 + t / 1000,
+        .EpochUs | .EpochNs => {
+            let ns = unit == .EpochNs
+            let .Ok(r) = (try std.i64.checked_mul(days, if ns { DAY_US * 1000 } else { DAY_US })) else {
+                let d: Vec<u8> = []
+                push_date(mut d, days)
+                fail conv_err("Could not convert DATE (${std.text.from_utf8_lossy(d)}) to ${if ns { "nanoseconds" } else { "microseconds" }}")
+            }
+            r + (if ns { t * 1000 } else { t })
+        }
+        _ => fail conv_err("extract specifier not recognized"),
+    }
+}
+pub fn iv_part(unit: U, v: Iv) -> i64 fails { Err } {
+    let mo = v.mo.to_i64()
+    match unit {
+        .Year => mo / 12,
+        .Month => mo % 12,
+        .Day => v.d.to_i64(),
+        .Quarter => mo % 12 / 3 + 1,
+        .Decade => mo / 120,
+        .Century => mo / 1200,
+        .Hour => v.us / HOUR_US,
+        .Minute => v.us % HOUR_US / MIN_US,
+        .Second => v.us % MIN_US / SEC_US,
+        .Milli => v.us % MIN_US / 1000,
+        .Micro => v.us % MIN_US,
+        .Nano => v.us % MIN_US * 1000,
+        .Millennium => mo / 12000,
+        .EpochMs => (v.mo.to_i64() * 30 + v.d.to_i64()) * 86400000 + v.us / 1000,
+        .EpochUs => plain_us(v)?,
+        .EpochNs => many(plain_us(v)?, 1000)?,
+        _ => fail Err { kind: "Not implemented", msg: "interval units \"${match unit { .Dow => "dow", .Isodow => "isodow", .Doy => "doy", .Isoyear => "isoyear", .Era => "era", _ => "week" }}\" not recognized" },
+    }
+}
+/// An interval's length in microseconds where every month is 30 days.
+fn plain_us(v: Iv) -> i64 fails { Err } { plus(many(v.mo.to_i64() * 30 + v.d.to_i64(), DAY_US)?, v.us)? }
+// DuckDB adds these up from parts, and the last digit depends on which.
+/// `epoch` of an interval, with 30-day months and 365.25-day years.
+fn iv_secs(v: Iv) -> f64 {
+    let mo = v.mo.to_i64()
+    ((mo / 12 * 31_557_600) + (mo % 12 * 30 + v.d.to_i64()) * 86400).to_f64() + v.us.to_f64() / 1000000.0
+}
+/// `epoch` of a TIMESTAMPTZ.
+fn zoned_secs(us: i64) -> f64 { div_floor(us, 1000).to_f64() / 1000.0 + mod_floor(us, 1000).to_f64() / 1000000.0 }
+fn julian_of(us: i64) -> f64 { (div_floor(us, DAY_US) + 2440588).to_f64() + mod_floor(us, DAY_US).to_f64() / DAY_US.to_f64() }
+/// An interval's length in microseconds with 30-day months and 365.25-day years, of which there may be more than 64 bits hold.
+pub fn iv_us(v: Iv) -> f64 { iv_secs(v) * 1000000.0 }
+
+pub fn trunc_ts(unit: U, us: i64) -> i64 fails { Err } {
+    let days = day_of(us)
+    match unit {
+        .Micro => return us,
+        .Milli => return plus(us, 0 - mod_floor(us, 1000))?,
+        .Second | .Epoch => return plus(us, 0 - mod_floor(us, SEC_US))?,
+        .Minute => return plus(us, 0 - mod_floor(us, MIN_US))?,
+        .Hour => return plus(us, 0 - mod_floor(us, HOUR_US))?,
+        .Day | .Dow | .Isodow | .Doy | .Julian => return day_us(days)?,
+        .Week | .Yearweek => return day_us(days - isodow(days) + 1)?,
+        _ => {}
+    }
+    let c = civil(days)
+    let d = match unit {
+        .Month => days_of(c.y, c.m, 1),
+        .Quarter => days_of(c.y, (c.m - 1) / 3 * 3 + 1, 1),
+        .Year => days_of(c.y, 1, 1),
+        .Decade => days_of(c.y / 10 * 10, 1, 1),
+        .Century => days_of(c.y / 100 * 100, 1, 1),
+        .Millennium => days_of(c.y / 1000 * 1000, 1, 1),
+        .Isoyear => {
+            let (y, _) = iso_week(days)
+            let j4 = days_of(y, 1, 4)
+            j4 - isodow(j4) + 1
+        }
+        _ => fail conv_err("extract specifier not recognized"),
+    }
+    day_us(d)?
+}
+pub fn trunc_iv(unit: U, v: Iv) -> Iv fails { Err } {
+    let whole: i64 = match unit {
+        .Decade => 120,
+        .Millennium => 12000,
+        .Century => 1200,
+        .Year | .Isoyear => 12,
+        .Quarter => 3,
+        .Month => 1,
+        _ => 0,
+    }
+    if whole > 0 { return Iv { mo: (v.mo.to_i64() / whole * whole).to_i32(), d: 0, us: 0 } }
+    let step: i64 = match unit {
+        .Week | .Yearweek => return Iv { mo: v.mo, d: v.d / 7 * 7, us: 0 },
+        .Day | .Dow | .Isodow | .Doy | .Julian => return Iv { mo: v.mo, d: v.d, us: 0 },
+        .Hour => HOUR_US,
+        .Minute => MIN_US,
+        .Second | .Epoch => SEC_US,
+        .Milli => 1000,
+        .Micro => 1,
+        _ => fail conv_err("extract specifier not recognized"),
+    }
+    Iv { mo: v.mo, d: v.d, us: v.us / step * step }
+}
+
+/// Boundaries of `unit` crossed between two local timestamps.
+pub fn diff_ts(unit: U, a: i64, b: i64) -> i64 fails { Err } { diff_days(unit, div_floor(a, DAY_US), mod_floor(a, DAY_US), div_floor(b, DAY_US), mod_floor(b, DAY_US))? }
+/// Quarters since the year 0, which DuckDB counts towards 0.
+fn quarter_no(c: Ymd) -> i64 { (c.y * 12 + c.m - 1) / 3 }
+/// The same between two days and the times in them.
+pub fn diff_days(unit: U, x: i64, a: i64, y: i64, b: i64) -> i64 fails { Err } {
+    match unit {
+        .Day | .Dow | .Isodow | .Doy | .Julian => y - x,
+        .Week | .Yearweek => (y - x) / 7,
+        .Month => (civil(y).y * 12 + civil(y).m) - (civil(x).y * 12 + civil(x).m),
+        .Quarter => quarter_no(civil(y)) - quarter_no(civil(x)),
+        .Year => civil(y).y - civil(x).y,
+        .Isoyear => iso_week(y).0 - iso_week(x).0,
+        .Decade => civil(y).y / 10 - civil(x).y / 10,
+        .Century => civil(y).y / 100 - civil(x).y / 100,
+        .Millennium => civil(y).y / 1000 - civil(x).y / 1000,
+        .Hour => (y - x) * 24 + b / HOUR_US - a / HOUR_US,
+        .Minute => (y - x) * 1440 + b / MIN_US - a / MIN_US,
+        .Second | .Epoch => (y - x) * 86400 + b / SEC_US - a / SEC_US,
+        .Milli => (y - x) * 86400000 + b / 1000 - a / 1000,
+        .Micro => {
+            // The days alone may be too far apart where the whole is not.
+            let r = (I128.of(y - x).mul(I128.of(DAY_US)) ?? I128.of(0)).add(I128.of(b - a))
+            if !r.fits_i64() { fail far_apart() }
+            r.lo.to_i64()
+        }
+        _ => fail conv_err("extract specifier not recognized"),
+    }
+}
+fn far_apart() -> Err { Err { kind: "Out of Range", msg: "Overflow in subtraction of INT64!" } }
+/// How many times `by` fits between two timestamps, which may be further apart than 64 bits hold.
+fn between(a: i64, b: i64, by: i64) -> i64 {
+    match (try std.i64.checked_sub(b, a)) { .Ok(d) => d / by, .Err(_) => I128.of(b).sub(I128.of(a)).divrem(I128.of(by)).0.lo.to_i64() }
+}
+
+fn full_months(a: i64, b: i64) -> i64 {
+    if a > b { return 0 - full_months(b, a) }
+    let x = div_floor(a, DAY_US)
+    let y = div_floor(b, DAY_US)
+    let c = civil(x)
+    let e = civil(y)
+    let n = (e.y * 12 + e.m) - (c.y * 12 + c.m)
+    let last = e.d == month_len(e.y, e.m)
+    let short = e.d < c.d && !last
+    if n > 0 && (short || (e.d == c.d || (last && e.d < c.d)) && time_in(b) < time_in(a)) { n - 1 } else { n }
+}
+
+/// Where `n` steps of months or days in a zone lead, or beyond that end of time which they lead past.
+fn stepped(a: i64, mo: i64, d: i64, n: i64, tz: time.TimeZone) -> i64 {
+    match (try zoned_add(a, mo * n, d * n, 0, tz)) { .Ok(x) => x, .Err(_) => if n > 0 { INF_US } else { 0 - INF_US } }
+}
+/// How often one such step fits between two instants.
+fn zoned_steps(a: i64, b: i64, mo: i64, d: i64, guess: i64, tz: time.TimeZone) -> i64 {
+    let n = guess
+    if a <= b {
+        while n > 0 && stepped(a, mo, d, n, tz) > b { n -= 1 }
+        while stepped(a, mo, d, n + 1, tz) <= b { n += 1 }
+    } else {
+        while n < 0 && stepped(a, mo, d, n, tz) < b { n += 1 }
+        while stepped(a, mo, d, n - 1, tz) >= b { n -= 1 }
+    }
+    n
+}
+/// The same for years of ISO weeks from the time `s` of day `x`.
+fn iso_stepped(x: i64, s: i64, n: i64, tz: time.TimeZone) -> i64 {
+    try { from_local(plus(day_us(iso_on(x, n))?, s)?, tz)? } catch { _ => if n > 0 { INF_US } else { 0 - INF_US } }
+}
+/// Whole milliseconds, which is all that ICU's calendar knows. The later end loses its microseconds towards 1970.
+/// The first of them begins before the first timestamp, and there it is the end of it.
+fn ms_down(us: i64) -> i64 { if us < std.i64.MIN + 1000 { ms_near(us) } else { us - mod_floor(us, 1000) } }
+fn ms_near(us: i64) -> i64 { us / 1000 * 1000 }
+/// `date_sub` of two instants: parts of a day by the time that passed, longer units by the zone's calendar.
+fn zoned_sub(unit: U, a: i64, b: i64, tz: time.TimeZone) -> i64 fails { Err } {
+    let (mo, d): (i64, i64) = match unit {
+        .Month => (1, 0),
+        .Quarter => (3, 0),
+        .Year | .Isoyear => (12, 0),
+        .Decade => (120, 0),
+        .Century => (1200, 0),
+        .Millennium => (12000, 0),
+        .Week | .Yearweek => (0, 7),
+        .Day | .Dow | .Isodow | .Doy | .Julian => (0, 1),
+        .Hour => return between(ms_down(a), ms_near(b), HOUR_US),
+        _ => return sub_ts(unit, a, b)?,
+    }
+    let from = ms_down(a)
+    let to = ms_near(b)
+    let (x, s) = clock_in(from, tz)
+    let (y, t) = clock_in(to, tz)
+    let days = y - x
+    if days > 0 && t < s { days -= 1 } else if days < 0 && t > s { days += 1 }
+    if unit == .Isoyear {
+        let n = iso_week(y).0 - iso_week(x).0
+        // Week 53 can reach into the year after, so the years between can be one too many or too few.
+        if to < from { n -= 1 }
+        while n > 0 && iso_stepped(x, s, n, tz) > to { n -= 1 }
+        while n < 0 && iso_stepped(x, s, n, tz) < to { n += 1 }
+        return n
+    }
+    // Years and more are counted as such, one step of the calendar at a time.
+    if mo >= 12 { return zoned_steps(from, to, 12, 0, days / 366, tz) / (mo / 12) }
+    if d > 0 { return zoned_steps(from, to, 0, 1, days, tz) / d }
+    zoned_steps(from, to, 1, 0, days / 31, tz) / mo
+}
+/// The Monday that an ISO year starts on.
+fn iso_start(y: i64) -> i64 {
+    let j4 = days_of(y, 1, 4)
+    j4 - isodow(j4) + 1
+}
+/// The same day of the same week, some ISO years on. Week 53 of a year without one is the first of the next, and ICU
+/// makes a 29 February the last of that month where there is none.
+fn iso_on(d: i64, n: i64) -> i64 {
+    let (y, w) = iso_week(d)
+    let c = civil(d)
+    if c.m == 2 && c.d == 29 && month_len(y + n, 2) < 29 { return days_of(y + n, 2, 28) }
+    iso_start(y + n) + (w - 1) * 7 + isodow(d) - 1
+}
+/// `date_trunc` in a zone. Where the clocks skip the start of a month or year, longer units keep the time they skip to.
+fn zoned_trunc(unit: U, us: i64, tz: time.TimeZone) -> i64 fails { Err } {
+    let whole: i64 = match unit {
+        .Micro => return us,
+        .Milli => return plus(us, 0 - mod_floor(us, 1000))?,
+        .Second | .Epoch => return plus(us, 0 - mod_floor(us, SEC_US))?,
+        .Minute => return plus(us, 0 - clock_in(us, tz).1 % MIN_US)?,
+        .Quarter => 3,
+        .Decade => 10,
+        .Century => 100,
+        .Millennium => 1000,
+        _ => {
+            let (d, t) = clock_in(us, tz)
+            // What the clocks show may be past the last timestamp though its day or hour begins before.
+            if unit != .Hour { return from_local(trunc_ts(unit, day_us(d)?)?, tz)? }
+            return if day_and(d, t - t % HOUR_US) is .Some(l) { from_local(l, tz)? } else { plus(us, 0 - t % HOUR_US)? }
+        }
+    }
+    let first = zoned_trunc(match unit { .Quarter => U.Month, _ => U.Year }, us, tz)?
+    let (d, t) = clock_in(first, tz)
+    let c = civil(d)
+    // Years before the first are counted back from it, and the last of those that make no whole step is the year 1.
+    let y = if c.y > 0 { c.y / whole * whole } else { 1 - (1 - c.y) / whole * whole }
+    from_local(plus(day_us(if unit == .Quarter { days_of(c.y, (c.m - 1) / whole * whole + 1, c.d) } else { days_of(y, c.m, c.d) })?, t)?, tz)?
+}
+/// `date_diff` of two instants: `date_sub` between the starts of their units.
+fn zoned_diff(unit: U, a: i64, b: i64, tz: time.TimeZone) -> i64 fails { Err } {
+    let to = match unit {
+        .Isoyear => return iso_week(clock_in(b, tz).0).0 - iso_week(clock_in(a, tz).0).0,
+        .Week => U.Day,
+        _ => unit,
+    }
+    zoned_sub(unit, zoned_trunc(to, a, tz)?, zoned_trunc(to, b, tz)?, tz)?
+}
+/// `age` of two instants: the sign is that of the time between them, whatever the clocks showed.
+fn zoned_age(a: i64, b: i64, tz: time.TimeZone) -> Iv {
+    if a < b {
+        let r = zoned_age(b, a, tz)
+        return Iv { mo: 0 - r.mo, d: 0 - r.d, us: 0 - r.us }
+    }
+    let (x, s) = clock_in(a, tz)
+    let (y, t) = clock_in(b, tz)
+    age_parts(x, s, y, t)
+}
+/// `time_bucket` in a zone, whose first bucket starts there in January 2000.
+fn zoned_bucket(width: Iv, us: i64, tz: time.TimeZone) -> i64 fails { Err } {
+    if width.mo > 0 && width.d == 0 && width.us == 0 {
+        let first = from_local(946684800000000, tz)?
+        let n = zoned_sub(.Month, first, zoned_trunc(.Month, us, tz)?, tz)?
+        return month_step(first, div_floor(n, width.mo.to_i64()) * width.mo.to_i64(), tz)?
+    }
+    let first = from_local(946857600000000, tz)?
+    if width.mo == 0 && width.d > 0 && width.us == 0 {
+        let w = width.d.to_i64()
+        let b = day_step(first, zoned_sub(.Day, first, us, tz)? / w * w, tz)?
+        // Midnight itself may come twice: the first one starts the bucket too.
+        if us < b && clock_in(us, tz) == clock_in(b, tz) { return us }
+        // Clocks that change may put even the bucket before that after it.
+        while us < b { b = day_step(b, 0 - w, tz)? }
+        return b
+    }
+    bucket_ts(width, us, .Some(first), true)?
+}
+/// `b - a` for instants: whole days on the zone's calendar, then the time that is left.
+fn zoned_gap(a: i64, b: i64, tz: time.TimeZone) -> Iv fails { Err } {
+    if a > b {
+        let r = zoned_gap(b, a, tz)?
+        return Iv { mo: 0, d: 0 - r.d, us: 0 - r.us }
+    }
+    // The days between whole milliseconds. Before 1970 the end is rounded up to one, so that a little less than no time is left.
+    let n = zoned_sub(.Day, a, if b % 1000 >= 0 && b % 1000 < mod_floor(a, 1000) { b - 1000 } else { b }, tz)?
+    Iv { mo: 0, d: small(n)?, us: b - zoned_add(a, 0, n, 0, tz)? }
+}
+
+/// Whole units that fit between two local timestamps.
+pub fn sub_ts(unit: U, a: i64, b: i64) -> i64 fails { Err } {
+    match unit {
+        .Month => full_months(a, b),
+        .Quarter => full_months(a, b) / 3,
+        .Year | .Isoyear => full_months(a, b) / 12,
+        .Decade => full_months(a, b) / 120,
+        .Century => full_months(a, b) / 1200,
+        .Millennium => full_months(a, b) / 12000,
+        .Week | .Yearweek => between(a, b, DAY_US * 7),
+        .Day | .Dow | .Isodow | .Doy | .Julian => between(a, b, DAY_US),
+        .Hour => between(a, b, HOUR_US),
+        .Minute => between(a, b, MIN_US),
+        .Second | .Epoch => between(a, b, SEC_US),
+        .Milli => between(a, b, 1000),
+        .Micro => match (try std.i64.checked_sub(b, a)) { .Ok(d) => d, .Err(_) => fail far_apart() },
+        _ => fail conv_err("extract specifier not recognized"),
+    }
+}
+
+/// `age(a, b)`: months, days and time kept apart, the way Postgres counts them.
+pub fn age_iv(a: i64, b: i64) -> Iv {
+    if a < b {
+        let r = age_iv(b, a)
+        return Iv { mo: 0 - r.mo, d: 0 - r.d, us: 0 - r.us }
+    }
+    age_parts(day_of(a), time_in(a), day_of(b), time_in(b))
+}
+/// The same for days and the times in them, of which the first comes later.
+fn age_parts(x: i64, s: i64, y: i64, t: i64) -> Iv {
+    let us = s - t
+    let c = civil(x)
+    let e = civil(y)
+    let mo = (c.y * 12 + c.m) - (e.y * 12 + e.m)
+    let d = c.d - e.d
+    if us < 0 {
+        us += DAY_US
+        d -= 1
+    }
+    if d < 0 {
+        d += month_len(e.y, e.m)
+        mo -= 1
+    }
+    Iv { mo: mo.to_i32(), d: d.to_i32(), us }
+}
+
+/// The start of the bucket a time is in. Buckets of months count from 2000-01, the others from Monday 2000-01-03,
+/// or both from `origin` when there is one. For an instant the days are those of a calendar, which take no time of day and any count.
+pub fn bucket_ts(width: Iv, us: i64, origin: Option<i64>, instant: bool) -> i64 fails { Err } {
+    if width.mo > 0 && width.d == 0 && width.us == 0 {
+        let c = civil(div_floor(us, DAY_US))
+        let o = civil(div_floor(origin ?? 946857600000000, DAY_US))
+        let w = width.mo.to_i64()
+        let n = c.y * 12 + c.m - 1
+        let b = n - mod_floor(n - (o.y * 12 + o.m - 1), w)
+        return day_us(days_of(div_floor(b, 12), mod_floor(b, 12) + 1, 1))?
+    }
+    if instant && width.mo == 0 && width.d != 0 && width.us != 0 { fail Err { kind: "Not implemented", msg: "Day intervals cannot have time component" } }
+    if width.d > 106751991 && width.mo == 0 {
+        if !instant { fail conv_err("Could not convert Day to Microseconds") }
+        let start = I128.of(origin ?? 946857600000000)
+        let by = I128.of(width.d.to_i64()).mul(I128.of(DAY_US))?
+        let (n, rest) = I128.of(us).sub(start).divrem(by)
+        let b = start.add(n.mul(by)?)
+        if rest.hi < 0 { b = b.sub(by) }
+        if !b.fits_i64() { fail off_end() }
+        return finite(b.lo.to_i64())?
+    }
+    let w = plus(many(width.d.to_i64(), DAY_US)?, width.us)?
+    if width.mo > 0 { fail Err { kind: "Not implemented", msg: "Month intervals cannot have day or time component" } }
+    if width.mo < 0 || w <= 0 { fail Err { kind: "Not implemented", msg: "Period must be greater than 0" } }
+    let first = origin ?? 946857600000000
+    plus(us, 0 - mod_floor(mod_floor(us, w) - mod_floor(first, w), w))?
+}
+
+// ---------------------------------------------------------------- text
+
+pub fn pad(mut out: Vec<u8>, v: i64, width: u64) {
+    let n: u64 = 1
+    let x = v / 10
+    while x > 0 {
+        n += 1
+        x = x / 10
+    }
+    while n < width {
+        out.push_byte('0')
+        n += 1
+    }
+    out.push_i64(v)
+}
+
+/// Two digits, and four.
+@inline(always) @overflow(wrap)
+fn put2(mut b: [u8; 32], at: u64, v: i64) {
+    b[at] = (48 + v / 10).to_u8()
+    b[at + 1] = (48 + v % 10).to_u8()
+}
+/// `YYYY-MM-DD` for a year of four digits.
+@inline(always) @overflow(wrap)
+fn put_date(mut b: [u8; 32], c: Ymd) {
+    put2(mut b, 0, c.y / 100)
+    put2(mut b, 2, c.y % 100)
+    b[4] = '-'
+    put2(mut b, 5, c.m)
+    b[7] = '-'
+    put2(mut b, 8, c.d)
+}
+pub fn push_date(mut out: Vec<u8>, days: i64) {
+    if days >= 2147483647 {
+        out.push_str("infinity")
+        return
+    }
+    if days == -2147483647 {
+        out.push_str("-infinity")
+        return
+    }
+    let c = civil(days)
+    if c.y >= 1 && c.y <= 9999 {
+        let b: [u8; 32] = [0; 32]
+        put_date(mut b, c)
+        out.push_bytes(b[0..10])
+        return
+    }
+    pad(mut out, if c.y > 0 { c.y } else { 1 - c.y }, 4)
+    out.push_byte('-')
+    pad(mut out, c.m, 2)
+    out.push_byte('-')
+    pad(mut out, c.d, 2)
+    if c.y <= 0 { out.push_str(" (BC)") }
+}
+pub fn push_time(mut out: Vec<u8>, us: i64) {
+    if us >= 0 && us < 360000000000 && us % SEC_US == 0 {
+        let s = us / SEC_US
+        let b: [u8; 32] = [0; 32]
+        put2(mut b, 0, s / 3600)
+        b[2] = ':'
+        put2(mut b, 3, s / 60 % 60)
+        b[5] = ':'
+        put2(mut b, 6, s % 60)
+        out.push_bytes(b[0..8])
+        return
+    }
+    pad(mut out, us / HOUR_US, 2)
+    out.push_byte(':')
+    pad(mut out, us / MIN_US % 60, 2)
+    out.push_byte(':')
+    pad(mut out, us / SEC_US % 60, 2)
+    let f = us % SEC_US
+    if f != 0 {
+        out.push_byte('.')
+        let w: u64 = 6
+        while f % 10 == 0 {
+            f = f / 10
+            w -= 1
+        }
+        pad(mut out, f, w)
+    }
+}
+pub fn push_ts(mut out: Vec<u8>, us: i64) {
+    if us == std.i64.MAX || us == 0 - std.i64.MAX {
+        out.push_str(if us > 0 { "infinity" } else { "-infinity" })
+        return
+    }
+    let d = day_of(us)
+    push_date(mut out, d)
+    out.push_byte(' ')
+    push_time(mut out, time_in(us))
+}
+fn push_offset(mut out: Vec<u8>, secs: i64) {
+    out.push_byte(if secs < 0 { '-' } else { '+' })
+    let s = if secs < 0 { 0 - secs } else { secs }
+    pad(mut out, s / 3600, 2)
+    if s % 3600 != 0 {
+        out.push_byte(':')
+        pad(mut out, s / 60 % 60, 2)
+        if s % 60 != 0 {
+            out.push_byte(':')
+            pad(mut out, s % 60, 2)
+        }
+    }
+}
+pub fn push_tstz(mut out: Vec<u8>, us: i64, env: Env) {
+    if us == INF_US || us == 0 - INF_US {
+        push_ts(mut out, us)
+        return
+    }
+    let (d, t) = clock_in(us, env.tz)
+    push_date(mut out, d)
+    out.push_byte(' ')
+    push_time(mut out, t)
+    push_offset(mut out, env.tz.offset_at(div_floor(us, SEC_US)).offset_secs.to_i64())
+}
+
+fn push_unit(mut out: Vec<u8>, v: i64, unit: str) {
+    if v == 0 { return }
+    if out.len() > 0 && out.byte(out.len() - 1) != 0 { out.push_byte(' ') }
+    out.push_i64(v)
+    out.push_byte(' ')
+    out.push_str(unit)
+    if v != 1 && v != -1 { out.push_byte('s') }
+}
+pub fn iv_text(v: Iv) -> str {
+    let out: Vec<u8> = []
+    push_unit(mut out, v.mo.to_i64() / 12, "year")
+    push_unit(mut out, v.mo.to_i64() % 12, "month")
+    push_unit(mut out, v.d.to_i64(), "day")
+    if v.us != 0 || out.len() == 0 {
+        if out.len() > 0 { out.push_byte(' ') }
+        if v.us < 0 { out.push_byte('-') }
+        if v.us == std.i64.MIN { out.push_str("2562047788:00:54.775808") } else { push_time(mut out, if v.us < 0 { 0 - v.us } else { v.us }) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+@inline(always)
+fn dig(c: u8) -> bool { c >= '0' && c <= '9' }
+/// Reads up to `max` digits at `at`, which moves past them. `-1` when there are none or too many.
+fn digits(s: [u8], mut at: u64, max: u64) -> i64 {
+    let v: i64 = 0
+    let n: u64 = 0
+    while at < s.len && n < max && dig(s[at]) {
+        let d = (s[at] - '0').to_i64()
+        if n == 18 && v > (std.i64.MAX - d) / 10 { return -1 }
+        v = v * 10 + d
+        at += 1
+        n += 1
+    }
+    if n == 0 { -1 } else { v }
+}
+@inline(always)
+fn space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+pub fn iv_of(unit: U, n: i64) -> Option<Iv> fails { Err } {
+    match unit {
+        .Year => .Some(Iv { mo: small(many(n, 12)?)?, d: 0, us: 0 }),
+        .Quarter => .Some(Iv { mo: small(many(n, 3)?)?, d: 0, us: 0 }),
+        .Month => .Some(Iv { mo: small(n)?, d: 0, us: 0 }),
+        .Decade => .Some(Iv { mo: small(many(n, 120)?)?, d: 0, us: 0 }),
+        .Century => .Some(Iv { mo: small(many(n, 1200)?)?, d: 0, us: 0 }),
+        .Millennium => .Some(Iv { mo: small(many(n, 12000)?)?, d: 0, us: 0 }),
+        .Week => .Some(Iv { mo: 0, d: small(many(n, 7)?)?, us: 0 }),
+        .Day => .Some(Iv { mo: 0, d: small(n)?, us: 0 }),
+        .Hour => .Some(Iv { mo: 0, d: 0, us: many(n, HOUR_US)? }),
+        .Minute => .Some(Iv { mo: 0, d: 0, us: many(n, MIN_US)? }),
+        .Second => .Some(Iv { mo: 0, d: 0, us: many(n, SEC_US)? }),
+        .Milli => .Some(Iv { mo: 0, d: 0, us: many(n, 1000)? }),
+        .Micro => .Some(Iv { mo: 0, d: 0, us: n }),
+        _ => .None,
+    }
+}
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+pub fn month_name(m: i64) -> str { MONTHS[(m - 1).to_u64()].clone() }
+pub fn day_name(days: i64) -> str { DAYS[(isodow(days) % 7).to_u64()].clone() }
+
+/// `strftime`. `zoned` carries the instant when the value is a TIMESTAMPTZ.
+/// Years before the first are written as numbers below one.
+fn push_year(mut out: Vec<u8>, y: i64, w: u64) { if y < 0 { out.push_i64(y) } else { pad(mut out, y, w) } }
+/// `ns` is what a time in nanoseconds has past its microseconds.
+pub fn push_strftime(mut out: Vec<u8>, fmt: [u8], v: i64, k: K, env: Env, ns: i64 = 0) fails { Err } {
+    if fmt.len == 0 { fail Err { kind: "Invalid Input", msg: "Failed to parse format specifier : Empty format string" } }
+    let zoned = k == .TsTz
+    let (days, t): (i64, i64) = if zoned { clock_in(v, env.tz) } else if k == .Date { (v, 0) } else { (day_of(v), time_in(v)) }
+    let c = civil(days)
+    let h = t / HOUR_US
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+    let i: u64 = 0
+    while i < fmt.len {
+        if fmt[i] != '%' {
+            out.push_byte(fmt[i])
+            i += 1
+            continue
+        }
+        let w: u64 = if i + 1 < fmt.len && fmt[i + 1] == '-' { 1 } else { 2 }
+        let f = read_field(fmt, mut i)?
+        match f {
+            'a' => { out.push_str(day_name(days)[0..3]) }
+            'A' => { out.push_str(day_name(days)) }
+            'w' => { out.push_i64(isodow(days) % 7) }
+            'u' => { out.push_i64(isodow(days)) }
+            'd' => { pad(mut out, c.d, w) }
+            'b' | 'h' => { out.push_str(month_name(c.m)[0..3]) }
+            'B' => { out.push_str(month_name(c.m)) }
+            'm' => { pad(mut out, c.m, w) }
+            'y' => { pad(mut out, c.y.abs() % 100, w) }
+            'Y' => { push_year(mut out, c.y, if w == 1 { 1 } else { 4 }) }
+            'H' => { pad(mut out, h, w) }
+            'I' => { pad(mut out, h12, w) }
+            'p' => { out.push_str(if h >= 12 { "PM" } else { "AM" }) }
+            'M' => { pad(mut out, t / MIN_US % 60, w) }
+            'S' => { pad(mut out, t / SEC_US % 60, w) }
+            'f' => { pad(mut out, t % SEC_US, 6) }
+            'g' => { pad(mut out, t % SEC_US / 1000, 3) }
+            'n' => { pad(mut out, t % SEC_US * 1000 + ns, 9) }
+            'j' => { pad(mut out, days - days_of(c.y, 1, 1) + 1, if w == 1 { 1 } else { 3 }) }
+            'U' => { pad(mut out, (days - days_of(c.y, 1, 1) + 7 - isodow(days) % 7) / 7, 2) }
+            'W' => { pad(mut out, (days - days_of(c.y, 1, 1) + 7 - (isodow(days) - 1)) / 7, 2) }
+            'V' => { pad(mut out, iso_week(days).1, 2) }
+            'G' => {
+                let y = iso_week(days).0
+                if y < 0 { out.push_i64(y) } else { pad(mut out, y, 4) }
+            }
+            'c' | 'x' => {
+                push_year(mut out, c.y, 4)
+                out.push_byte('-')
+                pad(mut out, c.m, 2)
+                out.push_byte('-')
+                pad(mut out, c.d, 2)
+                if f == 'c' {
+                    out.push_byte(' ')
+                    push_time(mut out, t / SEC_US * SEC_US)
+                }
+            }
+            'X' | 'T' => { push_time(mut out, t / SEC_US * SEC_US) }
+            'z' => { push_offset(mut out, if zoned { env.tz.offset_at(div_floor(v, SEC_US)).offset_secs.to_i64() } else { 0 }) }
+            'Z' => { if zoned { out.push_str(env.tz_name) } }
+            _ => { out.push_byte('%') }
+        }
+    }
+}

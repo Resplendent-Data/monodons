@@ -1,0 +1,178 @@
+namespace monodons
+
+// The first rows in some order of joined inputs. Columns that decide neither what joins nor what comes first are read once
+// it is known which rows they are for.
+
+/// How many rows an input has at least for it to be worth opening twice.
+const TWICE_FROM: f64 = 50000.0
+
+/// The steps from `p` down to a `Star`, which comes last, without what each reads from. Nothing if there is none, or if a step
+/// on the way can fail or gives something else each time.
+fn chain_to_star(p: Plan, mut out: Vec<Plan>) -> bool {
+    if p.fail != "" || p.k != .Star && p.k != .Filter && p.k != .Project { return false }
+    for e in p.exprs {
+        let f = facts(e)
+        if f.volatile || f.sub || f.unnest || f.outers.len() > 0 || can_fail(e) { return false }
+    }
+    if p.k == .Star { return true }
+    out.push(Plan { k: p.k, exprs: p.exprs.clone(), fields: p.fields.clone(), pid: p.pid })
+    chain_to_star(p.kids[0], mut out)
+}
+fn star_under(p: Plan) -> Plan { if p.k == .Star { p.clone() } else { star_under(p.kids[0]) } }
+/// The columns below a step that those above it which `need` marks are made of.
+fn needed_below(step: Plan, need: Vec<bool>, w: u64) -> Vec<bool> {
+    let out: Vec<bool> = if step.k == .Filter { need.clone() } else { Vec.filled(w, false) }
+    for i in 0..step.exprs.len() { if step.k == .Filter || need[i] { for x in facts(step.exprs[i]).refs { out[x] = true } } }
+    out
+}
+
+/// The first `k` rows of the sort `q`, whose rows come from a `Star`, or nothing if there is little to leave for later.
+fn Run.first_joined(mut r: Run, q: Plan, k: u64) -> Option<Table> needs { Store, std.tasks.Tasks } fails { Err } {
+    if k == 0 || k > 10000 { return .None }
+    let chain: Vec<Plan> = []
+    if !chain_to_star(q.kids[0], mut chain) { return .None }
+    let p = star_under(q.kids[0])
+    let w = p.width()
+    // What has to be known of a row to tell whether it is one of the first.
+    let early: Vec<bool> = Vec.filled(q.kids[0].width(), false)
+    for s in q.sorts { for x in facts(s.e).refs { early[x] = true } }
+    for i in 0..chain.len() { early = needed_below(chain[i], early, if i + 1 < chain.len() { chain[i + 1].fields.len() } else { w }) }
+    mark_refs(p.exprs, mut early)
+    for i in 0..p.steps.len() {
+        mark_refs(p.steps[i].keys, mut early)
+        mark_refs(p.steps[i].cond, mut early)
+        for e in p.steps[i].rkeys { for x in facts(e).refs { early[p.steps[i].at + x] = true } }
+    }
+    let late: Vec<bool> = []
+    let bytes: u64 = 0
+    for i in 0..p.kids.len() {
+        let from = if i == 0 { p.id } else { p.steps[i - 1].at }
+        let rest: u64 = 0
+        for x in 0..p.kids[i].width() { if p.outs[from + x] && !early[from + x] { rest += if p.fields[from + x].ty.phys() == .I { 1 } else { 2 } } }
+        let so = rest > 1 && straight(p.kids[i]) && est(r.g, p.kids[i]) >= TWICE_FROM
+        if so { bytes += file_row(r.g, p.kids[i]) }
+        late.push(so)
+    }
+    if !late.contains(true) || k * bytes >= TOP_BYTES { return .None }
+
+    // The same join with the place of its row for each such input, and all that is read of the others.
+    let s = p.clone()
+    let to: Vec<u64> = Vec.filled(w, 0)
+    let fields: Vec<Field> = []
+    let kids: Vec<Plan> = []
+    // For each input that is read later, the slot of its places, and for the others which of their slots go where.
+    let places: Vec<u64> = Vec.filled(p.kids.len(), 0)
+    let carried: Vec<u64> = []
+    let ask: Vec<u64> = []
+    for i in 0..p.kids.len() {
+        let from = if i == 0 { p.id } else { p.steps[i - 1].at }
+        let own = fields.len()
+        for x in 0..p.kids[i].width() {
+            to[from + x] = own + x
+            fields.push(p.fields[from + x].clone())
+            if !late[i] && p.outs[from + x] {
+                carried.push(from + x)
+                ask.push(own + x)
+            }
+        }
+        if late[i] {
+            places[i] = ask.len()
+            carried.push(w)
+            ask.push(fields.len())
+            fields.push(Field { name: ROW_NUMBER, ty: t_big() })
+        }
+        kids.push(if late[i] { r.with_places(p.kids[i]) } else { p.kids[i].clone() })
+        if i == 0 { s.id = own } else {
+            s.steps[i - 1].at = own
+            if p.steps[i - 1].mark {
+                let flag = p.steps[i - 1].flag
+                to[flag] = fields.len()
+                s.steps[i - 1].flag = fields.len()
+                if p.outs[flag] {
+                    carried.push(flag)
+                    ask.push(fields.len())
+                }
+                fields.push(p.fields[flag].clone())
+            }
+        }
+    }
+    remap_all(mut s.exprs, to)
+    for x in mut s.steps {
+        remap_all(mut x.keys, to)
+        remap_all(mut x.cond, to)
+    }
+    s.outs = Vec.filled(fields.len(), true)
+    s.fields = move fields
+    s.kids = move kids
+    let top = move s
+    for i in 0..chain.len() {
+        let step = chain[chain.len() - 1 - i].clone()
+        remap_all(mut step.exprs, to)
+        if step.k == .Filter { step.fields = top.fields.clone() } else {
+            to = identity(step.exprs.len())
+            for x in mut ask {
+                step.exprs.push(e_ref(x, top.fields[x].ty))
+                step.fields.push(top.fields[x].clone())
+                x = step.exprs.len() - 1
+            }
+        }
+        step.kids = [move top]
+        top = move step
+    }
+    let sorts = q.sorts.clone()
+    let need: Vec<bool> = Vec.filled(top.width(), false)
+    for x in mut sorts {
+        remap(mut x.e, to)
+        for y in facts(x.e).refs { need[y] = true }
+    }
+    for x in ask { need[x] = true }
+    let none: Vec<Vec<bool>> = []
+    let slim = move top
+    let m = prune(mut slim, need, mut none)
+    for x in mut sorts { remap(mut x.e, m) }
+    let ps = r.pipes(slim)?
+    let rest: Vec<Part> = []
+    let .Some((c, _)) = r.top(ps, sorts, slim.types(), k, mut rest)? else { return .None }
+
+    let cols: Vec<Col> = []
+    for f in p.fields { cols.push(Col.nulls(f.ty, c.n)) }
+    for i in 0..ask.len() { if carried[i] < w { cols[carried[i]] = c.cols[m[ask[i]]].clone() } }
+    for i in 0..p.kids.len() { if late[i] {
+        let from = if i == 0 { p.id } else { p.steps[i - 1].at }
+        let kw = p.kids[i].width()
+        let left = unasked(p.kids[i])
+        let at = prune_tight(mut left, p.outs[from..from + kw].to_vec(), mut none)
+        let got = r.rows_once(left, c.cols[m[ask[places[i]]]])?
+        for x in 0..kw { if p.outs[from + x] { cols[from + x] = got.cols[at[x]].clone() } }
+    } }
+    let out = Chunk { n: c.n, cols }
+    for i in 0..chain.len() {
+        let step = chain[chain.len() - 1 - i]
+        if step.k == .Project { out = apply(Op.Project(step.exprs.clone()), move out, r.g.env)? }
+    }
+    .Some(table_of(q.kids[0].types(), move out))
+}
+/// The rows of an `unasked` plan at these places, of which some may come several times and some be null, which gives nulls.
+fn Run.rows_once(mut r: Run, p: Plan, at: Col) -> Chunk needs { Store, std.tasks.Tasks } fails { Err } {
+    let all: Vec<u64> = []
+    for i in 0..at.n { if at.is_ok(i) { all.push(at.i[at.at(i)].to_u64()) } }
+    std.slice.sort_unstable(mut all)
+    let own: Vec<u64> = []
+    for x in all { if own.len() == 0 || own[own.len() - 1] != x { own.push(x) } }
+    let t = empty_table(p.types())
+    for c in move r.rows_at(p, own)? {
+        t.n += c.n
+        t.chunks.push(move c)
+    }
+    balanced("rows that are read later", own.len(), t.n)?
+    let c = t.whole()
+    let sel: Vec<u32> = Vec.with_capacity(at.n)
+    let gaps = false
+    for i in 0..at.n { if at.is_ok(i) { sel.push(lower_place(own, at.i[at.at(i)].to_u64()).to_u32()) } else {
+        sel.push(SKIP)
+        gaps = true
+    } }
+    let out = Chunk { n: at.n, cols: Vec.with_capacity(c.cols.len()) }
+    for x in c.cols { out.cols.push(take_or_null(x, sel, gaps)) }
+    out
+}

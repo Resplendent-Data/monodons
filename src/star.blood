@@ -1,0 +1,1117 @@
+namespace monodons
+
+// Joining one stream of rows to many stored inputs. Rows stay as row numbers into each input until the end, so a
+// column is gathered once, for the rows that survive everything.
+
+/// Pairs a join step makes before the next step gets to work on them.
+const BATCH: u64 = 65536
+const INF: f64 = 1.0e300
+
+struct StarStep {
+    j: Join
+    /// Key and condition expressions over just the columns listed beside them.
+    keys: Vec<Expr>
+    kslots: Vec<u64>
+    cond: Vec<Expr>
+    cslots: Vec<u64>
+    /// What the ways of the join read, if it has any; keys read `kslots` of these rows too.
+    wslots: Vec<u64> = []
+    /// Which filters every pair meets that is found that way, and whether it meets the conditions.
+    met: Vec<u64> = []
+    fits: bool = false
+    at: u64
+    flag: u64
+    /// Inputs that must be joined first; 0 is the stream itself and `s + 1` is step `s`.
+    needs: Vec<u64>
+    /// No left row matches twice, so the step can move freely without changing the order of the output.
+    uniq: bool
+    /// It changes nothing: a left join of that kind whose columns nobody reads.
+    idle: bool = false
+    fan: f64
+    /// Which of the stored columns are not stored.
+    out: Option<Outside> = .None
+    /// Which step of the plan's star it is.
+    no: u64 = 0
+    /// How many rows each stored one stands for, if it does: at most one column, whose slot comes after all others.
+    weight: Vec<Col> = []
+}
+
+/// `late` conditions can fail, so they wait until the joins have dropped what they will.
+struct StarFilter { es: Vec<Expr>, slots: Vec<u64>, needs: Vec<u64>, late: bool }
+
+pub struct Star {
+    steps: Vec<StarStep>
+    filters: Vec<StarFilter>
+    /// The slot of the stream's first column, and how many it has.
+    at: u64
+    w: u64
+    types: Vec<Type>
+    outs: Vec<bool>
+    /// Which input fills each slot.
+    from: Vec<u64>
+    /// Steps a condition waits for. Taking those first drops rows before the rest can multiply them.
+    waits: Vec<Vec<u64>>
+    /// Steps that can match a row twice, in the order they always run, so that results come out in the same order every time.
+    fixed: Vec<u64>
+    /// Whether the rows are only added up.
+    adds: bool = false
+    /// What fills the last slots: a value for each stored row of the input they are of, and one for when there is none.
+    made: Vec<Col> = []
+    /// Whether another star goes on with the rows.
+    part: bool = false
+    /// How many rows come of each one of the stream, all in all, if somebody has tried.
+    grows: f64 = -1.0
+    /// How many rows the stream has, about.
+    comes: f64 = 0.0
+    /// How many of the last slots are weights.
+    more: u64 = 0
+}
+
+/// Rows part of the way through a star, as row numbers into each input joined so far.
+pub struct Frame {
+    n: u64
+    idx: Vec<Vec<u32>>
+    have: Vec<bool>
+    /// Whether the stream's rows are still all there, in order; then `idx[0]` is empty.
+    whole: bool
+    gaps: Vec<bool>
+    marks: Vec<Col>
+    did: Vec<bool>
+    /// Filters, and after them steps, that fail for one of the rows and wait for the others, which may drop it. Empty when none does.
+    held: Vec<bool> = []
+    /// In the middle of step `by` - 1, which goes on at this row. Not when `by` is 0.
+    next: u64 = 0
+    by: u64 = 0
+}
+
+/// Rewrites expressions to read only the columns they use, and lists those.
+fn compact(es: Vec<Expr>, w: u64) -> (Vec<Expr>, Vec<u64>) {
+    let slots = facts_in(es).refs
+    let m: Vec<u64> = Vec.filled(w, 0)
+    for i in 0..slots.len() { m[slots[i]] = i }
+    let out = es.clone()
+    remap_all(mut out, m)
+    (out, slots)
+}
+
+fn Star.needs_of(s: Star, slots: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in slots { if !out.contains(s.from[x]) { out.push(s.from[x]) } }
+    out
+}
+
+fn Run.star_of_inputs(r: Run, p: Plan, move builds: Vec<Table>, ps: Vec<Pipe>) -> Star needs { Store, std.tasks.Tasks } fails { Err } {
+    let w = p.width()
+    let s = Star { steps: [], filters: [], at: p.id, w: p.kids[0].width(), types: p.types(), outs: p.outs.clone(), from: Vec.filled(w, 0), waits: [], fixed: [], adds: p.adds }
+    for i in 0..p.steps.len() {
+        let t = p.steps[i]
+        for k in t.at..t.at + p.kids[i + 1].width() { s.from[k] = i + 1 }
+        if t.mark { s.from[t.flag] = i + 1 }
+    }
+    let i: u64 = 0
+    for b in move builds {
+        let t = p.steps[i]
+        let (keys, kslots) = compact(t.keys, w)
+        let (cond, cslots) = compact(t.cond, w)
+        let q = Plan { k: .Join, exprs: t.keys.clone(), rkeys: t.rkeys.clone(), cond: t.cond.clone(), jk: t.jk, mark: t.mark, null_aware: t.null_aware, single: t.single }
+        let j = r.with_two(r.join_of(move q, move b)?, t.at)?
+        let needs = s.needs_of(kslots)
+        for x in s.needs_of(cslots) { if x != i + 1 && !needs.contains(x) { needs.push(x) } }
+        let one = t.jk == .Semi || t.jk == .Anti || t.mark || t.single
+        let n = j.rows.n
+        let uniq = one || (j.distinct == n && t.rkeys.len() > 0) || n <= 1
+        let fan = if one { 0.6 } else if t.rkeys.len() == 0 { n.to_f64() * (if t.cond.len() > 0 { 0.25 } else { 1.0 }) } else if j.distinct == 0 { 0.0 } else { n.to_f64() / j.distinct.to_f64() }
+        // Not every key that is asked for is stored.
+        if !one && t.jk != .Left && t.rkeys.len() > 0 { fan = fan * (j.distinct.to_f64() / t.dom.max(1.0)).min(1.0) }
+        if t.jk == .Left || t.mark || t.single { fan = fan.max(1.0) }
+        s.steps.push(StarStep { j, keys, kslots, cond, cslots, at: t.at, flag: t.flag, needs, uniq, fan, no: i })
+        i += 1
+    }
+    let es = p.exprs.clone()
+    arrange(mut es)
+    for e in es {
+        let one: Vec<Expr> = []
+        one.push(e.clone())
+        let (own, slots) = compact(one, w)
+        let needs = s.needs_of(slots)
+        s.filters.push(StarFilter { es: own, slots, needs, late: can_fail(e) })
+    }
+    let left = est(r.g, p.kids[0])
+    for i in 0..s.steps.len() { if !p.steps[i].null_aware {
+        // Whatever does not itself wait for this step may say where to look.
+        let conds = p.steps[i].cond.clone()
+        if p.steps[i].jk == .Inner && !p.steps[i].mark { for e in es { conds.push(e.clone()) } }
+        if conds.len() == 0 { continue }
+        let open: Vec<bool> = Vec.filled(w, true)
+        for x in 0..s.steps.len() {
+            let on: Vec<u64> = []
+            s.closure(x + 1, mut on)
+            if on.contains(i) { for k in 0..w { if s.from[k] == x + 1 { open[k] = false } } }
+        }
+        r.ways_of(mut s.steps[i].j, conds, p.steps[i].at, open, left)?
+        if s.steps[i].j.ways.len() == 0 { continue }
+        for k in p.steps[i].cond.len()..conds.len() { if s.steps[i].j.ways[0].has_met(conds[k]) { s.steps[i].met.push(k - p.steps[i].cond.len()) } }
+        s.steps[i].fits = p.steps[i].cond.all({ e => s.steps[i].j.ways[0].has_met(e) })
+        // The left side's expressions read just the columns they use, as keys do.
+        let (small, slots) = compact(s.steps[i].j.ways[0].exprs(), w)
+        s.steps[i].j.ways[0].put_exprs(small)
+        for x in s.needs_of(slots) { if !s.steps[i].needs.contains(x) { s.steps[i].needs.push(x) } }
+        s.steps[i].wslots = move slots
+        let fan = s.steps[i].fan
+        s.steps[i].fan = fan.min(s.steps[i].j.ways[0].fan(fan).max(if p.steps[i].jk == .Left { 1.0 } else { 0.0 }))
+    } }
+    r.thin_out(mut s, left)?
+    if p.often { r.once_each(mut s, left)? }
+    r.try_steps(mut s, ps)
+    s.settle()
+    s
+}
+/// Settles in which order the steps go that multiply rows.
+fn Star.settle(mut s: Star) {
+    s.waits = []
+    s.fixed = []
+    for i in 0..s.steps.len() {
+        let t = s.steps[i]
+        let idle = t.uniq && t.j.p.jk == .Left && !t.j.p.mark && !t.j.p.single && t.weight.len() == 0 && t.cond.len() == 0 && t.keys.all({ e => discardable(e) })
+        if s.steps.any({ q => q.needs.contains(i + 1) }) || s.filters.any({ f => f.needs.contains(i + 1) }) { idle = false }
+        for k in 0..s.outs.len() { if s.outs[k] && s.from[k] == i + 1 { idle = false } }
+        s.steps[i].idle = idle
+    }
+    for f in s.filters {
+        let wait: Vec<u64> = []
+        for x in f.needs { s.closure(x, mut wait) }
+        if wait.len() > 0 && !f.late { s.waits.push(move wait) }
+    }
+    // Steps that drop rows wait for others just as conditions do.
+    for i in 0..s.steps.len() { if s.steps[i].uniq && s.steps[i].fan < 1.0 {
+        let wait: Vec<u64> = []
+        for x in s.steps[i].needs { s.closure(x, mut wait) }
+        if wait.len() > 0 && s.waits.find_index({ w => w == wait }) is .None { s.waits.push(move wait) }
+    } }
+    // A dry run settles the order of the steps that multiply rows.
+    let f = s.begin(0)
+    let none: Vec<u64> = Vec.filled(s.steps.len() * 2, 0)
+    while s.choose(f, none) is .Some(k) {
+        f.have[k + 1] = true
+        if !s.steps[k].uniq { s.fixed.push(k) }
+    }
+}
+/// The column of the stream that is in a slot. Its weights come after the others.
+fn Star.place(s: Star, slot: u64) -> u64 { if slot + s.more < s.types.len() { slot - s.at } else { s.w } }
+
+/// Where a key has several stored rows, those that a later step drops whatever row they are joined to are left out at once.
+/// One of a key's rows stays even then, or a left join would take it that there is none.
+fn Run.thin_out(r: Run, mut s: Star, left: f64) needs { Store } fails { Err } {
+    for i in 0..s.steps.len() {
+        let t = s.steps[i]
+        let n = t.j.rows.n
+        if t.uniq || t.j.ways.len() > 0 || t.j.p.mark || t.j.p.single || n > THIN_MOST || left * t.fan < n.to_f64() { continue }
+        if !(t.j.p.jk == .Inner || t.j.p.jk == .Left && t.cond.len() == 0) || !t.j.in_runs() { continue }
+        let pass: Vec<u8> = []
+        for x in s.filters { if !x.late && x.needs.len() == 1 && x.needs[0] == i + 1 {
+            let es = x.es.clone()
+            let to: Vec<u64> = []
+            for k in x.slots { to.push(k - t.at) }
+            remap_all(mut es, to)
+            if select_rows(es, t.j.rows, r.g.env)? is .Some(sel) { only_these(mut pass, sel, n) }
+        } }
+        for k in 0..s.steps.len() {
+            let q = s.steps[k]
+            if q.needs.len() != 1 || q.needs[0] != i + 1 || !q.uniq || q.j.p.mark || q.j.p.single || q.cond.len() > 0 || q.j.ways.len() > 0 { continue }
+            if !(q.j.p.jk == .Semi || q.j.p.jk == .Inner) || q.keys.len() == 0 { continue }
+            let es = q.keys.clone()
+            let to: Vec<u64> = []
+            for x in q.kslots { to.push(x - t.at) }
+            remap_all(mut es, to)
+            let ks: Vec<Val> = []
+            let bad = try { for e in es { ks.push(eval(e, t.j.rows, r.g.env)?) } }
+            // Whether that is an error depends on which rows get there.
+            if bad is .Err(_) { continue }
+            let li: Vec<u32> = []
+            let ri: Vec<u32> = []
+            if q.j.rows.n > 0 { let _ = q.j.look(ks, t.j.rows, 0xFFFFFFFFFFFFFFFF, mut li, mut ri) }
+            only_these(mut pass, li, n)
+        }
+        if pass.len() == 0 { continue }
+        let left_over = s.steps[i].j.thin(pass)
+        s.steps[i].uniq = left_over == s.steps[i].j.distinct
+        s.steps[i].fan = s.steps[i].fan * left_over.to_f64() / n.to_f64()
+        if s.steps[i].j.p.jk == .Left { s.steps[i].fan = s.steps[i].fan.max(1.0) }
+    }
+}
+/// Up to how many stored rows are looked at for that, on one thread.
+const THIN_MOST: u64 = 4000000
+fn only_these(mut pass: Vec<u8>, sel: [u32], n: u64) {
+    let own: Vec<u8> = Vec.filled(n, 0)
+    for x in sel { own[x.to_u64()] = 1 }
+    if pass.len() == 0 { pass = move own } else { for k in 0..n { pass[k] = pass[k] & own[k] } }
+}
+/// Asks the first rows of the stream how many partners they find in the inputs that can have several. Their order is settled
+/// for good before the first row, and with keys that are not spread evenly counts of them say little about that.
+fn Run.try_steps(r: Run, mut s: Star, ps: Vec<Pipe>) needs { Store } {
+    let ask: Vec<u64> = []
+    for i in 0..s.steps.len() {
+        let t = s.steps[i]
+        if !t.uniq && t.j.ways.len() == 0 && t.needs.find_index({ x => x > 0 }) is .None && (t.keys.len() > 0 || t.cond.len() > 0 && t.j.rows.n * 32 <= LOOKED_AT) { ask.push(i) }
+    }
+    if ask.len() == 0 || s.steps.len() < 2 { return }
+    let .Some(base) = r.first_chunk(ps) else { return }
+    if base.n == 0 { return }
+    let f = s.begin(base.n)
+    for i in ask {
+        if (try s.partners(i, f, base, r.g.env)) is .Ok(n) {
+            // None among so few is not none at all.
+            s.steps[i].fan = n.max(if s.steps[i].j.p.jk == .Left { 1.0 } else { 1.0 / TRIED.to_f64() })
+        }
+    }
+}
+const TRIED: u64 = 1024
+/// How many pairs of rows are looked at to tell how many meet the conditions of a join without keys.
+const LOOKED_AT: u64 = 8192
+/// How many rows step `i` makes of each of the frame's, about. What its conditions say only counts where it has no keys.
+fn Star.partners(s: Star, i: u64, f: Frame, base: Chunk, env: Env) -> f64 needs { Store } fails { Err } {
+    let t = s.steps[i]
+    let c = s.load_all(f, base, t.kslots)
+    let ks: Vec<Val> = []
+    for e in t.keys { ks.push(eval(e, c, env)?) }
+    let li: Vec<u32> = []
+    let ri: Vec<u32> = []
+    let n: u64 = 0
+    if ks.len() > 0 { n = t.j.look(ks, c, BATCH, mut li, mut ri) } else if t.j.rows.n > 0 {
+        n = f.n.min_with(LOOKED_AT / t.j.rows.n)
+        for q in 0..n { for k in 0..t.j.rows.n {
+            li.push(q.to_u32())
+            ri.push(k.to_u32())
+        } }
+        let cols: Vec<Col> = []
+        for x in t.cslots { cols.push(if s.from[x] == i + 1 { t.j.rows.cols[x - t.at].take(ri) } else { s.load(f, base, x).take(li) }) }
+        if select_rows(t.cond, Chunk { n: li.len(), cols }, env)? is .Some(sel) { li = take_u(li, sel) }
+    }
+    let made = li.len()
+    if t.j.p.jk == .Left {
+        // A row that finds nothing stays.
+        made += n
+        for k in 0..li.len() { if k == 0 || li[k] != li[k - 1] { made -= 1 } }
+    }
+    made.to_f64() / n.max_with(1).to_f64()
+}
+/// The first rows of some pipes, which stay to be read, or nothing if that is more than a look at a table or file.
+fn Run.first_chunk(r: Run, ps: Vec<Pipe>) -> Option<Chunk> needs { Store } {
+    if ps.len() == 0 || r.g.env.rolls != 0 { return .None }
+    let p = ps[0]
+    if p.morsels == 0 || p.far is .Some(_) || p.tells.len() > 0 { return .None }
+    if p.src is .Tab(id) { if p.ops.len() == 0 && p.skip == 0 && r.tables[id].chunks.len() > 0 { return .Some(r.tables[id].chunks[0].some_of(TRIED)) } }
+    if !(p.src is .Scan { path: _, meta: _, groups: _, cols: _, filters: _, outs: _ }) { return .None }
+    for id in p.ops { match r.ops[id] {
+        .Project(_) | .Filter(_) => {}
+        _ => { return .None }
+    } }
+    let w = Walk.new()
+    w.quiet = true
+    let was = r.prof.before_sample()
+    let got = try r.pull(ps, Feed.new(0), 1, mut w)
+    r.let_go(mut w)
+    // Whoever reads them again counts them.
+    r.prof.forget_sample(was)
+    let .Some(c) = got.ok() ?? .None else { return .None }
+    .Some(c.some_of(TRIED))
+}
+/// Joined rows come in the order of the stream. When there are many more of them, and it alone says how they are sorted, the
+/// stream is sorted instead, and this returns true.
+fn Run.sort_first(mut r: Run, mut ps: Vec<Pipe>, p: Plan, mut s: Star, by: Vec<Sort>) -> bool needs { Store, std.tasks.Tasks } {
+    let q = Plan { k: .Sort, fields: p.kids[0].fields.clone(), pid: p.pid }
+    for x in by {
+        if !steady(x.e) { return false }
+        let .Some(e) = over_only(x.e, p.id, p.kids[0].width()) else { return false }
+        let own = x.clone()
+        own.e = move e
+        q.sorts.push(move own)
+    }
+    if s.grows < 0.0 { s.grows = r.growth(mut s, ps) }
+    if s.grows < 2.0 { return false }
+    let used = r.used.load(.Relaxed)
+    let kept = r.kept
+    // A key can fail on a row that the joins drop.
+    let .Ok(out) = (try r.sort_pipes(ps, q, false, std.u64.MAX)) else {
+        r.used.store(used, .Relaxed)
+        return false
+    }
+    r.used_up(ps)
+    r.settle_at(used, kept)
+    ps = move out
+    r.deal_out(mut ps, s.grows)
+    true
+}
+/// The same for joined rows that grouping `p` takes, going by how many the inputs make of each. Every piece has groups of its
+/// own, so there must be few of them, and little to keep for each.
+fn Run.deal_wide(mut r: Run, mut ps: Vec<Pipe>, p: Plan) {
+    if r.threads < 2 || ps.len() != 1 || ps[0].morsels != 1 { return }
+    let .Tab(id) = ps[0].src else { return }
+    let each: f64 = 1.0
+    for x in ps[0].ops { if r.ops[x] is .Star(s) { each = each * s.rows_made(1.0) } }
+    let made = each * r.tables[id].n.to_f64()
+    if each < 2.0 || made < BATCH.to_f64() / 2.0 || p.aggs.find_index({ a => a.distinct || !weighs(a) && !deaf(a) }) is .Some(_) { return }
+    if p.exprs.len() > 0 && groups_of(r.g, p.kids[0], p.exprs, est(r.g, p.kids[0])) * 256.0 > made { return }
+    r.deal_out(mut ps, each)
+}
+/// Cuts a stream that is one piece of a stored table into several, each of which makes a good number of rows, `each` for one of
+/// the stream: one worker would make all that comes of so few. Not where a join has already counted its morsels.
+fn Run.deal_out(mut r: Run, mut ps: Vec<Pipe>, each: f64) {
+    if r.threads < 2 || ps.len() != 1 || ps[0].morsels != 1 || ps[0].skip > 0 || ps[0].pick is .Some(_) || ps[0].tells.len() > 0 { return }
+    let .Tab(id) = ps[0].src else { return }
+    if r.tables[id].chunks.len() != 1 { return }
+    let n = r.tables[id].chunks[0].n
+    let step = (n / (r.threads * 4)).max_with((BATCH.to_f64() / 4.0 / each.max(1.0)).to_u64()).max_with(1)
+    if step >= n { return }
+    // Others may read the same table, so it stays as it is.
+    let cs: Vec<Chunk> = []
+    let at: u64 = 0
+    while at < n {
+        let to = (at + step).min_with(n)
+        cs.push(r.tables[id].chunks[0].rows(at, to))
+        at = to
+    }
+    let t = empty_table(r.tables[id].types.clone())
+    t.n = n
+    t.chunks = move cs
+    let m = t.chunks.len()
+    ps[0].src = Src.Tab(r.add_table(move t))
+    ps[0].morsels = m
+}
+/// How many rows a star makes of each of a few of the stream's, or 0 where that takes more than a look. Few of them do where
+/// each finds thousands, and only which rows go together is looked up.
+fn Run.growth(r: Run, mut s: Star, ps: Vec<Pipe>) -> f64 needs { Store } {
+    if s.fixed.len() == 0 { return 0.0 }
+    let .Some(base) = r.first_chunk(ps) else { return 0.0 }
+    let outs = std.mem.replace(mut s.outs, Vec.filled(s.types.len(), false))
+    let (made, all) = s.made_of(base.some_of(TRIED / 16), r.g.env)
+    if all && made * 16.0 < GROWN { made = s.made_of(base, r.g.env).0 } else if !all { made = s.made_of(base.some_of(4), r.g.env).0 }
+    s.outs = move outs
+    made
+}
+const GROWN: f64 = 4096.0
+/// How many rows come of each of these, and whether all have been tried: it stops at some.
+fn Star.made_of(s: Star, move base: Chunk, env: Env) -> (f64, bool) needs { Store } {
+    let n = base.n.max_with(1).to_f64()
+    let frames: Vec<Frame> = []
+    frames.push(s.begin(base.n))
+    let tally: Vec<u64> = Vec.filled(s.steps.len() * 2 + 2, 0)
+    let raw: Option<Unread> = .None
+    let made: f64 = 0.0
+    while made < (BATCH * 4).to_f64() {
+        let .Ok(x) = (try s.step(mut frames, mut base, mut raw, mut tally, env, [], 0, false, false)) else { return (0.0, true) }
+        let .Some(c) = x else { return (made / n, true) }
+        made += c.n.to_f64()
+    }
+    (made / n, false)
+}
+/// Up to `most` rows, from all over the chunk.
+fn Chunk.some_of(c: Chunk, most: u64) -> Chunk {
+    if c.n <= most { return c.clone() }
+    let sel: Vec<u32> = Vec.with_capacity(most)
+    for i in 0..most { sel.push((i * c.n / most).to_u32()) }
+    let cols: Vec<Col> = Vec.with_capacity(c.cols.len())
+    for x in c.cols { cols.push(x.take(sel)) }
+    Chunk { n: most, cols }
+}
+
+/// Adds the steps that have to be taken before input `x` is there, itself included.
+fn Star.closure(s: Star, x: u64, mut out: Vec<u64>) {
+    if x == 0 || out.contains(x - 1) { return }
+    out.push(x - 1)
+    for y in s.steps[x - 1].needs { s.closure(y, mut out) }
+}
+
+fn ready(needs: Vec<u64>, have: Vec<bool>) -> bool {
+    for x in needs { if !have[x] { return false } }
+    true
+}
+
+/// The next step to take. `tally` holds rows in and out of each step so far.
+///
+/// What counts is how much a step changes the number of rows for the work it makes. A step that multiplies rows is worth taking
+/// before others that do if conditions or further steps wait for it which drop most of them again, so those count with it.
+fn Star.choose(s: Star, f: Frame, tally: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let low: f64 = 0.0
+    let turn: Option<u64> = .None
+    for k in s.fixed { if turn is .None && !f.have[k + 1] { turn = .Some(k) } }
+    let boost: Vec<f64> = Vec.filled(s.steps.len(), INF)
+    for w in s.waits {
+        // The steps of `w` still missing one after the other, and then everything that waits for no others.
+        let have = f.have.clone()
+        let n: f64 = 1.0
+        let work: f64 = 0.0
+        for k in w { if !f.have[k + 1] {
+            work += n
+            n = n * s.fan_of(k, tally)
+            work += n
+            have[k + 1] = true
+        } }
+        if work == 0.0 { continue }
+        for x in s.filters { if !x.late && !ready(x.needs, f.have) && ready(x.needs, have) { n = n * 0.25 } }
+        for k in 0..s.steps.len() { if !have[k + 1] && s.steps[k].uniq && !ready(s.steps[k].needs, f.have) && ready(s.steps[k].needs, have) { n = n * s.fan_of(k, tally).min(1.0) } }
+        let r = (n - 1.0) / work
+        let next: Option<u64> = .None
+        let least: Option<f64> = .None
+        for k in w { if s.may_be_next(k, f, turn) {
+            if next is .Some(b) {
+                let was = least ?? s.work_from(b, w, f, tally)
+                let now = s.work_from(k, w, f, tally)
+                least = .Some(was.min(now))
+                if was < now || was == now && b < k { continue }
+            }
+            next = .Some(k)
+        } }
+        if next is .Some(k) { boost[k] = boost[k].min(r) }
+    }
+    for i in 0..s.steps.len() {
+        if !s.may_be_next(i, f, turn) { continue }
+        let n = s.fan_of(i, tally)
+        let r = ((n - 1.0) / (n + 1.0)).min(boost[i])
+        if best is .None || r < low {
+            best = .Some(i)
+            low = r
+        }
+    }
+    best
+}
+/// Whether step `k` can be taken now. Of those that multiply rows only the one whose `turn` it is can.
+fn Star.may_be_next(s: Star, k: u64, f: Frame, turn: Option<u64>) -> bool {
+    !f.have[k + 1] && ready(s.steps[k].needs, f.have) && (s.steps[k].uniq || (turn ?? k) == k)
+}
+/// How many rows are looked at for each of the frame's when `k` goes first of the steps in `w` that are missing. One without keys looks at all it has.
+fn Star.work_from(s: Star, k: u64, w: Vec<u64>, f: Frame, tally: Vec<u64>) -> f64 {
+    let have = f.have.clone()
+    let n: f64 = 1.0
+    let work: f64 = 0.0
+    for q in 0..w.len() + 1 {
+        let i = if q == 0 { k } else { w[q - 1] }
+        if have[i + 1] { continue }
+        let j = s.steps[i].j
+        work += n * (if j.p.rkeys.len() == 0 && j.ways.len() == 0 { j.rows.n.to_f64() } else { 1.0 })
+        n = n * s.fan_of(i, tally)
+        have[i + 1] = true
+        for x in s.filters { if !x.late && x.needs.contains(i + 1) && ready(x.needs, have) { n = n * 0.25 } }
+        work += n
+    }
+    work
+}
+/// How many rows step `k` makes of one, as far as known by now.
+fn Star.fan_of(s: Star, k: u64, tally: Vec<u64>) -> f64 {
+    if s.steps[k].uniq && tally[2 * k] > 1000 { tally[2 * k + 1].to_f64() / tally[2 * k].to_f64() } else { s.steps[k].fan }
+}
+
+/// A column of a step's rows; the one after them has their weights.
+fn StarStep.col(t: StarStep, k: u64) -> view Col from { t } { if k < t.j.rows.cols.len() { t.j.rows.cols[k] } else { t.weight[0] } }
+/// One column for the frame's rows.
+fn Star.load(s: Star, f: Frame, base: Chunk, slot: u64) -> Col {
+    let src = s.from[slot]
+    if src == 0 {
+        let c = base.cols[s.place(slot)]
+        return if f.whole { c.clone() } else { take_run(c, f.idx[0]) }
+    }
+    let t = s.steps[src - 1]
+    if t.j.p.mark && slot == t.flag { return f.marks[src - 1].clone() }
+    let own = s.types.len() - s.made.len()
+    if slot >= own {
+        let c = s.made[slot - own]
+        if !f.gaps[src] { return take_run(c, f.idx[src]) }
+        let at: Vec<u32> = Vec.with_capacity(f.n)
+        let none = (c.n - 1).to_u32()
+        for x in f.idx[src] { at.push(if x == SKIP { none } else { x }) }
+        return take_run(c, at)
+    }
+    let c = t.col(slot - t.at)
+    if t.j.rows.n == 0 { return Col.nulls(c.ty, 1).repeated(f.n) }
+    if t.j.rows.n == 1 && !f.gaps[src] {
+        return c.to_owned().repeated(f.n)
+    }
+    if !f.gaps[src] { return take_run(c, f.idx[src]) }
+    if matched(f.idx[src]) == 0 { return Col.nulls(c.ty, f.n) }
+    if told_often(c, f.idx[src]) { coded(c, f.idx[src]) } else { take_or_null(c, f.idx[src], true) }
+}
+/// Whether to hand out rows of a column as codes for its texts, because every text comes several times and is no short one. The texts are
+/// copied for that, so where they are long the rows have to take more than all of them: they may find none, or only the short ones.
+fn told_often(c: Col, sel: [u32]) -> bool {
+    if c.ty.phys() != .S || c.konst || c.dict || c.kids.len() > 0 || c.n == 0 || c.n * 4 > sel.len || c.b.len() < c.n * 16 { return false }
+    if c.b.len() <= sel.len * 32 { return true }
+    let off: [u32] = c.off
+    let n: u64 = 0
+    for i in sel { if i != SKIP { n += (off[i.to_u64() + 1] - off[i.to_u64()]).to_u64() } }
+    n >= c.b.len() * 2
+}
+fn matched(sel: [u32]) -> u64 {
+    let n: u64 = 0
+    for i in sel { n += if i != SKIP { 1 } else { 0 } }
+    n
+}
+/// Missing rows have a text of their own, an empty one.
+fn coded(c: Col, sel: [u32]) -> Col {
+    let r = Col { ty: c.ty.clone(), n: sel.len, dict: true, off: c.off.clone(), b: c.b.clone(), codes: Vec.with_capacity(sel.len) }
+    r.off.push(place(c.b.len()))
+    let none = (r.off.len() - 2).to_u32()
+    let gaps = c.ok.len() > 0
+    for i in sel {
+        if i == SKIP { gaps = true }
+        r.codes.push(if i == SKIP { none } else { i })
+    }
+    if gaps { r.ok = Vec.with_capacity(sel.len) }
+    if gaps { for i in sel { r.ok.push(if i == SKIP { 0 } else if c.ok.len() > 0 { c.ok[i.to_u64()] } else { 1 }) } }
+    r
+}
+/// Fewer rows are taken one by one before it is told that they are all the same.
+const RUN: u64 = 64
+/// `Col.take`, which gives a constant where that is one row over and over, and the column itself where those are all its rows, unless it
+/// is in pieces, which nobody but a join can read.
+fn take_run(c: Col, sel: Vec<u32>) -> Col {
+    let n = sel.len()
+    if n < RUN || c.konst { return c.take(sel) }
+    if sel[0] == sel[n - 1] && sel[0] == sel[n / 2] {
+        let other: u32 = 0
+        for x in sel { other = other | (x ^ sel[0]) }
+        if other == 0 {
+            return c.take([sel[0]]).repeated(n)
+        }
+    }
+    if n == c.n && !c.apart() && sel[0] == 0 && sel[n - 1].to_u64() == n - 1 && is_identity(sel, n) { return c.clone() }
+    if told_often(c, sel) { return coded(c, sel) }
+    // Rows that find many keep one copy of their text for all of these.
+    if c.ty.phys() == .S && c.kids.len() == 0 && !c.dict { if long_runs(sel) is .Some((firsts, codes)) {
+        let d = c.take(firsts)
+        let ok = if d.ok.len() > 0 { take_b(d.ok, codes) } else { [] }
+        return Col { ty: d.ty.clone(), n, dict: true, off: std.mem.take(mut d.off), b: std.mem.take(mut d.b), codes, ok }
+    } }
+    c.take(sel)
+}
+/// The first of each run of the same row, and for every row its run, if those are long.
+fn long_runs(sel: [u32]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let n = sel.len()
+    let a = sel[0..n - 1]
+    let b = sel[1..n]
+    let more: u32 = 0
+    for i in 0..n - 1 { more += if a[i] != b[i] { 1 } else { 0 } }
+    if more.to_u64() * 4 > n { return .None }
+    let firsts: Vec<u32> = Vec.with_capacity(more.to_u64() + 1)
+    let codes: Vec<u32> = Vec.with_capacity(n)
+    firsts.push(sel[0])
+    codes.push(0)
+    let k: u32 = 0
+    for i in 1..n {
+        if sel[i] != sel[i - 1] {
+            k += 1
+            firsts.push(sel[i])
+        }
+        codes.push(k)
+    }
+    .Some((firsts, codes))
+}
+/// Puts columns of the frame's rows straight into an Arrow array. Nothing when that would be too large for one.
+fn Star.hand_out(s: Star, f: Frame, base: Chunk, raw: Option<Unread>, slots: Vec<u64>, whose: u64, views: bool) -> Option<Chunk> needs { Store } {
+    let at = Store.early(whose)
+    let own: Option<Vec<u32>> = if raw is .Some(u) { if u.rows is .Some(rows) { .Some(if f.whole { rows.clone() } else { take_u(rows, f.idx[0]) }) } else { .None } } else { .None }
+    Store.out_root(at, f.n, slots.len(), if views { 1 } else { 0 })
+    if f.n * slots.len() >= 32768 { Store.out_room(at, f.n * slots.len() * 24 + 65536) }
+    let size: u64 = 0
+    for k in slots {
+        let src = s.from[k]
+        let most = OUT_MOST * 2 - size
+        let n: i64 = NOT_SO
+        if src == 0 { if raw is .Some(u) { if u.at[k - s.at] != 0 {
+            n = if own is .Some(rows) { Store.out_pass(at, u.path, u.at[k - s.at], u.from, false, most, rows) } else if f.whole { Store.out_pass(at, u.path, u.at[k - s.at], u.from, true, f.n, []) } else { Store.out_pass(at, u.path, u.at[k - s.at], u.from, false, most, f.idx[0]) }
+            // Rows of pandas are copied even when all of them stay.
+            if n == NOT_SO { n = Store.out_pass(at, u.path, u.at[k - s.at], u.from, false, most, range_u(0, f.n)) }
+        } }
+        if n == NOT_SO { if !f.whole { n = pick_out(at, base.cols[k - s.at], f.idx[0], false, most) } } } else {
+            let t = s.steps[src - 1]
+            if t.out_of(k) is .Some(z) { n = Store.out_reach(at, z.0, z.1, f.idx[src], f.gaps[src], most) } else if !(t.j.p.mark && k == t.flag) && k + s.made.len() < s.types.len() && (t.j.rows.n > 1 || f.gaps[src]) { n = pick_out(at, t.j.rows.cols[k - t.at], f.idx[src], f.gaps[src], most) }
+        }
+        if n == NOT_SO { n = if src == 0 && f.whole { whole_out(at, base.cols[k - s.at], most) } else { whole_out(at, s.load(f, base, k), most) } }
+        if n < 0 || n.to_u64() > most {
+            Store.out_drop(at)
+            return .None
+        }
+        size += n.to_u64()
+    }
+    .Some(Chunk { n: f.n, cols: [], out: at, size })
+}
+/// The table and the field that a slot is read from, if it is not stored.
+fn StarStep.out_of(t: StarStep, slot: u64) -> Option<(str, u64)> {
+    if t.out is .Some(x) { if slot - t.at < x.field.len() && x.field[slot - t.at] > 0 { return .Some((x.path.clone(), x.field[slot - t.at] - 1)) } }
+    .None
+}
+fn whole_out(at: u64, c: Col, most: u64) -> i64 needs { Store } {
+    let b = c.at_most()
+    if b > most { return -1 }
+    col_out(at, c)
+    b.to_i64()
+}
+const NOT_SO: i64 = -2
+/// Adds the rows `sel` of a column to the array at `at`: see `Store.out_pick`. `NOT_SO` for columns that takes no part in.
+fn pick_out(at: u64, c: Col, sel: Vec<u32>, gaps: bool, most: u64) -> i64 needs { Store } {
+    if c.konst || c.kids.len() > 0 || c.n == 0 || c.ty.k == .Enum || c.ty.k == .Null || c.ty.k == .Interval || c.ty.k == .UHuge { return NOT_SO }
+    Store.out_pick(at, arrow_kind(c.ty, "").1.to_u32(), sel, if gaps { 1 } else { 0 }, most, c.ok, c.i, c.hi, c.f, c.off, c.b, c.codes)
+}
+fn Star.load_all(s: Star, f: Frame, base: Chunk, slots: Vec<u64>) -> Chunk {
+    let cols: Vec<Col> = Vec.with_capacity(slots.len())
+    for x in slots { cols.push(s.load(f, base, x)) }
+    Chunk { n: f.n, cols }
+}
+
+/// Keeps the frame's rows `sel`, in that order and as often as they are named.
+fn Frame.pick(mut f: Frame, sel: Vec<u32>) {
+    if is_identity(sel, f.n) { return }
+    for i in 0..f.idx.len() {
+        if !f.have[i] { continue }
+        if i == 0 && f.whole { f.idx[0] = sel.clone() } else if f.idx[i].len() > 0 { f.idx[i] = take_u(f.idx[i], sel) }
+        if i > 0 && f.marks[i - 1].n > 0 { f.marks[i - 1] = f.marks[i - 1].take(sel) }
+    }
+    f.whole = false
+    f.n = sel.len()
+}
+
+/// A frame of the rows `sel` of this one, which stays as it is.
+fn Frame.only(f: Frame, sel: Vec<u32>) -> Frame {
+    let idx: Vec<Vec<u32>> = Vec.with_capacity(f.idx.len())
+    let marks: Vec<Col> = Vec.with_capacity(f.marks.len())
+    for i in 0..f.idx.len() {
+        idx.push(if !f.have[i] { [] } else if i == 0 && f.whole { sel.clone() } else if f.idx[i].len() > 0 { take_u(f.idx[i], sel) } else { [] })
+        if i > 0 { marks.push(if f.have[i] && f.marks[i - 1].n > 0 { f.marks[i - 1].take(sel) } else { Col { ty: t_bool() } }) }
+    }
+    Frame { n: sel.len(), idx, have: f.have.clone(), whole: false, gaps: f.gaps.clone(), marks, did: f.did.clone(), held: f.held.clone() }
+}
+
+pub fn Star.begin(s: Star, n: u64) -> Frame {
+    let k = s.steps.len()
+    let f = Frame { n, idx: [], have: Vec.filled(k + 1, false), whole: true, gaps: Vec.filled(k + 1, false), marks: [], did: Vec.filled(s.filters.len(), false) }
+    f.have[0] = true
+    for i in 0..k { if s.steps[i].idle { f.have[i + 1] = true } }
+    for _ in 0..k + 1 { f.idx.push([]) }
+    for _ in 0..k { f.marks.push(Col { ty: t_bool() }) }
+    f
+}
+
+/// Works on the topmost frame until a finished chunk comes out, which is empty when that takes long: whoever waits for the
+/// query may have given up. `.None` means the stream chunk is used up.
+/// With `slots`, those columns are the finished rows, and session `whose` gets them as Arrow arrays, texts in them as `views` or not. `few` hands on fewer at a time.
+pub fn Star.step(s: Star, mut frames: Vec<Frame>, mut base: Chunk, mut raw: Option<Unread>, mut tally: Vec<u64>, env: Env, slots: Vec<u64>, whose: u64, views: bool, few: bool) -> Option<Chunk> needs { Store } fails { Err } {
+    let turns: u64 = 0
+    let last: u64 = 0
+    let gone = s.steps.len() * 2 + 1
+    loop {
+        if turns == 256 { return .Some(Chunk { n: 0, cols: [] }) }
+        turns += 1
+        if turns % 16 == 0 { env.hear(mut last)? }
+        let .Some(f) = (try frames.pop()).ok() else { return .None }
+        let all = true
+        for h in f.have { if !h { all = false } }
+        for i in 0..s.filters.len() {
+            if f.did[i] || f.n == 0 || !ready(s.filters[i].needs, f.have) || ((s.filters[i].late || f.holds(i)) && !all) { continue }
+            let c = s.load_all(f, base, s.filters[i].slots)
+            match (try select_rows(s.filters[i].es, c, env)) {
+                .Ok(got) => {
+                    f.did[i] = true
+                    if got is .Some(sel) {
+                        tally[gone] += f.n - sel.len()
+                        f.pick(sel)
+                    }
+                }
+                .Err(e) => { if all || !s.put_off(mut f, s.steps.len(), [i], e) { fail e } }
+            }
+        }
+        if f.n == 0 { continue }
+        if f.by > 0 {
+            let i = f.by - 1
+            s.across(i, move f, mut frames, base, mut tally, env)?
+            continue
+        }
+        let .Some(i) = (if f.held.len() > 0 { s.choose_free(f) } else { s.choose(f, tally) }) else {
+            let last = frames.len() == 0
+            if f.n > 1 {
+                // Wide rows leave a few at a time, since the stream's own chunk stays in memory until the last of them.
+                let wide = if last && f.whole { 0 } else { base.bytes() / base.n.max_with(1) }
+                // Rows without a match take nothing, however long the stored ones are.
+                let found: Vec<u64> = []
+                for i in 0..s.steps.len() { found.push(if f.gaps[i + 1] { matched(f.idx[i + 1]) } else { f.n }) }
+                for k in 0..s.types.len() { if s.outs[k] && s.from[k] > 0 {
+                    let t = s.steps[s.from[k] - 1]
+                    if t.out is .Some(x) { if t.out_of(k) is .Some(_) { wide += x.wide / x.field.len() + 1 } }
+                    if k - t.at < t.j.rows.cols.len() { wide += t.j.rows.cols[k - t.at].bytes() / t.j.rows.n.max_with(1) * found[s.from[k] - 1] / f.n }
+                    if k + s.made.len() >= s.types.len() { wide += 8 }
+                } }
+                let fit = (PIECE / wide.max_with(1)).max_with(1)
+                // Nor do many that a LIMIT may not want. Of very wide ones there are few anyway, and each piece makes its own copy of what they share.
+                if few && !(last && f.whole) { fit = (fit / 8).max_with(fit.min_with(8)).min_with(FEW_ROWS * 8) }
+                if f.n > fit * 2 {
+                    let to = f.n
+                    let k = f.n / fit - 1
+                    while k > 0 {
+                        frames.push(f.only(range_u(k * fit, to)))
+                        to = k * fit
+                        k -= 1
+                    }
+                    // The long ones may all be in one piece, so each is looked at again.
+                    f.pick(range_u(0, fit))
+                    frames.push(move f)
+                    continue
+                }
+            }
+            if slots.len() > 0 && f.n >= FEW_ROWS { if s.hand_out(f, base, raw, slots, whose, views) is .Some(c) {
+                tally[gone] += c.n
+                return .Some(c)
+            } }
+            if std.mem.replace(mut raw, .None) is .Some(u) { for i in 0..u.at.len() { if u.at[i] != 0 && base.cols[i].n == 0 {
+                base.cols[i] = if u.rows is .Some(rows) { Store.part(u.path, u.at[i], s.types[s.at + i], u.from, u.n, true, rows, false)? } else { Store.part(u.path, u.at[i], s.types[s.at + i], u.from, u.n, false, [], false)? }
+            } } }
+            let cols: Vec<Col> = Vec.with_capacity(s.types.len())
+            for k in 0..s.types.len() {
+                if !s.outs[k] { cols.push(Col.nulls(s.types[k], f.n)) } else if last && f.whole && s.from[k] == 0 { cols.push(std.mem.replace(mut base.cols[s.place(k)], Col { ty: t_null() })) } else {
+                    let z: Option<(str, u64)> = if s.from[k] > 0 { s.steps[s.from[k] - 1].out_of(k) } else { .None }
+                    cols.push(if z is .Some(o) { Store.rows_of(o.0, o.1, s.types[k], f.idx[s.from[k]], f.gaps[s.from[k]]) } else { s.load(f, base, k) })
+                }
+            }
+            tally[gone] += f.n
+            return .Some(Chunk { n: f.n, cols })
+        }
+        let j = s.steps[i].j
+        if (s.adds || s.steps[i].cond.len() > 0 || s.along(i, f).len() > 0) && j.p.rkeys.len() == 0 && j.rows.n >= WHOLE && j.ways.len() == 0 && !j.p.mark && !j.p.single && (j.p.jk == .Inner || j.p.jk == .Cross) { s.across(i, move f, mut frames, base, mut tally, env)? } else { s.join(i, move f, mut frames, base, mut tally, env)? }
+    }
+}
+
+fn Frame.holds(f: Frame, k: u64) -> bool { f.held.len() > 0 && f.held[k] }
+/// Step `i` failed for one of the frame's rows, asked along with the filters `with`. By the letter of the query a row that another step drops is never
+/// asked for that, so these filters wait until all steps are taken, or the step for the others. Not when there is nothing left to wait for.
+fn Star.put_off(s: Star, mut f: Frame, i: u64, with: Vec<u64>, e: Err) -> bool {
+    if e.kind == "INTERRUPT" || e.kind == "Out of Memory" || e.kind == "IO" { return false }
+    let n = s.filters.len()
+    let open = with.len() > 0
+    for k in 0..s.steps.len() { if k != i && !f.have[k + 1] && !f.holds(n + k) && ready(s.steps[k].needs, f.have) { open = true } }
+    // Nor twice, which would go on for ever.
+    if !open || with.len() == 0 && f.holds(n + i) || with.any({ k => f.holds(k) }) { return false }
+    if f.held.len() == 0 { f.held = Vec.filled(n + s.steps.len(), false) }
+    for k in with { f.held[k] = true }
+    if with.len() == 0 { f.held[n + i] = true }
+    true
+}
+/// The next step where some wait: they come last, and those that multiply rows after the others.
+fn Star.choose_free(s: Star, f: Frame) -> Option<u64> {
+    let best: Option<u64> = .None
+    let low: u64 = 0
+    for i in 0..s.steps.len() {
+        if f.have[i + 1] || !ready(s.steps[i].needs, f.have) { continue }
+        let r = (if f.holds(s.filters.len() + i) { 2 } else { 0 }) + (if s.steps[i].uniq { 0 } else { 1 })
+        if best is .None || r < low {
+            best = .Some(i)
+            low = r
+        }
+    }
+    best
+}
+/// The filters that can be told from a pair of step `i`. They are asked along with the conditions of the step, so that no pair is made
+/// which they drop.
+fn Star.along(s: Star, i: u64, f: Frame) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let t = s.steps[i]
+    if t.j.p.mark || t.j.p.single || (t.j.p.jk != .Inner && t.j.p.jk != .Cross) { return out }
+    let have = f.have.clone()
+    have[i + 1] = true
+    let all = !have.contains(false)
+    for k in 0..s.filters.len() {
+        let x = s.filters[k]
+        if f.did[k] || f.holds(k) || !ready(x.needs, have) || (x.late && !all) { continue }
+        if facts_in(x.es).volatile || x.slots.find_index({ q => s.from[q] == i + 1 && (q - t.at >= t.j.rows.cols.len() || q + s.made.len() >= s.types.len() || t.out_of(q) is .Some(_)) }) is .Some(_) { return out }
+        out.push(k)
+    }
+    out
+}
+/// The conditions of step `i` and those of the filters `along`.
+fn Star.strips(s: Star, i: u64, along: Vec<u64>) -> Strips {
+    let t = s.steps[i]
+    let cond = t.cond.clone()
+    let slots = t.cslots.clone()
+    for k in along {
+        let to: Vec<u64> = []
+        for x in s.filters[k].slots { if slots.find_index({ q => q == x }) is .Some(z) { to.push(z) } else {
+            to.push(slots.len())
+            slots.push(x)
+        } }
+        let es = s.filters[k].es.clone()
+        remap_all(mut es, to)
+        for e in move es { cond.push(move e) }
+    }
+    Strips.new(cond, slots, t.at, t.j.rows.cols.len())
+}
+
+/// How many stored rows are worth a chunk of their own for each row they are joined to.
+const WHOLE: u64 = 500
+/// How many pairs that meet a condition are worth handing on.
+const ENOUGH: u64 = 2048
+/// A step without keys, for the next row or rows of a frame: beside all stored rows, which are there already, a row is a constant,
+/// so that nothing has to be copied to look at the pairs.
+fn Star.across(s: Star, i: u64, move f: Frame, mut frames: Vec<Frame>, base: Chunk, mut tally: Vec<u64>, env: Env) needs { Store } fails { Err } {
+    let t = s.steps[i]
+    let rows = t.j.rows
+    let li: Vec<u32> = []
+    let ri: Vec<u32> = []
+    let to = f.next
+    let tried: u64 = 0
+    let enough = if s.adds { ENOUGH } else { BATCH }
+    let with = s.along(i, f)
+    let strips = s.strips(i, with)
+    // Rows a LIMIT may not want are not looked at if that may fail.
+    let most = if with.all({ k => s.filters[k].es.all({ e => sure(e) }) }) { BATCH * 16 } else { BATCH }
+    while to < f.n && li.len() < enough && tried < most {
+        if strips.cond.len() == 0 {
+            li = Vec.filled(rows.n, to.to_u32())
+            ri = first_n(rows.n)
+            to += 1
+            break
+        }
+        let one = f.only([to.to_u32()])
+        let own: Vec<Col> = []
+        for (_, x) in strips.left { own.push(s.load(one, base, x)) }
+        if (try strips.row(rows, own, env, mut ri)) is .Err(e) {
+            if !s.put_off(mut f, i, with, e) { fail e }
+            f.pick(range_u(f.next, f.n))
+            f.next = 0
+            f.by = 0
+            frames.push(move f)
+            return
+        }
+        while li.len() < ri.len() { li.push(to.to_u32()) }
+        tried += rows.n
+        to += 1
+    }
+    tally[2 * i] += to - f.next
+    tally[2 * i + 1] += li.len()
+    let next: Option<Frame> = if li.len() > 0 { .Some(f.only(li)) } else { .None }
+    if to < f.n {
+        f.next = to
+        f.by = i + 1
+        frames.push(move f)
+    }
+    if next is .Some(x) {
+        x.have[i + 1] = true
+        x.idx[i + 1] = move ri
+        for k in with { x.did[k] = true }
+        frames.push(move x)
+    }
+}
+
+fn Star.join(s: Star, i: u64, move f: Frame, mut frames: Vec<Frame>, base: Chunk, mut tally: Vec<u64>, env: Env) needs { Store } fails { Err } {
+    let t = s.steps[i]
+    let j = t.j
+    let p = j.p
+    let li: Vec<u32> = []
+    let ri: Vec<u32> = []
+    // Whether the pairs are only those that meet the conditions already, and which filters have been asked with them.
+    let thin = false
+    let with: Vec<u64> = []
+    let found: Option<u64> = .None
+    let null_key: Vec<u8> = []
+    let to = f.n
+    if j.rows.n == 0 {
+        // Nobody asks for the keys then, not even for one that fails.
+    } else if p.rkeys.len() > 0 {
+        // Keys that are columns of rows which all still stay are looked at where they are.
+        let here = f.whole && t.kslots.find_index({ x => s.from[x] != 0 }) is .None && t.keys.find_index({ e => e.k != .Ref }) is .None
+        let made = if here { Chunk { n: f.n, cols: [] } } else { s.load_all(f, base, t.kslots) }
+        let c: view Chunk = if here { base } else { made }
+        let ks: Vec<Val> = []
+        for e in t.keys {
+            if here {
+                ks.push(Val { at: s.place(t.kslots[e.idx]) })
+                continue
+            }
+            match (try eval(e, made, env)) {
+                .Ok(v) => ks.push(move v),
+                .Err(x) => {
+                    if !s.put_off(mut f, i, [], x) { fail x }
+                    frames.push(move f)
+                    return
+                }
+            }
+        }
+        // Every row stays where it is, beside the one it finds.
+        let one = p.jk == .Left && t.cond.len() == 0 && !p.mark && j.ways.len() == 0 && j.dense.len() > 0 && j.dense[0].start.len() == 0
+        if one && !ks[0].col(c).konst && ks[0].col(c).hi.len() == 0 {
+            let (own, m) = j.dense[0].beside(ks[0].col(c), f.n)
+            if m < f.n { f.gaps[i + 1] = true }
+            f.have[i + 1] = true
+            tally[2 * i] += f.n
+            tally[2 * i + 1] += f.n
+            f.idx[i + 1] = move own
+            frames.push(move f)
+            return
+        }
+        found = if j.ways.len() > 0 { s.search(t, ks, c, f, base, env, mut li, mut ri) } else { .None }
+        to = found ?? j.look(ks, c, c.n.max_with(BATCH), mut li, mut ri)
+        if p.null_aware {
+            null_key = Vec.filled(f.n, 0)
+            for q in 0..f.n { if !ks[0].col(c).is_ok(q) { null_key[q] = 1 } }
+        }
+    } else {
+        // No keys: every pair, or just one when existence is all that matters.
+        let m = if j.exists_only() { 1 } else { j.rows.n }
+        to = 0
+        found = if j.ways.len() > 0 { s.search(t, [], Chunk { n: f.n, cols: [] }, f, base, env, mut li, mut ri) } else { .None }
+        if found is .Some(n) { to = n }
+        if found is .None && f.n * j.rows.n >= STRIP_FROM {
+            with = s.along(i, f)
+            let strips = s.strips(i, with)
+            thin = strips.cond.len() > 0
+            let cols: Vec<Col> = []
+            for (_, x) in strips.left { cols.push(s.load(f, base, x)) }
+            let risky = thin && strips.may_fail(j.rows, cols)
+            if risky && with.len() > 0 {
+                // Which pair fails first, and whether a LIMIT keeps it from being asked, stays as it is.
+                with = []
+                strips = s.strips(i, with)
+                thin = strips.cond.len() > 0
+                cols = []
+                for (_, x) in strips.left { cols.push(s.load(f, base, x)) }
+            }
+            strips.one = (p.mark || p.jk == .Semi || p.jk == .Anti) && !risky
+            // Rows a LIMIT may not want are not looked at if that may fail.
+            let step = ((if risky { BATCH } else { 1000000 }) / j.rows.n).max_with(1)
+            while thin && to < f.n && li.len() < BATCH {
+                let end = (to + step).min_with(f.n)
+                if (try strips.pairs(j.rows, cols, to, end, env, mut li, mut ri)) is .Err(e) {
+                    if !s.put_off(mut f, i, with, e) { fail e }
+                    frames.push(move f)
+                    return
+                }
+                to = end
+                if risky { break }
+            }
+        }
+        while found is .None && !thin && to < f.n && li.len() < BATCH {
+            for k in 0..m {
+                li.push(to.to_u32())
+                ri.push(k.to_u32())
+            }
+            to += 1
+        }
+    }
+    if found is .Some(_) {
+        thin = t.fits
+        with = t.met.clone()
+    }
+    if t.cond.len() > 0 && li.len() > 0 && !thin {
+        let cols: Vec<Col> = []
+        for x in t.cslots { cols.push(if s.from[x] == i + 1 { j.rows.cols[x - t.at].take(ri) } else { s.load(f, base, x).take(li) }) }
+        match (try select_rows(t.cond, Chunk { n: li.len(), cols }, env)) {
+            .Ok(got) => if got is .Some(sel) {
+                li = take_u(li, sel)
+                ri = take_u(ri, sel)
+            },
+            .Err(e) => {
+                if !s.put_off(mut f, i, [], e) { fail e }
+                frames.push(move f)
+                return
+            }
+        }
+    }
+    if to < f.n {
+        // The rest of the frame waits its turn.
+        let sel: Vec<u32> = []
+        for q in to..f.n { sel.push(q.to_u32()) }
+        let rest = f.clone()
+        rest.pick(sel)
+        frames.push(move rest)
+    }
+    f.have[i + 1] = true
+    tally[2 * i] += to
+    if p.mark || p.jk == .Semi || p.jk == .Anti {
+        let hit: Vec<u8> = Vec.filled(to, 0)
+        for q in li { hit[q.to_u64()] = 1 }
+        let blur = p.null_aware && j.rows.n > 0
+        if p.mark {
+            if to < f.n { f.pick(first_n(to)) }
+            let m = Col { ty: t_bool(), n: to, b: hit }
+            if blur {
+                m.ok = Vec.filled(to, 1)
+                for q in 0..to { if m.b[q] == 0 && (j.has_null || null_key[q] != 0) { m.ok[q] = 0 } }
+            }
+            f.marks[i] = move m
+            tally[2 * i + 1] += to
+            frames.push(move f)
+            return
+        }
+        let want: u8 = if p.jk == .Semi { 1 } else { 0 }
+        let sel: Vec<u32> = []
+        for q in 0..to { if hit[q] == want && !(blur && (j.has_null || null_key[q] != 0)) { sel.push(q.to_u32()) } }
+        tally[2 * i + 1] += sel.len()
+        f.pick(sel)
+        frames.push(move f)
+        return
+    }
+    if p.single { for q in 1..li.len() { if li[q] == li[q - 1] { fail Err { kind: "Invalid Input", msg: "More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row." } } } }
+    if p.jk == .Left && t.uniq && to == f.n {
+        // Every row stays where it is.
+        let own: Vec<u32> = Vec.filled(to, SKIP)
+        for k in 0..li.len() { own[li[k].to_u64()] = ri[k] }
+        if li.len() < to { f.gaps[i + 1] = true }
+        tally[2 * i + 1] += to
+        f.idx[i + 1] = move own
+        frames.push(move f)
+        return
+    }
+    if p.jk == .Left { if fill_gaps(to, mut li, mut ri)? { f.gaps[i + 1] = true } }
+    tally[2 * i + 1] += li.len()
+    for k in with { f.did[k] = true }
+    f.have[i + 1] = false
+    f.pick(li)
+    f.have[i + 1] = true
+    f.idx[i + 1] = move ri
+    frames.push(move f)
+}
+/// `Join.search` for the frame's rows, whose keys are in `c`.
+fn Star.search(s: Star, t: StarStep, ks: Vec<Val>, c: Chunk, f: Frame, base: Chunk, env: Env, mut li: Vec<u32>, mut ri: Vec<u32>) -> Option<u64> needs { Store } {
+    let mine: Vec<Val> = []
+    for k in ks { mine.push(own(k.col(c).to_owned())) }
+    t.j.search(mine, s.load_all(f, base, t.wslots), env, c.n.max_with(BATCH), mut li, mut ri)
+}
+/// About how many bytes of rows a star hands on at a time, when they are wide.
+const PIECE: u64 = 8388608
+fn range_u(a: u64, b: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(b - a)
+    for i in a..b { out.push(i.to_u32()) }
+    out
+}
+fn first_n(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i.to_u32()) }
+    out
+}
+
+/// Gives each left row without a match one pair with `SKIP`. Returns whether any needed it.
+fn fill_gaps(n: u64, mut li: Vec<u32>, mut ri: Vec<u32>) -> bool fails { Err } {
+    let have = if li.len() == 0 { 0 } else { 1 + changes(li) }
+    if have == n { return false }
+    let a: Vec<u32> = Vec.with_capacity(li.len() + n - have)
+    let b: Vec<u32> = Vec.with_capacity(li.len() + n - have)
+    let k: u64 = 0
+    for i in 0..n {
+        let from = k
+        while k < li.len() && li[k].to_u64() == i {
+            a.push(li[k])
+            b.push(ri[k])
+            k += 1
+        }
+        if k == from {
+            a.push(i.to_u32())
+            b.push(SKIP)
+        }
+    }
+    balanced("a LEFT or FULL join", li.len() + n - have, a.len())?
+    li = move a
+    ri = move b
+    true
+}
+/// How often a number differs from the one before it.
+fn changes(xs: [u32]) -> u64 {
+    let n: u64 = 0
+    for k in 1..xs.len { n += if xs[k] != xs[k - 1] { 1 } else { 0 } }
+    n
+}

@@ -1,0 +1,1856 @@
+namespace monodons
+
+// Functions few queries use: number theory, text distances, characters as people see them, paths, and changing JSON.
+
+fn floats(name: str, move kids: Vec<Expr>) -> Expr fails { Err } { call(name, cast_all(move kids, t_f64())?, t_f64()) }
+fn i_min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn i_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn single(t: Type) -> bool { t.k == .Float && t.p == 32 }
+
+/// Functions of two vectors, given as lists or arrays of FLOAT or DOUBLE.
+fn n_metric(name: str) -> bool {
+    match name {
+        "list_cosine_similarity" | "list_cosine_distance" | "list_distance" | "list_inner_product" | "list_dot_product" | "list_negative_inner_product" | "list_negative_dot_product" => true,
+        "array_cosine_similarity" | "array_cosine_distance" | "array_distance" | "array_inner_product" | "array_dot_product" | "array_negative_inner_product" | "array_negative_dot_product" => true,
+        _ => false,
+    }
+}
+fn bind_metric(name: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    let fixed = name.starts_with("array_")
+    if kids.len() != 2 { fail no_match(name, kids) }
+    let (a, b) = (kids[0].ty.clone(), kids[1].ty.clone())
+    if fixed && (is_str_literal(kids[0]) || is_str_literal(kids[1])) { fail bad_input("$name: Arguments must be arrays of FLOAT or DOUBLE") }
+    if a.k == .Null && b.k == .Null {
+        if fixed { fail bind_err("Could not choose a best candidate function for the function call \"$name(\"NULL\", \"NULL\")\". In order to select one, please add explicit type casts.") }
+        return cast_to(e_null(), t_f64())?
+    }
+    for k in kids { if k.ty.k != .Null && !(k.ty.k == .List && (!fixed || k.ty.fix > 0) && (k.ty.kids[0].is_num() || k.ty.kids[0].k == .Null)) && !(is_str_literal(k) && !fixed) { fail no_match(name, kids) } }
+    let (x, y) = (elem(a), elem(b))
+    if fixed && x.k != .Float && y.k != .Float { fail bind_err("$name: Arguments must be arrays of FLOAT or DOUBLE") }
+    if fixed && a.k == .List && b.k == .List && a.fix != b.fix { fail bind_err("$name: Array arguments must be of the same size") }
+    let ty = vector_type(x, y)
+    if a.k == .Null || b.k == .Null { return cast_to(e_null(), ty)? }
+    call(name, cast_all(move kids, t_list(ty.clone()))?, ty)
+}
+/// Beside a FLOAT all numbers but a DOUBLE are some themselves.
+fn vector_type(x: Type, y: Type) -> Type { if (single(x) || single(y)) && !(x.k == .Float && x.p == 64) && !(y.k == .Float && y.p == 64) { Type { k: .Float, p: 32 } } else { t_f64() } }
+/// The product of two vectors with three numbers each.
+fn bind_cross(name: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    if kids.len() != 2 || kids[0].ty.k == .Null && kids[1].ty.k == .Null { fail no_match(name, kids) }
+    for k in kids { if k.ty.k != .Null && !is_str_literal(k) && !(k.ty.k == .List && (k.ty.fix == 0 || k.ty.fix == 3) && (k.ty.kids[0].is_num() || k.ty.kids[0].k == .Null)) { fail no_match(name, kids) } }
+    let all = t_list(vector_type(elem(kids[0].ty), elem(kids[1].ty)))
+    all.fix = 3
+    call(name, cast_all(move kids, all)?, all)
+}
+/// A number as a FLOAT holds it, if `one`.
+@inline
+fn held(x: f64, one: bool) -> f64 { if one { x.to_f32().to_f64() } else { x } }
+/// From which of `n` products on DuckDB's own builds for this processor round a product and the sum it goes into only once. On ARM
+/// it is those that fill no `block` any more, elsewhere none.
+fn rounds_once(n: u64, block: u64) -> u64 { if std.os.host_cpu() == std.os.CpuArch.Aarch64 { n / block * block } else { n } }
+/// `t + a * b` with numbers of a FLOAT, if `one`, rounded once or twice.
+@inline
+fn add_product(t: f64, a: f64, b: f64, one: bool, once: bool) -> f64 {
+    if !once { held(t + held(a * b, one), one) } else if one { std.f32.fma(a.to_f32(), b.to_f32(), t.to_f32()).to_f64() } else { std.f64.fma(a, b, t) }
+}
+/// The cosine of the angle between `n` numbers from `p` on in `x` and as many from `q` on in `y`, none of them null, worked out
+/// in FLOAT if `one`. With `scaled`, they are first divided by the largest of them, which keeps the squares in range.
+fn cosine(x: Col, y: Col, p: u64, q: u64, n: u64, one: bool, scaled: bool) -> f64 {
+    let a_max: f64 = if scaled { 0.0 } else { 1.0 }
+    let b_max: f64 = a_max
+    if scaled {
+        for k in 0..n {
+            let a = x.f[x.at(p + k)].abs()
+            let b = y.f[y.at(q + k)].abs()
+            if a > a_max { a_max = a }
+            if b > b_max { b_max = b }
+        }
+        if a_max == 0.0 || b_max == 0.0 || a_max.is_infinite() || b_max.is_infinite() { return 0.0 / 0.0 }
+    }
+    let once = rounds_once(n, 4)
+    let ab: f64 = 0.0
+    let aa: f64 = 0.0
+    let bb: f64 = 0.0
+    for k in 0..n {
+        let a = held(x.f[x.at(p + k)] / a_max, one)
+        let b = held(y.f[y.at(q + k)] / b_max, one)
+        ab = add_product(ab, a, b, one, k >= once)
+        aa = add_product(aa, a, a, one, k >= once)
+        bb = add_product(bb, b, b, one, k >= once)
+    }
+    let both = held(aa * bb, one)
+    let least = if one { 1.1754943508222875e-38 } else { 2.2250738585072014e-308 }
+    if !scaled && (!ab.is_finite() || !both.is_finite() || both < least) { return cosine(x, y, p, q, n, one, true) }
+    let s = held(ab / held(both.sqrt(), one), one)
+    if s.is_nan() { s } else { s.max(-1.0).min(1.0) }
+}
+
+/// Resolves the functions of this file. `.None` when `name` is not one of them.
+fn bind_extra(name: str, move kids: Vec<Expr>) -> Option<Expr> fails { Err } {
+    let n = kids.len()
+    let first = if n > 0 { kids[0].ty.clone() } else { t_null() }
+    let j = t_k(.Json)
+    let e: Expr = match name {
+        "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" | "cot" | "even" | "gamma" | "lgamma" => floats(name, move kids)?,
+        "fmod" | "nextafter" => {
+            // A FLOAT with anything but a DOUBLE is worked out as FLOAT.
+            let one = false
+            for k in kids { if single(k.ty) { one = true } }
+            for k in kids { if k.ty.k == .Float && !single(k.ty) { one = false } }
+            if one {
+                first = Type { k: .Float, p: 32 }
+                kids = cast_all(move kids, first)?
+            }
+            let r = floats(if one && name == "nextafter" { "nextafter32" } else { name }, move kids)?
+            if one { cast_to(move r, first)? } else { r }
+        }
+        "signbit" => call(name, cast_all(move kids, t_f64())?, t_bool()),
+        "factorial" | "binom" => call(name, cast_all(move kids, t_big())?, Type { k: .Huge, s: 1 }),
+        "gcd" | "lcm" => {
+            // UBIGINT does not fit BIGINT.
+            let wide = kids.any({ k => k.ty.k == .Huge || k.ty.k == .Int && k.ty.p == 64 && k.ty.s == 0 })
+            let ty = if wide { Type { k: .Huge, s: 1 } } else { t_big() }
+            call(name, cast_all(move kids, ty)?, ty)
+        }
+        "equi_width_bins" => bind_bins(move kids)?,
+        "decimal_division" => bind_division(move kids)?,
+        "parse_formatted_bytes" => call(name, cast_all(move kids, t_str())?, t_uint(64)),
+        "can_cast_implicitly" => {
+            let fits = cast_to(e_int(if cost_to(first, kids[1].ty) < 0 { 0 } else { 1 }), t_bool())?
+            // Without its aggregate it would no longer make one row of all.
+            if has_agg(kids[0]) || has_agg(kids[1]) { call("whatever", [move fits, kids[0].clone(), kids[1].clone()], t_bool()) } else { fits }
+        }
+        "unbin" | "from_binary" => call("unbin", cast_all(move kids, t_str())?, t_k(.Blob)),
+        "cast_to_type" => cast_explicit(kids[0].clone(), kids[1].ty)?,
+        "struct_keys" => {
+            if first.k == .Null { return .Some(cast_to(e_null(), t_list(t_str()))?) }
+            if first.k != .Struct { fail no_match(name, kids) }
+            if unnamed(first) { fail bad_input("struct_keys() expects a STRUCT argument") }
+            let names: Vec<Expr> = []
+            for x in first.names { names.push(e_str(x)) }
+            bind_fn("if", [bind_fn("isnull", move kids)?, e_null(), bind_fn("list_value", move names)?])?
+        }
+        "struct_insert" | "struct_update" | "struct_concat" => join_structs(name, kids)?,
+        "struct_contains" | "struct_has" | "struct_position" | "struct_indexof" => {
+            if first.k == .Null { return .Some(e_null()) }
+            if first.k != .Struct || first.kids.len() > 0 && !unnamed(first) { fail bind_err("\"$name\" can only be used on unnamed structs") }
+            let r = e_of(.Case)
+            for i in 0..first.kids.len() {
+                let t = first.kids[i]
+                let x = kids[1].ty
+                let said = is_str_literal(kids[1])
+                if said && t.k != .Str && t.k != .Enum && t.k != .Json { continue }
+                let mixed = t.k == .Enum && x.k == .Json || t.k == .Json && x.k == .Enum
+                if t.k != .Null && x.k != .Null && !said && !mixed && (common(t, x) is .None || never_same(t, x) || never_same(x, t)) { continue }
+                let two: Vec<Expr> = []
+                two.push(struct_part(kids[0], i))
+                two.push(kids[1].clone())
+                if mixed || said && t.k == .Json { two = cast_all(move two, t_k(.Json))? }
+                r.kids.push(bind_fn("is_same", move two)?)
+                r.kids.push(cast_to(e_int(i.to_i64() + 1), t_i32())?)
+            }
+            r.kids.push(cast_to(e_null(), t_i32())?)
+            let at = typed(move r, t_i32())
+            if at.kids.len() == 1 { at = at.kids[0].clone() }
+            if name == "struct_contains" || name == "struct_has" { bind_fn("if", [bind_fn("or", [bind_fn("isnull", [kids[0].clone()])?, bind_fn("isnull", [kids[1].clone()])?])?, cast_to(e_null(), t_bool())?, bind_fn("isnotnull", [move at])?])? } else { at }
+        }
+        "hex" | "to_hex" | "bin" | "to_binary" => {
+            let as = if name == "hex" || name == "to_hex" { "int_hex" } else { "int_bin" }
+            if first.k == .Float { return .Some(call(if as == "int_hex" { "float_hex" } else { "float_bin" }, [cast_to(kids[0].clone(), t_f64())?], t_str())) }
+            if first.phys() == .S { if as == "int_hex" { call("hex", [cast_to(kids[0].clone(), t_str())?], t_str()) } else { call("text_bin", move kids, t_str()) } } else {
+                let ty = if first.k == .Huge { first } else if first.k == .Int && first.s == 0 { t_uint(64) } else { t_big() }
+                call(as, cast_all(move kids, ty)?, t_str())
+            }
+        }
+        "to_base" => call(name, cast_all(move kids, t_big())?, t_str()),
+        "bar" => call(name, cast_all(move kids, t_f64())?, t_str()),
+        "mismatches" => call("hamming", cast_all(move kids, t_str())?, t_big()),
+        "format_bytes" | "pg_size_pretty" | "formatreadablesize" | "formatreadabledecimalsize" => {
+            if n != 1 { fail no_match(if name == "formatreadabledecimalsize" { "formatReadableDecimalSize" } else if name == "formatreadablesize" { "formatReadableSize" } else { name }, kids) }
+            kids[0] = cast_to(kids[0].clone(), t_big())?
+            kids.push(e_int(if name == "formatreadabledecimalsize" { 1000 } else { 1024 }))
+            call("byte_size", move kids, t_str())
+        }
+        "length_grapheme" => call(name, cast_all(move kids, t_str())?, t_big()),
+        "left_grapheme" | "right_grapheme" | "substring_grapheme" => call(name, ints_from(move kids, 1)?, t_str()),
+        "overlay" => {
+            for i in 0..n { kids[i] = cast_to(kids[i].clone(), if i < 2 { t_str() } else { t_big() })? }
+            call(name, move kids, t_str())
+        }
+        "path_join" | "regexp_escape" => call(name, cast_all(move kids, t_str())?, t_str()),
+        "parse_filename" | "parse_dirname" | "parse_dirpath" | "parse_path" => {
+            // An option that is NULL says nothing.
+            let trim = cast_to(e_int(0), t_bool())?
+            if n > 1 && kids[1].ty.k == .Bool {
+                trim = bind_fn("coalesce", [kids[1].clone(), move trim])?
+                cut_at(mut kids, 1)
+            }
+            let how = if kids.len() > 1 { bind_fn("coalesce", [cast_to(kids[1].clone(), t_str())?, e_str("")])? } else { e_str("") }
+            call(name, [cast_to(kids[0].clone(), t_str())?, move how, move trim], if name == "parse_path" { t_list(t_str()) } else { t_str() })
+        }
+        "hive_partition_component" => {
+            kids[1] = if has_zone(kids[1].ty) { call("cast_in_utc", [kids[1].clone()], t_str()) } else { cast_to(kids[1].clone(), t_str())? }
+            kids[0] = bind_fn("coalesce", [cast_to(kids[0].clone(), t_str())?, e_str("NULL")])?
+            let none = bind_fn("concat", [call("url_encode", [kids[0].clone()], t_str()), e_str("=__HIVE_DEFAULT_PARTITION__")])?
+            bind_fn("if", [bind_fn("isnull", [kids[1].clone()])?, move none, call(name, move kids, t_str())])?
+        }
+        "constant_or_null" => {
+            if kids.find_index({ k => k.ty.k == .Null }) is .Some(_) { return .Some(all_null(t_null(), kids)) }
+            let all = bind_fn("isnotnull", [kids[1].clone()])?
+            for i in 2..n { all = bind_fn("and", [all.clone(), bind_fn("isnotnull", [kids[i].clone()])?])? }
+            bind_fn("if", [move all, kids[0].clone(), cast_to(e_null(), first)?])?
+        }
+        "alias" => e_str(expr_name(kids[0])),
+        "sleep_ms" => call(name, [cast_to(kids[0].clone(), t_big())?], t_null()),
+        "grade_up" | "list_grade_up" | "array_grade_up" => {
+            for i in 1..n { kids[i] = cast_to(kids[i].clone(), t_str())? }
+            call("grade_up", move kids, t_list(t_big()))
+        }
+        "uuid_extract_version" | "uuid_extract_timestamp" => call(name, [cast_to(kids[0].clone(), t_k(.Uuid))?], if name == "uuid_extract_version" { t_uint(32) } else { t_k(.TsTz) }),
+        "md5_number" => call(name, [if first.k == .Blob { kids[0].clone() } else { cast_to(kids[0].clone(), t_str())? }], t_uhuge()),
+        "md5_number_lower" | "md5_number_upper" => call(name, [if first.k == .Blob { kids[0].clone() } else { cast_to(kids[0].clone(), t_str())? }], t_uint(64)),
+        "roundbankers" => bind_fn("round_even", move kids)?,
+        "era" | "millennium" | "julian" if first.k == .Time => fail no_match(name, kids),
+        "timezone_hour" | "timezone_minute" | "timezone" if first.k == .Date => fail Err { kind: "Not implemented", msg: "\"date\" units \"$name\" not recognized" },
+        // Of an instant it is the one in UTC, which matters where a zone was off by some seconds.
+        "nanosecond" if is_str_literal(kids[0]) => bind_fn(name, [cast_to(kids[0].clone(), t_k(.TsNs))?])?,
+        "nanosecond" => call("date_part", [e_str(name), if first.k == .TsTz { bind_fn("timezone", [e_str("UTC"), kids[0].clone()])? } else { kids[0].clone() }], t_big()),
+        "era" if first.k == .Interval => call("date_part", [e_str(name), kids[0].clone()], t_big()),
+        "era" | "millennium" | "timezone_hour" | "timezone_minute" | "julian" => bind_fn("date_part", [e_str(name), move_first(kids)])?,
+        "normalized_interval" => call(name, move kids, t_k(.Interval)),
+        "to_centuries" | "to_millennia" => bind_fn("to_years", [arith("*", [cast_to(kids[0].clone(), t_big())?, cast_to(e_int(if name == "to_centuries" { 100 } else { 1000 }), t_big())?])?])?,
+        "make_timestamp_ms" => call("ms_to_ts", cast_all(move kids, t_big())?, t_k(.Ts)),
+        "make_timestamptz" => {
+            if n == 1 { call("us_to_ts", cast_all(move kids, t_big())?, t_k(.TsTz)) } else {
+                let zone = kids[n - 1].clone()
+                kids.truncate(6)
+                // There is no year 0 here: -1 is the one before 1.
+                let y = cast_to(kids[0].clone(), t_big())?
+                kids[0] = one_of(bind_fn("<", [y.clone(), e_int(0)])?, bind_fn("+", [y.clone(), e_int(1)])?, y)?
+                let at = bind_fn("make_timestamp", move kids)?
+                if at.k == .Func && at.kids.len() == 6 { at.kids.push(e_bool(true)) }
+                if n > 6 { bind_fn("timezone", [move zone, move at])? } else { cast_to(move at, t_k(.TsTz))? }
+            }
+        }
+        "struct_values" => {
+            if first.k == .Null { return .Some(typed_null(t_null())) }
+            if first.k != .Struct { fail no_match(name, kids) }
+            let ty = first.clone()
+            // A struct whose first name is empty has none.
+            for i in 0..ty.names.len() { ty.names[i] = "" }
+            call("retype", move kids, ty)
+        }
+        "unpivot_list" => bind_fn("list_value", move kids)?,
+        "replace_type" => cast_to(kids[0].clone(), if kids[0].literal && first.k == kids[1].ty.k { kids[2].ty.clone() } else { with_types(first, kids[1].ty, kids[2].ty) })?,
+        "switch" => {
+            if n > 1 && kids[1].ty.k == .Map {
+                let hit = bind_map("map_extract_value", [kids[1].clone(), kids[0].clone()])?
+                if n == 2 { hit } else { bind_fn("coalesce", [move hit, kids[2].clone()])? }
+            } else { fail no_match(name, kids) }
+        }
+        "is_histogram_other_bin" => call(name, move kids, t_bool()),
+        "get_bit" | "set_bit" | "bit_position" | "bitstring" => bind_bit_fn(name, kids)?,
+        "bitstring_byte_comparable" => long_expr(as_bits(kids[0])? ?? fail no_match(name, kids)),
+        "bit_count" => {
+            if is_str_literal(kids[0]) { fail bind_err("Could not choose a best candidate function for the function call \"bit_count(STRING_LITERAL)\". In order to select one, please add explicit type casts.") }
+            let ty = if first.k == .Huge || first.k == .Int && first.p == 64 && first.s == 0 { t_int(16) } else { t_int(8) }
+            if first.k != .Huge && first.k != .Int { kids[0] = cast_to(kids[0].clone(), t_big())? }
+            call(name, move kids, ty)
+        }
+        "bit_not" => {
+            if is_str_literal(kids[0]) { fail bind_err("Could not choose a best candidate function for the function call \"~(STRING_LITERAL)\". In order to select one, please add explicit type casts.") }
+            if !kids[0].ty.is_integral() && kids[0].ty.k != .Null { fail no_match("~", kids) }
+            if first.k != .Int && first.k != .Huge { kids[0] = cast_to(kids[0].clone(), t_big())? }
+            let ty = kids[0].ty.clone()
+            call(name, move kids, ty)
+        }
+        "bit_length" => {
+            if first.k == .Null { return .Some(typed_null(t_big())) }
+            if first.phys() != .S || first.k == .Blob { fail no_match(name, kids) }
+            arith("*", [call("strlen", move kids, t_big()), cast_to(e_int(8), t_big())?])?
+        }
+        "version" => e_str("v$VERSION-monodons"),
+        "pg_typeof" => e_str(low(first.show())),
+        "json_quote" => bind_fn("to_json", move kids)?,
+        "json_group_structure" => fail unsupported("json_group_structure"),
+        "json_contains" if is_null(kids[0]) || n > 1 && is_null(kids[1]) => all_null(t_bool(), kids),
+        "json_contains" => call(name, cast_all(move kids, j)?, t_bool()),
+        "json_exists" | "json_value" | "json_type" | "json_keys" | "json_array_length" => {
+            let one = match name { "json_exists" => t_bool(), "json_keys" => t_list(t_str()), "json_array_length" => t_uint(64), _ => t_str() }
+            let ty = if n > 1 { path_type(name, kids[1], one)? } else { one }
+            if n > 1 && is_null(kids[1]) { return .Some(all_null(ty, kids)) }
+            if n > 1 && kids[1].ty.is_integral() { kids[1] = cast_to(kids[1].clone(), t_big())? }
+            call(name, move kids, ty)
+        }
+        "json_set" | "json_insert" | "json_replace" | "json_remove" => {
+            for i in 0..n { kids[i] = cast_to(kids[i].clone(), if i == 1 { t_str() } else { j })? }
+            call(name, move kids, j)
+        }
+        "json_merge_patch_diff" => {
+            kids = cast_all(move kids, j)?
+            bind_fn("if", [bind_fn("isnull", [kids[0].clone()])?, bind_fn("json", [kids[1].clone()])?, call(name, kids.clone(), j)])?
+        }
+        "json_merge_patch" | "json_deep_merge" | "json_strip_nulls" | "json_structure" => call(name, cast_all(move kids, j)?, j),
+        "json_normalize" | "json_pretty" => call(name, cast_all(move kids, j)?, t_str()),
+        _ => return .None,
+    }
+    .Some(move e)
+}
+fn move_first(kids: Vec<Expr>) -> Expr { kids[0].clone() }
+/// The field at place `i` of a struct.
+fn struct_part(s: Expr, i: u64) -> Expr {
+    let r = call("field", [s.clone()], s.ty.kids[i])
+    r.idx = i
+    r
+}
+/// `struct_concat(a, b, …)`, `struct_insert(s, name := value, …)` and `struct_update`, which may also replace fields.
+fn join_structs(name: str, kids: Vec<Expr>) -> Expr fails { Err } {
+    let whole = name == "struct_concat"
+    if whole && kids.len() == 0 { fail bad_input("struct_concat: At least one argument is required") }
+    if !whole && kids[0].ty.k != .Struct { fail bad_input("The first argument to $name must be a STRUCT") }
+    if !whole && kids.len() < 2 { fail bad_input("Can't ${name[7..13]} nothing into a STRUCT") }
+    let ty = t_k(.Struct)
+    let parts: Vec<Expr> = []
+    // One without fields goes with both kinds.
+    let first = kids.find_index({ x => x.ty.kids.len() > 0 }) ?? 0
+    for i in 0..kids.len() {
+        let k = kids[i]
+        if i == 0 || whole {
+            if k.ty.k != .Struct { fail bad_input("struct_concat: Argument at position \"${i + 1}\" is not a STRUCT") }
+            if i > 0 && k.ty.kids.len() > 0 && unnamed(k.ty) != unnamed(kids[first].ty) { fail bad_input("struct_concat: Cannot mix named and unnamed STRUCTs") }
+            for f in 0..k.ty.kids.len() {
+                if k.ty.names[f] != "" && field_at(ty, k.ty.names[f]) < ty.names.len() { fail bad_input("struct_concat: Arguments contain duplicate STRUCT entry \"${k.ty.names[f]}\"") }
+                ty.names.push(k.ty.names[f].clone())
+                ty.kids.push(k.ty.kids[f].clone())
+                parts.push(struct_part(k, f))
+            }
+            continue
+        }
+        if k.k != .Named { fail no_match(name, kids) }
+        if kids[1..i].find_index({ x => eq_ci(x.name, k.name) }) is .Some(_) { fail bind_err("Duplicate named argument \"${k.name}\" in function call to \"$name\"") }
+        let at = field_at(ty, k.name)
+        if at < ty.names.len() {
+            if name == "struct_insert" { fail bind_err("Duplicate struct entry name \"${k.name}\"") }
+            ty.names[at] = k.name.clone()
+            ty.kids[at] = k.kids[0].ty.clone()
+            parts[at] = k.kids[0].clone()
+        } else {
+            ty.names.push(k.name.clone())
+            ty.kids.push(k.kids[0].ty.clone())
+            parts.push(k.kids[0].clone())
+        }
+    }
+    if ty.kids.len() == 0 { ty.s = 1 }
+    call("struct_pack", move parts, ty)
+}
+fn has_agg(e: Expr) -> bool { is_agg(e.name) && e.k == .Func || e.kids.find_index({ x => has_agg(x) }) is .Some(_) }
+/// What the function `name`, which takes a path, returns: a list for a list of paths, which has to be constant, or one with a wildcard.
+fn path_type(name: str, path: Expr, one: Type) -> Type fails { Err } {
+    if path.ty.k == .List && !settled(path) { fail must_be_constant("path", if name == "->" { "json_extract" } else { name }) }
+    if path.ty.phys() == .I || !settled(path) { return one.clone() }
+    // A path that cannot be worked out is an error for rows alone, and none inside TRY.
+    if path.k != .Const && path.ty.k != .List && (try eval_const(path)) is .Err(_) { return one.clone() }
+    let c = eval_const(path)?
+    if path.ty.k == .List {
+        for i in 0..c.kids[0].n { if !c.kids[0].is_ok(i) { fail bind_err("JSON path cannot be NULL") } else { if has_all(bound_path(c.kids[0].str_at(i))?) { fail bind_err("Cannot have wildcards in JSON path when supplying multiple paths") } } }
+        return t_list(one.clone())
+    }
+    if c.is_ok(0) && c.ty.phys() == .S { if has_all(bound_path(c.str_at(0))?) { return t_list(one.clone()) } }
+    one.clone()
+}
+fn bound_path(p: [u8]) -> Vec<Step> fails { Err } {
+    match (try json_path(p)) {
+        .Ok(x) => x.clone(),
+        .Err(e) => fail bind_err(e.msg),
+    }
+}
+
+/// Types that `struct_contains` does not compare, though `=` does.
+fn never_same(a: Type, b: Type) -> bool { a.k == .Blob && b.k == .Str || a.k == .Bool && (b.k == .Dec || b.k == .Float) || a.k == .TsTz && b.k == .TsNs }
+
+/// A question for a right, which the one user there is always has. The user can be left out.
+fn may_all(names: Vec<str>, n: u64) -> Option<(Vec<str>, str)> { .Some((if n + 1 == names.len() { names[1..].to_vec() } else { names.clone() }, "true")) }
+/// Whether DuckDB has a function in its schema `pg_catalog`.
+fn of_postgres(name: str) -> bool {
+    name.starts_with("pg_") || name.starts_with("has_") || name.starts_with("inet_") || match name {
+        "format_type" | "format_pg_type" | "map_to_pg_oid" | "map_type_id_to_pg_oid" | "obj_description" | "col_description" | "shobj_description" | "current_query" | "current_database" | "current_schema" | "current_schemas" => true,
+        _ => false,
+    }
+}
+/// The macros DuckDB defines.
+fn known_macro(name: str, n: u64) -> Option<(Vec<str>, str)> {
+    match name {
+        "fdiv" => .Some((["x", "y"], "floor(x / y)")),
+        "assert_true" if n == 1 => .Some((["condition"], "CASE WHEN condition THEN NULL ELSE error('Assertion failed') END")),
+        "assert_true" => .Some((["condition", "message"], "CASE WHEN condition THEN NULL ELSE error(COALESCE('Assertion: ' || message, 'Assertion failed')) END")),
+        "generate_subscripts" => .Some((["arr", "dim"], "unnest(generate_series(1, array_length(arr, dim)))")),
+        "geomean" | "geometric_mean" => .Some((["x"], "exp(avg(ln(x)))")),
+        "weighted_avg" | "wavg" => .Some((["value", "weight"], "sum(value * weight) / sum(CASE WHEN value IS NOT NULL THEN weight ELSE 0 END)")),
+        "json_group_structure" => .Some((["x"], "json_structure(json_group_array(x)) -> 0")),
+        "ago" => .Some((["i"], "current_timestamp - CAST(i AS INTERVAL)")),
+        "map_contains_entry" => .Some((["m", "k", "v"], "list_contains(map_entries(m), {'key': k, 'value': v})")),
+        "map_contains_value" => .Some((["m", "v"], "list_contains(map_values(m), v)")),
+        "days_in_month" => .Some((["d"], "day(last_day(d))")),
+        "has_any_column_privilege" | "has_table_privilege" => may_all(["user", "table", "privilege"], n),
+        "has_column_privilege" => may_all(["user", "table", "column", "privilege"], n),
+        "has_database_privilege" | "has_function_privilege" | "has_schema_privilege" | "has_sequence_privilege" | "has_language_privilege" | "has_server_privilege" | "has_tablespace_privilege" => may_all(["user", "${name[4..name.len() - 10]}", "privilege"], n),
+        "has_foreign_data_wrapper_privilege" => may_all(["user", "fdw", "privilege"], n),
+        "pg_has_role" => may_all(["user", "role", "privilege"], n),
+        "pg_table_is_visible" | "pg_type_is_visible" | "pg_function_is_visible" | "pg_collation_is_visible" | "pg_conversion_is_visible" | "pg_operator_is_visible" => .Some((["${name[3..name.len() - 11]}_oid"], "true")),
+        "pg_opclass_is_visible" | "pg_opfamily_is_visible" => .Some((["opclass_oid"], "true")),
+        "pg_ts_config_is_visible" | "pg_ts_dict_is_visible" | "pg_ts_parser_is_visible" | "pg_ts_template_is_visible" => .Some((["${name[6..name.len() - 11]}_oid"], "true")),
+        "obj_description" | "shobj_description" => .Some((["object_oid", "catalog_name"], "NULL")),
+        "col_description" => .Some((["table_oid", "column_number"], "NULL")),
+        "pg_is_other_temp_schema" => .Some((["schema_id"], "false")),
+        "pg_my_temp_schema" => .Some(([], "0")),
+        "pg_conf_load_time" | "pg_postmaster_start_time" => .Some(([], "current_timestamp")),
+        "pg_sleep" => .Some((["seconds"], "sleep_ms(CAST((seconds * 1000) AS BIGINT))")),
+        "inet_client_addr" | "inet_client_port" | "inet_server_addr" | "inet_server_port" => .Some(([], "NULL")),
+        "pg_get_expr" => .Some((["pg_node_tree", "relation_oid"], "pg_node_tree")),
+        "pg_get_viewdef" => .Some((["oid"], "(SELECT v.sql FROM duckdb_views() AS v WHERE v.view_oid = oid)")),
+        "pg_get_constraintdef" if n == 1 => .Some((["constraint_oid"], "(SELECT constraint_text FROM duckdb_constraints() AS d WHERE d.table_oid = constraint_oid // 1000000 AND d.constraint_index = constraint_oid % 1000000)")),
+        "pg_get_constraintdef" => .Some((["constraint_oid", "pretty_bool"], "pg_get_constraintdef(constraint_oid)")),
+        "format_pg_type" => .Some((["logical_type", "type_name"], "CASE upper(logical_type) WHEN 'FLOAT' THEN 'float4' WHEN 'DOUBLE' THEN 'float8' WHEN 'DECIMAL' THEN 'numeric' WHEN 'ENUM' THEN lower(type_name) WHEN 'VARCHAR' THEN 'varchar' WHEN 'BLOB' THEN 'bytea' WHEN 'TIMESTAMP' THEN 'timestamp' WHEN 'TIME' THEN 'time' WHEN 'TIMESTAMP WITH TIME ZONE' THEN 'timestamptz' WHEN 'TIME WITH TIME ZONE' THEN 'timetz' WHEN 'SMALLINT' THEN 'int2' WHEN 'INTEGER' THEN 'int4' WHEN 'BIGINT' THEN 'int8' WHEN 'BOOLEAN' THEN 'bool' ELSE lower(logical_type) END")),
+        "map_to_pg_oid" => .Some((["type_name"], "CASE type_name WHEN 'bool' THEN 16 WHEN 'int16' THEN 21 WHEN 'int' THEN 23 WHEN 'bigint' THEN 20 WHEN 'date' THEN 1082 WHEN 'time' THEN 1083 WHEN 'datetime' THEN 1114 WHEN 'dec' THEN 1700 WHEN 'float' THEN 700 WHEN 'double' THEN 701 WHEN 'bpchar' THEN 1043 WHEN 'binary' THEN 17 WHEN 'interval' THEN 1186 WHEN 'timestamptz' THEN 1184 WHEN 'timestamp with time zone' THEN 1184 WHEN 'timetz' THEN 1266 WHEN 'time with time zone' THEN 1266 WHEN 'bit' THEN 1560 WHEN 'guid' THEN 2950 END")),
+        "map_type_id_to_pg_oid" => .Some((["type_id"], "CASE type_id WHEN 10 THEN 16 WHEN 12 THEN 21 WHEN 13 THEN 23 WHEN 14 THEN 20 WHEN 15 THEN 1082 WHEN 16 THEN 1083 WHEN 19 THEN 1114 WHEN 21 THEN 1700 WHEN 22 THEN 700 WHEN 23 THEN 701 WHEN 25 THEN 1043 WHEN 26 THEN 17 WHEN 27 THEN 1186 WHEN 32 THEN 1184 WHEN 34 THEN 1266 WHEN 36 THEN 1560 WHEN 54 THEN 2950 END")),
+        "format_type" => .Some((["type_oid", "typemod"], "(SELECT format_pg_type(t.logical_type, t.type_name) FROM (SELECT d.logical_type, d.type_name, CASE WHEN d.internal THEN COALESCE(map_type_id_to_pg_oid(d.type_oid), d.type_oid + 16384) ELSE d.type_oid END AS pg_oid FROM duckdb_types() AS d WHERE d.type_oid IS NOT NULL) AS t WHERE t.pg_oid = type_oid) || CASE WHEN typemod > 0 THEN concat('(', typemod // 1000, ',', typemod % 1000, ')') ELSE '' END")),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------- numbers
+
+fn out_of(msg: str) -> Err { Err { kind: "Out of Range", msg: msg.clone() } }
+fn bad_input(msg: str) -> Err { Err { kind: "Invalid Input", msg: msg.clone() } }
+
+/// What C's functions return where there is no result: the NaN this processor makes, which has a minus sign on x86.
+fn no_number(x: f64) -> f64 {
+    let z = x - x
+    z / z
+}
+fn asinh_f(x: f64) -> f64 {
+    let a = x.abs()
+    if x.is_nan() || a.is_infinite() || a == 0.0 { return x }
+    let r = if a > 1.0e8 { a.ln() + 0.6931471805599453 } else { std.f64.log1p(a + a * a / (1.0 + (a * a + 1.0).sqrt())) }
+    if x < 0.0 { -r } else { r }
+}
+fn acosh_f(x: f64) -> f64 {
+    if x.is_nan() || x < 1.0 { return no_number(x) }
+    if x.is_infinite() { return x }
+    if x > 1.0e8 { return x.ln() + 0.6931471805599453 }
+    let t = x - 1.0
+    std.f64.log1p(t + (2.0 * t + t * t).sqrt())
+}
+fn atanh_f(x: f64) -> f64 {
+    if x.is_nan() || x.abs() > 1.0 { return no_number(x) }
+    if x.abs() == 1.0 { return if x > 0.0 { std.f64.INFINITY } else { std.f64.NEG_INFINITY } }
+    0.5 * std.f64.log1p(2.0 * x / (1.0 - x))
+}
+const LANCZOS: [f64; 9] = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7]
+const PI_F: f64 = 3.141592653589793
+/// The sine of `x` half turns, also right beside a whole number, where the sine of the product has lost its digits.
+fn sin_pi(x: f64) -> f64 {
+    let n = (x + 0.5).floor()
+    let s = std.f64.sin(PI_F * (x - n))
+    if (n / 2.0).floor() * 2.0 == n { s } else { -s }
+}
+fn lgamma_f(x: f64) -> f64 {
+    if x.is_nan() { return x }
+    if x.is_infinite() || (x <= 0.0 && x == x.floor()) { return std.f64.INFINITY }
+    if x > 0.0 && x < 0.00000000000000000001 { return -x.ln() }
+    if x < 0.0 && x > -0.00000000000000000001 { return -(-x).ln() }
+    if x < 0.5 { return (PI_F / sin_pi(x)).abs().ln() - lgamma_f(1.0 - x) }
+    if x == 1.0 || x == 2.0 { return 0.0 }
+    let z = x - 1.0
+    let a = LANCZOS[0]
+    for i in 1..9u64 { a += LANCZOS[i] / (z + i.to_f64()) }
+    let t = z + 7.5
+    0.9189385332046727 + (z + 0.5) * t.ln() - t + a.ln()
+}
+fn gamma_f(x: f64) -> f64 {
+    if x.is_nan() || x == std.f64.NEG_INFINITY { return std.f64.NAN }
+    if x == 0.0 { return if 1.0 / x > 0.0 { std.f64.INFINITY } else { std.f64.NEG_INFINITY } }
+    if x == x.floor() {
+        if x < 0.0 { return std.f64.NAN }
+        if x < 171.0 {
+            let r: f64 = 1.0
+            for k in 2..x.to_u64() { r = r * k.to_f64() }
+            return r
+        }
+    }
+    if x > 171.7 { return std.f64.INFINITY }
+    if x < 0.5 { return PI_F / (sin_pi(x) * gamma_f(1.0 - x)) }
+    // Up from the half-integers and below, where the series is at its best.
+    let z = x - 1.0
+    let a = LANCZOS[0]
+    for i in 1..9u64 { a += LANCZOS[i] / (z + i.to_f64()) }
+    let t = z + 7.5
+    let half = std.f64.pow(t, (z + 0.5) / 2.0)
+    2.5066282746310002 * half * std.f64.exp(-t) * half * a
+}
+/// The rest of a division with the sign of what it was divided by.
+fn fmod(a: f64, b: f64) -> f64 {
+    if b == 0.0 { return no_number(a) }
+    let r = a % b
+    if r == 0.0 { 0.0 } else if (r < 0.0) != (b < 0.0) { r + b } else { r }
+}
+fn next_f(x: f64, to: f64) -> f64 {
+    if x.is_nan() || to.is_nan() { return std.f64.NAN }
+    if x == to { return to }
+    if x == 0.0 { return if to > 0.0 { std.f64.from_bits(1) } else { -std.f64.from_bits(1) } }
+    let b = x.to_bits()
+    std.f64.from_bits(if (x < to) == (x > 0.0) { b + 1 } else { b - 1 })
+}
+fn next_f32(x: f32, to: f32) -> f64 {
+    if x.is_nan() || to.is_nan() { return std.f64.NAN }
+    if x == to { return to.to_f64() }
+    if x == 0.0 { return if to > 0.0 { std.f32.from_bits(1).to_f64() } else { -std.f32.from_bits(1).to_f64() } }
+    let b = x.to_bits()
+    std.f32.from_bits(if (x < to) == (x > 0.0) { b + 1 } else { b - 1 }).to_f64()
+}
+fn gcd_big(a0: I128, b0: I128) -> I128 {
+    let a = a0.abs()
+    let b = b0.abs()
+    while !b.is_zero() {
+        // Nearly all fit a word, which is divided much faster.
+        if a.hi == 0 && b.hi == 0 {
+            let (x, y) = (a.lo, b.lo)
+            while y != 0 {
+                let r = x % y
+                x = y
+                y = r
+            }
+            return I128.of_u(x)
+        }
+        let r = a.divrem(b).1
+        a = b
+        b = r
+    }
+    a.abs()
+}
+/// The digits of a number whose bits are `hi` and `lo`, `bits` of them to a digit.
+fn push_bits(mut out: Vec<u8>, hi: u64, lo: u64, bits: u64) {
+    let used = if hi > 0 { 128 - hi.leading_zeros() } else { (64 - lo.leading_zeros()).max_with(1) }
+    let k = (used + bits - 1) / bits
+    while k > 0 {
+        k -= 1
+        let at = k * bits
+        out.push("0123456789ABCDEF".byte((if at >= 64 { hi >> (at - 64) } else { lo >> at }) & ((1 << bits) - 1)))
+    }
+}
+
+// ---------------------------------------------------------------- text
+
+/// Edits between two texts where swapping two neighbours is one.
+fn damerau(env: Env, a: [u32], b: [u32]) -> i64 {
+    let w = b.len + 2
+    let far = a.len + b.len
+    let d: Vec<u64> = Vec.filled((a.len + 2) * w, 0)
+    d[0] = far
+    for i in 0..a.len + 1 {
+        d[(i + 1) * w] = far
+        d[(i + 1) * w + 1] = i
+    }
+    for j in 0..b.len + 1 {
+        d[j + 1] = far
+        d[w + j + 1] = j
+    }
+    // The last row each character of `a` was on.
+    let seen: std.Map<u32, u64> = Map.new()
+    let since: u64 = 0
+    for i in 1..a.len + 1 {
+        if (i + 1) % 256 == 0 && env.quits(mut since) { return 0 }
+        let last: u64 = 0
+        for j in 1..b.len + 1 {
+            let p = seen.get(b[j - 1]) ?? 0
+            let q = last
+            let same = a[i - 1] == b[j - 1]
+            if same { last = j }
+            let sub = d[i * w + j] + (if same { 0 } else { 1 })
+            let one = (d[(i + 1) * w + j] + 1).min_with(d[i * w + j + 1] + 1)
+            let swap = d[p * w + q] + (i - p - 1) + 1 + (j - q - 1)
+            d[(i + 1) * w + j + 1] = sub.min_with(one).min_with(swap)
+        }
+        seen.insert(a[i - 1], i)
+    }
+    d[(a.len + 1) * w + b.len + 1].to_i64()
+}
+fn unique_chars(s: [u8]) -> Vec<u32> {
+    let cs = chars_of(s)
+    std.slice.sort_unstable(mut cs)
+    let out: Vec<u32> = []
+    for c in cs { if out.len() == 0 || out[out.len() - 1] != c { out.push(c) } }
+    out
+}
+fn jaccard_f(a: [u8], b: [u8]) -> f64 {
+    let x = unique_chars(a)
+    let y = unique_chars(b)
+    let both: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.len() && j < y.len() {
+        if x[i] == y[j] {
+            both += 1
+            i += 1
+            j += 1
+        } else if x[i] < y[j] { i += 1 } else { j += 1 }
+    }
+    both.to_f64() / (x.len() + y.len() - both).to_f64()
+}
+
+/// The value of the run a character is in, or 0.
+fn in_runs(t: [u32], c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = t.len / 3
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if c < t[3 * m] { hi = m } else if c > t[3 * m + 1] { lo = m + 1 } else { return t[3 * m + 2] }
+    }
+    0
+}
+fn take_apart(c: u32, mut out: Vec<u32>) {
+    if c >= 0xAC00 && c < 0xD7A4 {
+        // A Korean syllable is a lead, a vowel and perhaps a tail.
+        let s = c - 0xAC00
+        out.push(0x1100 + s / 588)
+        out.push(0x1161 + s % 588 / 28)
+        if s % 28 != 0 { out.push(0x11A7 + s % 28) }
+        return
+    }
+    let lo: u64 = 0
+    let hi: u64 = PARTS_OF.len / 3
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if PARTS_OF[3 * m] == c {
+            take_apart(PARTS_OF[3 * m + 1], mut out)
+            if PARTS_OF[3 * m + 2] != 0 { take_apart(PARTS_OF[3 * m + 2], mut out) }
+            return
+        }
+        if PARTS_OF[3 * m] < c { lo = m + 1 } else { hi = m }
+    }
+    out.push(c)
+}
+fn put_together(a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 { return 0xAC00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28 }
+    if a >= 0xAC00 && a < 0xD7A4 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 { return a + (b - 0x11A7) }
+    let lo: u64 = 0
+    let hi: u64 = WHOLES.len / 3
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let (x, y) = (WHOLES[3 * m], WHOLES[3 * m + 1])
+        if x == a && y == b { return WHOLES[3 * m + 2] }
+        if x < a || (x == a && y < b) { lo = m + 1 } else { hi = m }
+    }
+    0
+}
+/// Text with marks joined to their letters where Unicode has a character for the two (NFC).
+fn push_nfc(mut out: Vec<u8>, s: [u8]) {
+    let low_only = true
+    for b in s { if b >= 0xCC { low_only = false } }
+    if low_only {
+        out.push_bytes(s)
+        return
+    }
+    let cs: Vec<u32> = []
+    for c in chars_of(s) { take_apart(c, mut cs) }
+    // Marks in the order of their classes; a stable sort within each run of them.
+    for i in 1..cs.len() {
+        let k = in_runs(CLASSES, cs[i])
+        let j = i
+        while k != 0 && j > 0 && in_runs(CLASSES, cs[j - 1]) > k {
+            cs.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    let r: Vec<u32> = []
+    let base: i64 = -1
+    let last: u32 = 0
+    for c in cs {
+        let k = in_runs(CLASSES, c)
+        if base >= 0 {
+            let near = base.to_u64() + 1 == r.len()
+            if near || (last < k && last != 0) {
+                let w = put_together(r[base.to_u64()], c)
+                if w != 0 {
+                    r[base.to_u64()] = w
+                    continue
+                }
+            }
+        }
+        if k == 0 { base = r.len().to_i64() }
+        last = k
+        r.push(c)
+    }
+    for c in r { let _ = out.push_scalar(c) }
+}
+
+/// Whether a new visible character starts between two neighbours, by what each does to the other. Regional letters are 7, Korean leads, vowels, tails
+/// and syllables without and with a tail 8 to 12.
+fn falls_apart(a: u32, b: u32) -> bool {
+    if a == 4 || b == 4 { return true }
+    if a == 8 && (b == 8 || b == 9 || b == 11 || b == 12) { return false }
+    if (a == 9 || a == 11) && (b == 9 || b == 10) || (a == 10 || a == 12) && b == 10 { return false }
+    !(b == 1 || b == 2 || b == 6 || a == 3 || a == 7 && b == 7)
+}
+fn bound_of(c: u32) -> u32 {
+    if c >= 0x1100 && c <= 0x11FF { return if c < 0x1160 { 8 } else if c < 0x11A8 { 9 } else { 10 } }
+    if c >= 0xAC00 && c < 0xD7A4 { return if (c - 0xAC00) % 28 == 0 { 11 } else { 12 } }
+    if c >= 0xA960 && c <= 0xA97C { return 8 }
+    if c >= 0xD7B0 && c <= 0xD7C6 { return 9 }
+    if c >= 0xD7CB && c <= 0xD7FB { return 10 }
+    if c >= 0x1F1E6 && c <= 0x1F1FF { return 7 }
+    in_runs(BOUNDS, c)
+}
+/// Where each character a person sees starts, and the end of the text. In plain ASCII that is every byte, also between `\r` and `\n`.
+fn graphemes(s: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if std.bytes.is_ascii(s) {
+        for i in 0..s.len + 1 { out.push(i) }
+        return out
+    }
+    let at: u64 = 0
+    // A picture stays one over marks and a joiner (13); between Indic consonants a mark that joins them is remembered.
+    let left: u32 = 0
+    let indic: u32 = 0
+    let prev: u32 = 0
+    while at < s.len {
+        let (c, n) = first_char(s[at..s.len])
+        let both = bound_of(c)
+        let k = both % 16
+        let i = both / 16
+        if at == 0 { out.push(0) } else if (if left == 13 { k != 5 && falls_apart(6, k) } else { falls_apart(left, k) }) && !(indic == 3 && i == 1) && !(prev == 13 && c == 10) { out.push(at) }
+        indic = if i == 1 { 1 } else if indic == 0 { 0 } else if indic == 3 && i == 2 { 3 } else { i }
+        left = if left == 7 && k == 7 { 0 } else if left == 5 && k == 1 { 5 } else if left == 5 && k == 6 { 13 } else { k }
+        prev = c
+        at += n
+    }
+    out.push(s.len)
+    out
+}
+/// Part of a list of `n` things by a position from 1 or, below zero, from the end, and how many.
+fn window_of(n: i64, st: i64, len: i64) -> (u64, u64) {
+    let from = if st > 0 { st - 1 } else if st == 0 { -1 } else { n + st }
+    let to = if len < 0 { from } else { from.saturating_add(len) }
+    if len < 0 { from = from.saturating_add(len) }
+    let a = i_min(i_max(from, 0), n)
+    (a.to_u64(), i_min(i_max(to, a), n).to_u64())
+}
+
+/// A type with every `from` in it turned into `to`.
+fn with_types(t: Type, from: Type, to: Type) -> Type {
+    if t.same(from) { return to.clone() }
+    let r = t.clone()
+    r.kids = t.kids.map({ k => with_types(k, from, to) })
+    r
+}
+
+// ---------------------------------------------------------------- paths
+
+fn is_sep(b: u8, how: str) -> bool {
+    match how {
+        "system" | "forward_slash" => b == '/',
+        "backslash" => b == '\\',
+        _ => b == '/' || b == '\\',
+    }
+}
+fn path_parts(p: [u8], how: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    if p.len > 0 && is_sep(p[0], how) { out.push(std.text.from_utf8_lossy(p[0..1])) }
+    for i in 0..p.len + 1 {
+        if i == p.len || is_sep(p[i], how) {
+            if i > from { out.push(std.text.from_utf8_lossy(p[from..i])) }
+            from = i + 1
+        }
+    }
+    out
+}
+fn last_sep(p: [u8], how: str) -> i64 {
+    let at: i64 = -1
+    for i in 0..p.len { if is_sep(p[i], how) { at = i.to_i64() } }
+    at
+}
+fn join_paths(parts: Vec<str>) -> str fails { Err } {
+    let head = ""
+    let out: Vec<str> = []
+    for k in 0..parts.len() {
+        let p = parts[k].replace("\\", "/")
+        let root = if (try p.find("://")) is .Ok(colon) { p[0..colon + 3].clone() } else if p.starts_with("/") { "/" } else { "" }
+        if root != "" {
+            if k == 0 { head = root.clone() } else {
+                // A whole path may follow one that it lies in.
+                let whole = join_paths([p.clone()])?
+                let base = "$head${std.text.join(out, "/")}"
+                if root != head || !(whole == base || whole.starts_with(if base == head { base } else { "$base/" })) { fail bad_input("Path: cannot join incompatible paths: \"$p\" onto \"${if base == "" { "." } else { base }}\"") }
+                out = []
+            }
+            p = p[root.len()..p.len()].clone()
+        }
+        for w in p.split("/") {
+            if w == "" || w == "." { continue }
+            if w == ".." && out.len() > (if head.contains("://") { 1 } else { 0 }) && out[out.len() - 1] != ".." { out.truncate(out.len() - 1) } else if w == ".." && head != "" { continue } else { out.push(w.clone()) }
+        }
+    }
+    let r = "$head${std.text.join(out, "/")}"
+    if r == "" { return "." }
+    // A host alone is its root, and a slash at the end stays.
+    let last = parts[parts.len() - 1].replace("\\", "/")
+    let slash = last.ends_with("/") && out.len() > 0 || head.contains("://") && out.len() == 1 && head != "file://"
+    if slash && !r.ends_with("/") { "$r/" } else { r }
+}
+
+// ---------------------------------------------------------------- JSON taken apart
+
+/// `k` is `{`, `[`, `"` or `x` for the other scalars, which keep their text.
+fn one_step(name: str) -> Vec<Step> {
+    let r: Vec<Step> = []
+    r.push(Step.Key(name.clone()))
+    r
+}
+struct J { k: u8, text: str = "", names: Vec<str> = [], kids: Vec<J> = [], signed: bool = false }
+
+fn j_null() -> J { J { k: 'x', text: "null" } }
+fn j_object() -> J { J { k: '{' } }
+/// Takes one element out, which must be there.
+fn cut_at<T>(mut v: Vec<T>, i: u64) { let _: Option<T> = try v.remove(i) }
+fn J.is_null(j: J) -> bool { j.k == 'x' && j.text == "null" }
+fn J.find(j: J, name: str) -> u64 {
+    for i in 0..j.names.len() { if j.names[i] == name { return i } }
+    j.names.len()
+}
+fn J.add(mut j: J, name: str, move v: J) {
+    j.names.push(name.clone())
+    j.kids.push(move v)
+}
+fn J.drop_at(mut j: J, i: u64) {
+    if j.k == '{' { cut_at(mut j.names, i) }
+    cut_at(mut j.kids, i)
+}
+/// Takes out what stands under the same name as `i` after it.
+fn J.drop_twins(mut j: J, i: u64) {
+    let k = j.names.len()
+    while k > i + 1 {
+        k -= 1
+        if j.names[k] == j.names[i] { j.drop_at(k) }
+    }
+}
+fn j_read(s: [u8], at0: u64) -> J {
+    let at = at0
+    jspace(s, mut at)
+    if at >= s.len { return j_null() }
+    let c = s[at]
+    if c == '{' {
+        let r = j_object()
+        for f in json_fields(s, at) { r.add(f.0, j_read(s, f.1)) }
+        return r
+    }
+    if c == '[' {
+        let r = J { k: '[' }
+        for v in json_elems(s, at) { r.kids.push(j_read(s, v)) }
+        return r
+    }
+    let t: Vec<u8> = []
+    json_copy(s, mut at, mut t)
+    J { k: if c == '"' { '"' } else { 'x' }, text: std.text.from_utf8_lossy(t), signed: c == '-' }
+}
+fn j_put(mut out: Vec<u8>, j: J) {
+    if j.k != '{' && j.k != '[' {
+        out.push_str(j.text)
+        return
+    }
+    out.push(j.k)
+    for i in 0..j.kids.len() {
+        if i > 0 { out.push(',') }
+        if j.k == '{' {
+            json_quote(mut out, j.names[i])
+            out.push(':')
+        }
+        j_put(mut out, j.kids[i])
+    }
+    out.push(if j.k == '{' { '}' } else { ']' })
+}
+fn j_pretty(mut out: Vec<u8>, j: J, depth: u64) {
+    if j.kids.len() == 0 {
+        j_put(mut out, j)
+        return
+    }
+    out.push(j.k)
+    for i in 0..j.kids.len() {
+        out.push_str(if i > 0 { ",\n" } else { "\n" })
+        for _ in 0..depth + 1 { out.push_str("    ") }
+        if j.k == '{' {
+            json_quote(mut out, j.names[i])
+            out.push_str(": ")
+        }
+        j_pretty(mut out, j.kids[i], depth + 1)
+    }
+    out.push('\n')
+    for _ in 0..depth { out.push_str("    ") }
+    out.push(if j.k == '{' { '}' } else { ']' })
+}
+fn j_same(a: J, b: J) -> bool {
+    if a.k != b.k || a.kids.len() != b.kids.len() { return false }
+    if a.k != '{' && a.k != '[' { return a.text == b.text }
+    let n = a.kids.len()
+    let from: u64 = 0
+    for i in 0..n {
+        let at = i
+        if a.k == '{' {
+            // A name is looked for behind the last one found, then from the start, so that names that repeat meet in order.
+            let far: u64 = 0
+            while far < n && b.names[(from + far) % n] != a.names[i] { far += 1 }
+            if far == n { return false }
+            at = (from + far) % n
+            from = at + 1
+        }
+        if !j_same(a.kids[i], b.kids[at]) { return false }
+    }
+    true
+}
+/// Whether `b` is a part of `a`: every field of an object and every element of a list has its match.
+fn j_covers(a: J, b: J) -> bool {
+    if a.k != b.k { return false }
+    if a.k != '{' && a.k != '[' { return a.text == b.text }
+    if a.k == '{' && j_same(a, b) { return true }
+    for i in 0..b.kids.len() {
+        if a.k == '{' {
+            let at = a.find(b.names[i])
+            if at >= a.kids.len() || !j_covers(a.kids[at], b.kids[i]) { return false }
+        } else {
+            let hit = false
+            for x in a.kids { if !hit && j_covers(x, b.kids[i]) { hit = true } }
+            if !hit { return false }
+        }
+    }
+    true
+}
+fn j_contains(a: J, b: J) -> bool {
+    if j_covers(a, b) { return true }
+    for x in a.kids { if j_contains(x, b) { return true } }
+    false
+}
+/// `a` with the changes `b` lists. A null takes a field away or, in a deep merge, says nothing.
+fn j_patch(a: J, b: J, deep: bool) -> J {
+    if b.k != '{' { return if deep && b.is_null() { a.clone() } else { b.clone() } }
+    if deep && a.k != '{' { return b.clone() }
+    // First what does not change, then every name of the patch, even one that it repeats.
+    let r = j_object()
+    if a.k == '{' {
+        for i in 0..a.kids.len() {
+            let at = b.find(a.names[i])
+            if at >= b.kids.len() || deep && b.kids[at].is_null() { r.add(a.names[i], a.kids[i].clone()) }
+        }
+    }
+    for i in 0..b.kids.len() {
+        if b.kids[i].is_null() { continue }
+        let at = if a.k == '{' { a.find(b.names[i]) } else { a.kids.len() }
+        r.add(b.names[i], j_patch(if at < a.kids.len() { a.kids[at].clone() } else { j_null() }, b.kids[i], deep))
+    }
+    r
+}
+fn j_diff(a: J, b: J) -> J {
+    if a.k != '{' || b.k != '{' { return b.clone() }
+    let r = j_object()
+    for i in 0..a.kids.len() { if b.find(a.names[i]) >= b.kids.len() { r.add(a.names[i], j_null()) } }
+    for i in 0..b.kids.len() {
+        let at = a.find(b.names[i])
+        if at >= a.kids.len() { r.add(b.names[i], b.kids[i].clone()) } else if !j_same(a.kids[at], b.kids[i]) { r.add(b.names[i], j_diff(a.kids[at], b.kids[i])) }
+    }
+    r
+}
+fn j_sorted(j: J) -> J {
+    let r = J { k: j.k, text: j.text.clone() }
+    let ix = identity(j.kids.len())
+    if j.k == '{' { std.slice.sort_by(mut ix, { p, q => j.names[p].cmp(j.names[q]) }) }
+    for i in ix {
+        if j.k == '{' { r.names.push(j.names[i].clone()) }
+        r.kids.push(j_sorted(j.kids[i]))
+    }
+    r
+}
+fn j_without_nulls(j: J) -> J {
+    let r = J { k: j.k, text: j.text.clone() }
+    for i in 0..j.kids.len() {
+        if j.k == '{' && j.kids[i].is_null() { continue }
+        if j.k == '{' { r.names.push(j.names[i].clone()) }
+        r.kids.push(j_without_nulls(j.kids[i]))
+    }
+    r
+}
+/// Puts `v` where a path leads. `how` is `s` to set, `i` only where nothing is, `r` only where something is.
+fn j_set(mut j: J, steps: Vec<Step>, k: u64, v: J, how: u8) {
+    if k == steps.len() {
+        if how != 'i' { j = v.clone() }
+        return
+    }
+    // What a missing step is made of: a list when a place comes next, else an object.
+    let fresh = if k + 1 == steps.len() { v.clone() } else { match steps[k + 1] { .At(_) => J { k: '[' }, _ => j_object() } }
+    match steps[k] {
+        .Key(w) => {
+            if j.k != '{' { return }
+            let at = j.find(w)
+            if at < j.kids.len() {
+                j_set(mut j.kids[at], steps, k + 1, v, how)
+                // A name that is set stands once.
+                if k + 1 == steps.len() && how != 'i' { j.drop_twins(at) }
+            } else if how != 'r' {
+                if k + 1 < steps.len() { j_set(mut fresh, steps, k + 1, v, how) }
+                // Nothing is added when the place asked for is past the end of the new list.
+                if k + 1 == steps.len() || fresh.kids.len() > 0 { j.add(w, move fresh) }
+            }
+        }
+        .At(i) => {
+            if j.k != '[' { return }
+            let n = j.kids.len().to_i64()
+            let at = if i == std.i64.MAX || i == LAST { n } else if i < 0 { n + i } else { i }
+            if at >= 0 && at < n { j_set(mut j.kids[at.to_u64()], steps, k + 1, v, how) } else if at == n && how != 'r' {
+                if k + 1 < steps.len() { j_set(mut fresh, steps, k + 1, v, how) }
+                if k + 1 == steps.len() || fresh.kids.len() > 0 { j.kids.push(move fresh) }
+            }
+        }
+        .Any(w) => {
+            // A step of a pointer is a place in a list and a name elsewhere.
+            let one = steps.clone()
+            one[k] = if j.k == '[' { Step.At(as_place(w)) } else { Step.Key(w.clone()) }
+            j_set(mut j, one, k, v, how)
+        }
+        _ => {}
+    }
+}
+fn j_remove(mut j: J, steps: Vec<Step>, k: u64) {
+    if k >= steps.len() { return }
+    let at = match steps[k] {
+        .Key(w) => if j.k == '{' { j.find(w) } else { j.kids.len() },
+        .At(i) => {
+            let p = if i == LAST { -1 } else if i < 0 { j.kids.len().to_i64() + i } else { i }
+            if j.k == '[' && p >= 0 && p < j.kids.len().to_i64() { p.to_u64() } else { j.kids.len() }
+        }
+        .Any(w) => {
+            let p = as_place(w)
+            if j.k == '{' { j.find(w) } else if j.k == '[' && p >= 0 && p < j.kids.len().to_i64() { p.to_u64() } else { j.kids.len() }
+        }
+        _ => j.kids.len(),
+    }
+    if at >= j.kids.len() { return }
+    if k + 1 == steps.len() {
+        if j.k == '{' { j.drop_twins(at) }
+        j.drop_at(at)
+    } else { j_remove(mut j.kids[at], steps, k + 1) }
+}
+/// The types in a value, as `json_transform` takes them.
+/// The types in a JSON value, in its shape. An object with nothing in it is left for `j_typed`, since another may tell what it holds.
+fn j_shape(j: J) -> J {
+    if j.k == '{' {
+        let r = j_object()
+        for i in 0..j.kids.len() { r.join_at(j.names[i], j_shape(j.kids[i])) }
+        return r
+    }
+    if j.k == '[' {
+        let one = j_type("NULL")
+        for x in j.kids { one = j_join(one, j_shape(x)) }
+        let r = J { k: '[' }
+        r.kids.push(move one)
+        return r
+    }
+    let kind = json_kind(j.text, 0)
+    // `-0` is written as `0`.
+    j_type(if j.signed && kind == "UBIGINT" { "BIGINT" } else { kind })
+}
+/// A field, joined with one of the same name.
+fn J.join_at(mut r: J, name: str, x: J) {
+    let at = r.find(name)
+    if at < r.kids.len() { r.kids[at] = j_join(r.kids[at].clone(), x) } else { r.add(name, x.clone()) }
+}
+/// A shape with every empty object called JSON.
+fn j_typed(j: J) -> J {
+    if j.k == '{' && j.kids.len() == 0 { return j_type("JSON") }
+    let r = j.clone()
+    for k in mut r.kids { k = j_typed(k) }
+    r
+}
+fn j_type(name: str) -> J { J { k: '"', text: "\"$name\"" } }
+fn j_join(a: J, b: J) -> J {
+    if a.text == "\"NULL\"" { return b.clone() }
+    if b.text == "\"NULL\"" { return a.clone() }
+    if a.k != b.k { return j_type("JSON") }
+    if a.k == '{' {
+        let r = a.clone()
+        for i in 0..b.kids.len() { r.join_at(b.names[i], b.kids[i]) }
+        return r
+    }
+    if a.k == '[' {
+        let r = J { k: '[' }
+        r.kids.push(j_join(a.kids[0], b.kids[0]))
+        return r
+    }
+    if a.text == b.text { return a.clone() }
+    let (x, y) = (number_rank(a.text), number_rank(b.text))
+    j_type(if x == 1 && y == 1 { "HUGEINT" } else if x > 0 && y > 0 { "DOUBLE" } else { "JSON" })
+}
+fn number_rank(t: str) -> u8 {
+    match t {
+        "\"UBIGINT\"" | "\"BIGINT\"" | "\"HUGEINT\"" => 1,
+        "\"DOUBLE\"" => 2,
+        _ => 0,
+    }
+}
+
+/// Answers a JSON function about the value at `at`.
+fn push_about(mut r: Col, name: str, s: [u8], at0: Option<u64>) {
+    let .Some(at) = at0 else {
+        if name == "json_exists" { r.push_b(false) } else { r.push_null() }
+        return
+    }
+    match name {
+        "json_exists" => { r.push_b(true) }
+        "json_type" => { r.push_s(json_kind(s, at)) }
+        "json_array_length" => {
+            let n: i64 = 0
+            if s[at] == '[' { json_each(s, at, { _, _ => n += 1 }) }
+            r.push_i(n)
+        }
+        "json_value" => {
+            if s[at] == '{' || s[at] == '[' || json_kind(s, at) == "NULL" { r.push_null() } else {
+                json_copy(s, mut at, mut r.b)
+                r.end_s()
+            }
+        }
+        _ => {
+            if s[at] == '{' { json_each(s, at, { k, _ =>
+                let name = k
+                json_text(s, mut name, mut r.kids[0].b)
+                Col.end_s(mut r.kids[0])
+            }) }
+            r.end_list()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- running them
+
+const BLOCKS: [str; 8] = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+const BYTE_UNITS: [str; 6] = ["bytes", "KiB", "MiB", "GiB", "TiB", "PiB"]
+const PLAIN_UNITS: [str; 6] = ["bytes", "kB", "MB", "GB", "TB", "PB"]
+
+fn call_extra(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Option<Col> fails { Err } {
+    let name = e.name
+    if vals.len() == 0 { return .None }
+    let x = vals[0].col(c)
+    let out: Col = Col.new(t_null())
+    match name {
+        "csv_rows" => { fail unsupported("read_csv in this place") }
+        "file_rows" => { fail unsupported("read_text in this place") }
+        "json_file_rows" => { fail unsupported("read_json in this place") }
+        "csv_time" | "try_csv_time" => {
+            let form = Form.read(vals[1].col(c).str_at(0))?
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let miss = Miss {}
+                if form.parse(x.str_at(i), env, mut miss)? is .Some(m) { r.push_i(m.us) } else if name == "csv_time" { fail conv_err("Could not convert string \"${x.text(i)}\" to '${e.ty.show()}'") } else { r.push_null() }
+            })?
+        }
+        "csv_date" | "try_csv_date" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let at: u64 = 0
+                skip_space(s, mut at)
+                let d: Option<i64> = if special_day(s) is .Some(d) { .Some(d) } else if scan_date(s, mut at) is .Some(d) { if at < s.len && s[at] >= '0' && s[at] <= '9' || d >= INF_DAY || d <= 0 - INF_DAY { .None } else { .Some(d) } } else { .None }
+                if d is .Some(d) { r.push_i(d) } else if name == "try_csv_date" { r.push_null() } else { fail conv_err("invalid date field format: \"${x.text(i)}\", expected format is (YYYY-MM-DD)") }
+            })?
+        }
+        "csv_text" | "try_csv_text" => {
+            // Mostly all of it is what it should be.
+            if std.bytes.is_valid_utf8(x.b) { return .Some(x.to_owned()) }
+            out = each(env, vals, c, e.ty, { i, mut r => if std.bytes.is_valid_utf8(x.str_at(i)) { r.push_s(x.str_at(i)) } else if name == "try_csv_text" { r.push_null() } else {
+                fail bad_input("CSV Error: Invalid unicode (byte sequence mismatch) detected. This file is not utf-8 encoded.\nValue: ${std.text.from_utf8_lossy(x.str_at(i))}")
+            } })?
+        }
+        "csv_fits" => {
+            let y = vals[1].col(c)
+            out = Col { ty: t_bool(), n: c.n, b: Vec.with_capacity(c.n) }
+            for i in 0..c.n { out.b.push(if y.is_ok(i) || !x.is_ok(i) { 1 } else { 0 }) }
+        }
+        "whatever" => { out = x.to_owned() }
+        "enum_code" => { out = Col { ty: e.ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: x.i.clone() } }
+        "typeof" => {
+            out = Col.new(e.ty)
+            out.push_s(x.ty.show())
+            out.konst = true
+            out.n = c.n
+        }
+        "list_repeat" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let g = elems(x, i)
+                let times = i_max(y.i[y.at(i)], 0)
+                if times.to_f64() * (g.end - g.start).to_f64() > 1e12 { fail Err { kind: "Out of Range", msg: "Cannot create a list of size: '${g.end - g.start}' * '$times', the result is too large" } }
+                for _ in 0..(if g.end == g.start { 0 } else { times }) {
+                    env.fits(r.kids[0].n.to_f64() * 8.0)?
+                    for k in g.start..g.end { Col.push_from(mut r.kids[0], x.kids[0], k) }
+                }
+                r.end_list()
+            })?
+        }
+        "ns_floor" => { out = each(env, vals, c, e.ty, { i, mut r =>
+            let v = x.i[x.at(i)]
+            r.push_i(if endless(.Ts, v) { v } else { div_floor(v, 1000) })
+        }) }
+        "ns_part" | "ns_whole" => { out = each(env, vals, c, e.ty, { i, mut r =>
+            let v = x.i[x.at(i)]
+            if endless(.Ts, v) { r.push_null() } else { r.push_i(if name == "ns_part" { mod_floor(v, MIN_US * 1000) } else { v }) }
+        }) }
+        "sinh" => { out = map_f(x, e.ty, { v => std.f64.sinh(v) }) }
+        "cosh" => { out = map_f(x, e.ty, { v => std.f64.cosh(v) }) }
+        "tanh" => { out = map_f(x, e.ty, { v => std.f64.tanh(v) }) }
+        "asinh" => { out = map_f(x, e.ty, { v => asinh_f(v) }) }
+        "acosh" => { out = map_f(x, e.ty, { v => acosh_f(v) }) }
+        "atanh" => { out = map_f(x, e.ty, { v => atanh_f(v) }) }
+        "cot" => { out = map_f(x, e.ty, { v => if v.is_infinite() { no_number(v) } else { 1.0 / std.f64.tan(v) } }) }
+        "even" => { out = map_f(x, e.ty, { v =>
+            let w = if v >= 0.0 { v.ceil() } else { -(-v).ceil() }
+            if (w / 2.0).floor() * 2.0 == w || w.is_infinite() || w.is_nan() { w } else if v >= 0.0 { w + 1.0 } else { w - 1.0 }
+        }) }
+        "gamma" => { out = map_f(x, e.ty, { v => gamma_f(v) }) }
+        "lgamma" => { out = map_f(x, e.ty, { v => lgamma_f(v) }) }
+        "signbit" => { out = each(env, vals, c, e.ty, { i, mut r => r.push_b(x.f[x.at(i)].to_bits() >> 63 != 0) }) }
+        "fmod" | "nextafter" | "nextafter32" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let a = x.f[x.at(i)]
+                let b = y.f[y.at(i)]
+                r.push_f(if name == "fmod" { fmod(a, b) } else if name == "nextafter32" { next_f32(a.to_f32(), b.to_f32()) } else { next_f(a, b) })
+            })
+        }
+        "equi_width_bins" => {
+            let (y, n, nice) = (vals[1].col(c), vals[2].col(c), vals[3].col(c))
+            out = each(env, vals, c, e.ty, { i, mut r => push_bins(mut r, x, y, i, n.i[n.at(i)], nice.b[nice.at(i)] != 0)? })?
+        }
+        "decimal_division" => {
+            let y = vals[1].col(c)
+            let more = digits_after(y.ty) + digits_after(e.ty) - digits_after(x.ty)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_big(divided(x.big(i), y.big(i), more, e.ty)?) })?
+        }
+        "parse_formatted_bytes" => { out = each(env, vals, c, e.ty, { i, mut r => r.push_i(bytes_named(x.str_at(i))?.to_i64()) })? }
+        "factorial" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let n = x.i[x.at(i)]
+                if n < 0 { fail out_of("factorial of a negative number is undefined") }
+                if n > 33 { fail out_of("Value out of range") }
+                let v = I128.of(1)
+                for k in 2..n + 1 { v = v.mul(I128.of(k))? }
+                r.push_big(v)
+            })?
+        }
+        "binom" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let n = x.i[x.at(i)]
+                let k = y.i[y.at(i)]
+                if n < 0 || k < 0 { fail out_of("binom with negative input is undefined") }
+                let v = I128.of(1)
+                if k > n { v = I128.of(0) } else {
+                    let m = i_min(k, n - k)
+                    for z in 1..m + 1 {
+                        // Divided by what the two share first, so that only an answer that is too long overflows.
+                        let g = gcd_big(v, I128.of(z))
+                        let rest = I128.of(z).divrem(g).0
+                        let .Ok(w) = (try v.divrem(g).0.mul(I128.of(n - m + z).divrem(rest).0)) else { fail out_of("Value out of range") }
+                        v = w
+                    }
+                }
+                r.push_big(v)
+            })?
+        }
+        "gcd" | "lcm" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let a = x.big(i)
+                let b = y.big(i)
+                if name == "lcm" && (a.is_zero() || b.is_zero()) {
+                    r.push_big(I128.of(0))
+                    return
+                }
+                let g = gcd_big(a, b)
+                if e.ty.k == .Int && !g.fits_i64() || g.is_neg() { fail out_of("Overflow on abs(${if e.ty.k == .Int { "-9223372036854775808" } else { "-170141183460469231731687303715884105728" }})") }
+                if name == "lcm" && !g.is_zero() {
+                    let l = (try a.abs().divrem(g).0.mul(b.abs())).ok() ?? I128 { lo: 0, hi: -1 }
+                    if l.is_neg() || (e.ty.k == .Int && !l.fits_i64()) { fail out_of("lcm value is out of range") }
+                    g = l
+                }
+                r.push_big(g)
+            })?
+        }
+        "int_hex" | "int_bin" => {
+            let wide = x.ty.k == .Huge
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = if wide { x.big(i) } else { I128.of_u(x.i[x.at(i)].to_u64()) }
+                push_bits(mut r.b, v.hi.to_u64(), v.lo, if name == "int_hex" { 4 } else { 1 })
+                r.end_s()
+            })
+        }
+        // The nearest whole number, whose last digits are 0 where a float has none.
+        "float_hex" | "float_bin" => {
+            let step: u64 = if name == "float_hex" { 4 } else { 1 }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.f[x.at(i)]
+                if !v.is_finite() { fail conv_err("Type DOUBLE with value ${if v != v { "nan" } else if v > 0.0 { "inf" } else { "-inf" }} can't be cast to the destination type BIGNUM") }
+                v = v.round_ties_even()
+                if v < 0.0 { r.b.push('-') }
+                v = v.abs()
+                let zeros: u64 = 0
+                while v >= 9007199254740992.0 {
+                    v = v / 16.0
+                    zeros += 4 / step
+                }
+                // What was divided too often has bits behind the point.
+                while v != v.floor() {
+                    v = v * (if step == 4 { 16.0 } else { 2.0 })
+                    zeros -= 1
+                }
+                push_bits(mut r.b, 0, v.to_u64(), step)
+                for _ in 0..zeros { r.b.push('0') }
+                r.end_s()
+            })?
+        }
+        "text_bin" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                for b in x.str_at(i) { for k in 0..8u8 { r.b.push(if (b >> (7 - k)) & 1 != 0 { '1' } else { '0' }) } }
+                r.end_s()
+            })
+        }
+        "to_base" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let n = x.i[x.at(i)]
+                let b = y.i[y.at(i)]
+                let least = if vals.len() > 2 { vals[2].col(c).i[vals[2].col(c).at(i)] } else { 0 }
+                if n < 0 { fail bad_input("'to_base' number must be greater than or equal to 0") }
+                if b < 2 || b > 36 { fail bad_input("'to_base' radix must be between 2 and 36") }
+                if least < 0 || least > 64 { fail bad_input("'to_base' min_length must be between 0 and 64") }
+                let t: Vec<u8> = []
+                while n > 0 || t.len() == 0 {
+                    t.push("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".byte((n % b).to_u64()))
+                    n = n / b
+                }
+                while t.len() < least.to_u64() { t.push('0') }
+                for k in 0..t.len() { r.b.push(t[t.len() - 1 - k]) }
+                r.end_s()
+            })?
+        }
+        "bar" => {
+            let lo = vals[1].col(c)
+            let hi = vals[2].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.f[x.at(i)]
+                let a = lo.f[lo.at(i)]
+                let b = hi.f[hi.at(i)]
+                let most = if vals.len() > 3 { vals[3].col(c).f[vals[3].col(c).at(i)] } else { 80.0 }
+                if !most.is_finite() { fail out_of("Max bar width must not be NaN or infinity") }
+                if most < 1.0 { fail out_of("Max bar width must be >= 1") }
+                if most > 1000.0 { fail out_of("Max bar width must be <= 1000") }
+                let w = if v.is_nan() || a.is_nan() || b.is_nan() || v <= a { 0.0 } else if v >= b { most } else { most * (v - a) / (b - a) }
+                if !w.is_finite() { fail out_of("Bar width must not be NaN or infinity") }
+                let n = (w * 8.0).to_u64()
+                for _ in 0..n / 8 { r.b.push_str("█") }
+                if n % 8 > 0 { r.b.push_str(BLOCKS[n % 8]) }
+                for _ in (n + 7) / 8..most.to_u64() { r.b.push(' ') }
+                r.end_s()
+            })?
+        }
+        "damerau_levenshtein" | "hamming" | "jaccard" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let a = x.str_at(i)
+                let b = y.str_at(i)
+                if name == "jaccard" {
+                    if a.len == 0 || b.len == 0 { fail bad_input("Jaccard Function: An argument too short!") }
+                    r.push_f(jaccard_f(a, b))
+                } else {
+                    let p = chars_of(a)
+                    let q = chars_of(b)
+                    if name == "hamming" {
+                        if p.len() + q.len() == 0 { fail bad_input("Mismatch Function: Strings must be of length > 0!") }
+                        if p.len() != q.len() { fail bad_input("Mismatch Function: Strings must be of equal length!") }
+                        let d: i64 = 0
+                        for k in 0..p.len() { if p[k] != q[k] { d += 1 } }
+                        r.push_i(d)
+                    } else { r.push_i(damerau(env, p, q)) }
+                }
+            })?
+        }
+        "md5_number" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let m = std.crypto.md5(x.str_at(i))
+                let (lo, hi) = (0u64, 0u64)
+                for k in 0..8u64 {
+                    lo = lo << 8 | m[7 - k].to_u64()
+                    hi = hi << 8 | m[15 - k].to_u64()
+                }
+                r.push_big(flipped(I128 { lo, hi: hi.to_i64() }))
+            })
+        }
+        "md5_number_lower" | "md5_number_upper" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let m = std.crypto.md5(x.str_at(i))
+                let v: u64 = 0
+                let last: u64 = if name == "md5_number_upper" { 7 } else { 15 }
+                for k in 0..8u64 { v = v << 8 | m[last - k].to_u64() }
+                r.push_i(v.to_i64())
+            })
+        }
+        "sha1" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                for b in std.crypto.sha1(x.str_at(i)) { r.b.push_hex(b.to_u64(), 2, .Lower) }
+                r.end_s()
+            })
+        }
+        "uuid_extract_version" | "uuid_extract_timestamp" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let b = uuid_bytes(x.str_at(i)) ?? Vec.filled(16, 0)
+                let v = b[6] >> 4
+                if name == "uuid_extract_version" { r.push_i(if v < 10 { v.to_i64() } else { v.to_i64() + 39 }) } else {
+                    if v != 7 { fail Err { kind: "Invalid Input", msg: "Given UUID is with version $v, not version 7." } }
+                    let ms: i64 = 0
+                    for q in 0..6u64 { ms = ms * 256 + b[q].to_i64() }
+                    r.push_i(ms * 1000)
+                }
+            })?
+        }
+        "cast_in_utc" => { out = cast_col(vals[0].col(c), e.ty, false, Env.utc())? }
+        "url_encode" | "hive_partition_component" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                for k in 0..vals.len() {
+                    if k > 0 { r.b.push('=') }
+                    let s = vals[k].col(c).str_at(i)
+                    if k > 0 && std.bytes.eq(s, "__HIVE_DEFAULT_PARTITION__") {
+                        // That name is for the null.
+                        r.b.push_str("%5F_HIVE_DEFAULT_PARTITION__")
+                        continue
+                    }
+                    for b in s {
+                        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || dig(b) || b == '-' || b == '_' || b == '.' || b == '~' { r.b.push(b) } else {
+                            r.b.push('%')
+                            r.b.push_hex(b.to_u64(), 2, .Upper)
+                        }
+                    }
+                }
+                r.end_s()
+            })
+        }
+        "currval" => {
+            if vals.len() < 2 { fail no_last() }
+            out = vals[1].col(c).to_owned()
+        }
+        "url_decode" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let t: Vec<u8> = []
+                let at: u64 = 0
+                while at < s.len {
+                    let h = if s[at] == '%' && at + 2 < s.len + 0 { hex2(s[at + 1], s[at + 2]) } else { -1 }
+                    if h >= 0 {
+                        t.push(h.to_u8())
+                        at += 3
+                    } else {
+                        t.push(s[at])
+                        at += 1
+                    }
+                }
+                if !std.bytes.is_valid_utf8(t) { fail bad_input("Failed to decode string \"${x.text(i)}\" using URL decoding - decoded value is invalid UTF8") }
+                r.push_s(t)
+            })?
+        }
+        "collate" => { out = x.to_owned() }
+        "nfc_normalize" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                push_nfc(mut r.b, x.str_at(i))
+                r.end_s()
+            })
+        }
+        "length_grapheme" => { out = each(env, vals, c, e.ty, { i, mut r => r.push_i((graphemes(x.str_at(i)).len() - 1).to_i64()) }) }
+        "left_grapheme" | "right_grapheme" | "substring_grapheme" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let g = graphemes(s)
+                let n = (g.len() - 1).to_i64()
+                let k = y.i[y.at(i)]
+                if name == "right_grapheme" || name == "left_grapheme" { k = i_max(k, 0 - n) }
+                if name != "right_grapheme" { text_reach(k, if name == "left_grapheme" { "length" } else { "offset" })? }
+                if vals.len() > 2 { text_reach(vals[2].col(c).i[vals[2].col(c).at(i)], "length")? }
+                let (a, b) = match name {
+                    "left_grapheme" => window_of(n, 1, if k < 0 { i_max(n + k, 0) } else { k }),
+                    "right_grapheme" => {
+                        let m = i_min(i_max(if k < 0 { n + k } else { k }, 0), n)
+                        ((n - m).to_u64(), n.to_u64())
+                    }
+                    _ => window_of(n, k, if vals.len() > 2 { vals[2].col(c).i[vals[2].col(c).at(i)] } else { std.i64.MAX }),
+                }
+                // DuckDB counts bytes where it meets nothing but ASCII: up to one byte past the end, or from one before the start on when that is counted from the end.
+                let st = match name { "left_grapheme" => 1, "right_grapheme" => a.to_i64() + 1, _ => k }
+                let len = if name == "substring_grapheme" { if vals.len() > 2 { vals[2].col(c).i[vals[2].col(c).at(i)] } else { std.i64.MAX } } else { (b - a).to_i64() }
+                if name == "left_grapheme" && k >= 0 { len = k }
+                let (p, q) = window_of(s.len.to_i64(), st, len)
+                r.push_s(if std.bytes.is_ascii(if st < 0 { s[p.saturating_sub(1)..s.len] } else { s[0..(q + 1).min_with(s.len)] }) { s[p..q] } else { s[g[a]..g[b]] })
+            })?
+        }
+        "overlay" => {
+            let y = vals[1].col(c)
+            let z = vals[2].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let put = y.str_at(i)
+                let from = z.i[z.at(i)]
+                let given = if vals.len() > 3 { vals[3].col(c).i[vals[3].col(c).at(i)] } else { -1 }
+                let n = if given < 0 { char_len(put).to_i64() } else { given }
+                let all = char_len(s).to_i64()
+                let a = i_min(i_max(from, 1) - 1, all)
+                let b = i_min(i_max(i_max(from.saturating_add(n), 1) - 1, a), all)
+                r.b.push_bytes(s[0..char_off(s, a.to_u64())])
+                r.b.push_bytes(put)
+                r.b.push_bytes(s[char_off(s, b.to_u64())..s.len])
+                r.end_s()
+            })
+        }
+        "path_join" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let parts: Vec<str> = []
+                for v in vals { parts.push(v.col(c).text(i)) }
+                r.push_s(join_paths(parts)?)
+            })?
+        }
+        "parse_path" | "parse_filename" | "parse_dirname" | "parse_dirpath" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let how = vals[1].col(c).text(i)
+                let s = x.str_at(i)
+                let last = last_sep(s, how)
+                match name {
+                    "parse_path" => {
+                        for p in path_parts(s, how) { Col.push_s(mut r.kids[0], p) }
+                        r.end_list()
+                    }
+                    "parse_dirname" => {
+                        let ps = path_parts(s, how)
+                        r.push_s(if last < 0 || ps.len() == 0 { "" } else { ps[0] })
+                    }
+                    "parse_dirpath" => { r.push_s(if last < 0 { s[0..0] } else if last == 0 && s.len == 1 { s } else { s[0..last.to_u64()] }) }
+                    _ => {
+                        let f = s[(last + 1).to_u64()..s.len]
+                        let end = f.len
+                        if vals[2].col(c).b[vals[2].col(c).at(i)] != 0 { for k in 0..f.len { if f[k] == '.' { end = k } } }
+                        r.push_s(f[0..end])
+                    }
+                }
+            })
+        }
+        "regexp_escape" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                for b in x.str_at(i) {
+                    if b == 0 {
+                        r.b.push_str("\\x00")
+                        continue
+                    }
+                    if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || dig(b) || b == '_' || b >= 128) { r.b.push('\\') }
+                    r.b.push(b)
+                }
+                r.end_s()
+            })
+        }
+        "byte_size" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.i[x.at(i)]
+                let m = y.i[y.at(i)].to_u64()
+                if v < 0 { r.b.push('-') }
+                let a: Vec<u64> = Vec.filled(6, 0)
+                a[0] = if v == std.i64.MIN { 1 << 63 } else if v < 0 { (0 - v).to_u64() } else { v.to_u64() }
+                for k in 1..6u64 {
+                    a[k] = a[k - 1] / m
+                    a[k - 1] = a[k - 1] % m
+                }
+                let top: u64 = 5
+                while top > 0 && a[top] == 0 { top -= 1 }
+                let units = if m == 1000 { PLAIN_UNITS } else { BYTE_UNITS }
+                r.b.push_u64(a[top])
+                if top == 0 { r.b.push_str(if a[0] == 1 { " byte" } else { " bytes" }) } else {
+                    r.b.push('.')
+                    r.b.push_u64(a[top - 1] * 10 / m)
+                    r.b.push(' ')
+                    r.b.push_str(units[top])
+                }
+                r.end_s()
+            })
+        }
+        "grade_up" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let g = elems(x, i)
+                let desc = vals.len() > 1 && low(vals[1].col(c).text(i)).starts_with("desc")
+                let first_nulls = vals.len() > 2 && low(vals[2].col(c).text(i)) == "nulls first"
+                let ix = identity(g.end - g.start)
+                std.slice.sort_by(mut ix, { p, q => cmp_sort(x.kids[0], g.start + p, x.kids[0], g.start + q, desc, first_nulls) })
+                for k in ix { Col.push_i(mut r.kids[0], k.to_i64() + 1) }
+                r.end_list()
+            })
+        }
+        "normalized_interval" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.iv(i)
+                let days = v.d.to_i64() + div_floor(v.us, DAY_US)
+                r.push_iv(Iv { mo: small(v.mo.to_i64() + div_floor(days, 30))?, d: mod_floor(days, 30).to_i32(), us: mod_floor(v.us, DAY_US) })
+            })?
+        }
+        "is_histogram_other_bin" => {
+            let other = Col.new(x.ty)
+            push_other(mut other, x.ty)
+            let any = has_other(x.ty)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_b(any && cmp_val(x, i, other, 0) == .Equal) })
+        }
+        "array_cross_product" => {
+            let y = vals[1].col(c)
+            let one = single(e.ty.kids[0])
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let p = elems(x, i).start
+                let q = elems(y, i).start
+                for k in 0..3 { if !x.kids[0].is_ok(p + k) { fail bad_input("$name: left argument can not contain NULL values") } }
+                for k in 0..3 { if !y.kids[0].is_ok(q + k) { fail bad_input("$name: right argument can not contain NULL values") } }
+                for k in 0..3u64 {
+                    let (u, v) = ((k + 1) % 3, (k + 2) % 3)
+                    let b = held(x.kids[0].f[x.kids[0].at(p + v)] * y.kids[0].f[y.kids[0].at(q + u)], one)
+                    Col.push_f(mut r.kids[0], add_product(-b, x.kids[0].f[x.kids[0].at(p + u)], y.kids[0].f[y.kids[0].at(q + v)], one, rounds_once(1, 2) == 0))
+                }
+                r.end_list()
+            })?
+        }
+        _ if n_metric(name) => {
+            let y = vals[1].col(c)
+            let one = single(e.ty)
+            let of_angle = name.contains("cosine")
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let p = elems(x, i)
+                let q = elems(y, i)
+                let n = p.end - p.start
+                if n != q.end - q.start { fail bad_input("$name: list dimensions must be equal, got left length '$n' and right length '${q.end - q.start}'") }
+                for k in 0..n { if !x.kids[0].is_ok(p.start + k) { fail bad_input("$name: left argument can not contain NULL values") } }
+                for k in 0..n { if !y.kids[0].is_ok(q.start + k) { fail bad_input("$name: right argument can not contain NULL values") } }
+                if of_angle {
+                    if n == 0 { r.push_null() } else {
+                        let s = cosine(x.kids[0], y.kids[0], p.start, q.start, n, one, false)
+                        r.push_f(if name.ends_with("distance") { held(1.0 - s, one) } else { s })
+                    }
+                    return
+                }
+                let apart = name.ends_with("_distance")
+                let once = rounds_once(n, if one { 16 } else { 8 })
+                let sum: f64 = 0.0
+                for k in 0..n {
+                    let a = x.kids[0].f[x.kids[0].at(p.start + k)]
+                    let b = y.kids[0].f[y.kids[0].at(q.start + k)]
+                    let d = held(a - b, one)
+                    sum = if apart { add_product(sum, d, d, one, k >= once) } else { add_product(sum, a, b, one, k >= once) }
+                }
+                r.push_f(if apart { held(sum.sqrt(), one) } else if name.contains("negative") { -sum } else { sum })
+            })?
+        }
+        "bit_count" => {
+            let wide = x.ty.k == .Huge
+            let bits: u32 = if wide || x.ty.p == 0 { 64 } else { x.ty.p.to_u32() }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.big(i)
+                let lo = if bits < 64 { v.lo & ((1u64 << bits.to_u64()) - 1) } else { v.lo }
+                r.push_i(lo.popcount().to_i64() + (if wide { v.hi.to_u64().popcount().to_i64() } else { 0 }))
+            })
+        }
+        "bit_not" => {
+            let mask: u64 = if x.ty.k == .Int && x.ty.s == 0 && x.ty.p < 64 { (1u64 << x.ty.p.to_u64()) - 1 } else { std.u64.MAX }
+            out = each(env, vals, c, e.ty, { i, mut r => if x.ty.k == .Huge { r.push_big(I128.of(-1).sub(x.big(i))) } else { r.push_i(((x.i[x.at(i)].to_u64() ^ std.u64.MAX) & mask).to_i64()) } })
+        }
+        "json_contains" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_b(j_contains(j_read(x.str_at(i), 0), j_read(y.str_at(i), 0))) })
+        }
+        "json_exists" | "json_value" | "json_type" | "json_keys" | "json_array_length" => {
+            // Lists of names are what `json_keys` gives for one path.
+            let one: view Type = if name == "json_keys" { e.ty.kids[0] } else { e.ty }
+            let many = one.k == .List && vals.len() > 1 && vals[1].col(c).ty.k != .List
+            out = at_paths(e, vals, c, env, many, { mut r, s, at => push_about(mut r, name, s, at) })?
+        }
+        "json_rows" | "json_all_rows" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let path = y.text(i)
+                if path == "" || path.starts_with("/") || !path.starts_with("$") && path.contains("\"") { fail bind_err("JSON path must start with '$' for json_each/json_tree") }
+                if !path.starts_with("$") { path = "$.\"$path\"" }
+                let steps = json_path(path)?
+                if has_all(steps) { fail bind_err("Wildcard JSON path not supported in json_each/json_tree") }
+                if json_find(s, steps, true)? is .Some(at) {
+                    let id: u64 = 0
+                    let _ = json_id(s, 0, at, mut id)
+                    let kind = json_kind(s, at)
+                    if name == "json_rows" && (kind == "OBJECT" || kind == "ARRAY") { let _ = push_inside(mut r.kids[0], s, at, id, -1, path, false) } else {
+                        push_row(mut r.kids[0], s, at, id, -1, .None, path, path)
+                        if name == "json_all_rows" { let _ = push_inside(mut r.kids[0], s, at, id, id.to_i64(), path, true) }
+                    }
+                }
+                r.end_list()
+            })?
+        }
+        "json_set" | "json_insert" | "json_replace" | "json_remove" => {
+            let p = vals[1].col(c)
+            let how: u8 = match name { "json_insert" => 'i', "json_replace" => 'r', _ => 's' }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let way = p.str_at(i)
+                // Here a name alone is taken as it stands.
+                let steps = if way.len > 0 && way[0] != '$' && way[0] != '/' { one_step(std.text.from_utf8_lossy(way)) } else { json_path(way)? }
+                if has_all(steps) { fail bad_input("JSON path wildcards are not supported in JSON modification functions") }
+                let j = j_read(x.str_at(i), 0)
+                if name == "json_remove" {
+                    if steps.len() == 0 {
+                        r.push_null()
+                        return
+                    }
+                    j_remove(mut j, steps, 0)
+                } else { j_set(mut j, steps, 0, j_read(vals[2].col(c).str_at(i), 0), how) }
+                j_put(mut r.b, j)
+                r.end_s()
+            })?
+        }
+        "json_merge_patch" | "json_deep_merge" => {
+            let (m, konst) = span(vals, c)
+            out = Col.new(e.ty)
+            for i in 0..m {
+                let none = !x.is_ok(i)
+                let j = if none { j_null() } else { j_read(x.str_at(i), 0) }
+                for k in 1..vals.len() {
+                    let y = vals[k].col(c)
+                    none = !y.is_ok(i)
+                    let by = if none { j_null() } else { j_read(y.str_at(i), 0) }
+                    // Only an object is patched: anything else makes way for the patch as it stands.
+                    j = if none { j_null() } else if j.k == '{' || name == "json_deep_merge" { j_patch(j, by, name == "json_deep_merge") } else { move by }
+                }
+                if none { out.push_null() } else {
+                    j_put(mut out.b, j)
+                    out.end_s()
+                }
+            }
+            if konst {
+                out.konst = true
+                out.n = c.n
+            }
+        }
+        "json_merge_patch_diff" => {
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                j_put(mut r.b, j_diff(j_read(x.str_at(i), 0), j_read(y.str_at(i), 0)))
+                r.end_s()
+            })
+        }
+        "json_strip_nulls" | "json_structure" | "json_normalize" | "json_pretty" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let j = j_read(x.str_at(i), 0)
+                match name {
+                    "json_pretty" => { j_pretty(mut r.b, j, 0) }
+                    "json_normalize" => { j_put(mut r.b, j_sorted(j)) }
+                    "json_structure" => { j_put(mut r.b, j_typed(j_shape(j))) }
+                    _ => { j_put(mut r.b, j_without_nulls(j)) }
+                }
+                r.end_s()
+            })
+        }
+        _ => return .None,
+    }
+    .Some(move out)
+}
+/// Counts the values and names before the value at `want` into `id`; whether it was reached.
+fn json_id(s: [u8], at0: u64, want: u64, mut id: u64) -> bool {
+    let at = at0
+    jspace(s, mut at)
+    if at >= want { return true }
+    id += 1
+    if s[at] == '{' {
+        for f in json_fields(s, at) {
+            id += 1
+            if json_id(s, f.1, want, mut id) { return true }
+        }
+    } else if s[at] == '[' { for v in json_elems(s, at) { if json_id(s, v, want, mut id) { return true } } }
+    false
+}
+/// One row of `json_each`: a value, its number, its parent's or -1, its name and where it is.
+fn push_row(mut r: Col, s: [u8], at0: u64, id: u64, up: i64, key: Option<str>, full: str, path: str) {
+    let at = at0
+    jspace(s, mut at)
+    let kind = json_kind(s, at)
+    if key is .Some(k) { Col.push_s(mut r.kids[0], k) } else { Col.push_null(mut r.kids[0]) }
+    let t: Vec<u8> = []
+    json_copy(s, mut at, mut t)
+    Col.push_s(mut r.kids[1], t)
+    Col.push_s(mut r.kids[2], kind)
+    if kind == "OBJECT" || kind == "ARRAY" || kind == "NULL" { Col.push_null(mut r.kids[3]) } else { Col.push_s(mut r.kids[3], t) }
+    Col.push_i(mut r.kids[4], id.to_i64())
+    if up < 0 { Col.push_null(mut r.kids[5]) } else { Col.push_i(mut r.kids[5], up) }
+    Col.push_s(mut r.kids[6], full)
+    Col.push_s(mut r.kids[7], path)
+    r.end_struct()
+}
+/// Rows for what is inside the value at `at`, and with `deep` for what is inside those. Returns the last number given out.
+fn push_inside(mut r: Col, s: [u8], at0: u64, id0: u64, up: i64, path: str, deep: bool) -> u64 {
+    let at = at0
+    jspace(s, mut at)
+    let id = id0
+    let obj = s[at] == '{'
+    if !obj && s[at] != '[' { return id }
+    let parts: Vec<(str, u64)> = if obj { json_fields(s, at) } else { [] }
+    if !obj { for v in json_elems(s, at) { parts.push(("${parts.len()}", v)) } }
+    for p in parts {
+        id += if obj { 2 } else { 1 }
+        let full = if !obj { "$path[${p.0}]" } else if plain_key(p.0) { "$path.${p.0}" } else {
+            let name = p.0.replace("\\", "\\\\").replace("\"", "\\\"")
+            "$path.\"$name\""
+        }
+        push_row(mut r, s, p.1, id, up, .Some(p.0.clone()), full, path)
+        if deep { id = push_inside(mut r, s, p.1, id, id.to_i64(), full, true) } else {
+            // Numbers go on after everything inside this one.
+            let end = p.1
+            let _ = json_skip(s, mut end, 0)
+            let k: u64 = 0
+            let _ = json_id(s, p.1, end, mut k)
+            id += k.max_with(1) - 1
+        }
+    }
+    id
+}
+/// Whether a name stands in a path without quotes: letters, and after them digits and underscores.
+fn plain_key(k: str) -> bool {
+    let b: [u8] = k
+    for i in 0..b.len {
+        let letter = (b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z')
+        if !(letter || (i > 0 && (dig(b[i]) || b[i] == '_'))) { return false }
+    }
+    b.len > 0
+}
+fn hex2(a: u8, b: u8) -> i64 {
+    if hex1(a) < 0 || hex1(b) < 0 { -1 } else { hex1(a) * 16 + hex1(b) }
+}
+fn hex1(c: u8) -> i64 { if dig(c) { (c - '0').to_i64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_i64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_i64() + 10 } else { -1 } }
+/// Whether some value of a type stands for everything outside a histogram's bins.
+fn has_other(t: Type) -> bool { match t.k { .Bool | .Interval | .Uuid | .Enum | .Map | .Null | .Bit | .Json => false, .List => t.fix == 0, _ => true } }
+fn push_other(mut c: Col, t: Type) {
+    if t.k == .Struct {
+        for k in mut c.kids { k.push_null() }
+        c.end_struct()
+        return
+    }
+    match t.k {
+        .Int => { c.push_i(if t.s == 1 { std.i64.MAX >> (64 - t.p.to_i64()) } else { (std.u64.MAX >> (64 - t.p.to_u64())).to_i64() }) }
+        .Huge | .UHuge => { c.push_big(I128 { lo: std.u64.MAX, hi: std.i64.MAX }) }
+        .TimeTz => { c.push_i(zoned_time(DAY_US, 0 - FAR_OFF)) }
+        .Dec => { c.push_big(pow10(t.p.to_u64()).sub(I128.of(1))) }
+        .Float => { c.push_f(std.f64.INFINITY) }
+        .Date => { c.push_i(INF_DAY) }
+        .Ts | .TsTz | .TsNs | .TzNs => { c.push_i(INF_US) }
+        .Str | .Blob | .Json => { c.push_s("") }
+        .Time => { c.push_i(DAY_US) }
+        .TimeNs => { c.push_i(DAY_US * 1000) }
+        .List => { c.end_list() }
+        _ => { c.push_null() }
+    }
+}

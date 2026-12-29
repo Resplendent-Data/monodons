@@ -1,0 +1,109 @@
+namespace monodons
+
+// `strftime` over many rows of which few show the same: the format is read once, and what it shows is written straight to its place.
+
+/// One thing a format shows: a field, or the text `lit` when `f` is 0. It takes `most` bytes at most.
+struct Shown { f: u8, short: bool = false, lit: Vec<u8> = [], most: u64 }
+
+/// What a format shows, in order, if that is only fields that are written here.
+fn shown_by(f: [u8]) -> Option<Vec<Shown>> {
+    let out: Vec<Shown> = []
+    let i: u64 = 0
+    while i < f.len {
+        if f[i] != '%' {
+            let from = i
+            while i < f.len && f[i] != '%' { i += 1 }
+            out.push(Shown { f: 0, lit: f[from..i].to_vec(), most: i - from })
+            continue
+        }
+        i += 1
+        let short = i < f.len && f[i] == '-'
+        if short { i += 1 }
+        if i == f.len { return .None }
+        let most: u64 = match f[i] {
+            'd' | 'm' | 'H' | 'I' | 'M' | 'S' => 2,
+            'y' | 'p' => if short { 0 } else { 2 },
+            'Y' => if short { 0 } else { 4 },
+            'a' | 'b' | 'h' => if short { 0 } else { 3 },
+            'A' | 'B' => if short { 0 } else { 9 },
+            _ => 0,
+        }
+        if most == 0 { return .None }
+        out.push(Shown { f: f[i], short, most })
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Writes a number below 100 at `p` and returns where it ends.
+@inline(always)
+fn put_two(mut to: [u8], p: u64, v: i64, short: bool) -> u64 {
+    if short && v < 10 {
+        to[p] = (48 + v).to_u8()
+        return p + 1
+    }
+    to[p] = (48 + v / 10).to_u8()
+    to[p + 1] = (48 + v % 10).to_u8()
+    p + 2
+}
+
+/// The texts of dates or timestamps without a zone. `.None` where a year does not have four digits or a format shows something else.
+fn time_texts(x: Col, form: [u8], ty: Type) -> Option<Col> {
+    if x.konst || x.n < 16 || has_endless(x) { return .None }
+    let .Some(shown) = shown_by(form) else { return .None }
+    let most: u64 = 0
+    for s in shown { most += s.most }
+    if most == 0 || x.n * most > 1 << 30 { return .None }
+    let day = x.ty.k == .Date
+    let r = Col { ty: ty.clone(), n: x.n, ok: x.ok.clone(), off: Vec.with_capacity(x.n + 1), b: Vec.filled(x.n * most, 0) }
+    r.off.push(0)
+    let to = r.b.slice_mut(0, x.n * most)
+    let p: u64 = 0
+    let last = std.i64.MIN
+    let c = Ymd { y: 0, m: 1, d: 1 }
+    for i in 0..x.n {
+        if x.ok.len() > 0 && x.ok[i] == 0 {
+            r.off.push(p.to_u32())
+            continue
+        }
+        let d = if day { x.i[i] } else { div_floor(x.i[i], DAY_US) }
+        if d != last {
+            if d > 2932896 || d < 0 - 719528 { return .None }
+            c = civil(d)
+            last = d
+        }
+        let s = if day { 0 } else { (x.i[i] - d * DAY_US) / SEC_US }
+        for q in shown { match q.f {
+            0 => { for b in q.lit {
+                to[p] = b
+                p += 1
+            } }
+            'Y' => {
+                p = put_two(mut to, p, c.y / 100, false)
+                p = put_two(mut to, p, c.y % 100, false)
+            }
+            'm' => { p = put_two(mut to, p, c.m, q.short) }
+            'd' => { p = put_two(mut to, p, c.d, q.short) }
+            'H' => { p = put_two(mut to, p, s / 3600, q.short) }
+            'I' => { p = put_two(mut to, p, (s / 3600 + 11) % 12 + 1, q.short) }
+            'M' => { p = put_two(mut to, p, s / 60 % 60, q.short) }
+            'S' => { p = put_two(mut to, p, s % 60, q.short) }
+            'y' => { p = put_two(mut to, p, c.y % 100, false) }
+            'p' => {
+                to[p] = if s >= 43200 { 'P' } else { 'A' }
+                to[p + 1] = 'M'
+                p += 2
+            }
+            _ => {
+                let name = if q.f == 'a' || q.f == 'A' { day_name(d) } else { month_name(c.m) }
+                for k in 0..(if q.f == 'A' || q.f == 'B' { name.len() } else { 3 }) {
+                    to[p] = name.byte(k)
+                    p += 1
+                }
+            }
+        } }
+        r.off.push(p.to_u32())
+    }
+    r.b.truncate(p)
+    .Some(r)
+}

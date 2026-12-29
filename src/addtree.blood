@@ -1,0 +1,310 @@
+namespace monodons
+
+// Sums of DOUBLE over frames. Their last digits go by the order in which the values are added, and DuckDB has that of a tree
+// over the partition: 16 rows make a node, 16 of those one of the next level. A frame adds the rows before its first whole node,
+// then what lies between a level up in the same way, and then the rows after its last node.
+
+/// The whole nodes over rows `from` to `from + n` of a partition, by levels, and the number of the first one of each.
+struct AddTree { from: u64, first: Vec<u64> = [], lev: Vec<Vec<f64>> = [] }
+
+/// `v` are the rows, with 0 for those that do not count.
+fn AddTree.new(v: [f64], from: u64) -> AddTree {
+    let t = AddTree { from }
+    let a = from
+    let b = from + v.len
+    loop {
+        let p = (a + 15) >> 4
+        let q = b >> 4
+        if p >= q { return t }
+        let l = t.lev.len()
+        let out: Vec<f64> = Vec.with_capacity(q - p)
+        for k in p..q {
+            let i = (k << 4) - a
+            out.push(if l == 0 { sum_on(v, i, i + 16, 0.0) } else { sum_on(t.lev[l - 1], i, i + 16, 0.0) })
+        }
+        t.first.push(p)
+        t.lev.push(move out)
+        a = p
+        b = q
+    }
+}
+/// `s` and the values from `i` to before `j`, one after another.
+@inline
+fn sum_on(v: [f64], i: u64, j: u64, s0: f64) -> f64 {
+    let s = s0
+    for x in v[i..j] { s += x }
+    s
+}
+/// Adds nodes `a` to before `b` of level `l` to `s`, one after another; those of level 0 are the rows.
+@inline
+fn AddTree.some(t: AddTree, v: [f64], l: u64, a: u64, b: u64, s: f64) -> f64 {
+    if l == 0 { sum_on(v, a - t.from, b - t.from, s) } else { sum_on(t.lev[l - 1], a - t.first[l - 1], b - t.first[l - 1], s) }
+}
+/// The same as a frame does.
+fn AddTree.go(t: AddTree, v: [f64], l: u64, a: u64, b: u64, s: f64) -> f64 {
+    let p = (a + 15) >> 4
+    let q = b >> 4
+    if p >= q { return t.some(v, l, a, b, s) }
+    let on = t.go(v, l + 1, p, q, t.some(v, l, a, p << 4, s))
+    t.some(v, l, q << 4, b, on)
+}
+/// The sums of a partition's frames, one after another: a frame that only grew goes on from the one before.
+struct AddUp { a: u64 = 0, b: u64 = 0, s: f64 = 0.0 }
+fn AddUp.to(mut u: AddUp, t: AddTree, v: [f64], a: u64, b: u64) -> f64 {
+    let p = (a + 15) >> 4
+    // Only rows are new, and they come after all nodes.
+    let on = a == u.a && b >= u.b && u.b >= a && (p >= (b >> 4) || p < (u.b >> 4) && (b >> 4) == (u.b >> 4))
+    u.s = if on { sum_on(v, u.b - t.from, b - t.from, u.s) } else { t.go(v, 0, a, b, 0.0) }
+    u.a = a
+    u.b = b
+    u.s
+}
+
+/// Sums or averages of numbers over each row's frame. Of the first partition `from` rows came before these.
+fn added_frames(avg: bool, ty: Type, x0: Col, keep: Option<Col>, part: [u32], lo: [u32], hi: [u32], from: u64, env: Env) -> Col fails { Err } {
+    // One value for all rows is kept once.
+    if x0.konst { return added_frames(avg, ty, x0.clone().flat(), keep, part, lo, hi, from, env)? }
+    let x = x0
+    let n = x.n
+    let r = Col.new(ty)
+    r.f.reserve(n)
+    let some = x.ok.len() > 0 || keep is .Some(_)
+    let v: Vec<f64> = []
+    let cnt: Vec<u32> = []
+    if some {
+        v.reserve(n)
+        cnt.reserve(n + 1)
+        cnt.push(0)
+        let c: u32 = 0
+        for i in 0..n {
+            let here = x.is_ok(i)
+            if here { if keep is .Some(k) { here = k.is_ok(i) && k.b[k.at(i)] != 0 } }
+            v.push(if here { x.f[i] } else { 0.0 })
+            if here { c += 1 }
+            cnt.push(c)
+        }
+    }
+    let all: [f64] = if some { v } else { x.f }
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < n {
+        let ps = i
+        let pe = if part[n - 1].to_u64() == ps { n } else { part_end(part, ps) }
+        let here = all[ps..pe]
+        let off = if ps == 0 { from } else { 0 }
+        let t = AddTree.new(here, off)
+        let u = AddUp {}
+        while i < pe {
+            if i % 65536 == 0 { env.hear(mut last)? }
+            let (l, h) = (lo[i].to_u64(), hi[i].to_u64())
+            let m = if some { (cnt[h] - cnt[l]).to_u64() } else { h - l }
+            if m == 0 { r.push_null() } else {
+                let s = u.to(t, here, l - ps + off, h - ps + off)
+                r.push_f(if avg { s / m.to_f64() } else { s })
+            }
+            i += 1
+        }
+    }
+    r
+}
+/// One past the last row of the partition that begins at `at`.
+fn part_end(part: [u32], at: u64) -> u64 {
+    let i = at + 1
+    let own = part[at]
+    while i < part.len && part[i] == own { i += 1 }
+    i
+}
+
+/// Sums of a partition from its first row on, while rows or whole nodes come in: `s` up to the last whole node of each level,
+/// where level 0 are the rows, and `own` what the open node a level up has so far.
+struct AddState { n: u64 = 0, s: Vec<f64>, own: Vec<f64>, any: bool = false }
+/// More levels than places have.
+const LEVELS: u64 = 17
+fn AddState.new() -> AddState { AddState { s: Vec.filled(LEVELS, 0.0), own: Vec.filled(LEVELS, 0.0) } }
+@inline
+fn AddState.add(mut t: AddState, l0: u64, x: f64) {
+    let l = l0
+    t.s[l] += x
+    t.own[l] += x
+    t.n += 1u64 << (l * 4)
+    while t.n & ((16u64 << (l * 4)) - 1) == 0 {
+        let node = t.own[l]
+        t.own[l] = 0.0
+        l += 1
+        t.s[l] += node
+        t.own[l] += node
+    }
+    for k in 0..l { t.s[k] = t.s[l] }
+}
+/// The sum of all so far, null without any.
+fn AddState.value(t: AddState, ty: Type) -> Col {
+    let c = Col.new(ty)
+    if t.any { c.push_f(t.s[0]) } else { c.push_null() }
+    c
+}
+/// Some rows of a partition as few numbers: single rows and whole nodes, each with its level, in order.
+struct AddEnds { level: Vec<u64> = [], v: Vec<f64> = [], any: bool = false }
+fn AddState.go_on(mut t: AddState, x: AddEnds) {
+    for k in 0..x.v.len() { t.add(x.level[k], x.v[k]) }
+    if x.any { t.any = true }
+}
+/// The numbers a sum adds, 0 where it leaves a row out, and which rows those are if there are any.
+struct Addends { v: Vec<f64>, out: Vec<u8> }
+fn addends(e: Expr, c: Chunk, env: Env) -> Addends needs { Store } fails { Err } {
+    let x = eval_col(e.kids[0], c, env)?.flat()
+    let f = e.x[0].filter
+    let keep: Option<Col> = if f.len() > 0 { .Some(eval_col(f[0], c, env)?) } else { .None }
+    if x.ok.len() == 0 && keep is .None { return Addends { v: std.mem.take(mut x.f), out: [] } }
+    let a = Addends { v: Vec.with_capacity(c.n), out: Vec.with_capacity(c.n) }
+    for i in 0..c.n {
+        let here = x.is_ok(i)
+        if here { if keep is .Some(k) { here = k.is_ok(i) && k.b[k.at(i)] != 0 } }
+        a.v.push(if here { x.f[i] } else { 0.0 })
+        a.out.push(if here { 0 } else { 1 })
+    }
+    a
+}
+/// Rows `i` to before `j` of those, of which the first is at place `from` in its partition.
+fn Addends.ends(a: Addends, i: u64, j: u64, from: u64) -> AddEnds {
+    let out = AddEnds {}
+    if i >= j { return out }
+    let v: [f64] = a.v[i..j]
+    AddTree.new(v, from).cut(v, 0, from, from + (j - i), mut out)
+    out.any = a.out.len() == 0
+    if !out.any { for k in i..j { if a.out[k] == 0 { out.any = true } } }
+    out
+}
+fn AddTree.cut(t: AddTree, v: [f64], l: u64, a: u64, b: u64, mut out: AddEnds) {
+    let p = (a + 15) >> 4
+    let q = b >> 4
+    let p2 = if p >= q { b } else { p << 4 }
+    for k in a..p2 {
+        out.level.push(l)
+        out.v.push(if l == 0 { v[k - t.from] } else { t.lev[l - 1][k - t.first[l - 1]] })
+    }
+    if p >= q { return }
+    t.cut(v, l + 1, p, q, mut out)
+    for k in q << 4..b {
+        out.level.push(l)
+        out.v.push(if l == 0 { v[k - t.from] } else { t.lev[l - 1][k - t.first[l - 1]] })
+    }
+}
+/// The running sum over the first `n` rows, which go on from `t0`. With `ends` each has the sum of all rows before that place.
+fn Addends.run(a: Addends, t0: AddState, n: u64, ends: Option<Col>, ty: Type) -> Col {
+    let t = t0.clone()
+    let s: Vec<f64> = Vec.with_capacity(n)
+    let from: u64 = if t.any { 0 } else { n }
+    for i in 0..n {
+        t.add(0, a.v[i])
+        s.push(t.s[0])
+        if from == n && (a.out.len() == 0 || a.out[i] == 0) { from = i }
+    }
+    let r = Col.new(ty)
+    r.f.reserve(n)
+    if ends is .Some(e) {
+        for i in 0..n {
+            let k = e.i[i].to_u64() - 1
+            if k < from { r.push_null() } else { r.push_f(s[k]) }
+        }
+    } else { for i in 0..n { if i < from { r.push_null() } else { r.push_f(s[i]) } } }
+    r
+}
+/// Whether a window is a running sum of DOUBLE, whose digits go by where its rows are.
+fn runs_exact(e: Expr) -> bool {
+    e.name == "sum" && e.kids.len() == 1 && e.kids[0].ty.phys() == .F && !e.distinct && e.x[0].lo == .Unbounded && !whole_frame(e.x[0])
+}
+
+/// How many values there are, their mean and the squares of their distances from it: what variances and deviations come from.
+@derive(Copy)
+struct Varied { n: f64 = 0.0, mean: f64 = 0.0, sq: f64 = 0.0 }
+@inline
+fn Varied.add(s: Varied, x: f64) -> Varied {
+    let n = s.n + 1.0
+    let d = x - s.mean
+    let mean = s.mean + d / n
+    Varied { n, mean, sq: s.sq + d * (x - mean) }
+}
+/// Both together, in DuckDB's steps.
+fn Varied.join(s: Varied, o: Varied) -> Varied {
+    if s.n == 0.0 { return o }
+    if o.n == 0.0 { return s }
+    let n = s.n + o.n
+    let d = o.mean - s.mean
+    Varied { n, mean: std.f64.fma(d, o.n / n, s.mean), sq: o.sq + s.sq + d * d * o.n * s.n / n }
+}
+/// The nodes of `AddTree` for that. Rows that do not count are marked in `out`, unless that is empty.
+struct VaryTree { v: Vec<f64>, out: Vec<u8>, from: u64, first: Vec<u64> = [], lev: Vec<Vec<Varied>> = [] }
+fn VaryTree.new(move v: Vec<f64>, move out: Vec<u8>, from: u64) -> VaryTree {
+    let a = from
+    let b = from + v.len()
+    let t = VaryTree { v, out, from }
+    loop {
+        let p = (a + 15) >> 4
+        let q = b >> 4
+        if p >= q { return t }
+        let l = t.lev.len()
+        let up: Vec<Varied> = Vec.with_capacity(q - p)
+        for k in p..q { up.push(t.some(l, k << 4, (k + 1) << 4, Varied {})) }
+        t.first.push(p)
+        t.lev.push(move up)
+        a = p
+        b = q
+    }
+}
+fn VaryTree.some(t: VaryTree, l: u64, a: u64, b: u64, s0: Varied) -> Varied {
+    let s = s0
+    if l > 0 {
+        for x in t.lev[l - 1][a - t.first[l - 1]..b - t.first[l - 1]] { s = s.join(x) }
+        return s
+    }
+    if t.out.len() == 0 { for x in t.v[a - t.from..b - t.from] { s = s.add(x) } } else { for k in a - t.from..b - t.from { if t.out[k] == 0 { s = s.add(t.v[k]) } } }
+    s
+}
+fn VaryTree.go(t: VaryTree, l: u64, a: u64, b: u64, s: Varied) -> Varied {
+    let p = (a + 15) >> 4
+    let q = b >> 4
+    if p >= q { return t.some(l, a, b, s) }
+    t.some(l, q << 4, b, t.go(l + 1, p, q, t.some(l, a, p << 4, s)))
+}
+/// Variances and deviations over each row's frame, as `added_frames` does sums.
+fn varied_frames(a: Expr, x: Col, keep: Option<Col>, part: [u32], lo: [u32], hi: [u32], from: u64, env: Env) -> Col fails { Err } {
+    let n = x.n
+    let r = Col.new(a.ty)
+    let samp = a.name.ends_with("samp")
+    let root = a.name.starts_with("stddev")
+    let some = x.ok.len() > 0 || keep is .Some(_)
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < n {
+        let ps = i
+        let pe = if part[n - 1].to_u64() == ps { n } else { part_end(part, ps) }
+        let off = if ps == 0 { from } else { 0 }
+        let out: Vec<u8> = []
+        if some { for k in ps..pe {
+            let here = x.is_ok(k)
+            if here { if keep is .Some(c) { here = c.is_ok(k) && c.b[c.at(k)] != 0 } }
+            out.push(if here { 0 } else { 1 })
+        } }
+        let t = VaryTree.new(x.f[ps..pe].to_vec(), move out, off)
+        // The frame before, which one that only grew goes on from.
+        let (ua, ub) = (0u64, 0u64)
+        let s = Varied {}
+        while i < pe {
+            if i % 65536 == 0 { env.hear(mut last)? }
+            let l = lo[i].to_u64() - ps + off
+            let h = hi[i].to_u64() - ps + off
+            let p = (l + 15) >> 4
+            let on = l == ua && h >= ub && ub >= l && (p >= (h >> 4) || p < (ub >> 4) && (h >> 4) == (ub >> 4))
+            s = if on { t.some(0, ub, h, s) } else { t.go(0, l, h, Varied {}) }
+            ua = l
+            ub = h
+            i += 1
+            // One value alone does not vary, whatever it is.
+            if s.n == 0.0 || samp && s.n == 1.0 { r.push_null() } else if s.n == 1.0 { r.push_f(0.0) } else {
+                let v = s.sq / (if samp { s.n - 1.0 } else { s.n })
+                r.push_f(if root { v.sqrt() } else { v })
+            }
+        }
+    }
+    r
+}

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 64 64">
+  <style>path { fill:#10151c } @media (prefers-color-scheme:dark) { path { fill:#f6f5f1 } } .tusk { fill:#f0431f }</style>
+  <path fill-rule="evenodd" d="M11.4 32.6C15 38 20.6 38.4 25 34.4C29.6 30.2 32.6 26.6 38.4 26.6C44.4 26.6 48.4 31 48.4 37C48.4 49.6 38.6 59 26 59C14.4 59 7 49.4 6.4 34.4C2.8 32.5 .6 28.5 .6 22C4.4 22.4 7 24 8.6 27C10.2 23.8 13.2 22 18 21.6C18 27.6 15.2 31 11.4 32.6ZM38.6 35a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8"/>
+  <path class="tusk" d="M63.4 .6 43.2 25.2Q46.6 27 48.6 30.2Z"/>
+</svg>

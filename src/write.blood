@@ -1,0 +1,998 @@
+namespace monodons
+
+// Writing Parquet files, nested columns too: version 1 pages, any codec, a dictionary where values repeat, and statistics for every column.
+
+pub struct WriteOpts {
+    /// Rows in a row group, or when `group_bytes` is set, bytes of values before compression.
+    group_rows: u64 = 122880
+    group_bytes: u64 = 0
+    /// Key-value metadata.
+    meta: Vec<(str, str)> = []
+    /// How pages are packed, by the format's number: `ZSTD`, `SNAPPY`, `GZIP`, `LZ4` or 0 for not at all.
+    codec: i64 = ZSTD
+    /// The format version the file says it has.
+    version: i64 = 1
+}
+
+const SNAPPY: i64 = 1
+const GZIP: i64 = 2
+const ZSTD: i64 = 6
+const LZ4: i64 = 7
+/// What a packer reuses from page to page.
+struct Packer { zstd: std.compress.zstd.CompressScratch, gzip: Option<std.compress.deflate.CompressScratch> = .None, table: Vec<u32> = [] }
+fn Packer.new() -> Packer { Packer { zstd: std.compress.zstd.CompressScratch.new() } }
+fn Packer.pack(mut p: Packer, codec: i64, body: Vec<u8>, mut out: Vec<u8>) {
+    match codec {
+        SNAPPY | LZ4 => parquet.pack_block(body, codec == SNAPPY, mut p.table, mut out),
+        GZIP => {
+            let sc = std.mem.replace(mut p.gzip, .None) ?? std.compress.deflate.CompressScratch.new()
+            let _ = std.compress.gzip.compress_with_scratch_into(body, mut sc, mut out)
+            p.gzip = .Some(sc)
+        }
+        ZSTD => { let _ = std.compress.zstd.compress_with_scratch_into(body, mut p.zstd, mut out) }
+        _ => out.append_copy(body),
+    }
+}
+
+// ---------------------------------------------------------------- Thrift's compact encoding
+
+struct Thrift { b: Vec<u8> = [], last: Vec<i16> = [0] }
+
+fn Thrift.varint(mut t: Thrift, x: u64) {
+    let v = x
+    while v >= 128 {
+        t.b.push(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    t.b.push(v.to_u8())
+}
+fn Thrift.int(mut t: Thrift, x: i64) { t.varint(((x << 1) ^ (x >> 63)).to_u64()) }
+fn Thrift.bytes(mut t: Thrift, x: [u8]) {
+    t.varint(x.len)
+    t.b.push_bytes(x)
+}
+/// Starts field `id`, whose type is 1 true, 2 false, 3 byte, 4 i16, 5 i32, 6 i64, 8 bytes, 9 list or 12 struct.
+fn Thrift.field(mut t: Thrift, id: i16, ty: u8) {
+    let top = t.last.len() - 1
+    let d = id - t.last[top]
+    if d > 0 && d <= 15 { t.b.push((d.to_u8() << 4) | ty) } else {
+        t.b.push(ty)
+        t.int(id.to_i64())
+    }
+    t.last[top] = id
+}
+fn Thrift.i32(mut t: Thrift, id: i16, x: i64) {
+    t.field(id, 5)
+    t.int(x)
+}
+fn Thrift.i64(mut t: Thrift, id: i16, x: u64) {
+    t.field(id, 6)
+    t.int(x.to_i64())
+}
+fn Thrift.bin(mut t: Thrift, id: i16, x: [u8]) {
+    t.field(id, 8)
+    t.bytes(x)
+}
+fn Thrift.flag(mut t: Thrift, id: i16, x: bool) { t.field(id, if x { 1 } else { 2 }) }
+/// Opens a struct held by field `id`, or by a list when `id` is 0.
+fn Thrift.open(mut t: Thrift, id: i16) {
+    if id != 0 { t.field(id, 12) }
+    t.last.push(0)
+}
+fn Thrift.close(mut t: Thrift) {
+    t.b.push(0)
+    let _ = try t.last.pop()
+    t.b.reserve(0)
+}
+fn Thrift.list(mut t: Thrift, id: i16, ty: u8, n: u64) {
+    t.field(id, 9)
+    if n < 15 { t.b.push((n.to_u8() << 4) | ty) } else {
+        t.b.push(0xF0 | ty)
+        t.varint(n)
+    }
+}
+
+// ---------------------------------------------------------------- types
+
+/// Physical type code, byte length for fixed-size values, and converted type code or -1.
+fn pq_type(ty: Type) -> (i64, u64, i64) fails { Err } {
+    match ty.k {
+        .Null => (1, 0, -1),
+        .Bool => (0, 0, -1),
+        .Int => if ty.p == 64 { (2, 0, if ty.s == 1 { 18 } else { 14 }) } else {
+            let base: i64 = if ty.p == 8 { 0 } else if ty.p == 16 { 1 } else { 2 }
+            (1, 0, base + (if ty.s == 1 { 15 } else { 11 }))
+        },
+        .Huge | .UHuge => (5, 0, -1),
+        .Float => (if ty.p == 32 { 4 } else { 5 }, 0, -1),
+        .Dec => if ty.p <= 9 { (1, 0, 5) } else if ty.p <= 18 { (2, 0, 5) } else { (7, 16, 5) },
+        .Str | .Enum | .Bit => (6, 0, 0),
+        .Uuid => (7, 16, -1),
+        .Json => (6, 0, 19),
+        .Blob => (6, 0, -1),
+        .Date => (1, 0, 6),
+        .Time | .TimeTz => (2, 0, 8),
+        .Ts | .TsTz => (2, 0, if ty.k == .Ts && ty.p == 3 { 9 } else { 10 }),
+        .TimeNs | .TsNs | .TzNs => (2, 0, -1),
+        .Interval => (7, 12, 21),
+        _ => fail unsupported("writing ${ty.show()} columns to Parquet"),
+    }
+}
+
+/// A column that holds values, which may be inside others, and its place in the schema.
+struct LeafOut { path: Vec<str>, ty: Type }
+fn under(path: Vec<str>, a: str, b: str) -> Vec<str> {
+    let r = path.clone()
+    r.push(a.clone())
+    if b.len() > 0 { r.push(b.clone()) }
+    r
+}
+fn leaves_of(ty: Type, path: Vec<str>, mut out: Vec<LeafOut>) {
+    match ty.k {
+        .Struct => { for k in 0..ty.kids.len() { leaves_of(ty.kids[k], under(path, ty.names[k], ""), mut out) } }
+        .List => { leaves_of(ty.kids[0], under(path, "list", "element"), mut out) }
+        .Map => { for k in 0..2 { leaves_of(ty.kids[k], under(path, "key_value", if k == 0 { "key" } else { "value" }), mut out) } }
+        _ => { out.push(LeafOut { path: path.clone(), ty: ty.clone() }) }
+    }
+}
+fn put_group(mut t: Thrift, name: str, rep: i64, kids: i64, conv: i64) {
+    t.open(0)
+    t.i32(3, rep)
+    t.bin(4, name)
+    t.i32(5, kids)
+    if conv >= 0 { t.i32(6, conv) }
+    t.close()
+}
+/// The schema entries of a column and what is below it. `rep` is 0 required, 1 optional or 2 repeated.
+fn put_elems(mut t: Thrift, name: str, ty: Type, rep: i64) fails { Err } {
+    match ty.k {
+        .Struct => {
+            put_group(mut t, name, rep, ty.kids.len().to_i64(), -1)
+            for k in 0..ty.kids.len() { put_elems(mut t, ty.names[k], ty.kids[k], 1)? }
+        }
+        .List => {
+            put_group(mut t, name, rep, 1, 3)
+            put_group(mut t, "list", 2, 1, -1)
+            put_elems(mut t, "element", ty.kids[0], 1)?
+        }
+        .Map => {
+            put_group(mut t, name, rep, 1, 1)
+            put_group(mut t, "key_value", 2, 2, -1)
+            put_elems(mut t, "key", ty.kids[0], 0)?
+            put_elems(mut t, "value", ty.kids[1], 1)?
+        }
+        _ => {
+            let (phys, len, conv) = pq_type(ty)?
+            t.open(0)
+            t.i32(1, phys)
+            if len > 0 { t.i32(2, len.to_i64()) }
+            t.i32(3, rep)
+            t.bin(4, name)
+            if conv >= 0 { t.i32(6, conv) }
+            if ty.k == .Dec {
+                t.i32(7, ty.s.to_i64())
+                t.i32(8, ty.p.to_i64())
+            }
+            put_logical(mut t, ty)
+            t.close()
+        }
+    }
+}
+/// How many entries `put_elems` writes.
+fn Type.elems(ty: Type) -> u64 {
+    let n: u64 = if ty.phys() == .L { 2 } else { 1 }
+    if ty.k == .Struct || ty.phys() == .L { for k in ty.kids { n += k.elems() } }
+    n
+}
+/// Whether a column's values can be stored.
+fn can_store(ty: Type) fails { Err } {
+    if ty.k == .Struct || ty.phys() == .L { for k in ty.kids { can_store(k)? } } else { let _t = pq_type(ty)? }
+}
+
+/// The logical type, for those whose converted type leaves something out.
+fn put_logical(mut t: Thrift, ty: Type) {
+    match ty.k {
+        .Null => {
+            t.open(10)
+            t.open(11)
+            t.close()
+            t.close()
+        }
+        .Uuid => {
+            t.open(10)
+            t.open(14)
+            t.close()
+            t.close()
+        }
+        .Str | .Enum => {
+            t.open(10)
+            t.open(1)
+            t.close()
+            t.close()
+        }
+        .Dec => {
+            t.open(10)
+            t.open(5)
+            t.i32(1, ty.s.to_i64())
+            t.i32(2, ty.p.to_i64())
+            t.close()
+            t.close()
+        }
+        .Time | .TimeTz | .Ts | .TsTz | .TimeNs | .TsNs | .TzNs => {
+            t.open(10)
+            t.open(if ty.is_clock() || ty.k == .TimeNs { 7 } else { 8 })
+            t.flag(1, ty.k == .TsTz || ty.k == .TzNs || ty.k == .TimeTz)
+            t.open(2)
+            t.open(if ty.is_ns() { 3 } else if ty.p == 3 && ty.k == .Ts { 1 } else { 2 })
+            t.close()
+            t.close()
+            t.close()
+            t.close()
+        }
+        _ => {}
+    }
+}
+
+/// Months, days and milliseconds as Parquet keeps them: whole days leave a time that is too long for 32 bits.
+fn iv_stored(v: Iv) -> (i64, i64, i64) {
+    if v.us / 1000 > 0xFFFFFFFF { (v.mo.to_i64(), v.d.to_i64() + v.us / DAY_US, v.us % DAY_US / 1000) } else { (v.mo.to_i64(), v.d.to_i64(), v.us / 1000) }
+}
+fn iv_unfit(v: Iv) -> Option<Err> {
+    if v.mo < 0 || v.d < 0 || v.us < 0 { return .Some(Err { kind: "IO", msg: "Parquet files do not support negative intervals" }) }
+    if (iv_stored(v)).1 > 2147483647 { return .Some(Err { kind: "Out of Range", msg: "Cannot write the interval ${iv_text(v)} to Parquet, as its days plus the whole days of its time exceed 2147483647" }) }
+    .None
+}
+/// One value the way PLAIN stores it, without the length that precedes text.
+fn put_plain(mut out: Vec<u8>, c: Col, i0: u64, ty: Type) {
+    let i = if c.konst { 0 } else { i0 }
+    match ty.k {
+        .Null => {}
+        .Bool => { out.push(c.b[i]) }
+        .Str | .Json | .Blob => { out.push_bytes(c.str_at(i)) }
+        .Uuid => { if uuid_bytes(c.str_at(i)) is .Some(b) { out.push_bytes(b) } }
+        .Float => { if ty.p == 32 { out.push_u32_le(c.f[i].to_f32().to_bits()) } else { out.push_u64_le(c.f[i].to_bits()) } }
+        .Huge => { out.push_u64_le(c.big(i).to_f().to_bits()) }
+        .UHuge => { out.push_u64_le(bare_f(flipped(c.big(i))).to_bits()) }
+        .Interval => {
+            let (mo, d, ms) = iv_stored(c.iv(i))
+            out.push_u32_le((mo & 0xFFFFFFFF).to_u32())
+            out.push_u32_le((d & 0xFFFFFFFF).to_u32())
+            out.push_u32_le((ms & 0xFFFFFFFF).to_u32())
+        }
+        .Dec => {
+            if ty.p > 18 {
+                // Two's complement, highest byte first.
+                let hi = c.hi[i].to_u64()
+                let lo = c.i[i].to_u64()
+                for k in 0..8 { out.push(((hi >> (56 - k * 8)) & 255).to_u8()) }
+                for k in 0..8 { out.push(((lo >> (56 - k * 8)) & 255).to_u8()) }
+            } else if ty.p > 9 { out.push_u64_le(c.i[i].to_u64()) } else { out.push_u32_le((c.i[i] & 0xFFFFFFFF).to_u32()) }
+        }
+        .Date => { out.push_u32_le((c.i[i] & 0xFFFFFFFF).to_u32()) }
+        .Int => { if ty.p == 64 { out.push_u64_le(c.i[i].to_u64()) } else { out.push_u32_le((c.i[i] & 0xFFFFFFFF).to_u32()) } }
+        // TIMESTAMP_MS is stored in its own unit.
+        .Ts => { out.push_u64_le((if ty.p != 3 || c.i[i] == INF_US || c.i[i] == 0 - INF_US { c.i[i] } else { c.i[i] / 1000 }).to_u64()) }
+        _ => { out.push_u64_le(c.i[i].to_u64()) }
+    }
+}
+
+/// Many values the way PLAIN stores them.
+fn put_many(mut out: Vec<u8>, c: Col, rows: [u32], ty: Type) {
+    let m = rows.len
+    if ty.phys() == .S && ty.k != .Uuid {
+        let n: u64 = m * 4
+        for i in rows { n += c.str_at(i.to_u64()).len }
+        out.reserve(n)
+        for i in rows {
+            let t = c.str_at(i.to_u64())
+            out.push_u32_le(t.len.to_u32())
+            out.push_bytes(t)
+        }
+        return
+    }
+    // What a word holds is what is stored: all of it, or its lower half.
+    let whole = match ty.k {
+        .Int => ty.p == 64,
+        .Dec => ty.p > 9,
+        .Date => false,
+        _ => true,
+    }
+    // Milliseconds are not what a word holds.
+    if ty.phys() != .I || c.konst || ty.k == .Ts && ty.p == 3 {
+        out.reserve(m * 8)
+        for i in rows { put_plain(mut out, c, i.to_u64(), ty) }
+        return
+    }
+    let v: [i64] = c.i
+    let some: Vec<u8> = Vec.filled(m * (if whole { 8 } else { 4 }), 0)
+    let to = some.slice_mut(0, some.len())
+    if whole { for j in 0..m { std.bytes.store_u64_le_slice(mut to, j * 8, v[rows[j].to_u64()].to_u64()) } } else {
+        for j in 0..m { std.bytes.store_u32_le_slice(mut to, j * 4, (v[rows[j].to_u64()] & 0xFFFFFFFF).to_u32()) }
+    }
+    out.append_copy(some)
+}
+
+// ---------------------------------------------------------------- pages
+
+/// Runs and bit-packed groups of numbers below `1 << bits`.
+fn put_hybrid(mut out: Vec<u8>, xs: [u32], bits: u64) {
+    let n = xs.len
+    let i: u64 = 0
+    let width = (bits + 7) / 8
+    let from: u64 = 0
+    // Values from `from` on wait to be packed; they always make up whole groups of eight.
+    while i < n {
+        let j = i + 1
+        while j < n && xs[j] == xs[i] { j += 1 }
+        // A run starts where the waiting values end at a group's edge.
+        let edge = i + (8 - (i - from) % 8) % 8
+        if j >= edge + 16 {
+            put_packed(mut out, xs[from..edge], bits)
+            let h = (j - edge) << 1
+            put_uvar(mut out, h)
+            for k in 0..width { out.push(((xs[i] >> (k * 8).to_u32()) & 255).to_u8()) }
+            i = j
+            from = j
+            continue
+        }
+        i = j
+    }
+    put_packed(mut out, xs[from..n], bits)
+}
+fn put_uvar(mut out: Vec<u8>, x: u64) {
+    let v = x
+    while v >= 128 {
+        out.push(((v & 127) | 128).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+fn put_packed(mut out: Vec<u8>, xs: [u32], bits: u64) {
+    if xs.len == 0 { return }
+    let groups = (xs.len + 7) / 8
+    put_uvar(mut out, (groups << 1) | 1)
+    let acc: u64 = 0
+    let have: u64 = 0
+    for i in 0..groups * 8 {
+        let x: u64 = if i < xs.len { xs[i].to_u64() } else { 0 }
+        acc = acc | (x << have)
+        have += bits
+        while have >= 8 {
+            out.push((acc & 255).to_u8())
+            acc = acc >> 8
+            have -= 8
+        }
+    }
+}
+
+/// A column of a row group, ready to be written; offsets count from its own first byte.
+struct ColumnOut {
+    bytes: Vec<u8> = []
+    plain_size: u64 = 0
+    data_at: u64 = 0
+    dict: bool = false
+    rows: u64 = 0
+    size: u64 = 0
+    nulls: u64 = 0
+    lo: Vec<u8> = []
+    hi: Vec<u8> = []
+    bounds: bool = false
+    codec: i64 = ZSTD
+    /// Why a value cannot be stored.
+    bad: Option<Err> = .None
+}
+
+fn ColumnOut.page(mut o: ColumnOut, body: Vec<u8>, dict: bool, n: u64, coded: bool, mut sc: Packer) {
+    let packed: Vec<u8> = []
+    sc.pack(o.codec, body, mut packed)
+    let t = Thrift {}
+    t.i32(1, if dict { 2 } else { 0 })
+    t.i32(2, body.len().to_i64())
+    t.i32(3, packed.len().to_i64())
+    if dict {
+        t.open(7)
+        t.i32(1, n.to_i64())
+        t.i32(2, 0)
+        t.close()
+    } else {
+        t.open(5)
+        t.i32(1, n.to_i64())
+        t.i32(2, if coded { 8 } else { 0 })
+        t.i32(3, 3)
+        t.i32(4, 3)
+        t.close()
+    }
+    t.b.push(0)
+    o.bytes.append_copy(t.b)
+    o.plain_size += t.b.len() + body.len()
+    o.bytes.append_copy(packed)
+}
+
+/// The most different values a dictionary holds.
+const DICT: u64 = 262144
+/// About how many bytes of values go into a page.
+const PAGE: u64 = 1048576
+/// Longer values are left out of the statistics.
+const BOUND: u64 = 256
+
+/// Where each entry of a leaf stands: `at` is its value's place, or `SKIP` when something above it is null or empty.
+struct Levels { at: Vec<u32> = [], defs: Vec<u8> = [], reps: Vec<u8> = [] }
+
+/// Splits a column into its leaves and encodes them. `def` and `rep` are the levels of what holds the column.
+fn encode_tree(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, must: bool, codec: i64, mut out: Vec<ColumnOut>) {
+    let d = def + (if must { 0 } else { 1 })
+    let next = Levels {}
+    let list = ty.phys() == .L
+    let n = lv.at.len()
+    for i in 0..n {
+        let p = lv.at[i]
+        let ok = p != SKIP && c.is_ok(p.to_u64())
+        let k = if ok { c.at(p.to_u64()) } else { 0 }
+        let empty = ok && list && c.off[k] == c.off[k + 1]
+        if !ok || !list || empty {
+            next.at.push(if ok && !empty { k.to_u32() } else { SKIP })
+            next.defs.push(if ok { d.to_u8() } else { lv.defs[i] })
+            next.reps.push(lv.reps[i])
+            continue
+        }
+        for j in c.off[k]..c.off[k + 1] {
+            next.at.push(j)
+            next.defs.push((d + 1).to_u8())
+            next.reps.push(if j == c.off[k] { lv.reps[i] } else { (rep + 1).to_u8() })
+        }
+    }
+    match ty.k {
+        .Struct => { for k in 0..ty.kids.len() { encode_tree(c.kids[k], ty.kids[k], next, d, rep, false, codec, mut out) } }
+        .List => { encode_tree(c.kids[0], ty.kids[0], next, d + 1, rep + 1, false, codec, mut out) }
+        .Map => {
+            // The pairs are always there, so their struct has no level of its own.
+            for k in 0..2 { encode_tree(c.kids[0].kids[k], ty.kids[k], next, d + 1, rep + 1, k == 0, codec, mut out) }
+        }
+        _ => { out.push(encode_column(take_or_null(c, next.at, true), ty, next, d, rep, codec)) }
+    }
+}
+fn encode_any(c: Col, ty: Type, codec: i64) -> Vec<ColumnOut> {
+    let out: Vec<ColumnOut> = []
+    if ty.k == .Struct || ty.phys() == .L {
+        let lv = Levels { at: Vec.with_capacity(c.n), defs: Vec.filled(c.n, 0), reps: Vec.filled(c.n, 0) }
+        for i in 0..c.n { lv.at.push(i.to_u32()) }
+        encode_tree(c, ty, lv, 0, 0, false, codec, mut out)
+    } else { out.push(encode_column(c, ty, Levels {}, 1, 0, codec)) }
+    out
+}
+fn put_levels(mut body: Vec<u8>, xs: [u8], most: u64) {
+    let bits: u64 = 0
+    while (1u64 << bits) <= most { bits += 1 }
+    let wide: Vec<u32> = Vec.with_capacity(xs.len)
+    for x in xs { wide.push(x.to_u32()) }
+    let lv: Vec<u8> = []
+    put_hybrid(mut lv, wide, bits)
+    body.push_u32_le(lv.len().to_u32())
+    body.append_copy(lv)
+}
+
+/// Encodes one leaf. `lv` holds levels only for a leaf inside another column, whose top levels are `def` and `rep`.
+fn encode_column(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, codec: i64) -> ColumnOut {
+    if ty.k == .Enum { return encode_column(labels_of(c), t_str(), lv, def, rep, codec) }
+    if ty.k == .Bit { return encode_column(bit_words(c), t_str(), lv, def, rep, codec) }
+    if ty.k == .TimeTz {
+        // Times there are in UTC, whatever their zone was.
+        let us = c.clone().as_type(t_k(.Time))
+        for v in mut us.i { v = mod_floor(utc_of(v), DAY_US) }
+        return encode_column(us, us.ty, lv, def, rep, codec)
+    }
+    let inner = lv.defs.len() > 0
+    let n = c.n
+    let o = ColumnOut { rows: n, codec }
+    let sc = Packer.new()
+    let live: Vec<u32> = []
+    if ty.k != .Null { for i in 0..n { if c.is_ok(i) { live.push(i.to_u32()) } } }
+    o.nulls = n - live.len()
+    if ty.k == .Interval { for i in live { if iv_unfit(c.iv(i.to_u64())) is .Some(e) {
+        o.bad = .Some(e)
+        return o
+    } } }
+    let (codes, firsts) = dictionary(c, ty, live)
+    let coded = firsts.len() > 0
+    let text = ty.phys() == .S && ty.k != .Uuid
+    if coded {
+        let body: Vec<u8> = []
+        for i in firsts {
+            if text { body.push_u32_le(c.str_at(i.to_u64()).len.to_u32()) }
+            put_plain(mut body, c, i.to_u64(), ty)
+        }
+        o.page(body, true, firsts.len(), true, mut sc)
+        o.dict = true
+    }
+    o.data_at = o.bytes.len()
+    let some: view Vec<u32> = if coded { firsts } else { live }
+    extremes(mut o, c, ty, some)
+    let bits: u64 = 1
+    while (1u64 << bits) < firsts.len() { bits += 1 }
+    // Rows for each page, from the average size of a value.
+    let width: u64 = if text { 4 + (if c.dict { 16 } else { c.b.len() / n.max_with(1) }) } else { 8 }
+    let per = (PAGE / width).max_with(1024).min_with(131072)
+    let at: u64 = 0
+    let k: u64 = 0
+    while at < n || (n == 0 && at == 0) {
+        let to = (at + per).min_with(n)
+        // A page starts with a row, not in the middle of one.
+        while inner && to < n && lv.reps[to] != 0 { to += 1 }
+        let body: Vec<u8> = []
+        let from = k
+        while k < live.len() && live[k].to_u64() < to { k += 1 }
+        if inner {
+            if rep > 0 { put_levels(mut body, lv.reps[at..to], rep) }
+            if def > 0 { put_levels(mut body, lv.defs[at..to], def) }
+        } else {
+            let ok: Vec<u8> = []
+            if k - from == to - at || k == from {
+                put_uvar(mut ok, (to - at) << 1)
+                ok.push(if k == from { 0 } else { 1 })
+            } else {
+                let marks: Vec<u32> = Vec.with_capacity(to - at)
+                for i in at..to { marks.push(if c.is_ok(i) { 1 } else { 0 }) }
+                put_hybrid(mut ok, marks, 1)
+            }
+            body.push_u32_le(ok.len().to_u32())
+            body.append_copy(ok)
+        }
+        if coded {
+            body.push(bits.to_u8())
+            put_hybrid(mut body, codes[from..k], bits)
+        } else if ty.k == .Bool {
+            let x: u8 = 0
+            for q in from..k {
+                if c.b[c.at(live[q].to_u64())] != 0 { x = x | (1u8 << ((q - from) % 8).to_u8()) }
+                if (q - from) % 8 == 7 || q + 1 == k {
+                    body.push(x)
+                    x = 0
+                }
+            }
+        } else {
+            put_many(mut body, c, live[from..k], ty)
+        }
+        o.page(body, false, to - at, coded, mut sc)
+        if n == 0 { break }
+        at = to
+    }
+    o
+}
+
+/// Codes for the rows in `live` and the row that holds each code's value; empty when a dictionary would not pay.
+fn dictionary(c: Col, ty: Type, live: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    let m = live.len()
+    // '1 month' and '30 days' are equal, but not the same.
+    if m == 0 || ty.k == .Bool || ty.k == .Null || ty.k == .Interval { return ([], []) }
+    if c.dict {
+        let of: Vec<u32> = Vec.filled(c.off.len(), SKIP)
+        let codes: Vec<u32> = Vec.with_capacity(m)
+        let first: Vec<u32> = []
+        for i in live {
+            let k = c.codes[i.to_u64()].to_u64()
+            if of[k] == SKIP {
+                of[k] = first.len().to_u32()
+                first.push(i)
+            }
+            codes.push(of[k])
+        }
+        if first.len() * 5 > m * 3 || first.len() > DICT { return ([], []) }
+        return (codes, first)
+    }
+    let types: Vec<Type> = []
+    // Zero has two signs, which are one group but two values.
+    let bits = ty.phys() == .F
+    types.push(if bits { t_big() } else { c.ty.clone() })
+    let g = Groups.new(types, [])
+    let codes: Vec<u32> = Vec.with_capacity(m)
+    let first: Vec<u32> = []
+    let ids: Vec<u32> = []
+    let at: u64 = 0
+    // Small steps first, so a column of different values is given up on early.
+    let step: u64 = 2048
+    while at < m {
+        let to = (at + step).min_with(m)
+        let sel: Vec<u32> = Vec.with_capacity(to - at)
+        for i in at..to { sel.push(live[i]) }
+        let cols: Vec<Col> = []
+        if bits {
+            let x = Col { ty: t_big(), n: sel.len() }
+            x.i.reserve(sel.len())
+            for i in sel { x.i.push(c.f[c.at(i.to_u64())].to_bits().to_i64()) }
+            cols.push(move x)
+        } else { cols.push(c.take(sel)) }
+        let vals: Vec<Val> = []
+        vals.push(Val { at: 0 })
+        let was = g.n
+        g.assign(vals, Chunk { n: to - at, cols }, 0, mut ids)
+        for j in 0..ids.len() {
+            if ids[j].to_u64() == was {
+                first.push(sel[j])
+                was += 1
+            }
+        }
+        codes.append_copy(ids)
+        at = to
+        step = 32768
+        if g.n * 5 > at * 3 || g.n > DICT { return ([], []) }
+    }
+    (codes, first)
+}
+
+/// Smallest and largest value, looking only at the rows in `rows`.
+fn extremes(mut o: ColumnOut, c: Col, ty: Type, rows: Vec<u32>) {
+    if rows.len() == 0 { return }
+    match ty.k {
+        .Null | .Huge | .UHuge | .Interval => return,
+        .Int => { if ty.p == 64 && ty.s == 0 { return } }
+        .Float => { for i in rows {
+            let x = c.f[c.at(i.to_u64())]
+            if x != x { return }
+        } }
+        _ => {}
+    }
+    let lo = rows[0].to_u64()
+    let hi = lo
+    if ty.phys() == .I && !c.konst {
+        for r in rows {
+            let i = r.to_u64()
+            if c.i[i] < c.i[lo] { lo = i }
+            if c.i[i] > c.i[hi] { hi = i }
+        }
+    } else if ty.phys() == .S {
+        // Mostly the first eight bytes tell.
+        let l1 = first_word(c.str_at(lo))
+        let h1 = l1
+        for r in rows {
+            let i = r.to_u64()
+            let t = c.str_at(i)
+            let t1 = first_word(t)
+            if t1 < l1 || t1 == l1 && std.bytes.cmp(t, c.str_at(lo)) == .Less {
+                lo = i
+                l1 = t1
+            }
+            if t1 > h1 || t1 == h1 && std.bytes.cmp(t, c.str_at(hi)) == .Greater {
+                hi = i
+                h1 = t1
+            }
+        }
+    } else { for r in rows {
+        let i = r.to_u64()
+        if cmp_val(c, i, c, lo) == .Less { lo = i }
+        if cmp_val(c, i, c, hi) == .Greater { hi = i }
+    } }
+    put_plain(mut o.lo, c, lo, ty)
+    put_plain(mut o.hi, c, hi, ty)
+    // Zero has two signs, and a reader may compare either way.
+    if ty.k == .Float {
+        if c.f[c.at(lo)] == 0.0 {
+            o.lo.clear()
+            if ty.p == 32 { o.lo.push_u32_le(0x80000000) } else { o.lo.push_u64_le(0x8000000000000000) }
+        }
+        if c.f[c.at(hi)] == 0.0 {
+            o.hi.clear()
+            if ty.p == 32 { o.hi.push_u32_le(0) } else { o.hi.push_u64_le(0) }
+        }
+    }
+    o.bounds = o.lo.len() <= BOUND && o.hi.len() <= BOUND
+}
+
+// ---------------------------------------------------------------- the file
+
+struct GroupOut { rows: u64, at: u64, cols: Vec<ColumnOut> }
+
+/// The names for a file: one that came before, in whatever case, gets the first number that is free.
+fn free_names(names: Vec<str>) -> Vec<str> {
+    let next: Map<str, u64> = Map.new()
+    let out: Vec<str> = []
+    for n in names {
+        let name = n.clone()
+        if (try next.get(low(n))) is .Ok(first) {
+            let k = first
+            loop {
+                name = "${n}_$k"
+                k += 1
+                if (try next.get(low(name))) is .Err(_) { break }
+            }
+            next.insert(low(n), k)
+        }
+        next.insert(low(name), 1)
+        out.push(move name)
+    }
+    out
+}
+
+/// Fields of a row without names are called `element1` and so on in a file.
+fn with_names(ty: Type) -> Type {
+    let out = ty.clone()
+    for i in 0..ty.kids.len() { out.kids[i] = with_names(ty.kids[i]) }
+    if ty.k == .Struct && unnamed(ty) { for i in 0..ty.kids.len() { out.names[i] = "element${i + 1}" } }
+    out
+}
+/// Writes everything a query returns to `path` and returns how many rows that was.
+pub fn write_parquet(mut q: Cursor, names: Vec<str>, path: str, opts: WriteOpts) -> u64 needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    let types: Vec<Type> = []
+    for t in q.types {
+        can_store(t)?
+        types.push(with_names(t))
+    }
+    let own = free_names(names)
+    let (fd, temp) = new_file(path)?
+    let done = try { write_all(mut q, own, types, opts, path, fd)? }
+    set_file(path, move fd, temp, done)?
+}
+
+/// Opens what a statement writes to: a file next to `path`, which takes its place once it is whole. Until then others,
+/// and the statement itself, read what is there. A pipe or a device is written to as it is.
+fn new_file(path: str) -> (std.os.Fd, str) needs { std.sys.Fs } fails { Err } {
+    if is_far(path) { fail unsupported("writing to \"${bare(path)}\", which is not on this machine,") }
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+    try {
+        let there = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        if there is .Ok(s) && s.kind != .File { return (std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?, "") }
+        // One name for each file, so that what a killed process leaves is written over the next time.
+        let own = "${path[0..cut]}tmp_monodons_${path[cut..path.len()]}"
+        if own.len() - cut <= 255 { for _ in 0..8 { match own_file(own) {
+            .Mine(fd) => return (fd, own),
+            .Gone => {}
+            .Taken => break,
+        } } }
+        let (pid, nonce) = std.sys.Fs.temp_seed(path)
+        let temp = "${path[0..cut]}tmp_monodons_${pid}_$nonce"
+        (std.sys.Fs.open(temp, std.sys.OpenHow.CreateNew)?, temp)
+    } catch { e => fail io_err(path, e) }
+}
+enum Own { Mine(std.os.Fd), Taken, Gone }
+/// Opens a file, empty, that nobody else writes to: whoever does holds a lock on it until it has taken its place.
+fn own_file(temp: str) -> Own needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(temp, std.sys.OpenHow.ReadWriteCreateNoFollow)) else { return .Taken }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Taken
+    }
+    // While this one waited, the file may have been put in its place by whoever wrote it.
+    let same = if (try std.sys.Fs.stat_fd(fd)) is .Ok(a) && (try std.sys.Fs.lstat(temp)) is .Ok(b) { a.dev == b.dev && a.inode == b.inode } else { false }
+    if !same {
+        std.sys.Fs.close_quiet(move fd)
+        return .Gone
+    }
+    if (try std.sys.Fs.truncate(fd, 0)) is .Err(_) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Taken
+    }
+    .Mine(fd)
+}
+/// Puts the file in its place, or takes it away when it is not whole. It is closed after that, as this lets go of its name.
+fn set_file(path: str, move fd: std.os.Fd, temp: str, done: Result<u64, Err>) -> u64 needs { std.sys.Fs } fails { Err } {
+    let bad: Option<Err> = .None
+    if done is .Err(e) { bad = .Some(e.clone()) } else if temp != "" { if (try std.sys.Fs.rename(temp, path)) is .Err(e) { bad = .Some(io_err(path, e)) } }
+    if bad is .Some(_) && temp != "" { let _ = try std.sys.Fs.remove(temp) }
+    std.sys.Fs.close_quiet(move fd)
+    if bad is .Some(e) { fail e.clone() }
+    if done is .Ok(n) { n } else { 0 }
+}
+
+fn put(path: str, fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { Err } {
+    try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail io_err(path, e) }
+}
+
+/// The columns of some row groups and how many rows each has, the largest encoded first.
+fn encode_groups(gs: Vec<Vec<Chunk>>, types: Vec<Type>, codec: i64, threads: u64) -> Vec<(u64, Vec<ColumnOut>)> needs { std.tasks.Tasks } {
+    let w = types.len()
+    let size: Vec<u64> = []
+    for g in gs { for k in 0..w {
+        let b: u64 = 0
+        for c in g { b += c.cols[k].bytes() }
+        size.push(b)
+    } }
+    let order = identity(size.len())
+    std.slice.sort_by(mut order, { a, b => cmp_i(size[b].to_i64(), size[a].to_i64()) })
+    let next = std.sync.Atomic.new(0u64)
+    let got = par_map(identity(threads.min_with(order.len()).max_with(1)), { _ =>
+        at_work()
+        let made: Vec<(u64, Vec<ColumnOut>)> = []
+        loop {
+            let at = next.fetch_add(1, .Relaxed)
+            if at >= order.len() { break }
+            let g = gs[order[at] / w]
+            let k = order[at] % w
+            made.push((order[at], if g.len() == 1 { encode_any(g[0].cols[k], types[k], codec) } else { encode_any(merge_col(g, types[k], k), types[k], codec) }))
+        }
+        made
+    })
+    let slots: Vec<Vec<ColumnOut>> = []
+    for _ in order { slots.push([]) }
+    for l in move got { for (at, x) in move l { slots[at] = move x } }
+    let out: Vec<(u64, Vec<ColumnOut>)> = []
+    for g in gs {
+        let n: u64 = 0
+        for c in g { n += c.n }
+        out.push((n, []))
+    }
+    let at: u64 = 0
+    for x in move slots {
+        for o in move x { out[at / w].1.push(move o) }
+        at += 1
+    }
+    out
+}
+
+/// Encodes row groups and writes them after what is there, up to byte `at`.
+fn put_groups(move gs: Vec<Vec<Chunk>>, types: Vec<Type>, codec: i64, threads: u64, mut groups: Vec<GroupOut>, mut at: u64, path: str, fd: std.os.Fd) needs { std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    for (rows, cols) in move encode_groups(gs, types, codec, threads) {
+        let g = GroupOut { rows, at, cols: [] }
+        for o in move cols {
+            if o.bad is .Some(e) { fail e.clone() }
+            put(path, fd, o.bytes)?
+            at += o.bytes.len()
+            let len = o.bytes.len()
+            o.bytes = []
+            // From here on the size is all that is needed of the bytes.
+            g.cols.push(ColumnOut { bytes: [], plain_size: o.plain_size, data_at: o.data_at, dict: o.dict, rows: o.rows, size: len, nulls: o.nulls, lo: o.lo.clone(), hi: o.hi.clone(), bounds: o.bounds, codec })
+        }
+        groups.push(move g)
+    }
+}
+
+fn write_all(mut q: Cursor, names: Vec<str>, types: Vec<Type>, opts: WriteOpts, path: str, fd: std.os.Fd) -> u64 needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    put(path, fd, "PAR1")?
+    let at: u64 = 4
+    let groups: Vec<GroupOut> = []
+    let wait: Vec<Chunk> = []
+    let rows: u64 = 0
+    let size: u64 = 0
+    let all: u64 = 0
+    let came: u64 = 0
+    let over = false
+    let most = q.r.lim.memory
+    // Groups that are encoded together: one large column would leave the other threads with nothing to do.
+    let ready: Vec<Vec<Chunk>> = []
+    let weight: u64 = 0
+    while !over {
+        if q.next()? is .Some(c) {
+            let b = c.bytes()
+            q.r.hold(b)?
+            rows += c.n
+            came += c.n
+            size += b
+            wait.push(move c)
+        } else { over = true }
+        while rows > 0 && (over || (if opts.group_bytes > 0 { size >= opts.group_bytes } else { rows >= opts.group_rows || (most > 0 && size > most / 4) })) {
+            // The rows of this group, and what is left of the last chunk.
+            let n = if opts.group_bytes > 0 { rows } else { rows.min_with(opts.group_rows) }
+            let mine: Vec<Chunk> = []
+            let rest: Vec<Chunk> = []
+            let got: u64 = 0
+            for c in move wait {
+                if got == n { rest.push(move c) } else if got + c.n <= n {
+                    got += c.n
+                    mine.push(move c)
+                } else {
+                    let k = n - got
+                    let a: Vec<Col> = []
+                    let z: Vec<Col> = []
+                    for x in c.cols {
+                        a.push(x.slice(0, k))
+                        z.push(x.slice(k, c.n))
+                    }
+                    mine.push(Chunk { n: k, cols: a })
+                    rest.push(Chunk { n: c.n - k, cols: z })
+                    got = n
+                }
+            }
+            wait = move rest
+            rows -= n
+            ready.push(move mine)
+            all += n
+            let left: u64 = 0
+            for c in wait { left += c.bytes() }
+            weight += size - left.min_with(size)
+            size = left
+            if ready.len() < q.r.threads && weight < WIDE * 2 && (most == 0 || weight < most / 16) { continue }
+            put_groups(std.mem.take(mut ready), types, opts.codec, q.r.threads, mut groups, mut at, path, fd)?
+            q.r.give_back(weight)
+            weight = 0
+        }
+    }
+    if ready.len() > 0 { put_groups(move ready, types, opts.codec, q.r.threads, mut groups, mut at, path, fd)? }
+    let there: u64 = 0
+    for g in groups { there += g.rows }
+    balanced("COPY", came, there)?
+    let foot = footer(names, types, groups, all, opts)?
+    let n = foot.len().to_u32()
+    foot.push_u32_le(n)
+    foot.push_str("PAR1")
+    put(path, fd, foot)?
+    all
+}
+
+fn footer(names: Vec<str>, types: Vec<Type>, groups: Vec<GroupOut>, rows: u64, opts: WriteOpts) -> Vec<u8> fails { Err } {
+    let t = Thrift {}
+    t.i32(1, opts.version)
+    let leaves: Vec<LeafOut> = []
+    let elems = Thrift {}
+    for i in 0..types.len() {
+        put_elems(mut elems, names[i], types[i], 1)?
+        let path: Vec<str> = []
+        path.push(names[i].clone())
+        leaves_of(types[i], path, mut leaves)
+    }
+    let count: u64 = 1
+    for x in types { count += x.elems() }
+    t.list(2, 12, count)
+    t.open(0)
+    t.i32(3, 0)
+    t.bin(4, "monodons_schema")
+    t.i32(5, types.len().to_i64())
+    t.close()
+    t.b.append_copy(elems.b)
+    t.i64(3, rows)
+    t.list(4, 12, groups.len())
+    let ord: i64 = 0
+    for g in groups {
+        t.open(0)
+        t.list(1, 12, g.cols.len())
+        let at = g.at
+        let plain: u64 = 0
+        for i in 0..g.cols.len() {
+            let o = g.cols[i]
+            let (phys, _, _) = pq_type(leaves[i].ty)?
+            t.open(0)
+            t.i64(2, 0)
+            t.open(3)
+            t.i32(1, phys)
+            t.list(2, 5, 2)
+            t.int(3)
+            t.int(if o.dict { 8 } else { 0 })
+            t.list(3, 8, leaves[i].path.len())
+            for p in leaves[i].path { t.bytes(p) }
+            t.i32(4, o.codec)
+            t.i64(5, o.rows)
+            t.i64(6, o.plain_size)
+            t.i64(7, o.size)
+            t.i64(9, at + o.data_at)
+            if o.dict { t.i64(11, at) }
+            t.open(12)
+            t.i64(3, o.nulls)
+            if o.bounds {
+                t.bin(5, o.hi)
+                t.bin(6, o.lo)
+                t.flag(7, true)
+                t.flag(8, true)
+            }
+            t.close()
+            t.close()
+            t.close()
+            at += o.size
+            plain += o.plain_size
+        }
+        t.i64(2, plain)
+        t.i64(3, g.rows)
+        t.i64(5, g.at)
+        t.i64(6, at - g.at)
+        t.field(7, 4)
+        t.int(ord)
+        t.close()
+        ord += 1
+    }
+    if opts.meta.len() > 0 {
+        t.list(5, 12, opts.meta.len())
+        for (k, v) in opts.meta {
+            t.open(0)
+            t.bin(1, k)
+            t.bin(2, v)
+            t.close()
+        }
+    }
+    t.bin(6, "monodons version $VERSION")
+    t.list(7, 12, leaves.len())
+    for _ in leaves {
+        t.open(0)
+        t.open(1)
+        t.close()
+        t.close()
+    }
+    t.b.push(0)
+    move t.b
+}

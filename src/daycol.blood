@@ -1,0 +1,406 @@
+namespace monodons
+
+// Date functions a column at a time, for the calls that almost every report makes.
+
+/// The day a timestamp is in.
+@inline(always) @overflow(wrap)
+fn day_of(us: i64) -> i64 {
+    let q = us / DAY_US
+    q + ((us - q * DAY_US) >> 63)
+}
+/// The time since midnight.
+@inline(always) @overflow(wrap)
+fn time_in(us: i64) -> i64 { us - day_of(us) * DAY_US }
+/// `us` without what is over a multiple of `step`.
+@inline(always) @overflow(wrap)
+fn down_to(us: i64, step: i64) -> i64 {
+    let r = us % step
+    us - r - (step & (r >> 63))
+}
+/// How far from 1970 `civil_near` reaches, in days, and `days_near`, in microseconds: some 45,000 and 36,000 years.
+const NEAR_DAY: i64 = 1 << 24
+const NEAR_US: i64 = 1 << 60
+/// `civil` for days nearer than `NEAR_DAY`, all in 32 bits and without a branch, which the compiler makes vector code of on every processor.
+@inline(always) @overflow(wrap)
+fn civil_near(days: i64) -> Ymd {
+    // Counted from a first of March 60,000 years back. `q` are the quarters of a day in a century, up to the end of the day.
+    let n = (days + 719468 + 150 * 146097).to_u32() * 4 + 3
+    let c = n / 146097
+    let q = (n - c * 146097) / 4
+    // (4 * q + 3) / 1461, right for all of a century's days.
+    let y = (q * 91867 + 70000) >> 25
+    let left = q - 365 * y - y / 4
+    let k = 2141 * left + 197913
+    let next: u32 = if left >= 306 { 1 } else { 0 }
+    // The day is what is left over by 2141.
+    Ymd { y: (100 * c + y + next).to_i64() - 60000, m: ((k >> 16) - 12 * next).to_i64(), d: ((((k & 0xFFFF) * 62690) >> 27) + 1).to_i64() }
+}
+/// The first day of a month that `civil_near` gave, as `days_of`.
+@inline(always) @overflow(wrap)
+fn month_near(y0: i64, m0: i64) -> i64 {
+    let early: i64 = if m0 <= 2 { 1 } else { 0 }
+    let y = (y0 + 60000 - early).to_u32()
+    let c = y / 100
+    (1461 * y / 4 - c + c / 4 + (979 * (m0 + 12 * early).to_u32() - 2919) / 32).to_i64() - 719468 - 150 * 146097
+}
+/// Days since the last Sunday, of a near day.
+@inline(always) @overflow(wrap)
+fn weekday(d: i64) -> i64 { ((d + 4 + 7 * NEAR_DAY).to_u32() % 7).to_i64() }
+@inline(always)
+fn quarter_of(m: i64) -> i64 { ((m + 2) * 11) >> 5 }
+/// `day_of` for instants nearer than `NEAR_US`, in floating point, since no processor divides whole numbers of 64 bits many at once.
+@inline(always) @overflow(wrap)
+fn day_near(us: i64) -> i64 {
+    // A day is 8192 * 10546875 us. Bits put below the exponent of 2^52 are a whole number on top of it. Taking half a day off
+    // makes rounding to the nearest whole number rounding down, and the error of the product is far less than what lies between.
+    let x = std.f64.from_bits(((us + 16000000 * DAY_US).to_u64() >> 13) | 0x4330000000000000) - (4503599627370496.0 + 5273437.0)
+    (std.f64.to_bits(x * (1.0 / 10546875.0) + 4503599627370496.0) - 0x4330000000000000).to_i64() - 16000000
+}
+
+/// A column over the days of dates or local timestamps and what the calendar says of them, if all are near enough.
+@inline(always) @overflow(wrap)
+fn by_day(x: Col, ty: Type, f: |i64, Ymd| -> i64) -> Option<Col> {
+    let n = x.i.len()
+    let day = x.ty.k == .Date
+    let some: Vec<i64> = if day { [] } else { Vec.filled(n.min_with(BLOCK), 0) }
+    let far: u64 = 0
+    for v in x.i { far = far | (v + (if day { NEAR_DAY } else { NEAR_US })).to_u64() }
+    if far >= 2 * (if day { NEAR_DAY } else { NEAR_US }).to_u64() { return .None }
+    let r = Col { ty: ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: Vec.filled(n, 0) }
+    let at: u64 = 0
+    while at < n {
+        let k = (n - at).min_with(BLOCK)
+        let xs: [i64] = x.i[at..at + k]
+        if !day {
+            let to = some.slice_mut(0, k)
+            for i in 0..k { to[i] = day_near(xs[i]) }
+        }
+        let days: [i64] = if day { xs } else { some[0..k] }
+        let to = r.i.slice_mut(at, at + k)
+        for i in 0..k { to[i] = f(days[i], civil_near(days[i])) }
+        at += k
+    }
+    .Some(r)
+}
+
+/// The offsets of a zone on some days that it does not change on.
+struct Offsets { day: Vec<i64>, off: Vec<i64>, back: bool }
+const NO_DAY: i64 = std.i64.MIN
+fn Offsets.new(n: u64, back: bool) -> Offsets {
+    let size: u64 = 16
+    while size < n && size < 1024 { size = size * 2 }
+    Offsets { day: Vec.filled(size, NO_DAY), off: Vec.filled(size, 0), back }
+}
+/// Looks up the offset for a day; `NO_DAY` stands for one that has several.
+fn Offsets.learn(mut o: Offsets, d: i64, tz: time.TimeZone) -> i64 {
+    let a = d * 86400
+    let r = NO_DAY
+    if o.back {
+        if tz.resolve_local(a) is .Unique(x) { if tz.resolve_local(a + 86399) is .Unique(y) { if x.offset_secs == y.offset_secs { r = x.offset_secs.to_i64() * SEC_US } } }
+    } else {
+        let x = tz.offset_at(a).offset_secs
+        if x == tz.offset_at(a + 86399).offset_secs { r = x.to_i64() * SEC_US }
+    }
+    let k = d.to_u64() & (o.day.len() - 1)
+    o.day[k] = d
+    o.off[k] = r
+    r
+}
+/// Instants as local times, or the other way round when `back` is set. What stands for a null in `ok` does not matter.
+fn shift_zone(xs: Vec<i64>, ok: Vec<u8>, tz: time.TimeZone, back: bool) -> Vec<i64> fails { Err } {
+    let o = Offsets.new(xs.len(), back)
+    let out: Vec<i64> = Vec.with_capacity(xs.len())
+    let mask = o.day.len() - 1
+    for v in xs {
+        // Far from either end nothing can overflow.
+        if v > 9000000000000000000 || v < -9000000000000000000 {
+            out.push(if ok.len() > 0 && ok[out.len()] == 0 { 0 } else if back { from_local(v, tz)? } else { to_local(v, tz)? })
+            continue
+        }
+        let d = day_of(v)
+        let k = d.to_u64() & mask
+        let off = if o.day[k] == d { o.off[k] } else { o.learn(d, tz) }
+        out.push(if off == NO_DAY { if back { from_local(v, tz)? } else { to_local(v, tz)? } } else if back { v - off } else { v + off })
+    }
+    out
+}
+/// The same; with `soft` what lies too far becomes null.
+fn shift_soft(xs: Vec<i64>, mut ok: Vec<u8>, tz: time.TimeZone, back: bool, soft: bool) -> Vec<i64> fails { Err } {
+    let e = match (try shift_zone(xs, ok, tz, back)) { .Ok(r) => return r.clone(), .Err(e) => e.clone() }
+    if !soft { fail e }
+    if ok.len() == 0 { ok = Vec.filled(xs.len(), 1) }
+    let out: Vec<i64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        let v: i64 = 0
+        if ok[i] != 0 {
+            let far = false
+            v = try { if back { from_local(xs[i], tz)? } else { to_local(xs[i], tz)? } } catch { _ => {
+                far = true
+                0
+            } }
+            if far { ok[i] = 0 }
+        }
+        out.push(v)
+    }
+    out
+}
+fn zone_col(x: Col, ty: Type, tz: time.TimeZone, back: bool) -> Col fails { Err } { Col { ty: ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: shift_zone(x.i, x.ok, tz, back)? } }
+
+/// Fields that `part_col` has a loop of their own for.
+@overflow(wrap)
+fn quick_part(x: Col, u: U, ty: Type) -> Option<Col> {
+    let day = x.ty.k == .Date
+    match u {
+        .Year => by_day(x, ty, { _, c => c.y }),
+        .Month => by_day(x, ty, { _, c => c.m }),
+        .Day => by_day(x, ty, { _, c => c.d }),
+        .Quarter => by_day(x, ty, { _, c => quarter_of(c.m) }),
+        .Dow => by_day(x, ty, { d, _ => weekday(d) }),
+        .Isodow => by_day(x, ty, { d, _ => weekday(d - 1) + 1 }),
+        .Doy => by_day(x, ty, { d, c => d - month_near(c.y, 1) + 1 }),
+        // A TIME may be 24:00:00.
+        .Hour => if day { .None } else if x.ty.k == .Time { .Some(map_i(x, ty, { v => v / HOUR_US })) } else { .Some(map_i(x, ty, { v => time_in(v) / HOUR_US })) },
+        .Minute => if day { .None } else { .Some(map_i(x, ty, { v => (v - down_to(v, HOUR_US)) / MIN_US })) },
+        _ => .None,
+    }
+}
+@overflow(wrap)
+fn last_days(x: Col, ty: Type) -> Option<Col> { by_day(x, ty, { d, c => d - c.d + month_len(c.y, c.m) }) }
+/// Whether a timestamp is so far away that the start of its hour may not be one.
+fn near_ends(xs: Vec<i64>) -> bool {
+    let far: u64 = 0
+    for v in xs { far += if v > 9000000000000000000 || v < -9000000000000000000 { 1 } else { 0 } }
+    far > 0
+}
+/// Truncations of dates and local timestamps that have a loop of their own.
+@overflow(wrap)
+fn quick_trunc(x: Col, u: U, ty: Type) -> Option<Col> {
+    match u {
+        .Day => by_day(x, ty, { d, _ => d * DAY_US }),
+        .Week => by_day(x, ty, { d, _ => (d - weekday(d - 1)) * DAY_US }),
+        .Month => by_day(x, ty, { d, c => (d - c.d + 1) * DAY_US }),
+        .Quarter => by_day(x, ty, { _, c => month_near(c.y, quarter_of(c.m) * 3 - 2) * DAY_US }),
+        .Year => by_day(x, ty, { _, c => month_near(c.y, 1) * DAY_US }),
+        .Hour | .Minute | .Second => {
+            if x.ty.k == .Date || near_ends(x.i) { return .None }
+            let step = match u { .Hour => HOUR_US, .Minute => MIN_US, _ => SEC_US }
+            .Some(if u == .Hour { map_i(x, ty, { v => down_to(v, HOUR_US) }) } else { map_i(x, ty, { v => down_to(v, step) }) })
+        }
+        _ => .None,
+    }
+}
+
+/// Dates or timestamps with one interval added or taken away, where nothing comes near the ends of time.
+fn shift_col(x: Col, v: Iv, sign: i64, ty: Type, env: Env) -> Option<Col> fails { Err } {
+    let mo = v.mo.to_i64() * sign
+    let d = v.d.to_i64() * sign
+    let us = v.us
+    if mo > 120000 || mo < -120000 || d > 4000000 || d < -4000000 || us > 300000000000000000 || us < -300000000000000000 { return .None }
+    us = us * sign
+    for y in x.i { if y > 8000000000000000000 || y < -8000000000000000000 { return .None } }
+    if x.ty.k == .TsTz && (mo != 0 || d != 0) {
+        // See `zoned_add` for the order of the steps, and for parts of a millisecond.
+        let back = mo < 0 || d < 0 || us < 0
+        if mo != 0 && d != 0 || us % 1000 != 0 { return .None }
+        let r = if back && us != 0 { map_i(x, x.ty, { y => y + us }) } else { x.clone() }
+        if d != 0 {
+            // Most days have the same clocks as the ones they lead to.
+            let from = shift_zone(r.i, r.ok, env.tz, false)?
+            let to = Col { ty: ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: Vec.with_capacity(r.i.len()) }
+            for y in r.i { to.i.push(y + d * DAY_US) }
+            let there = shift_zone(to.i, r.ok, env.tz, false)?
+            for i in 0..r.i.len() {
+                let same = there[i] - to.i[i] == from[i] - r.i[i]
+                let y = if same { to.i[i] } else { day_step(r.i[i], d, env.tz)? }
+                to.i[i] = if back { y } else { y + us }
+            }
+            return .Some(to)
+        }
+        r.i = shift_zone(r.i, r.ok, env.tz, false)?
+        for y in mut r.i {
+            let a = day_of(y)
+            y += (add_months(a, mo) - a) * DAY_US
+        }
+        r = zone_col(r, ty, env.tz, true)?
+        if !back && us != 0 { for y in mut r.i { y += us } }
+        return .Some(r)
+    }
+    let more = d * DAY_US + us
+    if mo == 0 { return .Some(map_i(x, ty, { y => y + more })) }
+    .Some(map_i(x, ty, { y =>
+        let a = day_of(y)
+        (add_months(a, mo) - a) * DAY_US + y + more
+    }))
+}
+
+/// What `f` makes of two columns' values, row by row.
+@inline(always)
+fn pair_i(a: Col, b: Col, n: u64, ty: Type, f: |i64, i64| -> i64) -> Col {
+    let one = a.konst && b.konst
+    let m: u64 = if one { 1 } else { n }
+    let r = Col { ty: ty.clone(), n, konst: one, ok: both_ok(a, b, m), i: Vec.filled(m, 0) }
+    let ka: Vec<i64> = if a.konst { Vec.filled(m.min_with(BLOCK), a.i[0]) } else { [] }
+    let kb: Vec<i64> = if b.konst { Vec.filled(m.min_with(BLOCK), b.i[0]) } else { [] }
+    let at: u64 = 0
+    while at < m {
+        let k = (m - at).min_with(BLOCK)
+        let xs: [i64] = if a.konst { ka[0..k] } else { a.i[at..at + k] }
+        let ys: [i64] = if b.konst { kb[0..k] } else { b.i[at..at + k] }
+        let to = r.i.slice_mut(at, at + k)
+        for i in 0..k { to[i] = f(xs[i], ys[i]) }
+        at += k
+    }
+    r
+}
+/// Whether clocks in a zone skip any of these local times or show it twice.
+fn odd_clocks(xs: Vec<i64>, ok: Vec<u8>, tz: time.TimeZone) -> bool {
+    let o = Offsets.new(xs.len(), true)
+    let mask = o.day.len() - 1
+    for i in 0..xs.len() {
+        let d = day_of(xs[i])
+        let k = d.to_u64() & mask
+        if (if o.day[k] == d { o.off[k] } else { o.learn(d, tz) }) != NO_DAY || ok.len() > 0 && ok[i] == 0 { continue }
+        if tz.resolve_local(div_floor(xs[i], SEC_US)) is .Unique(_) { continue }
+        return true
+    }
+    false
+}
+/// `date_diff` of instants by the starts of their local days, months and so on, unless clocks do something odd there.
+fn quick_zoned(a: Col, b: Col, n: u64, u: U, ty: Type, env: Env) -> Option<Col> fails { Err } {
+    match u { .Day | .Week | .Month | .Quarter | .Year => {}, _ => return .None }
+    let low: i64 = std.i64.MAX
+    let high: i64 = std.i64.MIN
+    let two: Vec<Col> = []
+    for side in 0..2u64 {
+        let x: view Col = if side == 0 { a } else { b }
+        let .Ok(l) = (try zone_col(x, t_k(.Ts), env.tz, false)) else { return .None }
+        for i in 0..l.i.len() { if x.ok.len() == 0 || x.ok[i] != 0 {
+            low = i_min(low, l.i[i] - x.i[i])
+            high = i_max(high, l.i[i] - x.i[i])
+        } }
+        let .Some(start) = quick_trunc(l, if u == .Week { U.Day } else if u == .Quarter { U.Month } else { u }, l.ty) else { return .None }
+        if odd_clocks(start.i, start.ok, env.tz) { return .None }
+        if u == .Quarter { if quick_trunc(l, u, l.ty) is .Some(q) { if odd_clocks(q.i, q.ok, env.tz) { return .None } } }
+        two.push(move l)
+    }
+    // Some islands changed the side of the date line they are on. And where clocks moved by more than an hour between the two, whole days added to
+    // the first can end behind a change of clocks on the last day, which DuckDB then does not count.
+    if high > low && high - low > (if u == .Day || u == .Week { 1i64 } else { 16i64 }) * HOUR_US { return .None }
+    if u == .Quarter {
+        // Between the quarters' first months, whatever the year.
+        let start: Vec<Col> = []
+        for l in two { start.push(quick_trunc(l, u, l.ty) ?? return .None) }
+        let .Some(r) = quick_diff(start[0], start[1], n, .Month, ty) else { return .None }
+        return .Some(map_i(r, ty, { x => x / 3 }))
+    }
+    quick_diff(two[0], two[1], n, u, ty)
+}
+/// Which day, month, quarter or year it is, counted from the same one for all.
+@overflow(wrap)
+fn count_of(x: Col, u: U, ty: Type) -> Option<Col> {
+    match u {
+        .Day | .Week => if x.ty.k == .Date { .Some(x.clone()) } else { by_day(x, ty, { d, _ => d }) },
+        .Month => by_day(x, ty, { _, c => c.y * 12 + c.m }),
+        .Quarter => by_day(x, ty, { _, c => quarter_no(c) }),
+        .Year => by_day(x, ty, { _, c => c.y }),
+        .Hour => by_clock(x, HOUR_US, ty),
+        .Minute => by_clock(x, MIN_US, ty),
+        .Second | .Epoch => by_clock(x, SEC_US, ty),
+        _ => .None,
+    }
+}
+/// The same for a `step` that is shorter than a day.
+@inline(always) @overflow(wrap)
+fn by_clock(x: Col, step: i64, ty: Type) -> Option<Col> {
+    if x.ty.k == .Date { return by_day(x, ty, { d, _ => d * (DAY_US / step) }) }
+    if x.ty.k != .Ts || near_ends(x.i) { return .None }
+    .Some(map_i(x, ty, { v => down_to(v, step) / step }))
+}
+/// `date_diff` by the units reports use.
+fn quick_diff(a: Col, b: Col, n: u64, u: U, ty: Type) -> Option<Col> {
+    let from = count_of(a, u, ty) ?? return .None
+    let to = count_of(b, u, ty) ?? return .None
+    .Some(if u == .Week { pair_i(from, to, n, ty, { x, y => (y - x) / 7 }) } else { pair_i(from, to, n, ty, { x, y => y - x }) })
+}
+
+/// Text that only depends on the day, written once for each when the rows cover fewer days than there are rows.
+fn day_words(x: Col, ty: Type, write: |mut Vec<u8>, i64| -> () fails E) -> Option<Col> fails E { time_words(x, ty, DAY_US, write)? }
+/// The same for text that depends on the hour, or any other `unit` of a timestamp, counted from 1970.
+fn time_words(x: Col, ty: Type, unit: i64, write: |mut Vec<u8>, i64| -> () fails E) -> Option<Col> fails E {
+    if x.konst || x.n < 64 || x.dict { return .None }
+    let day = x.ty.k == .Date
+    if !day && has_endless(x) { return .None }
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    if x.ok.len() == 0 { for v in x.i {
+        lo = i_min(lo, v)
+        hi = i_max(hi, v)
+    } } else { for i in 0..x.n { if x.ok[i] != 0 {
+        lo = i_min(lo, x.i[i])
+        hi = i_max(hi, x.i[i])
+    } } }
+    if lo > hi { return .None }
+    if !day {
+        lo = div_floor(lo, unit)
+        hi = div_floor(hi, unit)
+        // The first of them begins before the first timestamp.
+        if lo < std.i64.MIN / unit { return .None }
+    } else if hi >= INF_DAY || lo <= 0 - INF_DAY { return .None }
+    if hi - lo >= x.n.to_i64() { return .None }
+    let at: Vec<u32> = Vec.filled((hi - lo + 1).to_u64(), 0)
+    let r = Col { ty: ty.clone(), n: x.n, dict: true, ok: x.ok.clone(), off: [0], codes: Vec.with_capacity(x.n) }
+    let made: u32 = 0
+    for i in 0..x.n {
+        if x.ok.len() > 0 && x.ok[i] == 0 {
+            r.codes.push(0)
+            continue
+        }
+        let d = if day { x.i[i] } else { div_floor(x.i[i], unit) }
+        let k = at[(d - lo).to_u64()]
+        if k == 0 {
+            write(mut r.b, d)?
+            r.off.push(place(r.b.len()))
+            made += 1
+            k = made
+            at[(d - lo).to_u64()] = k
+        }
+        r.codes.push(k - 1)
+    }
+    .Some(r)
+}
+/// The longest time a `strftime` format shows nothing within, up to a day; 0 for less than a second.
+fn format_unit(f: [u8]) -> i64 {
+    let unit = DAY_US
+    let i: u64 = 0
+    while i < f.len {
+        if f[i] == '%' && i + 1 < f.len {
+            i += 1
+            if f[i] == '-' && i + 1 < f.len { i += 1 }
+            match f[i] {
+                'a' | 'A' | 'w' | 'u' | 'd' | 'b' | 'h' | 'B' | 'm' | 'y' | 'Y' | 'j' | 'U' | 'W' | 'V' | 'G' | 'x' | '%' => {}
+                'H' | 'I' | 'p' => { unit = i_min(unit, HOUR_US) }
+                'M' => { unit = i_min(unit, MIN_US) }
+                'S' | 'c' | 'X' | 'T' => { unit = i_min(unit, SEC_US) }
+                _ => { return 0 }
+            }
+        }
+        i += 1
+    }
+    unit
+}
+/// `strftime` where many rows show the same.
+fn strftime_days(x: Col, f: Col, ty: Type, env: Env) -> Option<Col> fails { Err } {
+    if !f.konst || !f.is_ok(0) || (x.ty.k != .Date && x.ty.k != .Ts && x.ty.k != .TsTz) { return .None }
+    let form = f.str_at(0)
+    if x.ty.k == .TsTz {
+        // On the clocks there it is as good as any timestamp, unless the format asks for the zone.
+        if x.konst || x.n < 16 || shown_by(form) is .None { return .None }
+        if (try zone_col(x, t_k(.Ts), env.tz, false)) is .Ok(l) { return strftime_days(l, f, ty, env)? }
+        return .None
+    }
+    let unit = format_unit(form)
+    if unit == 0 { return .None }
+    let words = if x.ty.k == .Ts && unit < DAY_US { time_words(x, ty, unit, { mut b, k => push_strftime(mut b, form, k * unit, .Ts, env)? })? } else { day_words(x, ty, { mut b, d => push_strftime(mut b, form, d, .Date, env)? })? }
+    if words is .None { return time_texts(x, form, ty) }
+    words
+}

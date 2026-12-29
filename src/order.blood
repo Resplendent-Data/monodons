@@ -1,0 +1,545 @@
+namespace monodons
+
+// Join ordering. Neighbouring joins become one `Star`: the largest input streams, the others are stored, and the
+// order they are met in is settled while running, from their real sizes.
+
+/// An input that is not simply multiplied in: outer, semi, anti, mark and scalar joins.
+struct Att { kid: Plan, st: Spoke }
+
+struct Region {
+    rels: Vec<Plan> = []
+    /// Each input's first slot.
+    base: Vec<u64> = []
+    w: u64 = 0
+    preds: Vec<Expr> = []
+    atts: Vec<Att> = []
+}
+
+fn joinable(p: Plan) -> bool { p.k == .Join && !p.asof && p.jk != .Right && p.jk != .Full && p.jk != .Positional }
+
+/// Whether a plan is a join under renames, filters and computed columns that can move above it.
+fn opens(p: Plan) -> bool { opened(p) is .Some(_) }
+/// The same: what each column costs for a row once all of that is in one expression, and what everything costs that is worked out once.
+/// Nothing if too much would be done again, as when several projections each read the one below several times.
+fn opened(p: Plan) -> Option<(Vec<f64>, f64)> {
+    if p.k == .Join {
+        if !joinable(p) { return .None }
+        let (each, once) = opened(p.kids[0]) ?? (Vec.filled(p.kids[0].width(), 0.0), 0.0)
+        if (p.jk == .Inner || p.jk == .Cross) && !p.mark && !p.single { if opened(p.kids[1]) is .Some((more, m)) {
+            for x in more { each.push(x) }
+            once += m
+        } }
+        while each.len() < p.width() { each.push(0.0) }
+        return .Some((each, once))
+    }
+    if p.k != .Filter && p.k != .Project { return .None }
+    if p.k == .Project {
+        let f = facts_in(p.exprs)
+        if f.volatile || f.unnest || p.exprs.any({ e => in_lambda(e) }) { return .None }
+    }
+    let .Some((each, once)) = opened(p.kids[0]) else { return .None }
+    let own: Vec<f64> = []
+    let all: f64 = 0.0
+    for e in p.exprs {
+        own.push(toil_with(e, each))
+        all += own[own.len() - 1]
+        once += toil(e).to_f64()
+    }
+    if all - once > AGAIN { return .None }
+    .Some((if p.k == .Filter { each } else { own }, once))
+}
+
+fn slots_at(p: Plan, at: u64) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    for i in 0..p.width() { out.push(e_ref(at + i, p.fields[i].ty)) }
+    out
+}
+
+/// How many inputs a plan has when its joins are taken apart.
+fn inputs_in(p: Plan) -> u64 {
+    if !opens(p) { return 1 }
+    if p.k != .Join { return inputs_in(p.kids[0]) }
+    inputs_in(p.kids[0]) + (if (p.jk == .Inner || p.jk == .Cross) && !p.mark && !p.single { inputs_in(p.kids[1]) } else { 1 })
+}
+/// Adds those that a column of it is made from, counted from `from` on.
+fn inputs_of(p: Plan, col: u64, from: u64, mut out: Vec<u64>) {
+    if !opens(p) {
+        if !out.contains(from) { out.push(from) }
+        return
+    }
+    match p.k {
+        .Filter => inputs_of(p.kids[0], col, from, mut out),
+        .Project => { for x in facts(p.exprs[col]).refs { inputs_of(p.kids[0], x, from, mut out) } }
+        _ => {
+            let lw = p.kids[0].width()
+            if col < lw { return inputs_of(p.kids[0], col, from, mut out) }
+            let at = from + inputs_in(p.kids[0])
+            if (p.jk == .Inner || p.jk == .Cross) && !p.mark && !p.single { inputs_of(p.kids[1], col - lw, at, mut out) } else if !out.contains(at) { out.push(at) }
+        }
+    }
+}
+/// Whether each of these reads several inputs of a plan.
+fn of_several(p: Plan, keys: Vec<Expr>) -> bool {
+    if keys.len() == 0 || !opens(p) { return false }
+    for e in keys {
+        let from: Vec<u64> = []
+        for x in facts(e).refs { inputs_of(p, x, 0, mut from) }
+        if from.len() < 2 { return false }
+    }
+    true
+}
+fn whole_input(g: Program, move p: Plan, mut r: Region) -> Vec<Expr> {
+    order_joins(g, mut p)
+    let at = r.w
+    r.w += p.width()
+    r.base.push(at)
+    let out = slots_at(p, at)
+    r.rels.push(move p)
+    out
+}
+
+/// Adds a plan's inputs to the region. Returns its output columns as expressions over the region's slots.
+fn flatten(g: Program, move p: Plan, mut r: Region) -> Vec<Expr> {
+    if !opens(p) { return whole_input(g, move p, mut r) }
+    if p.k == .Filter {
+        let m = flatten(g, kid(mut p), mut r)
+        for e in move std.mem.take(mut p.exprs) {
+            inline_refs(mut e, m)
+            r.preds.push(move e)
+        }
+        return m
+    }
+    if p.k == .Project {
+        let m = flatten(g, kid(mut p), mut r)
+        for e in mut p.exprs { inline_refs(mut e, m) }
+        return std.mem.take(mut p.exprs)
+    }
+    // An equality is only a key where one side of it comes from one input. The right side is one as long as it stays together.
+    let apart = p.jk == .Inner && of_several(p.kids[0], p.exprs) && of_several(p.kids[1], p.rkeys)
+    let right = kid(mut p)
+    let left = kid(mut p)
+    let lm = flatten(g, move left, mut r)
+    for e in mut p.exprs { inline_refs(mut e, lm) }
+    if (p.jk == .Inner || p.jk == .Cross) && !p.mark && !p.single {
+        let rm = if apart { whole_input(g, move right, mut r) } else { flatten(g, move right, mut r) }
+        for i in 0..p.exprs.len() {
+            let x = p.rkeys[i].clone()
+            inline_refs(mut x, rm)
+            r.preds.push(typed(e_2("=", p.exprs[i].clone(), move x), t_bool()))
+        }
+        let all = move lm
+        for e in rm { all.push(e.clone()) }
+        for e in p.cond {
+            let x = e.clone()
+            inline_refs(mut x, all)
+            r.preds.push(move x)
+        }
+        return all
+    }
+    order_joins(g, mut right)
+    let at = r.w
+    let own = slots_at(right, at)
+    r.w += right.width()
+    let st = Spoke { jk: p.jk, mark: p.mark, single: p.single, null_aware: p.null_aware, keys: std.mem.take(mut p.exprs), rkeys: std.mem.take(mut p.rkeys), at }
+    let out = move lm
+    let all = out.clone()
+    for e in own { all.push(e.clone()) }
+    for e in p.cond {
+        let x = e.clone()
+        inline_refs(mut x, all)
+        st.cond.push(move x)
+    }
+    if p.mark {
+        st.flag = r.w
+        r.w += 1
+        out.push(e_ref(st.flag, t_bool()))
+    } else if p.jk != .Semi && p.jk != .Anti { out = move all }
+    r.atts.push(Att { kid: move right, st: move st })
+    out
+}
+
+/// An expression over one input's slots, over that input's own columns.
+fn Region.own_expr(r: Region, e: Expr, i: u64) -> Expr {
+    let back: Vec<u64> = Vec.filled(r.w, 0)
+    for k in 0..r.rels[i].width() { back[r.base[i] + k] = k }
+    let x = e.clone()
+    remap(mut x, back)
+    x
+}
+/// Which region input each slot belongs to; joined-on inputs count from `rels.len()`.
+fn Region.owners(r: Region) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(r.w, 0)
+    for i in 0..r.rels.len() { for k in 0..r.rels[i].width() { out[r.base[i] + k] = i } }
+    for a in 0..r.atts.len() {
+        for k in 0..r.atts[a].kid.width() { out[r.atts[a].st.at + k] = r.rels.len() + a }
+        if r.atts[a].st.mark { out[r.atts[a].st.flag] = r.rels.len() + a }
+    }
+    out
+}
+fn owners_of(es: Vec<Expr>, own: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in es { for o in owners_in(e, own) { if !out.contains(o) { out.push(o) } } }
+    out
+}
+fn owners_in(e: Expr, own: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in facts(e).refs { if !out.contains(own[x]) { out.push(own[x]) } }
+    out
+}
+
+/// Orders every group of joins in a plan.
+fn order_joins(g: Program, mut p: Plan) {
+    if !opens(p) || p.k != .Join {
+        for i in 0..p.kids.len() { order_joins(g, mut p.kids[i]) }
+        merge_project(mut p)
+        return
+    }
+    let q = Plan { k: .Project, fields: p.fields.clone() }
+    let r = Region {}
+    q.exprs = flatten(g, lifted(mut p), mut r)
+    q.kids.push(star_of(g, move r))
+    p = move q
+}
+
+/// Reads through a projection that only renames or reorders columns.
+fn merge_project(mut p: Plan) {
+    if p.kids.len() != 1 || p.kids[0].k != .Project || p.kids[0].kids.len() != 1 { return }
+    if p.k != .Project && p.k != .Agg && p.k != .Filter { return }
+    if p.k == .Agg { for e in p.aggs { if e.name == "grouping" || e.name == "grouping_id" { return } } }
+    let n: Vec<u64> = Vec.filled(p.kids[0].exprs.len(), 0)
+    for e in p.exprs {
+        if in_lambda(e) { return }
+        count_refs(e, mut n)
+    }
+    for e in p.aggs {
+        if in_lambda(e) { return }
+        count_refs(e, mut n)
+    }
+    if p.k == .Agg { for e in p.cond {
+        if in_lambda(e) { return }
+        count_refs(e, mut n)
+    } }
+    if p.k == .Filter { for e in p.kids[0].exprs { if e.k != .Ref { return } } }
+    if !no_repeat(n, p.kids[0].exprs) { return }
+    let c = kid(mut p)
+    let es = std.mem.take(mut c.exprs)
+    for e in mut p.exprs { inline_refs(mut e, es) }
+    for e in mut p.aggs { inline_refs(mut e, es) }
+    if p.k == .Agg { for e in mut p.cond { inline_refs(mut e, es) } }
+    let below = kid(mut c)
+    if p.k == .Filter {
+        // The filter goes under the renames.
+        p.fields = below.fields.clone()
+        p.kids.push(move below)
+        let inner = std.mem.replace(mut p, Plan { k: .Single })
+        c.kids.push(move inner)
+        c.exprs = move es
+        p = move c
+        return
+    }
+    p.kids.push(move below)
+}
+
+fn Region.settle(r: Region, own: Vec<u64>, mut have: Vec<bool>) {
+    let nr = r.rels.len()
+    let more = true
+    while more {
+        more = false
+        for a in 0..r.atts.len() {
+            if have[nr + a] { continue }
+            let ok = true
+            for e in r.atts[a].st.keys { for o in owners_in(e, own) { if !have[o] { ok = false } } }
+            for e in r.atts[a].st.cond { for o in owners_in(e, own) { if o != nr + a && !have[o] { ok = false } } }
+            if ok {
+                have[nr + a] = true
+                more = true
+            }
+        }
+    }
+}
+/// Whether an equality connects input `i` to those already joined.
+fn linked_to(i: u64, class: Vec<Vec<Expr>>, rest: Vec<Expr>, own: Vec<u64>, have: Vec<bool>) -> bool {
+    for c in class {
+        let mine = false
+        let theirs = false
+        for m in c {
+            let o = owners_in(m, own)[0]
+            if o == i { mine = true } else if have[o] { theirs = true }
+        }
+        if mine && theirs { return true }
+    }
+    for e in rest { if key_side(e, i, own, have) != 0 { return true } }
+    false
+}
+/// How well input `i` hangs together with those already joined: 5 by an equality, 4 by several of which one has to hold, 3 by any other
+/// condition, 1 by none. One less where an equality will do so once others are there: before that it only makes pairs which that drops.
+fn tie_to(i: u64, class: Vec<Vec<Expr>>, rest: Vec<Expr>, own: Vec<u64>, have: Vec<bool>) -> u64 {
+    if linked_to(i, class, rest, own, have) { return 5 }
+    let some = false
+    let later = false
+    for e in rest {
+        let of = owners_in(e, own)
+        if of.len() < 2 || !of.contains(i) { continue }
+        if of.any({ o => o != i && !have[o] }) {
+            if e.k == .Func && e.name == "=" && e.kids.any({ x => is_only(owners_in(x, own), i) }) { later = true }
+            continue
+        }
+        if one_of_keys(e, i, own, have) { return 4 }
+        some = true
+    }
+    (if some { 3 } else { 1 }) - (if later { 1 } else { 0 })
+}
+fn is_only(of: Vec<u64>, i: u64) -> bool { of.len() == 1 && of[0] == i }
+/// Whether a condition asks for one of several equalities between input `i` and those already joined, each of which can be looked up.
+fn one_of_keys(e: Expr, i: u64, own: Vec<u64>, have: Vec<bool>) -> bool {
+    if e.k != .Func || e.name != "or" { return false }
+    let parts: Vec<Expr> = []
+    or_parts(e, mut parts)
+    for p in parts {
+        let cs: Vec<Expr> = []
+        conjuncts(p.clone(), mut cs)
+        if !cs.any({ c => key_side(c, i, own, have) != 0 }) { return false }
+    }
+    true
+}
+/// How many times over the rows would be paired up without an equality when `root` leads, and about how many pairs that makes.
+fn lonely(r: Region, root: u64, size: Vec<f64>, class: Vec<Vec<Expr>>, rest: Vec<Expr>, own: Vec<u64>) -> (f64, f64) {
+    let nr = r.rels.len()
+    let have: Vec<bool> = Vec.filled(nr + r.atts.len(), false)
+    have[root] = true
+    let times: f64 = 1.0
+    let pairs: f64 = 0.0
+    let rows = size[root].max(1.0)
+    for _ in 1..nr {
+        r.settle(own, mut have)
+        let next: Option<u64> = .None
+        let tie: u64 = 0
+        for i in 0..nr {
+            if have[i] { continue }
+            let l = tie_to(i, class, rest, own, have)
+            if next is .None || l > tie || l == tie && l < 5 && size[i] < size[next ?? 0] {
+                next = .Some(i)
+                tie = l
+            }
+        }
+        let i = next ?? 0
+        let n = size[i].max(1.0)
+        if tie < 5 {
+            times = times * n
+            rows = if tie > 1 { (rows * n / 32.0).max(1.0) } else { rows * n }
+            pairs += rows
+        } else { rows = rows.min(n) }
+        have[i] = true
+    }
+    (times, pairs)
+}
+
+fn star_of(g: Program, move r: Region) -> Plan {
+    let own = r.owners()
+    let nr = r.rels.len()
+    let total = nr + r.atts.len()
+    let size: Vec<f64> = []
+    let load: Vec<f64> = []
+    let heavy = false
+    for x in r.rels {
+        let n = est(g, x)
+        size.push(n)
+        load.push(heft(n, x))
+        if load[load.len() - 1] >= HEAVY { heavy = true }
+    }
+    if !heavy { load = size.clone() }
+    // Equalities between single inputs join into classes, so any member can serve as a key.
+    let class: Vec<Vec<Expr>> = []
+    let rest: Vec<Expr> = []
+    for e in r.preds {
+        let a: Vec<u64> = if e.k == .Func && e.name == "=" { owners_in(e.kids[0], own) } else { [] }
+        let b: Vec<u64> = if e.k == .Func && e.name == "=" { owners_in(e.kids[1], own) } else { [] }
+        if a.len() != 1 || b.len() != 1 || a[0] == b[0] || a[0] >= nr || b[0] >= nr || facts(e).volatile || !e.kids[0].ty.same(e.kids[1].ty) {
+            rest.push(e.clone())
+            continue
+        }
+        let x: Option<u64> = .None
+        let y: Option<u64> = .None
+        for c in 0..class.len() { for m in class[c] {
+            if same_expr(m, e.kids[0]) { x = .Some(c) }
+            if same_expr(m, e.kids[1]) { y = .Some(c) }
+        } }
+        if x is .Some(c) {
+            if y is .Some(d) {
+                if c != d {
+                    let more = std.mem.take(mut class[d])
+                    for m in more { class[c].push(m.clone()) }
+                }
+            } else { class[c].push(e.kids[1].clone()) }
+        } else if y is .Some(d) { class[d].push(e.kids[0].clone()) } else { class.push([e.kids[0].clone(), e.kids[1].clone()]) }
+    }
+    // The largest input streams past the others. One that nothing relates to only multiplies rows, so it never leads.
+    let tied: Vec<bool> = Vec.filled(total, false)
+    let marks: Vec<Vec<u64>> = []
+    for c in class { marks.push(owners_of(c, own)) }
+    for e in rest { marks.push(owners_in(e, own)) }
+    for a in r.atts {
+        marks.push(owners_of(a.st.keys, own))
+        marks.push(owners_of(a.st.cond, own))
+    }
+    for m in marks { for o in m { tied[o] = true } }
+    let root: u64 = 0
+    for i in 0..nr { if (tied[i] && !tied[root]) || (tied[i] == tied[root] && load[i] > load[root]) { root = i } }
+    // One that others only relate to in pairs would have to meet each of them on its own.
+    let (free, low) = lonely(r, root, size, class, rest, own)
+    if free > 1.0 {
+        let best: Option<u64> = .None
+        for i in 0..nr { if tied[i] && (best is .None || load[i] > load[best ?? 0]) && lonely(r, i, size, class, rest, own).0 <= 1.0 { best = .Some(i) } }
+        if best is .Some(b) { root = b } else {
+            // None gets around it, but some may do with far less of it.
+            low = low / 16.0
+            for i in 0..nr { if tied[i] && i != root {
+                let n = lonely(r, i, size, class, rest, own).1
+                if n < low {
+                    low = n
+                    root = i
+                }
+            } }
+        }
+    }
+    let have: Vec<bool> = Vec.filled(total, false)
+    have[root] = true
+    let used: Vec<bool> = Vec.filled(rest.len(), false)
+    let steps: Vec<Spoke> = []
+    let from: Vec<u64> = []
+    // How many different values each member of a class has, and how many rows an input has before its filters.
+    let many: Vec<Vec<Many>> = []
+    for c in class {
+        let ds: Vec<Many> = []
+        for m in c {
+            let o = owners_in(m, own)[0]
+            ds.push(many_of(g, r.rels[o], r.own_expr(m, o), ASK))
+        }
+        many.push(move ds)
+    }
+    let whole: Vec<f64> = []
+    for x in r.rels { whole.push(if nr > 2 { whole_size(g, x) } else { 0.0 }) }
+    // How many keys each input tells apart when it is joined on: its rows over these is what a row finds.
+    let doms: Vec<f64> = Vec.filled(nr, 1.0)
+    let sure: Vec<bool> = Vec.filled(nr, true)
+    // Joined-on inputs become available as soon as what they read is.
+    let left = nr - 1
+    loop {
+        r.settle(own, mut have)
+        if left == 0 { break }
+        // Take the input an equality connects that leaves the fewest rows, of like ones the smallest, failing that one other
+        // conditions connect, or else the smallest at all.
+        let pick: Option<u64> = .None
+        let linked: u64 = 0
+        let low: f64 = 0.0
+        for i in 0..nr {
+            if have[i] { continue }
+            let l = tie_to(i, class, rest, own, have)
+            doms[i] = 1.0
+            sure[i] = true
+            let keys: u64 = 0
+            for c in 0..class.len() {
+                let mine: f64 = 0.0
+                let theirs: f64 = 0.0
+                for k in 0..class[c].len() {
+                    let o = owners_in(class[c][k], own)[0]
+                    if o != i && !have[o] { continue }
+                    if !many[c][k].sure { sure[i] = false }
+                    if o == i { mine = mine.max(many[c][k].n) } else { theirs = if theirs == 0.0 { many[c][k].n } else { theirs.min(many[c][k].n) } }
+                }
+                if mine > 0.0 && theirs > 0.0 {
+                    doms[i] = doms[i] * mine.max(theirs)
+                    keys += 1
+                }
+            }
+            for k in 0..rest.len() { if !used[k] && key_side(rest[k], i, own, have) != 0 {
+                doms[i] = doms[i] * 20.0
+                sure[i] = false
+                keys += 1
+            } }
+            if keys > 1 && nr > 2 { doms[i] = doms[i].min(whole[i].max(1.0)) }
+            let f = size[i] / doms[i]
+            let better = pick is .None || l > linked
+            if pick is .Some(b) { if l == linked && (f < low * 0.9 || (f <= low * 1.1 && size[i] < size[b])) { better = true } }
+            if better {
+                pick = .Some(i)
+                linked = l
+                low = f
+            }
+        }
+        let i = pick ?? 0
+        let st = Spoke { jk: .Inner, at: r.base[i], dom: if sure[i] { doms[i] } else { 1.0 }, fan: size[i] / doms[i] }
+        for c in class {
+            let mine: Option<u64> = .None
+            let theirs: Option<u64> = .None
+            for k in 0..c.len() {
+                let o = owners_in(c[k], own)[0]
+                if o == i { if mine is .None { mine = .Some(k) } } else if have[o] { if theirs is .None || o == root { theirs = .Some(k) } }
+            }
+            if mine is .Some(a) { if theirs is .Some(b) {
+                st.keys.push(c[b].clone())
+                st.rkeys.push(c[a].clone())
+            } }
+            // Two members on one input must agree there.
+            if mine is .Some(a) { for k in a + 1..c.len() { if owners_in(c[k], own)[0] == i { rest.push(typed(e_2("=", c[a].clone(), c[k].clone()), t_bool())); used.push(false) } } }
+        }
+        for k in 0..rest.len() {
+            if used[k] { continue }
+            let side = key_side(rest[k], i, own, have)
+            if side == 0 { continue }
+            used[k] = true
+            st.keys.push(rest[k].kids[side - 1].clone())
+            st.rkeys.push(rest[k].kids[2 - side].clone())
+        }
+        let back: Vec<u64> = Vec.filled(r.w, 0)
+        for k in 0..r.rels[i].width() { back[r.base[i] + k] = k }
+        remap_all(mut st.rkeys, back)
+        steps.push(move st)
+        from.push(i)
+        have[i] = true
+        left -= 1
+    }
+    for c in class {
+        // Members on the root itself.
+        let mine: Option<u64> = .None
+        for k in 0..c.len() { if owners_in(c[k], own)[0] == root { if mine is .Some(a) { rest.push(typed(e_2("=", c[a].clone(), c[k].clone()), t_bool())); used.push(false) } else { mine = .Some(k) } } }
+    }
+    let q = Plan { k: .Star, id: r.base[root], fields: [] }
+    for i in 0..r.w { q.fields.push(anon(t_null())) }
+    for i in 0..nr { for k in 0..r.rels[i].width() { q.fields[r.base[i] + k] = r.rels[i].fields[k].clone() } }
+    for a in r.atts {
+        for k in 0..a.kid.width() { q.fields[a.st.at + k] = a.kid.fields[k].clone() }
+        if a.st.mark { q.fields[a.st.flag] = anon(t_bool()) }
+    }
+    for k in 0..rest.len() { if !used[k] { q.exprs.push(rest[k].clone()) } }
+    q.outs = Vec.filled(r.w, true)
+    q.kids.push(r.rels[root].clone())
+    for i in from { q.kids.push(r.rels[i].clone()) }
+    q.steps = move steps
+    for a in move r.atts {
+        q.kids.push(move a.kid)
+        q.steps.push(move a.st)
+    }
+    if q.steps.len() == 0 { return with_filters(kid(mut q), q.exprs.clone()) }
+    for i in 0..q.steps.len() { if q.steps[i].jk == .Left && !q.steps[i].mark && !q.steps[i].single && q.steps[i].keys.len() > 0 {
+        let kid = q.kids[i + 1]
+        let fan = fan_of(g, kid, q.steps[i].rkeys, est(g, kid), { k => many_of(g, q, q.steps[i].keys[k], ASK).n })
+        q.steps[i].fan = (if q.steps[i].cond.len() > 0 { fan * 0.3 } else { fan }).max(1.0)
+    } }
+    q
+}
+
+/// Which side of an equality reads only inputs already joined while the other reads only input `i`: 1, 2, or 0 for neither.
+fn key_side(e: Expr, i: u64, own: Vec<u64>, have: Vec<bool>) -> u64 {
+    if e.k != .Func || e.name != "=" || facts(e).volatile { return 0 }
+    let a = owners_in(e.kids[0], own)
+    let b = owners_in(e.kids[1], own)
+    if a.len() == 0 || b.len() == 0 { return 0 }
+    if all_have(a, have) && b.len() == 1 && b[0] == i { return 1 }
+    if all_have(b, have) && a.len() == 1 && a[0] == i { return 2 }
+    0
+}
+fn all_have(xs: Vec<u64>, have: Vec<bool>) -> bool {
+    for x in xs { if !have[x] { return false } }
+    true
+}

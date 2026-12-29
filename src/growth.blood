@@ -1,0 +1,100 @@
+namespace monodons
+
+// How many groups there will be, going by how their number grew so far.
+
+/// How many groups there were after how many rows.
+struct Growth {
+    marks: Vec<(u64, u64)> = []
+    /// How many of the first rows each group has, and how many rows those are.
+    seen: Vec<u32> = []
+    first: u64 = 0
+}
+/// Another `ids.len` rows came, whose groups are `ids`, and now there are `groups`.
+fn Growth.note(mut g: Growth, ids: [u32], groups: u64) {
+    let m = g.marks.len()
+    let had = if m > 0 { g.marks[m - 1].0 } else { 0 }
+    if m == 0 && ids.len > 1 {
+        // Groups are numbered as they come, so the first half of the rows says how many there were by then.
+        let most: u32 = 0
+        for k in ids[0..ids.len / 2] { most = if k > most { k } else { most } }
+        g.marks.push((ids.len / 2, most.to_u64() + 1))
+    }
+    g.marks.push((had + ids.len, groups))
+    if g.first < 32768 {
+        if g.seen.len() < groups { g.seen.append_copy(Vec.filled(groups - g.seen.len(), 0)) }
+        for k in ids { g.seen[k.to_u64()] += 1 }
+        g.first += ids.len
+    }
+}
+/// How many groups `all` rows have. Rows of a group may come together, several at a time, so that few groups among few rows do
+/// not mean that there are few: `n` rows then show `d * (1 - t ^ n)` groups, for some `d` and `t`. What there were after about
+/// half of the rows and after all of them tells both.
+fn Growth.among(g: Growth, all: f64) -> f64 {
+    let m = g.marks.len()
+    if m == 0 { return all }
+    let (n2, d2) = (g.marks[m - 1].0.to_f64(), g.marks[m - 1].1.to_f64())
+    if n2 >= all { return d2 }
+    let k = m - 1
+    while k > 0 && g.marks[k].0.to_f64() * 1.9 > n2 { k -= 1 }
+    let (n1, d1) = (g.marks[k].0.to_f64(), g.marks[k].1.to_f64())
+    let (q, seen) = (n1 / n2, d1 / d2)
+    // As many new ones in the second half as in the first.
+    if k == m - 1 || seen <= q * 1.001 { return d2 * all / n2 }
+    // `(1 - t ^ q) / (1 - t)` goes from 1 for no `t` at all to `q`.
+    let (lo, hi) = (0.0f64, 1.0f64)
+    for _ in 0..40u64 {
+        let t = (lo + hi) / 2.0
+        if (1.0 - std.f64.pow(t, q)) / (1.0 - t) > seen { lo = t } else { hi = t }
+    }
+    d2 / (1.0 - lo) * (1.0 - std.f64.pow(lo, all / n2))
+}
+/// How many groups the next `n` rows add if they are like the last ones.
+fn Growth.line(g: Growth, n: u64) -> u64 {
+    let m = g.marks.len()
+    if m < 2 { return 0 }
+    let (a, b) = (g.marks[m - 2], g.marks[m - 1])
+    n * (b.1 - a.1) / (b.0 - a.0)
+}
+/// The same, or fewer where the last rows already added fewer than the ones before.
+fn Growth.more(g: Growth, n: u64) -> u64 {
+    let line = g.line(n)
+    if line < OWN / 4 { return line }
+    let b = g.marks[g.marks.len() - 1]
+    line.min_with((g.among((b.0 + n).to_f64()) - b.1.to_f64()).max(0.0).to_u64())
+}
+/// Whether some groups get far more of `rows` rows than others, or get theirs together. `seen` is how many each of them has.
+/// If all were alike, `n` rows with `d` groups would have `n / l` pairs of the same group for the `l` with `d / n = (1 - e ^ -l) / l`.
+fn uneven(seen: [u32], rows: u64) -> bool {
+    let (d, pairs) = (0u64, 0u64)
+    for k in seen { if k > 0 {
+        d += 1
+        pairs += k.to_u64() * (k.to_u64() - 1) / 2
+    } }
+    let n = rows.to_f64()
+    let (lo, hi) = (0.0f64, n)
+    for _ in 0..40u64 {
+        let l = (lo + hi) / 2.0
+        if (1.0 - std.f64.exp(-l)) * n > d.to_f64() * l { lo = l } else { hi = l }
+    }
+    pairs.to_f64() * 2.0 > n * lo * 1.4
+}
+/// The same as `among`, but where groups are `uneven` there are many more to come that are rare: about as many as the middle
+/// between that and a constant power of the rows.
+fn Growth.likely(g: Growth, all: f64) -> f64 {
+    let some = g.among(all)
+    let m = g.marks.len()
+    if m < 2 { return some }
+    // From about half of the rows on.
+    let k = m - 2
+    while k > 0 && g.marks[k].0 * 2 > g.marks[m - 1].0 { k -= 1 }
+    let (n1, d1) = (g.marks[k].0.to_f64(), g.marks[k].1.to_f64())
+    let (n2, d2) = (g.marks[m - 1].0.to_f64(), g.marks[m - 1].1.to_f64())
+    if n2 >= all || !uneven(g.seen, g.first) { return some }
+    let power = (std.f64.ln(d2 / d1) / std.f64.ln(n2 / n1)).min(1.0)
+    (some + d2 * std.f64.pow(all / n2, power)) / 2.0
+}
+/// How many groups each table of the nest gets of so many: a little more than its share, since they differ.
+fn share_for(groups: f64) -> u64 {
+    let each = groups / SPLIT.to_f64()
+    (each + 3.0 * each.sqrt()).min(1.0e6).to_u64()
+}

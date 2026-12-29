@@ -1,0 +1,261 @@
+namespace monodons
+
+// Grouping by less: keys that follow from other keys are worked out once for each group, and an order over groups breaks
+// its ties by where they were first seen, so that nobody has to put all groups in that order first.
+
+/// Leaves out keys that follow from the others: `GROUP BY x, x - 1` has the groups of `GROUP BY x`. What could stop the
+/// query for some row still has to, so it goes to `cond`, to be worked out for every row and thrown away.
+fn lean_keys(mut p: Plan) {
+    for k in mut p.kids { lean_keys(mut k) }
+    if p.k != .Agg || p.sets.len() > 0 || p.exprs.len() < 2 || p.aggs.find_index({ a => a.name == "grouping" }) is .Some(_) { return }
+    let nk = p.exprs.len()
+    // Short ones first, since longer ones follow from them.
+    let order: Vec<u64> = identity(nk)
+    std.slice.sort_by(mut order, { a, b => if pieces(p.exprs[a]) == pieces(p.exprs[b]) { cmp_i(a.to_i64(), b.to_i64()) } else { cmp_i(pieces(p.exprs[a]), pieces(p.exprs[b])) } })
+    let made: Vec<Option<Expr>> = Vec.filled(nk, .None)
+    let keep: Vec<u64> = []
+    let apart = takes_apart(p)
+    for i in order {
+        let e = p.exprs[i]
+        let x: Option<Expr> = if keep.find_index({ j => same_expr(p.exprs[j], e) }) is .Some(z) { .Some(e_ref(keep[z], e.ty)) } else { follows(e, p.exprs, keep) }
+        if x is .None || (apart && !sure(e)) || (keep.len() == 0 && i == order[nk - 1]) { keep.push(i) } else { made[i] = move x }
+    }
+    if keep.len() == nk { return }
+    std.slice.sort_unstable(mut keep)
+    let at: Vec<u64> = Vec.filled(nk, 0)
+    for z in 0..keep.len() { at[keep[z]] = z }
+    let outs: Vec<Expr> = []
+    let fields: Vec<Field> = []
+    let keys: Vec<Expr> = []
+    for i in 0..nk {
+        if made[i] is .Some(x) {
+            let y = x.clone()
+            remap(mut y, at)
+            outs.push(move y)
+            if !sure(p.exprs[i]) { p.cond.push(p.exprs[i].clone()) }
+            continue
+        }
+        outs.push(e_ref(at[i], p.exprs[i].ty))
+        fields.push(p.fields[i].clone())
+        keys.push(p.exprs[i].clone())
+    }
+    for z in 0..p.aggs.len() {
+        outs.push(e_ref(keep.len() + z, p.fields[nk + z].ty))
+        fields.push(p.fields[nk + z].clone())
+    }
+    let all = std.mem.replace(mut p.fields, move fields)
+    p.exprs = move keys
+    let below = std.mem.replace(mut p, Plan { k: .Single })
+    p = plan_1(.Project, move below)
+    p.exprs = move outs
+    p.fields = move all
+}
+/// An expression over keys, their numbers in place of the columns. `.None` unless it reads nothing else and says the same for
+/// all rows of a group.
+fn follows(e: Expr, keys: Vec<Expr>, keep: Vec<u64>) -> Option<Expr> {
+    let f = facts(e)
+    if f.volatile || f.sub || f.unnest || f.outers.len() > 0 || has_lambda(e) { return .None }
+    over_keys(e, keys, keep)
+}
+fn has_lambda(e: Expr) -> bool { e.k == .Lambda || e.x.len() > 0 || e.kids.find_index({ k => has_lambda(k) }) is .Some(_) }
+fn over_keys(e: Expr, keys: Vec<Expr>, keep: Vec<u64>) -> Option<Expr> {
+    if e.k == .Const { return .Some(e.clone()) }
+    // Two zeros are one key, yet dividing by them says which it was.
+    for j in keep { if !loose(e.ty) && same_expr(keys[j], e) { return .Some(e_ref(j, e.ty)) } }
+    if e.k == .Ref || e.kids.len() == 0 { return .None }
+    let r = e.clone()
+    for i in 0..e.kids.len() {
+        let .Some(k) = over_keys(e.kids[i], keys, keep) else { return .None }
+        r.kids[i] = move k
+    }
+    .Some(r)
+}
+fn pieces(e: Expr) -> i64 {
+    let n: i64 = 1
+    for k in e.kids { n += pieces(k) }
+    n
+}
+
+/// `LIMIT` over groups: the place of each group becomes a column, by which the order breaks its ties.
+fn place_ties(mut p: Plan) {
+    for i in 0..p.kids.len() { place_ties(mut p.kids[i]) }
+    if p.k != .Limit || p.fail != "" || p.limit < 1 || p.limit > FIRST_ROWS || p.offset > FIRST_ROWS - p.limit { return }
+    if p.kids[0].k == .Sort {
+        if p.kids[0].sorts.len() > 0 && !no_ties(p.kids[0].kids[0], order_cols(p.kids[0])) && gives_place(mut p.kids[0].kids[0]) { end_by_place(mut p) }
+        return
+    }
+    // Without an order the first groups are wanted. For many of them it is less work to put all in order.
+    if p.limit + p.offset <= 100000 && places_below(mut p.kids[0]) { sink(mut p, true) }
+}
+/// Gives groups under projections their places, if a limit may go through all of these.
+fn places_below(mut p: Plan) -> bool {
+    if p.k != .Project || p.fail != "" { return gives_place(mut p) }
+    each_alone(p.exprs) && places_below(mut p.kids[0])
+}
+/// Whether each row says all that these need, and always the same.
+fn each_alone(es: Vec<Expr>) -> bool {
+    let f = facts_in(es)
+    !f.unnest && !f.sub && !f.volatile && f.outers.len() == 0
+}
+/// Puts a limit under the projections below it. `by_place` when what is under them has a place as its last column, by which it is put in order.
+fn sink(mut p: Plan, by_place: bool) {
+    if p.kids[0].k == .Project && p.kids[0].fail == "" {
+        let q = kid(mut p)
+        p.kids.push(kid(mut q))
+        q.kids.push(lifted(mut p))
+        p = move q
+        return sink(mut p.kids[0], by_place)
+    }
+    if by_place {
+        let s = plan_1(.Sort, kid(mut p))
+        p.kids.push(move s)
+        end_by_place(mut p)
+    } else { p.fields = p.kids[0].fields.clone() }
+}
+/// A limit over an order of something that has a place as its last column: the place breaks ties, and goes.
+fn end_by_place(mut p: Plan) {
+    p.fields = p.kids[0].kids[0].fields.clone()
+    p.kids[0].fields = p.fields.clone()
+    let w = p.fields.len() - 1
+    p.kids[0].sorts.push(Sort { e: e_ref(w, t_big()) })
+    let q = plan_1(.Project, lifted(mut p))
+    q.fields.truncate(w)
+    for i in 0..w { q.exprs.push(e_ref(i, q.fields[i].ty)) }
+    p = move q
+}
+/// Adds the place of each group as the last column, if these are groups.
+fn gives_place(mut p: Plan) -> bool {
+    match p.k {
+        .Agg => {
+            if p.exprs.len() == 0 || p.sets.len() > 0 { return false }
+            p.aggs.push(typed(e_func("first_place", []), t_big()))
+        }
+        .Filter => {
+            if facts_in(p.exprs).volatile || !gives_place(mut p.kids[0]) { return false }
+        }
+        .Project => {
+            let f = facts_in(p.exprs)
+            if p.fail != "" || f.unnest || f.volatile || !gives_place(mut p.kids[0]) { return false }
+            p.exprs.push(e_ref(p.kids[0].width() - 1, t_big()))
+        }
+        _ => return false,
+    }
+    p.fields.push(Field { name: "", ty: t_big() })
+    true
+}
+/// Whether column `i` is the place of a group.
+fn is_place(p: Plan, i: u64) -> bool {
+    match p.k {
+        .Agg => i >= p.exprs.len() && p.aggs[i - p.exprs.len()].name == "first_place",
+        .Filter => is_place(p.kids[0], i),
+        .Project => p.exprs[i].k == .Ref && is_place(p.kids[0], p.exprs[i].idx),
+        _ => false,
+    }
+}
+/// Whether groups have to know where they were first seen.
+fn wants_first(p: Plan) -> bool { !p.any_order || p.aggs.find_index({ a => a.name == "first_place" }) is .Some(_) }
+/// What takes the place of an aggregate but has nothing to add up.
+fn no_state(a: Expr) -> bool { a.name == "grouping" || a.name == "first_place" }
+
+/// `a.x IS NOT DISTINCT FROM b.x` is two keys of a join, see `same_as_keys`. Where the statistics say that one of the two is never
+/// null, `a.x = b.x` finds the same partners with one.
+fn Program.plain_keys(g: Program, mut p: Plan) {
+    for k in mut p.kids { g.plain_keys(mut k) }
+    g.sure_keys(mut p)
+    if asked_twice(p) {
+        let one = (try p.kids.remove(0)).ok() ?? Plan { k: .Single }
+        let fields = p.fields.clone()
+        let order = identity(one.width())
+        order.push(one.width() - 1)
+        p = only_columns(move one, order)
+        p.fields = move fields
+        return
+    }
+    if p.k != .Join || p.mark || p.asof || p.exprs.len() < 2 || p.exprs.len() != p.rkeys.len() { return }
+    let drop: Vec<bool> = Vec.filled(p.exprs.len(), false)
+    for i in 0..p.exprs.len() {
+        let a = p.exprs[i].clone()
+        let b = p.rkeys[i].clone()
+        if !filled_in(a) || !filled_in(b) { continue }
+        for j in 0..p.exprs.len() {
+            if drop[j] || !asks_null_of(p.exprs[j], a.kids[0]) || !asks_null_of(p.rkeys[j], b.kids[0]) { continue }
+            if g.never_null(p.kids[0], a.kids[0]) || g.never_null(p.kids[1], b.kids[0]) {
+                p.exprs[i] = a.kids[0].clone()
+                p.rkeys[i] = b.kids[0].clone()
+                drop[j] = true
+            }
+            break
+        }
+    }
+    let ls: Vec<Expr> = []
+    let rs: Vec<Expr> = []
+    for i in 0..drop.len() { if !drop[i] {
+        ls.push(p.exprs[i].clone())
+        rs.push(p.rkeys[i].clone())
+    } }
+    p.exprs = move ls
+    p.rkeys = move rs
+}
+fn filled_in(e: Expr) -> bool { e.k == .Func && e.name == "coalesce" && e.kids.len() == 2 && e.kids[1].k == .Const && e.ty.same(e.kids[0].ty) }
+fn asks_null_of(e: Expr, of: Expr) -> bool { e.k == .Func && e.name == "isnull" && e.kids.len() == 1 && same_expr(e.kids[0], of) }
+
+/// Whether an expression over a plan's rows is surely null for none of them, as far as that is simple to tell.
+fn Program.never_null(g: Program, p: Plan, e: Expr) -> bool {
+    if e.k == .Const { return e.lit[0].is_ok(0) }
+    if e.k == .Cast { return e.ty.is_num() && e.kids[0].ty.is_num() && g.never_null(p, e.kids[0]) }
+    if e.k != .Ref || e.idx >= p.width() { return false }
+    let i = e.idx
+    if (p.k == .Filter || p.k == .Scan) && p.exprs.find_index({ x => x.k == .Func && x.name == "isnotnull" && x.kids[0].k == .Ref && x.kids[0].idx == i }) is .Some(_) { return true }
+    match p.k {
+        .Scan => {
+            let .Some(m) = g.meta_of(p) else { return false }
+            let fm = g.metas[m]
+            for k in 0..fm.groups() {
+                let (nulls, lo, _) = fm.range(k, p.cols[i])
+                if (nulls ?? 1) != 0 { return false }
+                if lo is .Some(x) { if !x.is_ok(0) { return false } }
+            }
+            true
+        }
+        .Project => g.never_null(p.kids[0], p.exprs[i]),
+        .Filter | .Sort | .Limit | .Distinct => g.never_null(p.kids[0], e),
+        .Agg => p.sets.len() == 0 && i < p.exprs.len() && g.never_null(p.kids[0], p.exprs[i]),
+        .Join => {
+            let lw = p.kids[0].width()
+            if i < lw { p.jk != .Right && p.jk != .Full && p.jk != .Positional && g.never_null(p.kids[0], e) } else { i < lw + p.kids[1].width() && (p.jk == .Inner || p.jk == .Right || p.jk == .Cross) && !p.single && g.never_null(p.kids[1], e_ref(i - lw, e.ty)) }
+        }
+        .CteScan => p.id < g.shared.len() && g.shared[p.id].k != .Single && g.shared[p.id].k != .RecCte && g.never_null(g.shared[p.id], e),
+        _ => false,
+    }
+}
+
+/// `(a, b) IN (SELECT x, y ..)` asks whether a row may be equal, too: `coalesce(a = x, true)`, which is a key where neither side has nulls.
+fn Program.sure_keys(g: Program, mut p: Plan) {
+    if p.k != .Join || p.asof || p.null_aware || p.kids.len() != 2 || p.cond.len() == 0 { return }
+    let w = p.kids[0].width()
+    let ls = p.exprs.clone()
+    let rs = p.rkeys.clone()
+    let down: Vec<u64> = []
+    for i in 0..w + p.kids[1].width() { down.push(if i < w { i } else { i - w }) }
+    for c in p.cond {
+        if c.k != .Func || c.name != "coalesce" || c.kids.len() != 2 || truth(c.kids[1]) != 1 || c.kids[0].k != .Func || c.kids[0].name != "=" { return }
+        let at: u64 = if side_of(facts(c.kids[0].kids[0]).refs, w) == 1 { 0 } else { 1 }
+        let a = c.kids[0].kids[at].clone()
+        let b = c.kids[0].kids[1 - at].clone()
+        if side_of(facts(a).refs, w) != 1 || side_of(facts(b).refs, w) != 2 || !a.ty.same(b.ty) { return }
+        remap(mut b, down)
+        // All of them or none: with a key of few values, the others would be looked at pair by pair.
+        if !g.never_null(p.kids[0], a) || !g.never_null(p.kids[1], b) { return }
+        ls.push(move a)
+        rs.push(move b)
+    }
+    p.exprs = move ls
+    p.rkeys = move rs
+    p.cond = []
+}
+/// Whether a mark says the same as the one before it.
+fn asked_twice(p: Plan) -> bool {
+    if p.k != .Join || !p.mark || p.asof || p.cond.len() > 0 || p.exprs.len() == 0 || p.kids[0].k != .Join { return false }
+    let one = p.kids[0]
+    one.mark && !one.asof && one.cond.len() == 0 && one.null_aware == p.null_aware && steady_same(p.exprs, one.exprs) && steady_same(p.rkeys, one.rkeys) && same_plan(p.kids[1], one.kids[1])
+}

@@ -1,0 +1,318 @@
+namespace monodons
+
+// COPY … TO a directory: one file for each value of the columns in PARTITION_BY, named as DuckDB names them.
+
+/// What COPY's options say about where rows go, whatever the format is.
+struct OutWay {
+    /// Columns that tell in which file a row goes, by name; `every` for all.
+    by: Vec<str> = []
+    every: bool = false
+    /// Whether the path is a directory even so, with one file.
+    many: bool = false
+    /// Whether those columns are written, too.
+    keep: bool = false
+    /// What happens to files that are there: 0 is an error, 1 leaves them, 2 takes them away, 3 adds to them.
+    mode: u8 = 0
+    form: str = "data_{i}"
+    ext: str = ""
+    /// Whether every value gets its own directory.
+    hive: bool = true
+    /// Whether the answer names the files.
+    tell: bool = false
+    /// Whether a query without rows makes a file.
+    empty: bool = true
+}
+fn OutWay.on(s: OutWay) -> bool { s.every || s.many || s.by.len() > 0 }
+
+/// Takes the options out of COPY's that say where rows go, and leaves those of the format.
+fn way_opts(mut cx: Cx, opts: Vec<(str, Expr)>, kind: str) -> (OutWay, Vec<(str, Expr)>) needs { Store } fails { Err } {
+    let s = OutWay {}
+    let rest: Vec<(str, Expr)> = []
+    let (moded, formed, temped) = (false, false, false)
+    for (name, e) in opts {
+        match name {
+            "partition_by" => { if e.k == .Star { s.every = true } else { s.by = option_names(mut cx, e, name)? } }
+            "write_partition_columns" => { s.keep = option_on(mut cx, e, name)? }
+            "overwrite" | "overwrite_or_ignore" | "append" => {
+                if moded { fail bind_err("Can only set one of OVERWRITE_OR_IGNORE, OVERWRITE or APPEND") }
+                moded = true
+                if option_on(mut cx, e, name)? { s.mode = match name { "overwrite_or_ignore" => 1u8, "overwrite" => 2u8, _ => 3u8 } }
+            }
+            "filename_pattern" => {
+                s.form = option_text(mut cx, e, name)?
+                formed = true
+            }
+            "file_extension" => { s.ext = option_text(mut cx, e, name)? }
+            "per_thread_output" => { s.many = option_on(mut cx, e, name)? }
+            "hive_file_pattern" => { s.hive = option_on(mut cx, e, name)? }
+            "return_files" => { s.tell = option_on(mut cx, e, name)? }
+            "write_empty_file" => { s.empty = option_on(mut cx, e, name)? }
+            "preserve_order" => { let _ = option_on(mut cx, e, name)? }
+            "use_tmp_file" => {
+                let _ = option_on(mut cx, e, name)?
+                temped = true
+            }
+            "file_size_bytes" | "row_groups_per_file" | "batches_per_file" | "return_stats" | "return_column_types" | "order_by" | "partition_path" => fail unsupported("COPY .. TO option $name"),
+            _ => { rest.push((name.clone(), e.clone())) }
+        }
+    }
+    let parted = s.every || s.by.len() > 0
+    let unique = s.form.contains("{uuid}") || s.form.contains("{uuidv4}") || s.form.contains("{uuidv7}")
+    if formed && !unique && s.form != "" && !s.form.contains("{i}") { s.form.push("{i}") }
+    if s.mode == 3 {
+        if !formed { s.form = "{uuid}" } else if !unique { fail bind_err("APPEND mode requires a {uuid} label in filename_pattern") }
+    }
+    for (bad, what) in [
+        (temped && s.many, "USE_TMP_FILE and PER_THREAD_OUTPUT for COPY"), (temped && parted, "USE_TMP_FILE and PARTITIONED BY for COPY"), (s.many && parted, "PER_THREAD_OUTPUT and PARTITIONED BY for COPY"),
+        (!s.empty && s.many, "WRITE_EMPTY_FILE false with PER_THREAD_OUTPUT"), (!s.empty && parted, "WRITE_EMPTY_FILE false with PARTITIONED BY"),
+    ] { if bad { fail Err { kind: "Not implemented", msg: "Can't combine $what" } } }
+    if opts.find_index({ x => x.0 == "file_extension" }) is .None { s.ext = kind.clone() }
+    (s, rest)
+}
+
+/// The rows of a query with the directory each one goes to before its columns, in the order of the files. Rows keep their order within one.
+fn way_plan(mut cx: Cx, move p: Plan, s: OutWay, json: bool, day: str, time: str) -> Plan needs { Store } fails { Err } {
+    let shown: Vec<str> = []
+    for f in p.fields { shown.push(f.name.clone()) }
+    let own = free_names(shown)
+    let dirs = own.clone()
+    let by: Vec<u64> = []
+    if s.every && !json { for i in 0..own.len() { by.push(i) } }
+    let names: [str] = if s.every && json { shown } else { s.by }
+    for n in names {
+        // Of several columns of one name DuckDB takes the last. With JSON it takes the first, spelled like the last.
+        let at: Option<u64> = .None
+        for i in 0..shown.len() { if eq_ci(shown[i], n) { at = .Some(i) } }
+        let .Some(i) = at else { fail bind_err("\"partition_by\" expected to find $n, but it was not found in the table") }
+        if json {
+            let last = shown[i].clone()
+            i = shown.find_index({ x => eq_ci(x, n) }) ?? i
+            dirs[i] = move last
+        }
+        if by.contains(i) { fail bind_err("\"partition_by\" does now allow duplicate columns (found: $n)") }
+        by.push(i)
+    }
+    if !s.keep && by.len() == own.len() { fail Err { kind: "Not implemented", msg: "No column to write as all columns are specified as partition columns. WRITE_PARTITION_COLUMNS option can be used to write partition columns." } }
+    let fields = p.fields.clone()
+    let q = plan_1(.Project, move p)
+    q.path = ""
+    q.fields = [Field { name: "", ty: t_str() }]
+    let dir = e_str("")
+    let keys: Vec<Expr> = []
+    let loose = false
+    for k in 0..by.len() {
+        let i = by[k]
+        let v = e_ref(i, fields[i].ty)
+        // JSON files have the days of their directories written like those within, and rows whose days read alike go to one file.
+        let how = match fields[i].ty.k { .Date => if day != "" { day.clone() } else { time.clone() }, .Ts | .TsTz | .TsNs | .TzNs => time.clone(), _ => "" }
+        if how != "" { v = bind_fn("strftime", [move v, e_str(how)])? }
+        keys.push(v.clone())
+        loose = loose || two_ways(v.ty)
+        let part = bind_fn("hive_partition_component", [e_str(dirs[i]), move v])?
+        dir = if k == 0 { part } else { bind_fn("concat", [move dir, e_str("/"), move part])? }
+    }
+    q.exprs = [move dir]
+    for i in 0..own.len() { if s.keep || !by.contains(i) {
+        q.exprs.push(e_ref(i, fields[i].ty))
+        q.fields.push(Field { name: own[i].clone(), ty: fields[i].ty.clone() })
+    } }
+    if by.len() == 0 { return q }
+    let wide = q.fields.len()
+    let sorts: Vec<Sort> = []
+    for v in keys {
+        sorts.push(Sort { e: e_ref(q.fields.len(), v.ty) })
+        q.fields.push(Field { name: "", ty: v.ty.clone() })
+        q.exprs.push(v.clone())
+    }
+    if loose {
+        // Values that are equal but read differently are one file, named by the first of them.
+        let named: Vec<Field> = []
+        for i in 0..q.fields.len() { named.push(Field { name: "c$i", ty: q.fields[i].ty.clone() }) }
+        let over = "c$wide"
+        for i in wide + 1..named.len() { over.push(", c$i") }
+        let e = parse_text("SELECT first_value(c0) OVER (PARTITION BY $over)", [])?.body[0].select[0].items[0].clone()
+        let w = plan_1(.Window, move q)
+        w.exprs.push(bind_over(mut cx, named.clone(), e)?)
+        w.fields.push(anon(t_str()))
+        q = plan_1(.Project, move w)
+        q.fields = q.fields[..named.len()].to_vec()
+        q.exprs = [e_ref(named.len(), t_str())]
+        for i in 1..named.len() { q.exprs.push(e_ref(i, named[i].ty)) }
+    }
+    let r = plan_1(.Sort, move q)
+    r.sorts = move sorts
+    narrow(move r, wide)
+}
+/// Whether two values of a type can be equal and yet be written differently.
+fn two_ways(t: Type) -> bool { t.k == .Interval || t.k == .Float || t.kids.find_index({ k => two_ways(k) }) is .Some(_) }
+
+// ---------------------------------------------------------------- the rows of one file after the other
+
+/// What a cursor hands out while its rows are told apart by their first column.
+struct Fence { on: bool = false, key: str = "", rest: Vec<Chunk> = [], at: u64 = 0 }
+
+/// Goes to the rows of the next file and tells its directory; `.None` when there are none.
+fn Cursor.turn(mut c: Cursor) -> Option<str> needs { Store, std.tasks.Tasks } fails { Err } {
+    if !c.fence.on {
+        c.fence.on = true
+        let types = c.types.clone()
+        c.types = []
+        for i in 1..types.len() { c.types.push(types[i].clone()) }
+    }
+    loop {
+        if c.fence.rest.len() > 0 && c.fence.at < c.fence.rest[0].n {
+            c.fence.key = c.fence.rest[0].cols[0].text(c.fence.at)
+            return .Some(c.fence.key.clone())
+        }
+        c.fence.rest = []
+        c.fence.at = 0
+        let .Some(x) = c.go_on()? else { return .None }
+        c.fence.rest.push(move x)
+    }
+}
+/// The next rows of the same file.
+fn Cursor.fenced(mut c: Cursor) -> Option<Chunk> needs { Store, std.tasks.Tasks } fails { Err } {
+    loop {
+        if c.fence.rest.len() == 0 {
+            let .Some(x) = c.go_on()? else { return .None }
+            c.fence.rest.push(move x)
+            c.fence.at = 0
+        }
+        let from = c.fence.at
+        let n = c.fence.rest[0].n
+        let to = from
+        while to < n && std.bytes.eq(c.fence.rest[0].cols[0].str_at(to), std.bytes.of_str(c.fence.key)) { to += 1 }
+        if to == from {
+            if from < n { return .None }
+            c.fence.rest = []
+            continue
+        }
+        c.fence.at = to
+        let cols: Vec<Col> = []
+        for k in 1..c.fence.rest[0].cols.len() { cols.push(if from == 0 && to == n { c.fence.rest[0].cols[k].clone() } else { c.fence.rest[0].cols[k].slice(from, to) }) }
+        return .Some(Chunk { n: to - from, cols })
+    }
+}
+
+// ---------------------------------------------------------------- the files
+
+/// The name of the `nth` file of a directory.
+fn OutWay.file(s: OutWay, nth: u64) -> str needs { Store } fails { Err } {
+    let name = s.form.replace("{i}", "$nth")
+    for (mark, how) in [("{uuid}", "uuid"), ("{uuidv4}", "uuid"), ("{uuidv7}", "uuidv7")] {
+        // Every mark gets one of its own.
+        let parts = name.split(mark)
+        name = parts[0].clone()
+        for i in 1..parts.len() {
+            let c = eval_col(bind_fn(how, [])?, Chunk { n: 1, cols: [] }, Env.of_files())?
+            name = "$name${c.text(0)}${parts[i]}"
+        }
+    }
+    "$name.${s.ext}"
+}
+
+/// Every file below a directory. Links are not followed, only named.
+fn all_below(dir: str) -> Vec<str> needs { Store } fails { Err } {
+    let out: Vec<str> = []
+    let open: Vec<str> = [dir.clone()]
+    let k: u64 = 0
+    while k < open.len() {
+        let here = open[k].clone()
+        k += 1
+        for (n, at) in Store.list(here)? {
+            let path = if here.ends_with("/") { "$here$n" } else { "$here/$n" }
+            if at == .Dir { open.push(move path) } else { out.push(move path) }
+        }
+    }
+    out
+}
+
+/// What was made for a statement, so that it can be taken away when that fails.
+struct Made { files: Vec<str> = [], dirs: Vec<str> = [] }
+fn Made.dir(mut m: Made, path: str) needs { std.sys.Fs } fails { Err } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(_) { return }
+    try { std.sys.Fs.create_dir(path)? } catch { e => {
+        let parts = "$e".split(": ")
+        fail Err { kind: "IO", msg: "Failed to create directory \"$path\": ${parts[parts.len() - 1]}" }
+    } }
+    m.dirs.push(path.clone())
+}
+fn Made.undo(m: Made) needs { std.sys.Fs } {
+    for f in m.files { let _ = try std.sys.Fs.remove(f) }
+    for i in 0..m.dirs.len() { let _ = try std.sys.Fs.remove(m.dirs[m.dirs.len() - 1 - i]) }
+}
+
+/// The files of the databases that are attached, by what the disk calls them. Nothing else may be written there.
+fn Cx.db_disks(cx: Cx) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for f in cx.cat.files { if f.path != "" { if disk_name(f.path) is .Some(x) { out.push(x) } } }
+    out
+}
+fn disk_name(path: str) -> Option<u64> needs { std.sys.Fs } { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(x) { .Some(x.inode) } else { .None } }
+fn no_home(homes: Vec<u64>, path: str) needs { std.sys.Fs } fails { Err } {
+    if homes.len() == 0 { return }
+    if disk_name(path) is .Some(x) && homes.contains(x) { fail bind_err("Cannot COPY to \"$path\": the file belongs to an attached database") }
+}
+
+/// Writes a query that `way_plan` made, or one file into a directory; tells how many rows there were and the names of the files.
+fn write_dir(mut q: Cursor, names: Vec<str>, path: str, s: OutWay, csv: Option<Csv>, o: WriteOpts, homes: Vec<u64>, env: Env) -> (u64, Vec<str>) needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    let dir = path.clone()
+    while dir.len() > 1 && dir.ends_with("/") { dir = dir[..dir.len() - 1].clone() }
+    let there = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))
+    let file = if there is .Ok(x) { x.kind == .File } else { false }
+    let old: Vec<str> = []
+    if file {
+        if s.mode != 2 { fail Err { kind: "IO", msg: "Cannot write to \"$path\" - it exists and is a file, not a directory! Enable OVERWRITE option to overwrite the file" } }
+        old.push(dir.clone())
+    } else if there is .Ok(_) && (s.mode == 0 || s.mode == 2) {
+        old = all_below(dir)?
+        if s.mode == 0 && old.len() > 0 { fail Err { kind: "IO", msg: "Directory \"$path\" is not empty! Enable OVERWRITE option to overwrite files" } }
+    }
+    for f in old {
+        Store.may(f)?
+        no_home(homes, f)?
+    }
+    let made = Made {}
+    let files: Vec<str> = []
+    let done = try files_out(mut q, names, dir, s, csv, o, homes, old, mut made, mut files, env)
+    match done {
+        .Ok(n) => (n, files),
+        .Err(e) => {
+            made.undo()
+            fail e.clone()
+        }
+    }
+}
+fn files_out(mut q: Cursor, names: Vec<str>, dir: str, s: OutWay, csv: Option<Csv>, o: WriteOpts, homes: Vec<u64>, old: Vec<str>, mut made: Made, mut files: Vec<str>, env: Env) -> u64 needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    // The first rows are here before anything is taken away, and as they are sorted, all have been read by then.
+    let next: Option<str> = if s.many { .Some("") } else { q.turn()? }
+    // One file is written while its query still reads, maybe what is there.
+    let later = s.many && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))) is .Ok(x) && x.kind == .Dir
+    if !later { for f in old { try { std.sys.Fs.remove(f)? } catch { e => fail io_err(f, e) } } }
+    made.dir(dir)?
+    let n: u64 = 0
+    let nth: u64 = 0
+    while next is .Some(key) {
+        let at = dir.clone()
+        if s.hive && key != "" { for part in key.split("/") {
+            at = "$at/$part"
+            made.dir(at)?
+        } }
+        let f = "$at/${s.file(if s.hive { 0 } else { nth })?}"
+        Store.may(f)?
+        no_home(homes, f)?
+        let fresh = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f))) is .Err(_)
+        // A name without a number, or a disk that takes `a` and `A` for one name.
+        if !fresh && !s.many && s.mode != 1 && s.mode != 3 { fail Err { kind: "IO", msg: "Cannot write \"$f\": the rows of another partition are in it" } }
+        n += write_file(mut q, names, f, csv, o, env)?
+        if fresh { made.files.push(f.clone()) }
+        if later { for x in old { if x != f { try { std.sys.Fs.remove(x)? } catch { e => fail io_err(x, e) } } } }
+        files.push(move f)
+        nth += 1
+        next = if s.many { .None } else { q.turn()? }
+    }
+    n
+}
+fn write_file(mut q: Cursor, names: Vec<str>, path: str, csv: Option<Csv>, o: WriteOpts, env: Env) -> u64 needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    if csv is .Some(how) { write_csv(mut q, names, path, how, env)? } else { write_parquet(mut q, names, path, o)? }
+}

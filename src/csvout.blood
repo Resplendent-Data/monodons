@@ -1,0 +1,386 @@
+namespace monodons
+
+// COPY … TO a CSV file: DuckDB's options, and its rules for what is quoted.
+
+struct Csv {
+    by: str = ","
+    /// What stands around a value and before such a byte within, or 0 for none.
+    quote: u8 = '"'
+    esc: u8 = '"'
+    /// A byte that would make a line a comment.
+    note: u8 = '#'
+    header: bool = true
+    none: str = ""
+    line: str = "\n"
+    /// How days and times are written, if not as they are shown.
+    day: str = ""
+    time: str = ""
+    prefix: str = ""
+    suffix: str = ""
+    /// Columns that are quoted whatever they hold, by name; `every` for all.
+    forced: Vec<str> = []
+    every: bool = false
+    /// How the file is packed: `gzip`, `zstd` or not at all.
+    how: str = ""
+    /// Whether every row is written as a JSON object.
+    json: bool = false
+}
+
+const CSV_READS: str = " auto_detect sample_size skip max_line_size maximum_line_size ignore_errors buffer_size decimal_separator null_padding parallel allow_quoted_nulls store_rejects force_not_null rejects_table rejects_scan rejects_limit encoding thousands "
+
+/// The format a file's name stands for, without what says how it is packed.
+fn format_of(path: str) -> str {
+    let s = low(path)
+    let own = if s.ends_with(".gz") { s[..s.len() - 3] } else if s.ends_with(".zst") { s[..s.len() - 4] } else { s[..] }
+    let dot = own.len()
+    for i in 0..own.len() { if own.byte(i) == '.' { dot = i } }
+    if dot + 1 >= own.len() { "" } else { own[dot + 1..].clone() }
+}
+
+/// The format COPY uses: the one that is asked for, or the one of the file's name, which is CSV when that says nothing.
+fn copy_kind(mut cx: Cx, opts: Vec<(str, Expr)>, path: str) -> str needs { Store } fails { Err } {
+    for (name, e) in opts { if name == "format" {
+        let kind = low(option_text(mut cx, e, name)?)
+        if kind == "geojson" || kind == "geojsonl" || kind == "xlsx" || kind == "blob" { fail unsupported("COPY of a file of format $kind") }
+        if kind != "csv" && kind != "parquet" && kind != "json" { fail Err { kind: "Catalog", msg: "Copy Function with name $kind does not exist!" } }
+        return kind
+    } }
+    let kind = format_of(path)
+    if kind == "json" || kind == "ndjson" || kind == "jsonl" { return "json" }
+    if kind == "geojson" || kind == "geojsonl" || kind == "xlsx" { fail unsupported("COPY of a file of format $kind") }
+    if kind == "parquet" { kind } else { "csv" }
+}
+
+/// Reads COPY's options when it writes CSV; `.None` when it does not.
+fn csv_opts(mut cx: Cx, opts: Vec<(str, Expr)>, path: str) -> Option<Csv> needs { Store } fails { Err } {
+    let kind = copy_kind(mut cx, opts, path)?
+    if kind == "json" { return .Some(json_opts(mut cx, opts, path)?) }
+    if kind != "csv" { return .None }
+    let o = Csv {}
+    let strict = true
+    let said = false
+    let noted = false
+    let how = "auto"
+    for (name, e) in opts {
+        match name {
+            "format" | "use_tmp_file" | "overwrite" | "overwrite_or_ignore" | "preserve_order" => {}
+            "header" => { o.header = option_on(mut cx, e, name)? }
+            "strict_mode" => { strict = option_on(mut cx, e, name)? }
+            "delimiter" | "delim" | "sep" | "separator" => {
+                if said { fail bind_err("CSV Reader function option delim and sep are aliases, only one can be supplied") }
+                said = true
+                o.by = option_text(mut cx, e, name)?.replace("\\t", "\t")
+                if o.by.len() > 4 { fail bad_input("The delimiter option cannot exceed a size of 4 bytes.") }
+            }
+            "quote" => { o.quote = option_byte(mut cx, e, name)? }
+            "escape" => { o.esc = option_byte(mut cx, e, name)? }
+            "comment" => {
+                o.note = option_byte(mut cx, e, name)?
+                noted = true
+            }
+            "nullstr" | "null" => {
+                let xs = null_words(e)?
+                if xs.len() > 1 { fail bind_err("CSV Writer function option \"nullstr\" only accepts one nullstr value.") }
+                o.none = xs[0].clone()
+            }
+            "new_line" => {
+                let s = option_text(mut cx, e, name)?.replace("\\r", "\r").replace("\\n", "\n")
+                if s != "" { o.line = move s }
+            }
+            "dateformat" | "date_format" => { o.day = option_text(mut cx, e, name)? }
+            "timestampformat" | "timestamp_format" => { o.time = option_text(mut cx, e, name)? }
+            "prefix" => { o.prefix = option_text(mut cx, e, name)? }
+            "suffix" => { o.suffix = option_text(mut cx, e, name)? }
+            "compression" => { how = low(option_text(mut cx, e, name)?) }
+            "force_quote" => { if e.k == .Star { o.every = true } else { o.forced = option_names(mut cx, e, name)? } }
+            _ => {
+                if CSV_READS.contains(" $name ") { fail bad_input("Option \"$name\" is not supported for writing - only for reading") }
+                fail Err { kind: "Not implemented", msg: "Unrecognized option for CSV writer \"$name\"" }
+            }
+        }
+    }
+    if eq_ci(o.day, "auto") { o.day = "" }
+    if eq_ci(o.time, "iso") { o.time = "%Y-%m-%dT%H:%M:%S.%fZ" } else if eq_ci(o.time, "auto") { o.time = "" }
+    o.how = packed_how(how, path)?
+    // Bytes that must not stand in one another.
+    let by: [u8] = o.by
+    if o.quote != 0 && std.bytes.find_byte_opt(by, o.quote) is .Some(_) { fail csv_clash("QUOTE", "DELIMITER") }
+    if o.esc != 0 && std.bytes.find_byte_opt(by, o.esc) is .Some(_) { fail csv_clash("ESCAPE", "DELIMITER") }
+    if noted && o.note != 0 && o.note == o.quote { fail csv_clash("COMMENT", "QUOTE") }
+    if noted && o.note != 0 && std.bytes.find_byte_opt(by, o.note) is .Some(_) { fail csv_clash("COMMENT", "DELIMITER") }
+    if o.none != "" {
+        let s: [u8] = o.none
+        if o.by != "" && o.none.contains(o.by) { fail csv_clash("DELIMITER", "NULL") }
+        if o.quote != 0 && std.bytes.find_byte_opt(s, o.quote) is .Some(_) { fail csv_clash("QUOTE", "NULL") }
+        if !(!strict && s.len == 2 && s[0] == o.esc && s[1] != 0) && o.esc != 0 && std.bytes.find_byte_opt(s, o.esc) is .Some(_) { fail csv_clash("ESCAPE", "NULL") }
+    }
+    if (o.prefix == "") != (o.suffix == "") { fail bind_err("COPY ... (FORMAT CSV) must have both PREFIX and SUFFIX, or none at all") }
+    if o.prefix != "" && opts.find_index({ x => x.0 == "header" }) is .Some(_) && o.header { fail bind_err("COPY ... (FORMAT CSV)'s HEADER cannot be combined with PREFIX/SUFFIX") }
+    .Some(o)
+}
+/// How a file is packed that shall be written, by what is asked for and its name.
+fn packed_how(how: str, path: str) -> str fails { Err } {
+    match how {
+        "gzip" | "zstd" => how.clone(),
+        "none" | "uncompressed" => "",
+        "auto" | "auto_detect" | "infer" => if low(path).ends_with(".gz") { "gzip" } else if low(path).ends_with(".zst") { "zstd" } else { "" },
+        _ => fail bind_err("Unrecognized file compression type \"$how\""),
+    }
+}
+/// Reads COPY's options when it writes JSON.
+fn json_opts(mut cx: Cx, opts: Vec<(str, Expr)>, path: str) -> Csv needs { Store } fails { Err } {
+    let o = Csv { json: true, header: false }
+    let how = "auto"
+    for (name, e) in opts {
+        match name {
+            "format" => {}
+            "use_tmp_file" | "overwrite" | "overwrite_or_ignore" | "preserve_order" => { let _ = json_option(mut cx, e, name)? }
+            "file_extension" => { let _ = json_said(mut cx, e, name)? }
+            "array" => {
+                let c = eval_const(cast_to(e_const(json_option(mut cx, e, name)?), t_bool())?)?
+                if c.b[0] != 0 {
+                    o.prefix = "[\n\t"
+                    o.suffix = "\n]\n"
+                    o.line = ",\n\t"
+                }
+            }
+            "dateformat" | "date_format" => { o.day = json_said(mut cx, e, name)? }
+            "timestampformat" | "timestamp_format" => { o.time = json_said(mut cx, e, name)? }
+            "compression" => { how = low(json_said(mut cx, e, name)?) }
+            "partition_by" | "per_thread_output" | "file_size_bytes" | "filename_pattern" | "append" | "return_files" | "return_stats" | "write_partition_columns" | "write_empty_file" | "hive_file_pattern" | "return_column_types" => {
+                fail unsupported("COPY .. TO option $name for JSON files")
+            }
+            "encoding" => fail bad_input("Option \"encoding\" is not supported for writing - only for reading"),
+            _ => fail bind_err("Unknown option for COPY ... TO ... (FORMAT JSON): ${quote(name)}."),
+        }
+    }
+    // What is wrong with a form is said before anything is written.
+    for f in [o.day.clone(), o.time.clone()] { if f != "" {
+        let r = Vec.new()
+        push_strftime(mut r, f, 0, .Ts, Env.utc())?
+    } }
+    o.how = packed_how(how, path)?
+    o
+}
+fn json_option(mut cx: Cx, e: Expr, name: str) -> Col needs { Store } fails { Err } {
+    let c = option_value(mut cx, e)?
+    if !c.is_ok(0) { fail bind_err("COPY (FORMAT JSON) parameter \"$name\" cannot be NULL.") }
+    c
+}
+fn json_said(mut cx: Cx, e: Expr, name: str) -> str needs { Store } fails { Err } {
+    let c = json_option(mut cx, e, name)?
+    if c.ty.k != .Str { fail bind_err("COPY (FORMAT JSON) parameter \"$name\" expects a VARCHAR argument, but got ${c.ty.show()}.") }
+    c.text(0)
+}
+/// Values whose days and times are texts as the options want them, however deep they stand.
+fn as_said(c: Col, o: Csv, env: Env) -> Col needs { Store } fails { Err } {
+    let how = if c.ty.k == .Date { o.day.clone() } else if c.ty.k == .TsTz || c.ty.k == .TzNs || c.ty.k == .Ts || c.ty.k == .TsNs { o.time.clone() } else { "" }
+    if how != "" { return eval_col(bind_fn("strftime", [e_ref(0, c.ty), e_str(how)])?, Chunk { n: c.n, cols: [c.clone()] }, env)?.flat() }
+    if !timely(c.ty) { return c.clone() }
+    let r = c.clone().flat()
+    for i in 0..r.kids.len() {
+        let k = as_said(r.kids[i], o, env)?
+        r.ty.kids[i] = k.ty.clone()
+        r.kids[i] = move k
+    }
+    r
+}
+/// Whether days or times stand in values of a type.
+fn timely(t: Type) -> bool { t.k == .Date || t.k == .TsTz || t.k == .TzNs || t.k == .Ts || t.k == .TsNs || t.kids.find_index({ x => timely(x) }) is .Some(_) }
+/// What an option of COPY says: one value, which may stand in parentheses or a list.
+fn option_value(mut cx: Cx, e: Expr) -> Col needs { Store } fails { Err } {
+    cx.scopes.push(Scope { fields: [] })
+    let r = try { eval_const(bind_over(mut cx, [], e)?)? }
+    let _ = cx.scopes.try_pop()
+    let c = r?
+    while c.ty.k == .List && c.is_ok(0) && c.kids[0].n == 1 || c.ty.k == .Struct && c.is_ok(0) && c.kids.len() == 1 {
+        let k = c.kids[0].slice(0, 1).flat()
+        c = move k
+    }
+    c
+}
+fn option_text(mut cx: Cx, e: Expr, name: str) -> str needs { Store } fails { Err } {
+    let c = option_value(mut cx, e)?
+    if !c.is_ok(0) { return "" }
+    if c.ty.k == .List || c.ty.k == .Struct { fail bind_err("$name expects a single argument as a string value") }
+    if c.ty.k != .Str { fail bind_err("$name expects a string argument!") }
+    c.text(0)
+}
+fn option_byte(mut cx: Cx, e: Expr, name: str) -> u8 needs { Store } fails { Err } {
+    let s = option_text(mut cx, e, name)?
+    if s.len() > 1 { fail bad_input("The $name option cannot exceed a size of 1 byte.") }
+    if s == "" { 0 } else { s.byte(0) }
+}
+fn option_on(mut cx: Cx, e: Expr, name: str) -> bool needs { Store } fails { Err } {
+    let c = option_value(mut cx, e)?
+    if !c.is_ok(0) { fail bind_err("$name expects a non-null boolean value (e.g. TRUE or 1)") }
+    if c.ty.k == .Float || c.ty.k == .Dec { fail bind_err("$name expects a boolean value (e.g. TRUE or 1)") }
+    let b = eval_const(cast_to(e_const(move c), t_bool())?)?
+    b.b[0] != 0
+}
+/// Names of columns: `a`, `(a, b)` or `['a', 'b']`.
+fn option_names(mut cx: Cx, e: Expr, name: str) -> Vec<str> needs { Store } fails { Err } {
+    if e.k == .Col && e.path.len() == 1 { return [e.path[0].clone()] }
+    if e.str_const() is .Some(s) { return [s.clone()] }
+    let out: Vec<str> = []
+    if e.k == .Func && (e.name == "row" || e.name == "list_value") {
+        for k in e.kids { if k.k == .Col && k.path.len() == 1 { out.push(k.path[0].clone()) } else { out.push(option_text(mut cx, k, name)?) } }
+    }
+    if out.len() == 0 { fail bind_err("$name expects a column list or * as parameter") }
+    out
+}
+
+/// A query whose days and times are texts already, as the options want them.
+fn csv_shaped(move p: Plan, o: Csv) -> Plan fails { Err } {
+    if o.day == "" && o.time == "" { return p }
+    let fields = p.fields.clone()
+    let q = plan_1(.Project, move p)
+    q.path = ""
+    for i in 0..fields.len() {
+        let e = e_ref(i, fields[i].ty)
+        let how = if fields[i].ty.k == .Date { o.day.clone() } else if fields[i].ty.k == .TsTz || fields[i].ty.same(t_k(.Ts)) { o.time.clone() } else { "" }
+        if how != "" {
+            q.exprs.push(bind_fn("strftime", [move e, e_str(how)])?)
+            q.fields[i].ty = t_str()
+        } else { q.exprs.push(move e) }
+    }
+    q
+}
+
+/// How the values of one column are written: `sure` when nothing in them can need quotes.
+struct CsvCol { sure: bool, force: bool }
+
+fn write_csv(mut q: Cursor, names: Vec<str>, path: str, o: Csv, env: Env) -> u64 needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    let own = free_names(names)
+    let force: Vec<bool> = Vec.filled(own.len(), o.every)
+    for n in o.forced {
+        let .Some(i) = own.find_index({ x => eq_ci(x, n) }) else { fail bind_err("\"force_quote\" expected to find $n, but it was not found in the table") }
+        force[i] = true
+    }
+    let cols: Vec<CsvCol> = []
+    // Numbers and times have none of these bytes unless somebody separates values by one of theirs.
+    let odd = o.none != ""
+    odd = odd || o.by == "" || in_number(o.by.byte(0))
+    odd = odd || in_number(o.quote) || in_number(o.note)
+    for i in 0..own.len() {
+        let easy = match q.types[i].k { .Bool | .Int | .Huge | .UHuge | .Float | .Dec | .Date | .Time | .Ts | .TsNs | .Uuid => true, _ => false }
+        cols.push(CsvCol { sure: easy && !odd && !force[i], force: force[i] })
+    }
+    let (fd, temp) = new_file(path)?
+    let done = try { csv_rows_out(mut q, own, cols, path, fd, o, env)? }
+    set_file(path, move fd, temp, done)?
+}
+fn in_number(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '+' || b == '-' || b == '.' || b == ':' || b == ' ' || b == '(' || b == ')' }
+
+fn csv_rows_out(mut q: Cursor, names: Vec<str>, cols: Vec<CsvCol>, path: str, fd: std.os.Fd, o: Csv, env: Env) -> u64 needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    let out: Vec<u8> = []
+    out.push_str(o.prefix)
+    // Lines are told apart by what stands between them, and the last one ends with it, too, unless there is a suffix.
+    let some = false
+    if o.header {
+        for i in 0..names.len() {
+            if i > 0 { out.push_str(o.by) }
+            push_field(mut out, names[i], cols[i].force, o)
+        }
+        some = true
+    }
+    // What stands before the value of every column.
+    let keys: Vec<str> = []
+    if o.json { for i in 0..names.len() {
+        let k: Vec<u8> = []
+        k.push(if i == 0 { '{' } else { ',' })
+        json_quote(mut k, names[i])
+        k.push(':')
+        keys.push(std.text.from_utf8_lossy(k))
+    } }
+    let rows: u64 = 0
+    let last: u64 = 0
+    let over = false
+    while !over {
+        env.hear(mut last)?
+        // As many chunks at once as there are threads.
+        let wait: Vec<(Chunk, bool)> = []
+        let held: u64 = 0
+        while !over && wait.len() < q.r.threads.max_with(1) && held < WIDE * 2 {
+            if q.next()? is .Some(c) {
+                if c.n == 0 { continue }
+                held += c.bytes()
+                rows += c.n
+                wait.push((move c, some))
+                some = true
+            } else { over = true }
+        }
+        if wait.len() == 0 { break }
+        if out.len() > 0 { put(path, fd, packed_as(o.how, move out))? }
+        out = []
+        for b in par_map(wait, { w => at_work(); try rows_text(w.0, w.1, cols, keys, o, env) }) { match b {
+            .Ok(x) => put(path, fd, x)?,
+            .Err(e) => fail e.clone(),
+        } }
+    }
+    if o.suffix != "" { out.push_str(o.suffix) } else if some { out.push_str(o.line) }
+    if out.len() > 0 || o.how != "" { put(path, fd, packed_as(o.how, move out))? }
+    rows
+}
+fn packed_as(how: str, move b: Vec<u8>) -> Vec<u8> {
+    match how {
+        "gzip" => std.compress.gzip.compress(b),
+        "zstd" => std.compress.zstd.compress(b),
+        _ => b,
+    }
+}
+/// The rows of a chunk with what stands between lines, and before the first one, too, if `more`; packed as the file is.
+fn csv_lines(c: Chunk, more: bool, cols: Vec<CsvCol>, o: Csv, env: Env) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(c.n * c.cols.len() * 8)
+    let one: Vec<u8> = []
+    for i in 0..c.n {
+        if i > 0 || more { out.push_str(o.line) }
+        for k in 0..c.cols.len() {
+            if k > 0 { out.push_str(o.by) }
+            let x = c.cols[k]
+            if !x.is_ok(i) { out.push_str(o.none) } else if cols[k].sure { push_val(mut out, x, i, env) } else if x.ty.k == .Str || x.ty.k == .Json { push_field(mut out, x.str_at(i), cols[k].force, o) } else {
+                one.clear()
+                push_val(mut one, x, i, env)
+                push_field(mut out, one, cols[k].force, o)
+            }
+        }
+    }
+    packed_as(o.how, move out)
+}
+fn rows_text(c: Chunk, more: bool, cols: Vec<CsvCol>, keys: Vec<str>, o: Csv, env: Env) -> Vec<u8> needs { Store } fails { Err } { if o.json { json_lines(c, more, keys, o, env)? } else { csv_lines(c, more, cols, o, env) } }
+/// The same as JSON objects.
+fn json_lines(c: Chunk, more: bool, keys: Vec<str>, o: Csv, env: Env) -> Vec<u8> needs { Store } fails { Err } {
+    let out: Vec<u8> = Vec.with_capacity(c.n * c.cols.len() * 16)
+    let shown = o.day != "" || o.time != ""
+    let cols: Vec<Col> = []
+    for x in c.cols { cols.push(if shown { as_said(x, o, env)? } else { x.clone() }) }
+    for i in 0..c.n {
+        if i > 0 || more { out.push_str(o.line) }
+        for k in 0..cols.len() {
+            out.push_str(keys[k])
+            push_json(mut out, cols[k], i, env)
+        }
+        out.push('}')
+    }
+    packed_as(o.how, move out)
+}
+/// Whether text needs quotes to be read back as it is.
+fn needs_quotes(s: [u8], o: Csv) -> bool {
+    let none: [u8] = o.none
+    if std.slice.eq(s, none) { return true }
+    let by: u8 = if o.by == "" { 0 } else { o.by.byte(0) }
+    for b in s { if b == by || b == o.quote || b == '\n' || b == '\r' || b == o.note && b != 0 { return true } }
+    false
+}
+fn push_field(mut out: Vec<u8>, s: [u8], force: bool, o: Csv) {
+    if o.quote == 0 || !force && !needs_quotes(s, o) {
+        out.push_bytes(s)
+        return
+    }
+    out.push(o.quote)
+    for b in s {
+        if o.esc != 0 && (b == o.quote || b == o.esc) { out.push(o.esc) }
+        out.push(b)
+    }
+    out.push(o.quote)
+}

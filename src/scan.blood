@@ -1,0 +1,1077 @@
+namespace monodons
+
+// Reading Parquet columns into `Col`s.
+
+/// What is known about a file before reading its rows. `inside` marks a table the engine keeps itself, whose columns are
+/// in `mem` and whose groups have `sizes` rows.
+pub struct FileMeta { fields: Vec<Field>, rows: u64, size: u64, meta: Footer, inside: bool = false, sizes: Vec<u64> = [], mem: Vec<MemCol> = [], path: str = "" }
+
+pub fn FileMeta.groups(m: FileMeta) -> u64 { if m.inside { m.sizes.len() } else { m.meta.groups.len() } }
+pub fn FileMeta.group_rows(m: FileMeta, g: u64) -> u64 { if m.inside { m.sizes[g] } else { m.meta.groups[g].rows } }
+/// The last three fields of every file are not stored in it: the place of each row, the file's name, and which of the files read
+/// it is, which for one alone is the first. Queries see them only when they ask, and those of a table in memory never do.
+const ROW_NUMBER: str = "file_row_number"
+const FILE_NAME: str = "filename"
+const FILE_INDEX: str = "file_index"
+fn FileMeta.place_at(m: FileMeta) -> u64 { if m.inside { m.mem.len() } else { m.meta.nodes.len() } }
+fn FileMeta.is_place(m: FileMeta, i: u64) -> bool { i == m.place_at() }
+/// Whether the file does not hold column `i`.
+fn FileMeta.is_made(m: FileMeta, i: u64) -> bool { i >= m.place_at() }
+/// What such a column says for all rows of the file.
+fn FileMeta.same_for_all(m: FileMeta, i: u64) -> Col {
+    if i == m.place_at() + 1 {
+        let c = Col.new(t_str())
+        c.push_s(m.path)
+        return c
+    }
+    let c = Col.new(t_uint(64))
+    c.push_i(0)
+    c
+}
+/// The place of a group's first row.
+fn FileMeta.first_row(m: FileMeta, g: u64) -> i64 {
+    let n: u64 = 0
+    for k in 0..g { n += m.group_rows(k) }
+    n.to_i64()
+}
+/// How many nulls a column has in a group, and its smallest and largest value; each empty when not known.
+fn FileMeta.range(m: FileMeta, g: u64, i: u64) -> (Option<u64>, Option<Col>, Option<Col>) {
+    if m.is_place(i) {
+        let lo = Col.new(t_big())
+        lo.push_i(m.first_row(g))
+        let hi = Col.new(t_big())
+        hi.push_i(m.first_row(g) + m.group_rows(g).to_i64() - 1)
+        return (.Some(0), .Some(lo), .Some(hi))
+    }
+    if m.is_made(i) { return (.Some(0), .Some(m.same_for_all(i)), .Some(m.same_for_all(i))) }
+    if m.inside {
+        let c = m.mem[i]
+        if !c.lo.is_ok(g) || !c.hi.is_ok(g) { return (.Some(c.nulls[g]), .None, .None) }
+        return (.Some(c.nulls[g]), .Some(c.lo.slice(g, g + 1)), .Some(c.hi.slice(g, g + 1)))
+    }
+    let n = m.meta.nodes[i]
+    if n.leaf < 0 || n.rep > 0 || n.odd != "" { return (.None, .None, .None) }
+    if n.ty.k == .Null { return (.Some(m.group_rows(g)), .None, .None) }
+    let p = m.meta.groups[g].parts[n.leaf.to_u64()]
+    // More nulls than rows is no number of nulls.
+    let nulls: Option<u64> = if p.nulls >= 0 && p.nulls.to_u64() <= m.group_rows(g) { .Some(p.nulls.to_u64()) } else { .None }
+    let ty = m.fields[i].ty
+    if !p.bounds || (ty.k == .Int && ty.s == 0) { return (nulls, .None, .None) }
+    let (lo, hi) = (stat_col(p.lo, m.meta.schema[n.el], ty), stat_col(p.hi, m.meta.schema[n.el], ty))
+    // Whoever compared with NaN on the way does not know either end.
+    let odd = false
+    if lo is .Some(c) { odd = is_nan_at(c, 0) }
+    if hi is .Some(c) { odd = odd || is_nan_at(c, 0) }
+    if odd { return (nulls, .None, .None) }
+    (nulls, move lo, move hi)
+}
+
+/// Whether the bounds of a group are values it has. Those of long texts may be cut short.
+fn FileMeta.exact(m: FileMeta, g: u64, i: u64) -> bool { m.inside || m.is_made(i) || m.meta.groups[g].parts[m.meta.nodes[i].leaf.to_u64()].exact }
+
+fn pq_err(path: str, e: parquet.Error) -> Err { Err { kind: "IO", msg: "Invalid Parquet file '${bare(path)}': ${if e is .UnsupportedSchema { msg } { msg.clone() } else { "$e" }}" } }
+
+/// How much of a file's end to ask for first. Most footers fit, which saves a round trip.
+const TAIL: u64 = 65536
+
+pub fn read_meta(path: str) -> FileMeta needs { Store } fails { Err } { meta_of(path, false)? }
+fn meta_of(path: str, all: bool) -> FileMeta needs { Store } fails { Err } {
+    let t = Store.tail(path, TAIL)?
+    let n = t.bytes.len()
+    if n < 12 { fail Err { kind: "IO", msg: "'${bare(path)}' is not a Parquet file" } }
+    let b: [u8] = t.bytes
+    if b[n - 4] != 'P' || b[n - 3] != 'A' || b[n - 2] != 'R' || b[n - 1] != '1' { fail Err { kind: "Invalid Input", msg: "No magic bytes found at end of file '${bare(path)}'" } }
+    let len = std.bytes.load_u32_le(b, n - 8).to_u64()
+    if len + 8 > t.size { fail Err { kind: "Invalid Input", msg: "Footer length error in file '${bare(path)}'" } }
+    let rest: Vec<u8> = if len + 8 <= n { [] } else { Store.read(path, t.size - 8 - len, len)? }
+    let foot: [u8] = if len + 8 <= n { b[n - 8 - len..n - 8] } else { rest }
+    let meta = try { read_footer(foot, all)? } catch { e => fail pq_err(path, e) }
+    // Callers recognize an empty schema by this message.
+    if meta.schema.len() < 2 { fail Err { kind: "Invalid Input", msg: "Failed to read Parquet file '${bare(path)}': Need at least one non-root column in the file" } }
+    match (try meta.shape()) {
+        .Ok(_) => {}
+        .Err(e) => fail Err { kind: e.kind.clone(), msg: "Invalid Parquet file '${bare(path)}': ${e.msg}" },
+    }
+    // Use the same message after decoding a schema with no columns.
+    if meta.nodes.len() == 0 { fail Err { kind: "Invalid Input", msg: "Failed to read Parquet file '${bare(path)}': Need at least one non-root column in the file" } }
+    let fields: Vec<Field> = []
+    for n in meta.nodes { fields.push(Field { name: if n.name == "" { "C${fields.len()}" } else { n.name.clone() }, ty: n.ty.clone() }) }
+    fields.push(Field { name: ROW_NUMBER, ty: t_big(), secret: true })
+    fields.push(Field { name: FILE_NAME, ty: t_str(), secret: true })
+    fields.push(Field { name: FILE_INDEX, ty: t_uint(64), secret: true })
+    FileMeta { fields, rows: meta.rows, size: t.size, meta, path: near_path(path) }
+}
+
+
+/// Buffers a worker reuses from page to page.
+pub struct Scratch {
+    /// A column chunk as it is in the file, and a page of it as it was before it was compressed. Only ever as large as the largest so far.
+    raw: Vec<u8> = []
+    page: Vec<u8> = []
+    ok: Vec<u8> = []
+    codes: Vec<u32> = []
+    ints: Vec<i64> = []
+    floats: Vec<f64> = []
+    /// Which of a page's values each wanted row has.
+    from: Vec<u32> = []
+    more: Vec<i64> = []
+    plain: Vec<u8> = []
+    /// Rows that meet a condition.
+    rows: Vec<u32> = []
+    /// For how many more rows each condition of pipe `pipe` is not worth a test: see `GroupRead.scan`.
+    pass: Vec<u64> = []
+    pipe: u64 = 0
+    /// What the first key of an order has to meet, see `Best.bar`.
+    bar: Option<Here> = .None
+    /// Made by the first page that needs it.
+    zstd: Vec<std.compress.zstd.DecompressScratch> = []
+}
+/// Lets go of buffers that are too large to keep while the rows are worked on. Making them anew costs little next to filling them.
+fn Scratch.trim(mut sc: Scratch) {
+    if sc.raw.len() > 262144 { sc.raw = [] }
+    if sc.page.len() > 262144 { sc.page = [] }
+    if sc.plain.len() > 262144 { sc.plain = [] }
+    if sc.rows.len() > 65536 { sc.rows = [] }
+}
+pub fn Scratch.new() -> Scratch { Scratch {} }
+
+struct Dict { i: Vec<i64> = [], hi: Vec<i64> = [], f: Vec<f64> = [], off: Vec<u32> = [], b: Vec<u8> = [], n: u64 = 0 }
+
+/// What a physical value needs to become the column's own unit, 0 or less for a time in UTC, which gets its zone too: 0 for nanoseconds. `tens` is the scale of a decimal too long for DECIMAL, which is
+/// a DOUBLE instead, and otherwise below zero.
+struct Leaf { p: parquet.PhysicalType, width: u64, mul: i64, uuid: bool = false, tens: i64 = -1 }
+fn leaf_of(s: Elem) -> Leaf {
+    let ms = s.unit == 1 || (s.unit == 0 && (s.conv == 9 || s.conv == 7))
+    let p: parquet.PhysicalType = if (try parquet.physical_type_from_i32(s.phys.to_i32())) is .Ok(x) { x } else { .Int32 }
+    let mul: i64 = if ms { 1000 } else { 1 }
+    Leaf { p, width: s.len, mul: if s.logical != 7 || !s.utc { mul } else if s.unit == 3 { 0 } else { 0 - mul }, uuid: s.logical == 14 && s.phys == 7, tens: if s.conv == 5 && s.prec > 38 && !(s.logical == 15 && s.len == 2) { s.scale } else { -1 } }
+}
+
+/// The infinities are the same number in every unit.
+fn in_micros(v: i64, mul: i64) -> i64 fails { parquet.Error } {
+    if mul == 1 || v == INF_US || v == 0 - INF_US { return v }
+    if mul <= 0 {
+        let day = if mul == 0 { DAY_US * 1000 } else { DAY_US / (0 - mul) }
+        // What is past a day is a time of another one.
+        let t = if v < 0 || v > day { mod_floor(v, day) } else { v }
+        return zoned_time(if mul == 0 { t / 1000 } else { t * (0 - mul) }, 0)
+    }
+    if v > INF_US / mul || v < 0 - INF_US / mul { fail .Overflow }
+    v * mul
+}
+
+/// Levels of a nested column, each at most `most`.
+fn read_many(s: [u8], n: u64, most: u64, mut codes: Vec<u32>, mut out: Vec<u8>) fails { parquet.Error } {
+    let bits: u64 = 0
+    while (1u64 << bits) <= most { bits += 1 }
+    let _ = parquet.decode_rle_u32(s, bits, n, mut codes)?
+    out.clear()
+    for x in codes {
+        if x.to_u64() > most { fail .InvalidRle }
+        out.push(x.to_u8())
+    }
+    if out.len() != n { fail .Truncated }
+}
+
+/// One byte per value: whether it is present. Returns how many are, and leaves `out` empty if all of them are.
+@overflow(wrap)
+fn read_levels(s: [u8], n: u64, mut out: Vec<u8>) -> u64 fails { parquet.Error } {
+    out.clear()
+    let at: u64 = 0
+    let good: u64 = 0
+    let to: u64 = 0
+    while to < n {
+        let (h, p) = parquet.read_uleb128(s, at)?
+        at = p
+        if h & 1 == 0 {
+            if at >= s.len { fail .Truncated }
+            let v: u8 = if s[at] != 0 { 1 } else { 0 }
+            at += 1
+            let k = (h >> 1).min_with(n - to)
+            if k == 0 { fail .InvalidRle }
+            // As long as nothing is missing there is nothing to write down.
+            if v == 0 && out.len() == 0 { out.resize_u8(n + 8, 1) }
+            if v == 0 { std.slice.fill(mut out.slice_mut(to, to + k), 0) }
+            to += k
+            good += k * v.to_u64()
+        } else {
+            let groups = h >> 1
+            if groups == 0 || groups > s.len - at { fail .InvalidRle }
+            if out.len() == 0 { out.resize_u8(n + 8, 1) }
+            for _ in 0..groups.min_with((n - to + 7) / 8) {
+                let b = s[at].to_u64()
+                at += 1
+                // Each bit to a byte of its own.
+                let x = ((((b * 0x0101010101010101) & 0x8040201008040201) + 0x7F7F7F7F7F7F7F7F) >> 7) & 0x0101010101010101
+                {
+                    let eight = out.slice_mut(to, to + 8)
+                    std.bytes.store_u64_le_slice(mut eight, 0, x)
+                }
+                let k = (n - to).min_with(8)
+                good += (b & ((1 << k) - 1)).popcount()
+                to += k
+            }
+        }
+    }
+    if out.len() > 0 { out.truncate(n) }
+    if good == n { out.clear() }
+    good
+}
+
+fn be_int(b: [u8]) -> I128 {
+    let neg = b.len > 0 && b[0] >= 128
+    let v = I128 { lo: if neg { 0xFFFFFFFFFFFFFFFF } else { 0 }, hi: if neg { -1 } else { 0 } }
+    for x in b { v = I128 { lo: (v.lo << 8) | x.to_u64(), hi: (v.hi << 8) | (v.lo >> 56).to_i64() } }
+    v
+}
+/// Whether a whole number, highest byte first, takes no more than `w` bytes.
+fn fits_in(b: [u8], w: u64) -> bool {
+    if b.len <= w { return true }
+    let sign: u8 = if b[0] >= 128 { 255 } else { 0 }
+    for x in b[0..b.len - w] { if x != sign { return false } }
+    (b[b.len - w] >= 128) == (sign == 255)
+}
+/// The bytes DuckDB has for a DECIMAL.
+fn dec_room(ty: Type) -> u64 { if ty.p <= 4 { 2 } else if ty.p <= 9 { 4 } else if ty.p <= 18 { 8 } else { 16 } }
+/// The whole number in the `w` bytes at `at`, highest first, which has to fit in `room` bytes.
+@inline(always)
+@overflow(wrap)
+fn dec_at(b: [u8], at: u64, w: u64, room: u64) -> I128 fails { parquet.Error } {
+    let end = at + w
+    if w > 16 || end < 16 {
+        let x = b[at..end]
+        if !fits_in(x, room) { fail .Overflow }
+        return be_int(x)
+    }
+    let low = std.bytes.load_u64_be(b, end - 8)
+    // The bytes before it belong to another value and are shifted out.
+    let v = if w > 8 {
+        let gone = ((16 - w) * 8).to_i64()
+        I128 { lo: low, hi: (std.bytes.load_u64_be(b, end - 16).to_i64() << gone) >> gone }
+    } else {
+        let gone = ((8 - w) * 8).to_i64()
+        let x = (low.to_i64() << gone) >> gone
+        I128 { lo: x.to_u64(), hi: x >> 63 }
+    }
+    if room < w {
+        let x = v.lo.to_i64()
+        if v.hi != x >> 63 || (x >> (room * 8 - 1).to_i64()) != x >> 63 { fail .Overflow }
+    }
+    v
+}
+/// A decimal of any length as a DOUBLE.
+fn wide_dec(b: [u8], scale: i64) -> f64 {
+    let v = 0.0
+    let neg = b.len > 0 && b[0] >= 128
+    let at: u64 = 0
+    while at < b.len {
+        let to = (at + 8).min_with(b.len)
+        let w: u64 = 0
+        for x in b[at..to] { w = (w << 8) | (if neg { x ^ 255 } else { x }).to_u64() }
+        v = v * (if to - at == 8 { 18446744073709551616.0 } else { (1u64 << ((to - at) * 8)).to_f64() }) + w.to_f64()
+        at = to
+    }
+    if neg { 0.0 - (v + 1.0) / std.f64.pow(10.0, scale.to_f64()) } else { v / std.f64.pow(10.0, scale.to_f64()) }
+}
+/// The number in two bytes of a FLOAT16.
+fn half(x: u16) -> f64 {
+    let e = ((x >> 10) & 31).to_i64()
+    let m = (x & 1023).to_f64()
+    let v = if e == 31 { if m == 0.0 { std.f64.INFINITY } else { std.f64.NAN } } else if e == 0 { m / 16777216.0 } else { (1024.0 + m) * std.f64.pow(2.0, (e - 25).to_f64()) }
+    if x >= 32768 { -v } else { v }
+}
+/// Writes the `n` values of a page again as PLAIN ones.
+fn as_plain(enc: parquet.Encoding, b: [u8], n: u64, lf: Leaf, mut a: Vec<i64>, mut c: Vec<i64>, mut out: Vec<u8>) fails { parquet.Error } {
+    out.clear()
+    if n == 0 { return }
+    let own = lf.p == .ByteArray
+    if enc == .ByteStreamSplit {
+        // First every value's first byte, then every second one …
+        let w: u64 = match lf.p { .Int32 | .Float => 4, .Int64 | .Double => 8, .FixedLenByteArray => lf.width, _ => fail .UnsupportedEncoding { code: 9 } }
+        if w == 0 || b.len / w < n { fail .Truncated }
+        let step = b.len / w
+        out.resize_u8(n * w, 0)
+        for j in 0..w { for k in 0..n { out[k * w + j] = b[j * step + k] } }
+        return
+    }
+    if !own && lf.p != .FixedLenByteArray { fail .UnsupportedEncoding { code: parquet.encoding_code(enc) } }
+    let at: u64 = 0
+    // How much each value shares with the one before it.
+    if enc == .DeltaByteArray { at = parquet.decode_delta_binary_packed_i64(b, n, true, mut a)? }
+    at += parquet.decode_delta_binary_packed_i64(b[at..b.len], n, true, mut c)?
+    let from: u64 = 0
+    let had: u64 = 0
+    for k in 0..n {
+        if c[k] < 0 || c[k].to_u64() > b.len - at { fail .Truncated }
+        let len = c[k].to_u64()
+        let same: u64 = 0
+        if enc == .DeltaByteArray {
+            if a[k] < 0 || a[k].to_u64() > had { fail .InvalidDelta }
+            same = a[k].to_u64()
+        }
+        // A few bytes can stand for a lot of text.
+        if out.len() > 2147483648 { fail .SizeLimit }
+        if own { out.push_u32_le((same + len).to_u32()) } else if same + len != lf.width { fail .InvalidPage }
+        let to = out.len()
+        out.resize_u8(to + same, 0)
+        out.copy_within(to, from, same)
+        out.push_bytes(b[at..at + len])
+        at += len
+        from = to
+        had = same + len
+    }
+}
+fn int96(b: [u8], at: u64) -> i64 fails { parquet.Error } {
+    let day = std.bytes.load_u32_le(b, at + 8).to_i64() - 2440588
+    let .Some(us) = day_and(day, std.bytes.load_i64_le(b, at) / 1000) else { fail .Overflow }
+    us
+}
+
+/// Reads `n` PLAIN values.
+@overflow(wrap)
+fn read_plain(b: [u8], n: u64, lf: Leaf, ty: Type, mut d: Dict) fails { parquet.Error } {
+    d.n = n
+    d.i.clear()
+    d.hi.clear()
+    d.f.clear()
+    d.b.clear()
+    d.off.clear()
+    match lf.p {
+        .Boolean => {
+            if b.len * 8 < n { fail .Truncated }
+            for k in 0..n { d.i.push(((b[k / 8] >> (k % 8).to_u8()) & 1).to_i64()) }
+        }
+        .Int32 => {
+            if b.len / 4 < n { fail .Truncated }
+            d.i.reserve(n)
+            if ty.k == .Int && ty.s == 0 { for k in 0..n { d.i.push(std.bytes.load_u32_le(b, k * 4).to_i64()) } } else { for k in 0..n { d.i.push(std.bytes.load_i32_le(b, k * 4).to_i64()) } }
+            if lf.mul != 1 { for v in mut d.i { v = in_micros(v, lf.mul)? } }
+        }
+        .Int64 => {
+            if b.len / 8 < n { fail .Truncated }
+            d.i.reserve(n)
+            for k in 0..n { d.i.push(std.bytes.load_i64_le(b, k * 8)) }
+            if lf.mul != 1 { for v in mut d.i { v = in_micros(v, lf.mul)? } }
+        }
+        .Int96 => {
+            if b.len / 12 < n { fail .Truncated }
+            for k in 0..n { d.i.push(int96(b, k * 12)?) }
+        }
+        .Float => {
+            if b.len / 4 < n { fail .Truncated }
+            for k in 0..n { d.f.push(std.f32.from_bits(std.bytes.load_u32_le(b, k * 4)).to_f64()) }
+        }
+        .Double => {
+            if b.len / 8 < n { fail .Truncated }
+            d.f.reserve(n)
+            for k in 0..n { d.f.push(std.f64.from_bits(std.bytes.load_u64_le(b, k * 8))) }
+        }
+        .ByteArray | .FixedLenByteArray => {
+            let fixed = lf.p == .FixedLenByteArray
+            let dec = ty.k == .Dec
+            let room = dec_room(ty)
+            let wide = ty.k == .Float
+            if ty.k == .Float && lf.tens < 0 {
+                if !fixed || lf.width != 2 || b.len / 2 < n { fail .Truncated }
+                for k in 0..n { d.f.push(half(std.bytes.load_u16_le(b, k * 2))) }
+                return
+            }
+            if ty.k == .Interval || lf.uuid {
+                if !fixed || lf.width != (if lf.uuid { 16 } else { 12 }) || b.len / lf.width < n { fail .Truncated }
+                if lf.uuid { d.off.push(0) }
+                for k in 0..n {
+                    let at = k * lf.width
+                    if lf.uuid {
+                        for q in 0..16u64 {
+                            if q == 4 || q == 6 || q == 8 || q == 10 { d.b.push('-') }
+                            d.b.push_hex(b[at + q].to_u64(), 2, .Lower)
+                        }
+                        d.off.push(place(d.b.len()))
+                    } else {
+                        d.i.push(std.bytes.load_u32_le(b, at + 8).to_i64() * 1000)
+                        d.hi.push(Iv { mo: std.bytes.load_i32_le(b, at), d: std.bytes.load_i32_le(b, at + 4), us: 0 }.pack())
+                    }
+                }
+                return
+            }
+            if !dec && !wide {
+                d.off.reserve(n + 1)
+                d.off.push(0)
+                if !fixed && b.len >= n * 4 { d.b.reserve(b.len - n * 4) }
+            }
+            let at: u64 = 0
+            for _ in 0..n {
+                let len = lf.width
+                if !fixed {
+                    if b.len - at < 4 { fail .Truncated }
+                    len = std.bytes.load_u32_le(b, at).to_u64()
+                    at += 4
+                }
+                if len > b.len - at { fail .Truncated }
+                if wide { d.f.push(wide_dec(b[at..at + len], lf.tens)) } else if dec {
+                    if !fits_in(b[at..at + len], room) { fail .Overflow }
+                    let v = be_int(b[at..at + len])
+                    d.i.push(v.lo.to_i64())
+                    d.hi.push(v.hi)
+                } else {
+                    d.b.push_bytes(b[at..at + len])
+                    d.off.push(place(d.b.len()))
+                }
+                at += len
+            }
+        }
+    }
+}
+
+// Values go straight to their place in a column that has room for all of them. Loops over slices become vector code,
+// which appending one value at a time does not.
+
+/// Copies up to 32 bytes at a time while both sides have room for that, whatever the length.
+@inline(always)
+@overflow(wrap)
+fn copy_text(b: [u8], at: u64, len: u64, mut to: [u8], p: u64) {
+    if len <= 32 && at + 32 <= b.len && p + 32 <= to.len { std.simd.u8x32.store(std.simd.u8x32.load(b, at), mut to, p) } else { let _ = std.slice.copy_bytes(mut to[p..p + len], b[at..at + len]) }
+}
+/// Reads PLAIN text: `off` gets where each row's text ends. `width` is the length of every value, or all ones when each states
+/// its own. Gives how many bytes that took.
+@overflow(wrap)
+fn text_in(b: [u8], ok: [u8], all: bool, good: u64, width: u64, mut off: [u32], mut out: Vec<u8>) -> u64 fails { parquet.Error } {
+    let own = width == 0xFFFFFFFFFFFFFFFF
+    if b.len > 0xFFFFFFFF || (own && b.len / 4 < good) { fail .Truncated }
+    let p = out.len()
+    let start = p
+    let at: u64 = 0
+    // First how long they are, so that there is room for all.
+    for k in 0..off.len {
+        if all || ok[k] != 0 {
+            let len = width
+            if own {
+                if b.len - at < 4 { fail .Truncated }
+                len = std.bytes.load_u32_le(b, at).to_u64()
+                at += 4
+            }
+            if len > b.len - at { fail .Truncated }
+            p += len
+            at += len
+        }
+        off[k] = p.to_u32()
+    }
+    let _ = place(p)
+    out.resize_u8(p, 0)
+    let to = out.slice_mut(0, p)
+    let from: u64 = 0
+    p = start
+    for k in 0..off.len { if all || ok[k] != 0 {
+        if own { from += 4 }
+        let len = off[k].to_u64() - p
+        copy_text(b, from, len, mut to, p)
+        p += len
+        from += len
+    } }
+    at
+}
+/// The same for a page that holds all of a column's text: the lengths between the values go, and each value moves down to
+/// the end of the one before it. Says where the last one ends. The first value starts at `first`.
+@overflow(wrap)
+fn text_here(mut b: [u8], first: u64, ok: [u8], all: bool, good: u64, width: u64, mut off: [u32]) -> u64 fails { parquet.Error } {
+    let own = width == 0xFFFFFFFFFFFFFFFF
+    if b.len > 0xFFFFFFFF || first > b.len || (own && (b.len - first) / 4 < good) { fail .Truncated }
+    let at = first
+    let p: u64 = 0
+    for k in 0..off.len {
+        if all || ok[k] != 0 {
+            let len = width
+            if own {
+                if b.len - at < 4 { fail .Truncated }
+                len = std.bytes.load_u32_le(b, at).to_u64()
+                at += 4
+            }
+            if len > b.len - at { fail .Truncated }
+            // With 32 bytes between the two places, writing that much at a time does not reach what is still to be read.
+            if len <= 256 && at - p >= 32 && at + len + 32 <= b.len {
+                let j: u64 = 0
+                while j < len {
+                    std.simd.u8x32.store(std.simd.u8x32.load(b, at + j), mut b, p + j)
+                    j += 32
+                }
+            } else { std.slice.copy_within(mut b, p, at, len) }
+            p += len
+            at += len
+        }
+        off[k] = p.to_u32()
+    }
+    p
+}
+/// The same for the values `from` names, in ascending order; all ones stands for null.
+@overflow(wrap)
+fn text_at(b: [u8], from: [u32], good: u64, width: u64, mut off: [u32], mut out: Vec<u8>) -> u64 fails { parquet.Error } {
+    let own = width == 0xFFFFFFFFFFFFFFFF
+    let at: u64 = 0
+    let next: u64 = 0
+    if !own && b.len / width.max_with(1) < good { fail .Truncated }
+    for k in 0..off.len {
+        let want = from[k].to_u64()
+        if want != SKIP.to_u64() {
+            if want >= good { fail .Truncated }
+            if own {
+                loop {
+                    if at > b.len || b.len - at < 4 { fail .Truncated }
+                    let len = std.bytes.load_u32_le(b, at).to_u64()
+                    at += 4
+                    if next == want {
+                        if len > b.len - at { fail .Truncated }
+                        out.push_bytes(b[at..at + len])
+                    }
+                    at += len
+                    next += 1
+                    if next > want { break }
+                }
+            } else { out.push_bytes(b[want * width..want * width + width]) }
+        }
+        off[k] = place(out.len())
+    }
+    if !own { return good * width }
+    while next < good {
+        if at > b.len || b.len - at < 4 { fail .Truncated }
+        at += 4 + std.bytes.load_u32_le(b, at).to_u64()
+        next += 1
+    }
+    at
+}
+/// PLAIN numbers of a fixed width.
+@overflow(wrap)
+fn ints_in(b: [u8], lf: Leaf, ty: Type, mut to: [i64]) fails { parquet.Error } {
+    let n = to.len
+    match lf.p {
+        .Boolean => {
+            if b.len * 8 < n { fail .Truncated }
+            for k in 0..n { to[k] = ((b[k / 8] >> (k % 8).to_u8()) & 1).to_i64() }
+        }
+        .Int32 => {
+            if b.len / 4 < n { fail .Truncated }
+            let s = b[0..n * 4]
+            if ty.k == .Int && ty.s == 0 { for k in 0..n { to[k] = std.bytes.load_u32_le(s, k * 4).to_i64() } } else { for k in 0..n { to[k] = std.bytes.load_i32_le(s, k * 4).to_i64() } }
+        }
+        .Int64 => {
+            if b.len / 8 < n { fail .Truncated }
+            let s = b[0..n * 8]
+            for k in 0..n { to[k] = std.bytes.load_i64_le(s, k * 8) }
+        }
+        .Int96 => {
+            if b.len / 12 < n { fail .Truncated }
+            for k in 0..n { to[k] = int96(b, k * 12)? }
+        }
+        _ => fail .UnsupportedEncoding { code: 0 },
+    }
+    if lf.mul != 1 { for k in 0..n { to[k] = in_micros(to[k], lf.mul)? } }
+}
+@overflow(wrap)
+fn floats_in(b: [u8], lf: Leaf, mut to: [f64]) fails { parquet.Error } {
+    let n = to.len
+    if lf.p == .Float {
+        if b.len / 4 < n { fail .Truncated }
+        let s = b[0..n * 4]
+        for k in 0..n { to[k] = std.f32.from_bits(std.bytes.load_u32_le(s, k * 4)).to_f64() }
+        return
+    }
+    if lf.p != .Double || b.len / 8 < n { fail .Truncated }
+    let s = b[0..n * 8]
+    for k in 0..n { to[k] = std.f64.from_bits(std.bytes.load_u64_le(s, k * 8)) }
+}
+/// `to[k] = from[at[k]]`, and `zero` for the rows `at` skips.
+@inline(always)
+fn pick_up<T: Copy>(from: [T], at: [u32], mut to: [T], zero: T) {
+    let ix = at[0..to.len]
+    for k in 0..to.len {
+        let x = ix[k].to_u64()
+        to[k] = if x < from.len { from[x] } else { zero }
+    }
+}
+/// Sees that every code names one of `n` entries.
+fn codes_fit(codes: [u32], n: u64) fails { parquet.Error } {
+    let most: u32 = 0
+    for x in codes { if x > most { most = x } }
+    if codes.len > 0 && most.to_u64() >= n { fail .InvalidDictionary }
+}
+
+/// The values of one leaf with the levels that place them. The levels are only there for nested columns.
+struct Raw { col: Col, defs: Vec<u8> = [], reps: Vec<u8> = [] }
+
+fn level_bytes(page: Vec<u8>, at: u64) -> u64 fails { parquet.Error } {
+    if page.len() < at + 4 { fail .Truncated }
+    let len = std.bytes.load_u32_le(page, at).to_u64()
+    if at + 4 + len > page.len() { fail .Truncated }
+    len
+}
+/// Turns levels into one byte per entry that says whether it has a value, keeping the levels in `defs`.
+fn keep_present(mut lv: Vec<u8>, most: u64, mut defs: Vec<u8>) -> u64 {
+    defs.append_copy(lv)
+    let good: u64 = 0
+    for x in mut lv {
+        x = if x.to_u64() == most { 1 } else { 0 }
+        good += x.to_u64()
+    }
+    good
+}
+
+fn level(v: Vec<u8>, i: u64) -> u64 { if v.len() == 0 { 0 } else { v[i].to_u64() } }
+
+/// Builds a column from its leaves. An entry belongs to a value of it when it starts no deeper than `rep` and what holds
+/// it is there, which level `def` tells.
+fn assemble(n: Node, raws: Vec<Raw>, mut next: u64, def: u64, rep: u64) -> Col fails { parquet.Error } {
+    let r = raws[next]
+    if n.leaf >= 0 {
+        next += 1
+        if r.defs.len() == 0 || def == 0 { return r.col.clone() }
+        let sel: Vec<u32> = []
+        for i in 0..r.col.n { if level(r.defs, i) >= def { sel.push(i.to_u32()) } }
+        return if sel.len() == r.col.n { r.col.clone() } else { r.col.take(sel) }
+    }
+    let c = Col { ty: n.ty.clone() }
+    let list = n.ty.phys() == .L
+    let good: Vec<u8> = []
+    let nulls = false
+    let count: u32 = 0
+    if list { c.off.push(0) }
+    for i in 0..r.col.n {
+        let d = level(r.defs, i)
+        let p = level(r.reps, i)
+        if p <= rep && d >= def {
+            if list && c.n > 0 { c.off.push(count) }
+            c.n += 1
+            let ok = d >= n.def
+            good.push(if ok { 1 } else { 0 })
+            if !ok { nulls = true }
+        }
+        if list && p <= rep + 1 && d >= n.each { count += 1 }
+    }
+    if list && c.n > 0 { c.off.push(count) }
+    if nulls { c.ok = move good }
+    for k in n.kids {
+        let kid = if list { assemble(k, raws, mut next, n.each, rep + 1)? } else { assemble(k, raws, mut next, def, rep)? }
+        // Each leaf has levels of its own, which only agree in a sound file.
+        if kid.n != (if list { count.to_u64() } else { c.n }) { fail .InvalidPage }
+        c.kids.push(move kid)
+    }
+    c
+}
+
+/// Where a file keeps some columns of a row group.
+fn stretches(fm: FileMeta, g: u64, cols: Vec<u64>) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    for i in cols {
+        let at: Vec<u64> = []
+        if !fm.is_made(i) { fm.meta.nodes[i].leaves(mut at) }
+        for k in at { if (try fm.meta.groups[g].parts[k].span(fm.size)) is .Ok(s) { out.push(s) } }
+    }
+    out
+}
+/// Reads the leaves of a nested column in the order of the schema.
+fn read_leaves(path: str, fm: FileMeta, g: u64, n: Node, mut out: Vec<Raw>, mut sc: Scratch) needs { Store } fails { Err } {
+    if n.leaf < 0 {
+        if n.odd != "" || n.kids.len() == 0 { fail pq_err(path, .UnsupportedSchema { msg: "column ${n.name} has the type ${if n.odd == "" { "STRUCT()" } else { n.odd }}, which cannot be read" }) }
+        for k in n.kids { read_leaves(path, fm, g, k, mut out, mut sc)? }
+        return
+    }
+    let c = try { ColRead.new(fm, g, n, true)? } catch { e => fail pq_err(path, e) }
+    c.load(path, 0, c.rows, mut sc)?
+    let all = c.rows
+    let col = try { c.next(0, all, false, [], mut sc)? } catch { e => fail pq_err(path, e) }
+    out.push(Raw { col, defs: std.mem.take(mut c.defs), reps: std.mem.take(mut c.reps) })
+}
+/// Bytes to read where a page begins: more than its header should have.
+const HEADER: u64 = 4096
+/// A page in a column chunk: where it starts and ends, the first of its rows and how many, how large it is unpacked, and whether
+/// its values are codes.
+struct Leaflet { at: u64, next: u64, first: u64 = 0, n: u64 = 0, plain: u64, coded: bool = false, dict: bool = false }
+/// What reading a page costs, about: its bytes, and something for each row, which can take no bytes at all.
+fn Leaflet.work(p: Leaflet) -> u64 { p.plain + p.n * 2 }
+/// The pages of a flat column with rows below `to`, or nothing when the headers do not say where they are. A dictionary comes first.
+fn leaflets(path: str, file: i64, span: Stretch, rows: u64, to: u64) -> Vec<Leaflet> needs { Store } fails { Err } {
+    let out: Vec<Leaflet> = []
+    let near: Vec<u8> = Vec.filled(HEADER, 0)
+    let at: u64 = 0
+    let row: u64 = 0
+    while at < span.len && row < to {
+        let len = HEADER.min_with(span.len - at)
+        Store.read_into(path, file, span.at + at, mut near.slice_mut(0, len))?
+        let .Ok((h, body)) = (try parquet.parse_page_header(near.view_range(0, len), 0)) else { return [] }
+        let clen = h.compressed_page_size.to_u64()
+        if clen > span.len - at - body { return [] }
+        let p = Leaflet { at, next: at + body + clen, first: row, plain: h.uncompressed_page_size.to_u64(), dict: h.page_type == .DictionaryPage }
+        if p.dict && at > 0 { return [] }
+        let enc: parquet.Encoding = .Plain
+        if h.data_v1 is .Some(d) {
+            p.n = d.num_values.to_u64()
+            enc = d.encoding
+        } else if h.data_v2 is .Some(d) {
+            p.n = d.num_values.to_u64()
+            enc = d.encoding
+        }
+        p.coded = enc == .PlainDictionary || enc == .RleDictionary
+        if p.n > rows - row { return [] }
+        row += p.n
+        at = p.next
+        if p.dict || p.n > 0 { out.push(p) }
+    }
+    if row < to { return [] }
+    out
+}
+/// Fetches the column's part of the file, or what of it rows `from..to` need.
+fn ColRead.load(mut c: ColRead, path: str, from: u64, to: u64, mut sc: Scratch) needs { Store } fails { Err } {
+    let file = Store.open(path)?
+    defer Store.close(file)
+    // The first rows of all come before the end of what they take on the average, or are read again.
+    if (from > 0 || to < c.rows && c.upto == 0) && c.rep == 0 && c.load_pages(path, file, from, to, mut sc)? {
+        c.have = true
+        return
+    }
+    c.raw = std.mem.take(mut sc.raw)
+    c.got = c.span.len
+    if c.upto > 0 { c.got = first_bytes(c.words, c.span.len, c.rows, c.upto) }
+    if c.raw.len() < c.got { c.raw = Vec.filled(c.got, 0) }
+    c.have = true
+    Store.read_into(path, file, c.span.at, mut c.raw.slice_mut(0, c.got))?
+}
+
+/// Fetches the pages with rows `from..to` alone, and the dictionary if they need it, as if there were no others. Returns false when
+/// that cannot be.
+fn ColRead.load_pages(mut c: ColRead, path: str, file: i64, from: u64, to: u64, mut sc: Scratch) -> bool needs { Store } fails { Err } {
+    let ps = leaflets(path, file, c.span, c.rows, to)?
+    let start: u64 = 0
+    let stop: u64 = 0
+    let coded = false
+    for p in ps { if !p.dict && p.first + p.n > from {
+        if stop == 0 {
+            start = p.at
+            c.first = p.first
+        }
+        stop = p.next
+        coded = coded || p.coded
+    } }
+    if stop == 0 { return false }
+    let dict = if coded && ps[0].dict { ps[0].next } else { 0 }
+    let all = dict + stop - start
+    c.raw = std.mem.take(mut sc.raw)
+    if c.raw.len() < all { c.raw = Vec.filled(all, 0) }
+    if dict > 0 { Store.read_into(path, file, c.span.at, mut c.raw.slice_mut(0, dict))? }
+    Store.read_into(path, file, c.span.at + start, mut c.raw.slice_mut(dict, all))?
+    c.span = Stretch { at: c.span.at, len: all }
+    c.got = all
+    c.end = c.first
+    c.row = c.first
+    true
+}
+
+/// A row group being read, `step` rows at a time.
+pub struct GroupRead {
+    g: u64
+    rows: u64
+    /// The next row, and where to stop.
+    row: u64 = 0
+    end: u64
+    step: u64
+    /// Which of the conditions the statistics do not settle.
+    asks: Vec<u64> = []
+    /// Whether texts with few different values are worth to be told apart as they are read: to group by them or to test each once.
+    words: bool = false
+    /// By column that comes out: whether only the lengths of its texts are wanted, which are then what comes out. Or none.
+    lens: Vec<bool> = []
+    /// Whether it ends long before the row group does, after one step.
+    brief: bool = false
+    /// Whether the rest of the group is to be read after it.
+    more: bool = false
+    /// The only rows to read, when they are known.
+    wanted: Option<Vec<u32>> = .None
+    /// How many of those are read.
+    got: u64 = 0
+    /// By column asked for: how far it is, or all of it where it cannot be read in parts.
+    flat: Vec<Option<ColRead>> = []
+    whole: Vec<Option<Col>> = []
+    /// How the columns of a table in memory are read in parts.
+    cuts: Vec<Cut> = []
+    /// Where the columns are that are not read, since whoever takes the rows can pass them on from there, or 0.
+    raw: Vec<u64> = []
+    /// Which of those are read all the same, since a join or a filter looks at them.
+    looked: Vec<bool> = []
+    /// Of which rows that is what the last scan gave.
+    here: Option<Vec<u32>> = .None
+    /// Whether the file is far away; by column asked for, what of it was asked for and not given back; whether that is so for all columns.
+    far: bool = false
+    owed: Vec<Vec<Stretch>> = []
+    asked: bool = false
+    /// Rows that wait for their other columns, whether the last scan ended with some, and whether any gave rows.
+    held: Option<Waiting> = .None
+    waits: bool = false
+    any: bool = false
+}
+fn GroupRead.make_far(mut r: GroupRead) {
+    r.far = true
+    for _ in r.flat { r.owed.push([]) }
+}
+/// Columns of a chunk that can be handed on as they are, most of them not read: where they are, or 0, the first row, and which
+/// after that when not all `n` are meant.
+struct Unread { path: str, at: Vec<u64>, from: u64, n: u64, rows: Option<Vec<u32>> }
+/// Rows to read at a time: few enough that what they make stays in the processor's cache.
+const PART: u64 = 16384
+const PART_BYTES: u64 = 262144
+/// How many morsels each worker should find, where that can be chosen.
+const MORSELS_EACH: u64 = 32
+/// `most` says how many bytes a step should make at most, or is 0.
+fn GroupRead.new(path: str, fm: FileMeta, g: u64, cols: Vec<u64>, parts: bool, keys: u64, lens: Vec<bool>, most: u64) -> GroupRead needs { Store } {
+    let rows = fm.group_rows(g)
+    let r = GroupRead { g, rows, end: rows, step: rows, lens: lens.clone() }
+    let ok = parts
+    // Long texts come in smaller parts, except from memory to group by them, which many rows at once make cheaper.
+    let wide: u64 = 0
+    let bytes: u64 = 0
+    for i in cols {
+        r.flat.push(.None)
+        r.whole.push(.None)
+        r.cuts.push(.Never)
+        if fm.is_made(i) { continue }
+        if fm.inside {
+            let ty = fm.fields[i].ty
+            let cut = Store.cut(path, fm.mem[i].at[g], ty)
+            r.cuts[r.cuts.len() - 1] = cut
+            if cut == .Never || (keys > 1 && cut == .Words) { ok = false }
+            let k = r.cuts.len() - 1
+            if keys == 0 && cut == .Apart && ty.phys() == .S && !(k < lens.len() && lens[k]) { wide = wide.max_with(fm.mem[i].len[g] / rows.max_with(1)) }
+            continue
+        }
+        let n = fm.meta.nodes[i]
+        if n.leaf < 0 {
+            ok = false
+            continue
+        }
+        let cm = fm.meta.groups[g].parts[n.leaf.to_u64()]
+        if cm.plain > 0 { bytes += cm.plain.to_u64() }
+        if n.ty.phys() != .S { continue }
+        // Every part of a text column has a dictionary of its own, which should not be larger than the part.
+        if cm.dict_at > 0 { ok = ok && cm.data_at - cm.dict_at <= 8192 } else if cm.plain > 0 { wide = wide.max_with(cm.plain.to_u64() / 4 / rows.max_with(1)) }
+    }
+    let step = (PART_BYTES / wide.max_with(1)).min_with(PART).max_with(PART / 8)
+    if ok && rows > step + step / 2 { r.step = step } else if parts && !fm.inside && rows > MORSEL + MORSEL / 2 {
+        // Other writers put a million rows in a group. Texts of so many fill memory, and who comes first in line keeps the rest waiting.
+        r.step = MORSEL
+    }
+    // Rows of long texts, documents say, fill memory however few they are.
+    if parts && most > 0 && bytes / rows.max_with(1) * r.step > most * 2 { r.step = (most / (bytes / rows)).max_with(1).min_with(r.step) }
+    r
+}
+/// Into how many parts each of the groups `gs` of a table in memory is best cut, so that `threads` workers do not end up
+/// waiting for one that has all the rows a condition left.
+fn group_cuts(path: str, fm: FileMeta, gs: Vec<u64>, cols: Vec<u64>, threads: u64) -> u64 needs { Store } {
+    if !fm.inside { return page_cuts(path, fm, gs, cols, threads) }
+    if gs.len() == 0 || threads < 2 || gs.len() >= threads * MORSELS_EACH { return 1 }
+    let most: u64 = 0
+    for g in gs {
+        most = most.max_with(fm.group_rows(g))
+        for i in cols {
+            if fm.is_made(i) { continue }
+            let cut = Store.cut(path, fm.mem[i].at[g], fm.fields[i].ty)
+            if cut != .Apart && cut != .Words { return 1 }
+        }
+    }
+    ((threads * MORSELS_EACH + gs.len() - 1) / gs.len()).min_with(most / PART).max_with(1)
+}
+/// Work, as in `Leaflet.work`, that has to be saved for a cut to be worth it.
+const CUT_WORTH: u64 = 6000000
+/// The same for a file, whose dictionaries, and pages with a cut in them, are unpacked by every worker that needs a piece of them.
+/// The first group stands for all, and in it the largest columns.
+fn page_cuts(path: str, fm: FileMeta, gs: Vec<u64>, cols: Vec<u64>, threads: u64) -> u64 needs { Store } {
+    if gs.len() == 0 || threads < 2 || gs.len() >= threads * 2 { return 1 }
+    if Store.far(path) { return far_cuts(fm, gs, cols, threads) }
+    let rows = fm.group_rows(gs[0])
+    if rows < PART * 4 { return 1 }
+    let all: u64 = 0
+    let large: Vec<(u64, u64)> = []
+    for i in cols {
+        if fm.is_place(i) { continue }
+        let n = fm.meta.nodes[i]
+        if n.leaf < 0 || n.rep > 0 { return 1 }
+        let cm = fm.meta.groups[gs[0]].parts[n.leaf.to_u64()]
+        // The file is damaged, as reading it will say.
+        if cm.values != rows { return 1 }
+        let plain = rows * 2 + (if cm.plain > 0 { cm.plain.to_u64() } else { 0 })
+        all += plain
+        large.push((plain, n.leaf.to_u64()))
+    }
+    if all < CUT_WORTH { return 1 }
+    large.sort_by({ a, b => b.0.cmp(a.0) })
+    let sheets: Vec<Vec<Leaflet>> = []
+    let some: u64 = 0
+    let .Ok(file) = (try Store.open(path)) else { return 1 }
+    defer Store.close(file)
+    for (plain, leaf) in large {
+        if sheets.len() == 4 || some * 10 > all * 9 { break }
+        let .Ok(span) = (try fm.meta.groups[gs[0]].parts[leaf].span(fm.size)) else { return 1 }
+        let .Ok(ps) = (try leaflets(path, file, span, rows, rows)) else { return 1 }
+        if ps.len() == 0 { return 1 }
+        some += plain
+        sheets.push(move ps)
+    }
+    // Rounds of all workers, times what the largest part takes. Waking more of them for less costs time instead.
+    let least = ((gs.len() + threads - 1) / threads * some).saturating_sub(CUT_WORTH)
+    let best: u64 = 1
+    for k in 2..((threads * 3 + gs.len() - 1) / gs.len()).min_with(rows / PART) + 1 {
+        let sum: u64 = 0
+        let most: u64 = 0
+        for z in 0..k {
+            let from = rows * z / k
+            let to = rows * (z + 1) / k
+            let own: u64 = 0
+            for ps in sheets {
+                let coded = false
+                for p in ps { if !p.dict && p.first < to && p.first + p.n > from {
+                    own += p.work()
+                    coded = coded || p.coded
+                } }
+                if coded && ps[0].dict { own += ps[0].work() }
+            }
+            sum += own
+            most = most.max_with(own)
+        }
+        if sum.to_f64() > some.to_f64() * 1.3 { continue }
+        let time = (gs.len() * k + threads - 1) / threads * most
+        if time < least {
+            least = time / 10 * 9
+            best = k
+        }
+    }
+    best
+}
+fn GroupRead.get_brief(r: GroupRead, path: str, fm: FileMeta, i: u64, n: u64, some: bool, pick: [u32], mut sc: Scratch) -> Col needs { Store } fails { Err } {
+    let c = try { ColRead.new(fm, r.g, fm.meta.nodes[i], false)? } catch { e => fail pq_err(path, e) }
+    c.upto = r.row + n
+    c.load(path, r.row, r.row + n, mut sc)?
+    let out = try { c.next(r.row, n, some, pick, mut sc)? } catch { e => fail pq_err(path, e) }
+    if c.raw.len() > 0 { sc.raw = std.mem.take(mut c.raw) }
+    out
+}
+/// Column `k` of the `n` rows from `r.row` on, or with `some` only the rows `pick` among them, which ascend.
+fn GroupRead.get(mut r: GroupRead, path: str, fm: FileMeta, cols: Vec<u64>, k: u64, n: u64, some: bool, pick: [u32], mut sc: Scratch) -> Col needs { Store } fails { Err } {
+    let i = cols[k]
+    if fm.is_place(i) {
+        let c = Col.new(t_big())
+        let from = fm.first_row(r.g) + r.row.to_i64()
+        if some { for x in pick { c.push_i(from + x.to_i64()) } } else { for x in 0..n { c.push_i(from + x.to_i64()) } }
+        return c
+    }
+    if fm.is_made(i) {
+        let c = fm.same_for_all(i)
+        c.konst = true
+        c.n = if some { pick.len } else { n }
+        return c
+    }
+    if !fm.inside && fm.meta.nodes[i].leaf >= 0 {
+        // The first rows are often all in the first few pages of memory. If they are not, the column is read as always.
+        if r.brief { if (try r.get_brief(path, fm, i, n, some, pick, mut sc)) is .Ok(c) { return c.clone() } }
+        if r.flat[k] is .None { r.flat[k] = .Some(try { ColRead.new(fm, r.g, fm.meta.nodes[i], false)? } catch { e => fail pq_err(path, e) }) }
+        let .Some(c) = std.mem.replace(mut r.flat[k], .None) else { fail pq_err(path, .InvalidPage) }
+        if !c.have {
+            if r.far { let _ = r.lend(path, fm, cols, [k], true) }
+            c.load(path, r.row, r.end, mut sc)?
+            r.give_back(path, k)
+        }
+        let out = try { c.next(r.row, n, some, pick, mut sc)? } catch { e => fail pq_err(path, e) }
+        r.flat[k] = .Some(c)
+        return out
+    }
+    if fm.inside && (r.cuts[k] == .Apart || r.cuts[k] == .Words) && (some || n < r.rows || (r.words && r.cuts[k] == .Apart)) { return Store.part(path, fm.mem[i].at[r.g], fm.fields[i].ty, r.row, n, some, pick, r.words)? }
+    if r.whole[k] is .None {
+        r.whole[k] = .Some(if fm.inside { Store.column(path, fm.mem[i].at[r.g], fm.fields[i].ty)? } else {
+            let raws: Vec<Raw> = []
+            if r.far { let _ = r.lend(path, fm, cols, [k], true) }
+            read_leaves(path, fm, r.g, fm.meta.nodes[i], mut raws, mut sc)?
+            r.give_back(path, k)
+            let next: u64 = 0
+            try { assemble(fm.meta.nodes[i], raws, mut next, 0, 0)? } catch { e => fail pq_err(path, e) }
+        })
+    }
+    let .Some(c) = std.mem.replace(mut r.whole[k], .None) else { fail pq_err(path, .InvalidPage) }
+    // Nothing else can hold such a map, and pyarrow ends the process over one.
+    if null_key(c) { fail Err { kind: "Invalid Input", msg: "Map keys can not be NULL." } }
+    if c.n != r.rows { fail Err { kind: "IO", msg: "Invalid Parquet file '$path': a nested column has ${c.n} rows where there should be ${r.rows}" } }
+    if n == r.rows { return if some { c.take(pick) } else { move c } }
+    let part = c.slice(r.row, r.row + n)
+    r.whole[k] = .Some(c)
+    if some { part.take(pick) } else { move part }
+}
+/// Reads the columns `cols` of row group `g`.
+pub fn read_group(path: str, fm: FileMeta, g: u64, cols: Vec<u64>, mut sc: Scratch) -> Chunk needs { Store } fails { Err } { read_rows(path, fm, g, cols, false, [], mut sc)? }
+/// The same, or with `some` only the rows `pick`, which ascend.
+fn read_rows(path: str, fm: FileMeta, g: u64, cols: Vec<u64>, some: bool, pick: [u32], mut sc: Scratch) -> Chunk needs { Store } fails { Err } {
+    let r = GroupRead.new(path, fm, g, cols, false, 0, [], 0)
+    let rows = r.rows
+    let c = Chunk { n: if some { pick.len } else { rows }, cols: [] }
+    for k in 0..cols.len() {
+        c.cols.push(r.get(path, fm, cols, k, rows, some, pick, mut sc)?)
+        r.flat[k] = .None
+    }
+    sc.trim()
+    c
+}
+
+/// A statistics value as a one-row column.
+fn stat_col(b: [u8], el: Elem, ty: Type) -> Option<Col> {
+    let lf = leaf_of(el)
+    let c = Col.new(ty)
+    let raw = lf.p == .FixedLenByteArray || lf.p == .ByteArray
+    match ty.phys() {
+        .S => {
+            if lf.uuid {
+                if b.len != 16 { return .None }
+                c.push_s(uuid_of(b))
+            } else { c.push_s(b) }
+        }
+        .I => {
+            if lf.p == .Int32 && b.len == 4 { c.push_i(if ty.k == .Int && ty.s == 0 { std.bytes.load_u32_le(b, 0).to_i64() } else { in_micros(std.bytes.load_i32_le(b, 0).to_i64(), lf.mul) ?? 0 }) } else if lf.p == .Int64 && b.len == 8 {
+                let .Ok(v) = (try in_micros(std.bytes.load_i64_le(b, 0), lf.mul)) else { return .None }
+                c.push_i(v)
+            } else if raw && ty.k == .Dec && b.len > 0 && fits_in(b, 8) { c.push_i(be_int(b).lo.to_i64()) } else { return .None }
+            let v = c.i[0]
+            if ty.k == .TimeTz && !in_day(if b.len == 4 { std.bytes.load_i32_le(b, 0).to_i64() * 1000 } else { std.bytes.load_i64_le(b, 0) }, t_k(if lf.mul == 0 { .TimeNs } else { .Time })) { return .None }
+            if (ty.k == .Time || ty.k == .TimeNs) && !in_day(v, ty) { return .None }
+            if ty.k == .Dec && !in_width(I128.of(v), ty.p.to_u64()) { return .None }
+            if ty.k == .Int && ty.p < 32 && (if ty.s == 0 { v < 0 || v >= 1 << ty.p.to_i64() } else { v < 0 - (1 << (ty.p.to_i64() - 1)) || v >= 1 << (ty.p.to_i64() - 1) }) { return .None }
+        }
+        .F => { if lf.p == .Double && b.len == 8 { c.push_f(std.f64.from_bits(std.bytes.load_u64_le(b, 0))) } else if lf.p == .Float && b.len == 4 { c.push_f(std.f32.from_bits(std.bytes.load_u32_le(b, 0)).to_f64()) } else if raw && lf.tens >= 0 { c.push_f(wide_dec(b, lf.tens)) } else if raw && b.len == 2 { c.push_f(half(std.bytes.load_u16_le(b, 0))) } else { return .None } }
+        .B => { if b.len == 1 { c.push_b(b[0] != 0) } else { return .None } }
+        .H => {
+            // A whole number, highest byte first, or a shorter one the way it is in the file.
+            if ty.k != .Dec { return .None }
+            if lf.p == .Int32 && b.len == 4 { c.push_big(I128.of(std.bytes.load_i32_le(b, 0).to_i64())) } else if lf.p == .Int64 && b.len == 8 { c.push_big(I128.of(std.bytes.load_i64_le(b, 0))) } else if raw && b.len > 0 && fits_in(b, 16) { c.push_big(be_int(b)) } else { return .None }
+            if !in_width(c.big(0), ty.p.to_u64()) { return .None }
+        }
+        _ => return .None,
+    }
+    .Some(c)
+}
+/// Whether a time is one: from midnight to midnight, both included.
+fn in_day(v: i64, ty: Type) -> bool { v >= 0 && v <= (if ty.k == .TimeNs { 86400000000000 } else { 86400000000 }) }
+/// Whether a decimal of so many digits can be this number.
+fn in_width(v: I128, digits: u64) -> bool { v.cmp(pow10(digits)) == .Less && v.cmp(pow10(digits).neg()) == .Greater }
+fn uuid_of(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for q in 0..16u64 {
+        if q == 4 || q == 6 || q == 8 || q == 10 { out.push('-') }
+        out.push_hex(b[q].to_u64(), 2, .Lower)
+    }
+    out
+}
+
+/// How many bytes column `i` of row group `g` of a file has once it is unpacked.
+fn FileMeta.plain(m: FileMeta, g: u64, i: u64) -> u64 {
+    // Its name, its place and the parts of its path are no columns of the file.
+    if m.is_made(i) { return 0 }
+    let n: u64 = 0
+    let leaves: Vec<u64> = []
+    m.meta.nodes[i].leaves(mut leaves)
+    for k in leaves { n = n.saturating_add(m.meta.groups[g].parts[k].plain.to_u64()) }
+    n
+}
+/// Whether a file's largest float is really the largest. NaN is above every number, but Arrow and Polars leave it out of
+/// what they record; DuckDB 2 and this writer, whose earlier names count too, omit the bounds when there is one.
+fn FileMeta.knows_nan(m: FileMeta) -> bool { m.inside || m.meta.by.starts_with("DuckDB version v2.") || m.meta.by.starts_with("monodons ") || m.meta.by.starts_with("narwhals ") || m.meta.by.starts_with("bloodb ") }
+fn is_nan_at(c: Col, i: u64) -> bool { c.ty.k == .Float && c.is_ok(i) && c.f[c.at(i)] != c.f[c.at(i)] }

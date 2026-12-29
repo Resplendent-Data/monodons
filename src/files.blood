@@ -1,0 +1,491 @@
+namespace monodons
+
+// Which files a table function reads, from patterns, directories and lists, and what the directories in a path say.
+
+fn has_glob(s: str) -> bool { s.contains("*") || s.contains("?") || s.contains("[") }
+fn path_in(dir: str, name: str) -> str { if dir == "" { name.clone() } else if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+
+/// A path on this machine as the system knows it: without `file:`, and with the user's directory for `~`.
+pub fn near_path(path: str) -> str needs { Store } {
+    if path.starts_with("~/") { return "${Store.home()}${path[1..path.len()]}" }
+    if !path.starts_with("file:/") { return path.clone() }
+    if path.starts_with("file://localhost/") { return path[16..path.len()].clone() }
+    if path.starts_with("file:///") { path[7..path.len()].clone() } else { path[5..path.len()].clone() }
+}
+
+/// A directory still to be looked through for the parts of a pattern from `part` on.
+@derive(Eq, Ord) struct Look { path: str, part: u64 }
+
+/// The files a pattern stands for, in DuckDB's order: of all that is left to look through, the least path comes first.
+pub fn glob_files(given: str) -> Vec<str> needs { Store } fails { Err } {
+    if given == "" { return [] }
+    if Store.far(given) {
+        if bucket_of(given) is .Some(_) && has_glob(given) { return bucket_files(given)? }
+        return [given.clone()]
+    }
+    let path = near_path(given)
+    if !has_glob(path) { return if Store.kind(path)? == .File { [path] } else { [] } }
+    let parts: Vec<str> = []
+    for p in std.text.replace(path, "\\", "/").split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." && parts.len() > 0 && parts[parts.len() - 1] != ".." { let _ = try parts.pop() } else { parts.push(p.clone()) }
+    }
+    let deep: u64 = 0
+    for p in parts { if p == "**" { deep += 1 } }
+    if deep > 1 { fail Err { kind: "IO", msg: "Cannot use multiple '**' in one path" } }
+    let dirs = path.ends_with("/")
+    let out: Vec<str> = []
+    let start = if path.starts_with("/") { "/" } else { "" }
+    let from: u64 = 0
+    while from < parts.len() && !has_glob(parts[from]) {
+        start = path_in(start, parts[from])
+        from += 1
+    }
+    let left = std.BinaryHeap.new<std.Reverse<Look>>()
+    left.push(std.Reverse.new(Look { path: start, part: from }))
+    let sorted = false
+    while left.pop() is .Some(r) {
+        heard()?
+        let Look { path: at, part } = r.into_inner()
+        if part == parts.len() {
+            out.push(if at == "" { "." } else { at })
+        } else if !has_glob(parts[part]) {
+            let next = path_in(at, parts[part])
+            if part + 1 < parts.len() { left.push(std.Reverse.new(Look { path: next, part: part + 1 })) } else if Store.kind(next)? != .Nothing {
+                if dirs { left.push(std.Reverse.new(Look { path: next, part: part + 1 })) } else { out.push(next) }
+            }
+        } else {
+            let last = part + 1 == parts.len()
+            let crawl = parts[part] == "**"
+            let names = Store.list(at)?
+            std.slice.sort_by(mut names, { a, b => a.0.cmp(b.0) })
+            if crawl && (!last || dirs) { left.push(std.Reverse.new(Look { path: at.clone(), part: part + 1 })) }
+            for (name, k) in names {
+                let next = path_in(at, name)
+                if crawl && k == .Dir { left.push(std.Reverse.new(Look { path: next, part })) } else if crawl {
+                    if last && !dirs && k == .File { out.push(next) }
+                } else if glob(name, parts[part]) {
+                    if last && !dirs { if k == .File || k == .FileLink { out.push(next) } } else if k == .Dir || k == .DirLink { left.push(std.Reverse.new(Look { path: next, part: part + 1 })) }
+                }
+            }
+        }
+        // It looks until there are two and puts those in order.
+        if !sorted && out.len() > 1 {
+            std.slice.sort_by(mut out, { a, b => a.cmp(b) })
+            sorted = true
+        }
+    }
+    // A name that looks like a pattern.
+    if out.len() == 0 && Store.kind(path)? == .File { out.push(path) }
+    out
+}
+
+/// The files to read for one path given to `read_parquet`, of which a directory stands for all files in it with that ending.
+pub fn files_at(given: str, ending: str) -> Vec<str> needs { Store } fails { Err } {
+    if Store.far(given) {
+        let out = glob_files(if given.ends_with("/") && bucket_of(given) is .Some(_) { "$given**/*$ending" } else { given })?
+        if out.len() == 0 { fail Err { kind: "IO", msg: "No files found that match the pattern \"${bare(given)}\"" } }
+        return out
+    }
+    let path = near_path(given)
+    let out = glob_files(path)?
+    if out.len() == 0 && !has_glob(path) && path != "" && Store.kind(path)? != .Nothing { out = glob_files(path_in(path, "**/*$ending"))? }
+    if out.len() == 0 { fail Err { kind: "IO", msg: "No files found that match the pattern \"${bare(given)}\"" } }
+    out
+}
+
+/// What the directories of a path say, as in `year=2024/x.parquet`, by name.
+pub fn partitions(path: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from: u64 = 0
+    let sign: u64 = 0
+    let good = true
+    let path = bare(path)
+    let s: [u8] = path
+    for i in 0..s.len {
+        if s[i] == '?' || s[i] == '\n' { good = false } else if s[i] == '/' || s[i] == '\\' {
+            if good && sign > from {
+                let key = path[from..sign]
+                if out.find_index({ x => x.0 == key }) is .None { out.push((key.clone(), path[sign + 1..i].clone())) }
+            }
+            from = i + 1
+            good = true
+        } else if s[i] == '=' {
+            if sign > from { good = false }
+            sign = i
+        }
+    }
+    std.slice.sort_by(mut out, { a, b => a.0.cmp(b.0) })
+    out
+}
+const NO_PARTITION: str = "__HIVE_DEFAULT_PARTITION__"
+
+/// The type of what stands in a path: a whole number written as numbers are, a day, a moment or just text.
+fn partition_type(s: str) -> Type {
+    if s.starts_with("+") || s.contains("%") { return t_str() }
+    let v = e_str(s)
+    if is_plain_int(s) && (try eval_const(e_cast(v.clone(), t_big()))) is .Ok(_) { return t_big() }
+    if !s.contains(":") && parse_date(s) is .Some(_) { return if short_year(s) { t_k(.Ts) } else { t_k(.Date) } }
+    if (try eval_const(e_cast(v.clone(), t_k(.Ts)))) is .Ok(_) { return t_k(.Ts) }
+    t_str()
+}
+fn trimmed(s: [u8]) -> [u8] {
+    let a: u64 = 0
+    let b = s.len
+    while a < b && (s[a] == ' ' || (s[a] >= 9 && s[a] <= 13)) { a += 1 }
+    while b > a && (s[b - 1] == ' ' || (s[b - 1] >= 9 && s[b - 1] <= 13)) { b -= 1 }
+    s[a..b]
+}
+/// Digits after a minus sign or none, without a zero in front; or `0x` and `0b` numbers.
+fn is_plain_int(given: [u8]) -> bool {
+    let s = trimmed(given)
+    if s.len == 0 { return false }
+    if s[0] == '0' && s.len > 1 { return s.len > 2 && (s[1] == 'x' || s[1] == 'X' || s[1] == 'b' || s[1] == 'B') }
+    let from: u64 = if s[0] == '-' { 1 } else { 0 }
+    for i in from..s.len { if !dig(s[i]) { return false } }
+    s.len > from
+}
+/// Whether a day's year is a single digit, which only a moment may have.
+fn short_year(given: [u8]) -> bool {
+    let s = trimmed(given)
+    let from: u64 = if s.len > 0 && s[0] == '-' { 1 } else { 0 }
+    let n = from
+    while n < s.len && dig(s[n]) { n += 1 }
+    n == from + 1
+}
+
+/// What was asked of `read_parquet` beside its files.
+struct Asked {
+    place: bool = false
+    /// The column that names the file, if there is to be one.
+    named: str = ""
+    by_name: bool = false
+    /// Whether the directories say something: as they look, or as the query has it.
+    hive: Option<bool> = .None
+    guess: bool = true
+    types: Vec<(str, Type)> = []
+    text: bool = false
+    /// Columns of a table of BLOBs that COPY fills: text in them is taken as its bytes.
+    bytes: Vec<u64> = []
+    /// They are CSV files, whose rows have no numbers.
+    csv: bool = false
+}
+const BYTES_AT: str = "columns taken as bytes"
+const PARQUET_OPTIONS: [str; 21] = ["filename", "hive_partitioning", "union_by_name", "hive_types", "hive_types_autocast", "schema", "file_row_number", "column_statistics", "allow_empty", "binary_as_string", "debug_use_openssl", "compression", "explicit_cardinality", "encryption_config", "parquet_version", "can_have_nan", "prefetch_strategy", "utf8_validation", "int96_as", "maximum_files_for_stats", "bound_schema"]
+
+fn asked(mut cx: Cx, name: str, kids: Vec<Expr>) -> Asked needs { Store } fails { Err } {
+    let out = Asked {}
+    let seen: Vec<str> = []
+    for i in 1..kids.len() {
+        let e = kids[i]
+        let key = if e.k == .Named { low(e.name) } else if e.k == .Func && e.name == "=" && e.kids[0].k == .Col { low(e.kids[0].path[0]) } else { fail no_match(name, [bind_over(mut cx, [], kids[0])?, bind_over(mut cx, [], e)?]) }
+        let known: Vec<str> = []
+        for o in PARQUET_OPTIONS { known.push(o.clone()) }
+        if (match key { "schema" | "bound_schema" | "encryption_config" | "column_statistics" | "allow_empty" | "utf8_validation" | "int96_as" => true, _ => false }) { fail unsupported("the option \"$key\" of $name") }
+        if !known.contains(key) && key != BYTES_AT { fail bind_err("Invalid named parameter \"$key\" for function $name${suggest_near("\nDid you mean", known, key)}") }
+        if seen.contains(key) { fail bind_err("Duplicate named argument \"$key\" for function $name") }
+        seen.push(key.clone())
+        let given = e.kids[e.kids.len() - 1]
+        if key == "hive_types" {
+            if given.k != .Func || given.name != "struct_pack" { fail bad_input("'hive_types' only accepts a STRUCT('name':VARCHAR, ...), but '${show(given)}' was provided") }
+            for k in given.kids {
+                if k.k != .Named { fail bind_err("'hive_types' only accepts a STRUCT('name':VARCHAR, ...), found '${show(given)}'") }
+                let said = k.kids[0]
+                let text = if said.str_const() is .Some(t) { t.clone() } else if said.k == .Col { said.path[0].clone() } else { show(said) }
+                let p = parser(text, [])?
+                let ty = parse_type(mut p)?
+                if p.p < p.toks.len() && p.kind() != .End { fail bad_input("Value \"$text\" can not be converted to a DuckDB Type.") }
+                out.types.push((k.name.clone(), cx.real(ty)?))
+            }
+            continue
+        }
+        let v = eval_const(bind_over(mut cx, [], given)?)?
+        if !v.is_ok(0) { fail bad_input("Cannot use NULL as argument for \"$key\"") }
+        if key == BYTES_AT {
+            out.bytes.push(v.i[0].to_u64())
+            continue
+        }
+        if key == "filename" && v.ty.phys() == .S && v.ty.k == .Str {
+            out.named = v.text(0)
+            if out.named == "" { out.named = " " }
+            continue
+        }
+        // These only say how to go about it.
+        if key == "compression" || key == "parquet_version" || key == "prefetch_strategy" { continue }
+        if key == "explicit_cardinality" || key == "maximum_files_for_stats" {
+            let _ = eval_const(cast_to(e_const(move v), t_uint(64))?)?
+            continue
+        }
+        let yes = eval_const(cast_to(e_const(move v), t_bool())?)?.b[0] != 0
+        match key {
+            "file_row_number" => { out.place = yes }
+            "filename" => { if yes { out.named = FILE_NAME } }
+            "union_by_name" => { out.by_name = yes }
+            "hive_partitioning" => { out.hive = .Some(yes) }
+            "hive_types_autocast" => { out.guess = yes }
+            "binary_as_string" => { out.text = yes }
+            _ => {}
+        }
+    }
+    if out.types.len() > 0 {
+        if out.hive is .Some(on) { if !on { fail bad_input("cannot disable hive_partitioning when hive_types is enabled") } }
+        out.hive = .Some(true)
+    }
+    out
+}
+
+/// The paths a table function was given: one, or a list of them.
+fn given_paths(mut cx: Cx, name: str, e: Expr) -> Vec<str> needs { Store } fails { Err } {
+    if e.str_const() is .Some(s) { return [s.clone()] }
+    let v = bind_over(mut cx, [], e)?
+    if facts(v).refs.len() > 0 { fail bind_err("Table function \"$name\" cannot read a path from a column") }
+    let ty = v.ty.clone()
+    if ty.k == .Null || ty.k == .List && ty.kids[0].k == .Null { ty = t_str() }
+    let c = eval_const(v)?
+    if c.ty.k == .List {
+        if !c.is_ok(0) { fail parse_err("\"$name\" cannot take NULL list as parameter") }
+        let l = c.kids[0]
+        let out: Vec<str> = []
+        if l.n == 0 { fail Err { kind: "IO", msg: "\"$name\" needs at least one file to read" } }
+        for i in 0..l.n {
+            if !l.is_ok(i) { fail parse_err("\"$name\" reader cannot take NULL input as parameter") }
+            if l.ty.k != .Str { fail parse_err("\"$name\" reader can only take a list of strings as a parameter") }
+            out.push(l.text(i))
+        }
+        return out
+    }
+    if !c.is_ok(0) { fail parse_err("\"$name\" cannot take NULL list as parameter") }
+    if c.ty.k != .Str { fail no_match(name, [v]) }
+    [c.text(0)]
+}
+
+/// Table functions that read files, those that are not here among them.
+fn reads_files(name: str) -> bool {
+    match name {
+        "glob" | "read_parquet" | "parquet_scan" | "parquet_metadata" | "parquet_schema" | "parquet_file_metadata" | "parquet_kv_metadata" | "parquet_full_metadata" | "parquet_bloom_probe" | "read_csv" | "read_csv_auto" | "sniff_csv" | "read_text" | "read_blob" | "read_duckdb" | "read_xlsx" | "read_avro" => true,
+        _ => name.starts_with("read_json") || name.starts_with("read_ndjson"),
+    }
+}
+
+/// The call that reads a file which stands in FROM like a table, under its name up to the first dot.
+fn as_file(cx: Cx, f0: From) -> Option<From> needs { Store } fails { Err } {
+    let f = f0.clone()
+    if f.quals.len() > 0 {
+        // `data.parquet` without quotes is a file too.
+        f.quals.push(f.name.clone())
+        f.name = std.text.join(f.quals, ".")
+        f.quals = []
+    }
+    let name = low(f.name)
+    if cx.set.only().len() > 0 { for end in [".parquet", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".db", ".duckdb", ".ddb"] {
+        if name.ends_with(end) || name.ends_with("$end.gz") || name.ends_with("$end.zst") || name.contains("$end?") { try { cx.set.sure_open([f.name.clone()])? } catch { e => fail e.placed(f.at, f.to) } }
+    } }
+    let csv = false
+    for end in [".csv", ".tsv"] { if name.ends_with(end) || name.ends_with("$end.gz") || name.ends_with("$end.zst") || name.contains("$end?") { csv = true } }
+    let json = false
+    for end in [".json", ".jsonl", ".ndjson", ".geojson", ".geojsonl"] { if name.ends_with(end) || name.ends_with("$end.gz") || name.ends_with("$end.zst") || name.contains("$end?") { json = true } }
+    if csv || json || name.ends_with(".parquet") || name.contains(".parquet?") {
+        let r = f.clone()
+        if r.alias == "" { r.alias = if has_glob(f.name) { f.name.clone() } else {
+            let parts = f.name.split("/")
+            parts[parts.len() - 1].split(".")[0].clone()
+        } }
+        r.func.push(e_1(if csv { "read_csv_auto" } else if json { "read_json_auto" } else { "read_parquet" }, e_str(f.name)))
+        r.name = ""
+        return .Some(r)
+    }
+    if !Store.far(f.name) && (try Store.kind(near_path(f.name))) is .Ok(k) && k == .File { fail bind_err("No extension found that is capable of reading the file \"${f.name}\"").placed(f.at, f.to) }
+    .None
+}
+
+/// `glob('..')`: the names of the files a pattern or a list of them stands for.
+fn bind_glob(mut cx: Cx, c: Expr) -> Plan needs { Store } fails { Err } {
+    if c.kids.len() != 1 || c.kids[0].k == .Named {
+        let ts: Vec<Expr> = []
+        for k in c.kids { ts.push(bind_over(mut cx, [], k)?) }
+        fail no_match(c.name, ts)
+    }
+    let names = Col.new(t_list(t_str()))
+    let none = c.kids[0].k == .Func && c.kids[0].name == "list_value" && c.kids[0].kids.len() == 0
+    if !none { for p in given_paths(mut cx, c.name, c.kids[0])? { for f in glob_files(p)? { names.kids[0].push_s(f) } } }
+    names.end_list()
+    let u = plan_1(.Unnest, Plan { k: .Single })
+    u.fields.push(Field { name: "file", ty: t_str() })
+    u.exprs.push(e_const(move names))
+    u
+}
+
+/// One of the files read, with what its directories say.
+struct FilePart { path: str, at: u64, says: Vec<(str, str)> }
+
+/// What the directories of all files say, as columns.
+fn said_fields(ask: Asked, parts: Vec<FilePart>) -> Vec<Field> fails { Err } {
+    // Directories only speak for themselves when all of them have the same names.
+    let keys = parts[0].says.clone()
+    for p in parts {
+        if ask.hive is .Some(_) && p.says.len() != keys.len() { fail bind_err("Hive partition mismatch between file \"${bare(parts[0].path)}\" and \"${bare(p.path)}\"") }
+        for (k, _) in keys { if p.says.find_index({ x => x.0 == k }) is .None {
+            if ask.hive is .Some(_) { fail bind_err("Hive partition mismatch between file \"${bare(parts[0].path)}\" and \"${bare(p.path)}\": key \"$k\" not found") }
+            keys = []
+            break
+        } }
+        if p.says.len() != keys.len() { keys = [] }
+    }
+    for (k, _) in ask.types { if keys.find_index({ x => x.0 == k }) is .None { fail bad_input("Unknown hive_type: \"$k\" does not appear to be a partition") } }
+    // Names that differ only in case are one column, whose value the first of them says.
+    let once: Vec<(str, str)> = []
+    for (k, v) in keys { if once.find_index({ x => eq_ci(x.0, k) }) is .None { once.push((k.clone(), v.clone())) } }
+    let said: Vec<Field> = []
+    for (k, _) in once { said.push(Field { name: k.clone(), ty: said_type(ask, parts, k) }) }
+    said
+}
+/// The type for a column that has these two in two files. Where nothing goes for both it is one of them, whose values are then all there can be.
+fn file_type(a: Type, b: Type, csv: bool) -> Type {
+    if csv && (a.same(huge_mark()) || b.same(huge_mark())) {
+        if a.k == .Float || b.k == .Float { return t_f64() }
+        return huge_mark()
+    }
+    forced(a, b)
+}
+/// Adds the columns of one more file to `all`, those of the same name with a type for both.
+fn join_fields(mut all: Vec<Field>, more: Vec<Field>, csv: bool) fails { Err } {
+    for f in more { if all.find_index({ x => eq_ci(x.name, f.name) }) is .Some(k) { if !all[k].ty.same(f.ty) { all[k].ty = file_type(all[k].ty, f.ty, csv) } } else { all.push(f.clone()) } }
+}
+
+/// The rows of all files a call to `read_parquet` names.
+fn bind_parquet(mut cx: Cx, c: Expr) -> Plan needs { Store } fails { Err } {
+    if c.kids.len() == 0 || c.kids[0].k == .Named { fail no_match(c.name, []) }
+    let ask = asked(mut cx, c.name, c.kids)?
+    let paths: Vec<str> = []
+    for p in given_paths(mut cx, c.name, c.kids[0])? { for f in files_at(p, ".parquet")? { paths.push(f.clone()) } }
+    if paths.len() > 1 { for p in paths { Store.ask_tail(p, paths.len()) } }
+    let parts: Vec<FilePart> = []
+    for p in paths { parts.push(FilePart { path: p.clone(), at: file_schema(mut cx, p)?, says: if ask.hive is .Some(on) && !on { [] } else { partitions(p) } }) }
+    if ask.text { for p in parts { for f in cx.files[p.at].meta.fields { if holds_blob(f.ty) { fail unsupported("the option \"binary_as_string\" of ${c.name} for a file with a BLOB column") } } } }
+    let said = said_fields(ask, parts)?
+    if parts.len() == 1 && said.len() == 0 && ask.bytes.len() == 0 { return scan_file(cx, parts[0], ask)? }
+    // The first file decides on the names and types, or all of them together.
+    let all: Vec<Field> = cx.files[parts[0].at].meta.own_fields()
+    if ask.by_name { for i in 1..parts.len() { join_fields(mut all, cx.files[parts[i].at].meta.own_fields(), false)? } }
+    for k in ask.bytes { if k < all.len() && (all[k].ty.k == .Str || all[k].ty.k == .Json) { all[k].ty = t_k(.Blob) } }
+    let plans: Vec<Plan> = []
+    for i in 0..parts.len() { plans.push(read_part(cx, parts, i, ask, all, said)?) }
+    union_of(move plans)
+}
+fn holds_blob(t: Type) -> bool { t.k == .Blob || t.kids.find_index({ x => holds_blob(x) }) is .Some(_) }
+/// The columns a file has itself.
+fn FileMeta.own_fields(m: FileMeta) -> Vec<Field> { m.fields[..m.place_at()].to_vec() }
+
+/// Which of the columns that no file holds there are beside the columns `all` of the files and those `said` in their paths, by
+/// their place after a file's own. Those nobody asked for are secret, and not there when something else has the name.
+fn made_fields(ask: Asked, all: Vec<Field>, said: Vec<Field>) -> Vec<(u64, Field)> fails { Err } {
+    let out: Vec<(u64, Field)> = []
+    for i in 0..3u64 {
+        if i == 0 && ask.csv { continue }
+        let f = Field { name: if i == 0 { ROW_NUMBER } else if i == 1 { FILE_NAME } else { FILE_INDEX }, ty: if i == 0 { t_big() } else if i == 1 { t_str() } else { t_uint(64) }, secret: true }
+        if i == 0 && ask.place || i == 1 && ask.named != "" { f.secret = false }
+        if i == 1 && !f.secret { f.name = if ask.named == " " { "C${all.len() + out.len() - (if ask.place { 0 } else { out.len() })}" } else { ask.named.clone() } }
+        let mine = all.find_index({ x => eq_ci(x.name, f.name) }) is .Some(_) || out.find_index({ x => !x.1.secret && eq_ci(x.1.name, f.name) }) is .Some(_)
+        let theirs = said.find_index({ x => eq_ci(x.name, f.name) }) is .Some(_)
+        if f.secret && (mine || theirs) { continue }
+        if mine && i == 0 { fail bind_err("Option $ROW_NUMBER adds column \"$ROW_NUMBER\", but a column with this name is also in the file") }
+        if mine { fail name_taken(f.name, "a column with this name is also in the file") }
+        if theirs && i == 1 { fail name_taken(f.name, "a hive partition column with this name also exists") }
+        out.push((i, f))
+    }
+    out
+}
+fn name_taken(name: str, why: str) -> Err { bind_err("Option filename adds column \"$name\", but $why. Try setting a different name: filename='<filename column name>'") }
+
+/// One file as it is.
+fn scan_file(cx: Cx, part: FilePart, ask: Asked) -> Plan fails { Err } {
+    let m = cx.files[part.at].meta
+    let own = m.place_at()
+    let p = Plan { k: .Scan, path: part.path.clone(), limit: m.rows.to_i64(), cols: identity(own), fields: m.own_fields() }
+    for (i, f) in made_fields(ask, p.fields, [])? {
+        p.cols.push(own + i)
+        p.fields.push(f.clone())
+    }
+    p
+}
+
+/// One of several files, or one whose directories say something, with the columns `all` and those `said` in its path.
+fn read_part(cx: Cx, parts: Vec<FilePart>, i: u64, ask: Asked, all: Vec<Field>, said: Vec<Field>) -> Plan fails { Err } {
+    let m = cx.files[parts[i].at].meta
+    let own = m.place_at()
+    let base = Plan { k: .Scan, path: parts[i].path.clone(), limit: m.rows.to_i64(), cols: identity(m.fields.len()), fields: m.fields.clone() }
+    file_columns(move base, own, parts, i, ask, all, said)?
+}
+/// The first `own` columns of `base`, the file itself, as those of all files together, and what else is to be there.
+fn file_columns(move base: Plan, own: u64, parts: Vec<FilePart>, i: u64, ask: Asked, all: Vec<Field>, said: Vec<Field>) -> Plan fails { Err } {
+    let part = parts[i]
+    let mine = base.fields.clone()
+    let values: Vec<Expr> = []
+    for s in said {
+        let text = (part.says[part.says.find_index({ x => x.0 == s.name }) ?? 0]).1
+        if text == NO_PARTITION || s.ty.k != .Str && (text == "" || eq_ci(text, "null")) { values.push(typed_null(s.ty)) } else {
+            let plain = eval_const(bind_fn("url_decode", [e_str(text)])?)?
+            let word = plain.text(0)
+            let .Ok(v) = (try eval_const(cast_to(e_const(move plain), s.ty)?)) else { fail bad_input("Unable to cast '$word' (from hive partition column '${s.name}') to: '${s.ty.show()}'") }
+            values.push(e_const(v))
+        }
+    }
+    let q = plan_1(.Project, move base)
+    q.fields = []
+    for f in all {
+        let there = mine[..own].find_index({ x => eq_ci(x.name, f.name) })
+        let g = f.clone()
+        if said.find_index({ x => eq_ci(x.name, f.name) }) is .Some(k) {
+            g.ty = said[k].ty.clone()
+            q.exprs.push(values[k].clone())
+        } else if there is .Some(k) { q.exprs.push(from_file(e_ref(k, mine[k].ty), f.ty)?) } else if ask.by_name { q.exprs.push(typed_null(f.ty)) } else {
+            q.exprs.push(cast_to(bind_fn("error", [e_str("schema mismatch in glob: column \"${f.name}\" was read from the original file \"${bare(parts[0].path)}\", but could not be found in file \"${bare(part.path)}\".")])?, f.ty)?)
+        }
+        q.fields.push(move g)
+    }
+    for (k, f) in made_fields(ask, all, said)? {
+        q.exprs.push(if k == 2 { cast_to(e_int(i.to_i64()), t_uint(64))? } else if ask.csv { e_str(part.path) } else { e_ref(own + k, f.ty) })
+        q.fields.push(f.clone())
+    }
+    for k in 0..said.len() { if all.find_index({ x => eq_ci(x.name, said[k].name) }) is .None {
+        q.exprs.push(values[k].clone())
+        q.fields.push(said[k].clone())
+    } }
+    q
+}
+/// A file's column as the type all files together have. Text becomes its bytes: it is not written like a BLOB.
+fn from_file(move e: Expr, ty: Type) -> Expr fails { Err } {
+    if ty.k == .Blob && (e.ty.k == .Str || e.ty.k == .Json) { bind_fn("encode", [cast_to(move e, t_str())?])? } else { cast_to(move e, ty)? }
+}
+/// All rows of the plans, which have the same columns.
+fn union_of(move ps: Vec<Plan>) -> Plan {
+    while ps.len() > 1 {
+        let next: Vec<Plan> = []
+        let one: Option<Plan> = .None
+        for p in move ps {
+            if std.mem.replace(mut one, .None) is .Some(l) {
+                let fields = l.fields.clone()
+                next.push(Plan { k: .SetOp, setop: .Union, all: true, fields, kids: [move l, move p] })
+            } else { one = .Some(move p) }
+        }
+        if one is .Some(l) { next.push(move l) }
+        ps = move next
+    }
+    (try ps.pop()).ok() ?? Plan { k: .Single }
+}
+/// The type of a partition column: what the query says, or what all its values can be. Where names differ only in case the values
+/// are those of the first and the type is that of the last, as in DuckDB.
+fn said_type(ask: Asked, parts: Vec<FilePart>, key: str) -> Type {
+    for (k, t) in ask.types { if eq_ci(k, key) { return t.clone() } }
+    if !ask.guess { return t_str() }
+    let all = t_null()
+    for (one, _) in parts[0].says { if eq_ci(one, key) {
+        let ty = t_null()
+        for p in parts { for (k, v) in p.says { if k == one && v != NO_PARTITION && !eq_ci(v, "null") {
+            let t = partition_type(v)
+            ty = if ty.k == .Null || ty.same(t) { t } else { t_str() }
+        } } }
+        if ty.k != .Null { all = ty }
+    } }
+    if all.k == .Null { t_str() } else { all }
+}

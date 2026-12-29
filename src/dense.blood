@@ -1,0 +1,545 @@
+namespace monodons
+
+// Whole-number keys that lie close together need no hash table: one bit for every number from the smallest key to the
+// largest says which are there, and counting the bits before a key's own gives the key its number.
+
+/// `cells` has for every 64 numbers from `lo` on a word of bits, and next to it how many bits are set before that word.
+struct Dense {
+    lo: i64
+    cells: Vec<u64>
+    /// Key `k` has the rows `order[start[k]..start[k + 1]]`. Without `start` it has one, and without `order` they are in place.
+    start: Vec<u32> = []
+    order: Vec<u32> = []
+    distinct: u64 = 0
+    /// How many rows have a key.
+    rows: u64 = 0
+    nulls: bool = false
+}
+fn Dense.bytes(d: Dense) -> u64 { d.cells.len() * 8 + (d.start.len() + d.order.len()) * 4 }
+
+/// Smallest and largest of some values, how many there are, and whether they go up: each past the last, or at least never down.
+@derive(Copy)
+struct Reach { lo: i64 = 0, hi: i64 = 0, n: u64 = 0, last: i64 = 0, first: i64 = 0, up: bool = true, flat: bool = true }
+fn reach_of(xs: [i64], ok: [u8]) -> Reach {
+    let r = Reach {}
+    if ok.len == 0 && xs.len > 0 {
+        let lo = xs[0]
+        let hi = xs[0]
+        let was = xs[0]
+        let down: u64 = 0
+        let same: u64 = 0
+        for x in xs {
+            if x < lo { lo = x }
+            if x > hi { hi = x }
+            down += if x < was { 1 } else { 0 }
+            same += if x == was { 1 } else { 0 }
+            was = x
+        }
+        // The first value was compared with itself.
+        return Reach { lo, hi, n: xs.len, last: was, first: xs[0], up: down == 0 && same == 1, flat: down == 0 }
+    }
+    for i in 0..xs.len { if ok[i] != 0 {
+        let x = xs[i]
+        if r.n == 0 || x < r.lo { r.lo = x }
+        if r.n == 0 || x > r.hi { r.hi = x }
+        r.n += 1
+    } }
+    // Rows without a key take up places too.
+    r.up = r.n == 0
+    r.flat = r.n == 0
+    r
+}
+fn Reach.with(a: Reach, b: Reach) -> Reach {
+    if a.n == 0 { return b }
+    if b.n == 0 { return a }
+    Reach { lo: if b.lo < a.lo { b.lo } else { a.lo }, hi: if b.hi > a.hi { b.hi } else { a.hi }, n: a.n + b.n, first: a.first, last: b.last, up: a.up && b.up && a.last < b.first, flat: a.flat && b.flat && a.last <= b.first }
+}
+@overflow(wrap)
+fn Reach.span(r: Reach) -> u64 { r.hi.to_u64() - r.lo.to_u64() }
+
+/// Piece `j` of `w` of a range.
+fn part_from(n: u64, j: u64, w: u64) -> u64 { n * j / w }
+
+/// Whether a column holds whole numbers of 64 bits, perhaps written with 128.
+fn plain_numbers(x: Col) -> bool {
+    if x.konst { return false }
+    match x.ty.phys() {
+        .I => true,
+        .H => {
+            let far: i64 = 0
+            for k in 0..x.hi.len() { far = far | (x.hi[k] ^ (x.i[k] >> 63)) }
+            // A null may have anything in its place.
+            if far != 0 && x.ok.len() > 0 {
+                far = 0
+                for k in 0..x.hi.len() { if x.ok[k] != 0 { far = far | (x.hi[k] ^ (x.i[k] >> 63)) } }
+            }
+            far == 0
+        }
+        _ => false,
+    }
+}
+/// The table for these keys, or nothing when they lie too far apart. With `once` it only knows which keys there are.
+fn Dense.of(x: Col, once: bool) -> Option<Dense> {
+    if !plain_numbers(x) || x.n == 0 { return .None }
+    let r = reach_of(x.i, x.ok)
+    let .Some(d) = r.empty_table(x.n) else { return .None }
+    d.fill(x.i, x.ok, r, once)
+    .Some(d)
+}
+/// The same on several threads.
+fn Dense.of_many(x: Col, once: bool, threads: u64) -> Option<Dense> needs { Store, std.tasks.Tasks } {
+    let n = x.n
+    let w = threads.min_with(16)
+    if n < SHARED_FROM || w < 2 { return Dense.of(x, once) }
+    if !plain_numbers(x) { return .None }
+    let xs: [i64] = x.i
+    let ok: [u8] = x.ok
+    let r = Reach {}
+    for y in par_map(identity(w), { j => at_work(); reach_of(xs[part_from(n, j, w)..part_from(n, j + 1, w)], if ok.len == 0 { ok } else { ok[part_from(n, j, w)..part_from(n, j + 1, w)] }) }) { r = r.with(y) }
+    let .Some(d) = r.empty_table(n) else { return .None }
+    d.fill_shared(xs, ok, r, once, w)
+    .Some(d)
+}
+fn Reach.empty_table(r: Reach, n: u64) -> Option<Dense> {
+    if r.n == 0 || r.span() / 64 > r.n + 64 { return .None }
+    .Some(Dense { lo: r.lo, cells: Vec.filled((r.span() / 64 + 1) * 2, 0), rows: r.n, nulls: r.n < n })
+}
+/// Gives every word the number of bits before it.
+fn Dense.rank(mut d: Dense) {
+    let sum: u64 = 0
+    let k: u64 = 0
+    while k < d.cells.len() {
+        d.cells[k + 1] = sum
+        sum += d.cells[k].popcount()
+        k += 2
+    }
+    d.distinct = sum
+}
+/// The same on `w` threads, each for some of the words, with the bits that each may have set for itself.
+fn Dense.rank_shared(mut d: Dense, w: u64, owns: Vec<Vec<u64>>) needs { std.tasks.Tasks } {
+    let step = up_to(d.cells.len() / 2, w)
+    let some = std.Vec.zeroed_atomic_u64(w)
+    std.tasks.par_for_chunks_mut(mut d.cells, step * 2, { j, mine =>
+        at_work()
+        let sum: u64 = 0
+        for i in 0..mine.len / 2 {
+            let b = mine[i * 2]
+            for own in owns { b = b | own[j * step + i] }
+            mine[i * 2] = b
+            mine[i * 2 + 1] = sum
+            sum += b.popcount()
+        }
+        set_to(some[j], sum)
+    })
+    let before: Vec<u64> = []
+    for j in 0..w {
+        before.push(d.distinct)
+        d.distinct += seen_in(some[j])
+    }
+    std.tasks.par_for_chunks_mut(mut d.cells, step * 2, { j, mine =>
+        at_work()
+        for i in 0..mine.len / 2 { mine[i * 2 + 1] += before[j] }
+    })
+    at_work()
+}
+/// The number of a key that is there.
+@inline @overflow(wrap)
+fn key_no(cells: [u64], lo: i64, x: i64) -> u64 {
+    let q = x.to_u64() - lo.to_u64()
+    let p = (q >> 6) * 2
+    cells[p + 1] + (cells[p] & ((1u64 << (q & 63)) - 1)).popcount()
+}
+@overflow(wrap)
+fn Dense.fill(mut d: Dense, xs: [i64], ok: [u8], r: Reach, once: bool) {
+    let lo = r.lo.to_u64()
+    for i in 0..xs.len { if ok.len == 0 || ok[i] != 0 {
+        let q = xs[i].to_u64() - lo
+        d.cells[(q >> 6) * 2] = d.cells[(q >> 6) * 2] | (1u64 << (q & 63))
+    } }
+    d.rank()
+    if once || r.up { return }
+    if d.distinct == r.n {
+        let order: Vec<u32> = Vec.filled(r.n, 0)
+        for i in 0..xs.len { if ok.len == 0 || ok[i] != 0 { order[key_no(d.cells, d.lo, xs[i])] = i.to_u32() } }
+        d.order = move order
+        return
+    }
+    let count: Vec<u32> = Vec.filled(d.distinct + 1, 0)
+    for i in 0..xs.len { if ok.len == 0 || ok[i] != 0 { count[key_no(d.cells, d.lo, xs[i])] += 1 } }
+    let next = d.starts(move count)
+    if r.flat { return }
+    let order: Vec<u32> = Vec.filled(r.n, 0)
+    for i in 0..xs.len { if ok.len == 0 || ok[i] != 0 {
+        let k = key_no(d.cells, d.lo, xs[i])
+        order[next[k].to_u64()] = i.to_u32()
+        next[k] += 1
+    } }
+    d.order = move order
+}
+/// Turns how many rows each key has into where its rows start. Returns a copy to count on.
+fn Dense.starts(mut d: Dense, move count: Vec<u32>) -> Vec<u32> {
+    let sum: u32 = 0
+    for c in mut count {
+        let had = c
+        c = sum
+        sum += had
+    }
+    d.start = count.clone()
+    count
+}
+/// Keys in order come in runs that share a word, and looking is cheaper than writing.
+fn set_bit(x: std.sync.Atomic<u64>, b: u64) { if x.load(.Relaxed) & b != b { let _ = x.fetch_or(b, .Relaxed) } }
+/// Counts one up and returns what it was.
+fn one_more(x: std.sync.Atomic<u32>) -> u32 { x.fetch_add(1, .Relaxed) }
+fn put_at(x: std.sync.Atomic<u32>, v: u32) { x.store(v, .Relaxed) }
+fn row_in(x: std.sync.Atomic<u32>) -> u32 { x.load(.Relaxed) }
+/// Puts a number in place of another, which it returns.
+fn put_in(x: std.sync.Atomic<u32>, v: u32) -> u32 { x.swap(v, .Relaxed) }
+/// The rows of each key on `w` threads, once it is known which keys there are. Each counts the rows of its part by itself, and those
+/// of a key go behind the ones that parts before it have, so they are in order without being sorted.
+@overflow(wrap)
+fn Dense.fill_apart(mut d: Dense, xs: [i64], ok: [u8], r: Reach, w: u64) needs { Store, std.tasks.Tasks } {
+    let n = xs.len
+    let keys = d.distinct
+    let cells: [u64] = d.cells
+    let first = d.lo
+    let next: Vec<u32> = Vec.filled(keys * w, 0)
+    std.tasks.par_for_chunks_mut(mut next, keys, { j, mine =>
+        at_work()
+        for i in part_from(n, j, w)..part_from(n, j + 1, w) { if ok.len == 0 || ok[i] != 0 { mine[key_no(cells, first, xs[i])] += 1 } }
+    })
+    let start: Vec<u32> = Vec.with_capacity(keys + 1)
+    let sum: u32 = 0
+    for k in 0..keys {
+        start.push(sum)
+        for j in 0..w {
+            let had = next[j * keys + k]
+            next[j * keys + k] = sum
+            sum += had
+        }
+    }
+    start.push(sum)
+    d.start = move start
+    if !r.flat {
+        d.order = Vec.filled(r.n, 0)
+        let at = Store.spot32(mut d.order)
+        std.tasks.par_for_chunks_mut(mut next, keys, { j, mine =>
+            at_work()
+            Store.deal_rows(at, r.n, mut mine, cells, first, xs, ok, part_from(n, j, w), part_from(n, j + 1, w))
+        })
+    }
+    at_work()
+}
+/// The same as `fill` on several threads, for many rows.
+@overflow(wrap)
+fn Dense.fill_shared(mut d: Dense, xs: [i64], ok: [u8], r: Reach, once: bool, w: u64) needs { Store, std.tasks.Tasks } {
+    let lo = r.lo.to_u64()
+    let n = xs.len
+    let words = d.cells.len() / 2
+    // Threads that write to the same few words wait for each other most of the time, so each has its own if they are few.
+    if words * w <= n { d.rank_shared(w, par_map(identity(w), { j =>
+        at_work()
+        let own: Vec<u64> = Vec.filled(words, 0)
+        for i in part_from(n, j, w)..part_from(n, j + 1, w) { if ok.len == 0 || ok[i] != 0 {
+            let q = xs[i].to_u64() - lo
+            own[q >> 6] = own[q >> 6] | (1u64 << (q & 63))
+        } }
+        own
+    })) } else {
+        let at = Store.spot64(mut d.cells)
+        let from = d.lo
+        let _ = par_map(identity(w), { j =>
+            at_work()
+            Store.set_keys(at, words, from, xs, ok, part_from(n, j, w), part_from(n, j + 1, w))
+            j
+        })
+        d.rank_shared(w, [])
+    }
+    if once || r.up { return }
+    let cells: [u64] = d.cells
+    let first = d.lo
+    if d.distinct == r.n {
+        // Every row has a key of its own, so no two threads write to the same place.
+        d.order = Vec.filled(r.n, 0)
+        let at = Store.spot32(mut d.order)
+        let _ = par_map(identity(w), { j =>
+            at_work()
+            Store.put_rows(at, r.n, cells, first, xs, ok, part_from(n, j, w), part_from(n, j + 1, w))
+            j
+        })
+        return
+    }
+    let keys = d.distinct
+    // Threads that count up the same few numbers wait for each other as well.
+    if keys * w <= n {
+        d.fill_apart(xs, ok, r, w)
+        return
+    }
+    let next = std.Vec.zeroed_atomic_u32(d.distinct + 1)
+    let _ = par_map(identity(w), { j =>
+        at_work()
+        for i in part_from(n, j, w)..part_from(n, j + 1, w) { if ok.len == 0 || ok[i] != 0 { let _ = one_more(next[key_no(cells, first, xs[i])]) } }
+        j
+    })
+    let start: Vec<u32> = Vec.with_capacity(next.len())
+    let sum: u32 = 0
+    for k in 0..next.len() {
+        start.push(sum)
+        sum += put_in(next[k], sum)
+    }
+    d.start = move start
+    if r.flat { return }
+    let to: Vec<std.sync.Atomic<u32>> = std.Vec.zeroed_atomic_u32(r.n)
+    let _ = par_map(identity(w), { j =>
+        at_work()
+        for i in part_from(n, j, w)..part_from(n, j + 1, w) { if ok.len == 0 || ok[i] != 0 {
+            put_at(to[one_more(next[key_no(cells, first, xs[i])]).to_u64()], i.to_u32())
+        } }
+        j
+    })
+    let start: [u32] = d.start
+    // Threads put a key's rows down in whatever order they came to them.
+    let parts = par_map(identity(w), { j =>
+        at_work()
+        let from = part_from(keys, j, w)
+        let end = part_from(keys, j + 1, w)
+        let a = start[from].to_u64()
+        let b = start[end].to_u64()
+        let mine: Vec<u32> = Vec.with_capacity(b - a)
+        for i in a..b { mine.push(row_in(to[i])) }
+        for k in from..end {
+            let p = start[k].to_u64() - a
+            let q = start[k + 1].to_u64() - a
+            for i in p + 1..q { if mine[i - 1] > mine[i] {
+                std.slice.sort_unstable(mut mine[p..q])
+                break
+            } }
+        }
+        mine
+    })
+    let order: Vec<u32> = Vec.with_capacity(r.n)
+    for x in parts { order.append_copy(x) }
+    d.order = move order
+}
+
+/// The rows of `x` whose key is there, and the number of each one's key.
+@overflow(wrap)
+fn Dense.hits(d: Dense, x: Col, n: u64, mut li: Vec<u32>, mut ks: Vec<u32>) {
+    let cells: [u64] = d.cells
+    let words = cells.len / 2
+    let lo = d.lo.to_u64()
+    if x.konst {
+        let q = x.i[0].to_u64() - lo
+        if !x.is_ok(0) || (x.hi.len() > 0 && x.hi[0] != x.i[0] >> 63) || q >> 6 >= words || (cells[(q >> 6) * 2] >> (q & 63)) & 1 == 0 { return }
+        li = first_n(n)
+        ks = Vec.filled(n, key_no(cells, d.lo, x.i[0]).to_u32())
+        return
+    }
+    let xs: [i64] = x.i[0..n]
+    let ok: [u8] = x.ok
+    li = Vec.filled(n, 0)
+    ks = Vec.filled(n, 0)
+    // Without a branch on whether a key is there, which nobody can foresee.
+    let m: u64 = 0
+    for i in 0..n {
+        let q = xs[i].to_u64() - lo
+        let p = if q >> 6 < words { (q >> 6) * 2 } else { 0 }
+        let cell = cells[p]
+        let there = if q >> 6 < words { (cell >> (q & 63)) & 1 } else { 0 }
+        li[m] = i.to_u32()
+        ks[m] = (cells[p + 1] + (cell & ((1u64 << (q & 63)) - 1)).popcount()).to_u32()
+        m += if ok.len == 0 { there } else { there & ok[i].to_u64() }
+    }
+    li.truncate(m)
+    ks.truncate(m)
+    if x.hi.len() == 0 { return }
+    // Numbers past 64 bits are not among the keys, whatever their lower half looks like.
+    let k: u64 = 0
+    for q in 0..m {
+        let i = li[q].to_u64()
+        li[k] = li[q]
+        ks[k] = ks[q]
+        k += if x.hi[i] == xs[i] >> 63 { 1 } else { 0 }
+    }
+    li.truncate(k)
+    ks.truncate(k)
+}
+/// The one row each of the first `n` rows of `x` goes with, or `SKIP`, and how many have one: for keys of one row each.
+@overflow(wrap)
+fn Dense.beside(d: Dense, x: Col, n: u64) -> (Vec<u32>, u64) {
+    let cells: [u64] = d.cells
+    let words = cells.len / 2
+    let lo = d.lo.to_u64()
+    let xs: [i64] = x.i[0..n]
+    let ok: [u8] = x.ok
+    let order: [u32] = d.order
+    let out: Vec<u32> = Vec.filled(n, SKIP)
+    let to = out.slice_mut(0, n)
+    let m: u64 = 0
+    for i in 0..n {
+        let q = xs[i].to_u64() - lo
+        let p = if q >> 6 < words { (q >> 6) * 2 } else { 0 }
+        let cell = cells[p]
+        let there = if q >> 6 < words { (cell >> (q & 63)) & 1 } else { 0 }
+        if ok.len > 0 { there = there & ok[i].to_u64() }
+        // Without a branch on whether a key is there, which nobody can foresee.
+        let k = (cells[p + 1] + (cell & ((1u64 << (q & 63)) - 1)).popcount()) & (0 - there)
+        to[i] = (if order.len > 0 { order[k] } else { k.to_u32() }) | ((there - 1) & 0xFFFFFFFF).to_u32()
+        m += there
+    }
+    (out, m)
+}
+/// Pairs the first `n` rows of `x` with the rows of their keys, stopping between rows once `most` pairs are there. Returns how
+/// many rows it covered.
+fn Dense.pair(d: Dense, x: Col, n: u64, most: u64, mut li: Vec<u32>, mut ri: Vec<u32>) -> u64 {
+    d.hits(x, n, mut li, mut ri)
+    if d.start.len() == 0 {
+        if d.order.len() > 0 {
+            let order: [u32] = d.order
+            for r in mut ri { r = order[r.to_u64()] }
+        }
+        return n
+    }
+    let ls = std.mem.take(mut li)
+    let ks = std.mem.take(mut ri)
+    let start: [u32] = d.start
+    let order: [u32] = d.order
+    let all: u64 = 0
+    let last = ls.len()
+    let to = n
+    for q in 0..ls.len() {
+        let k = ks[q].to_u64()
+        all += (start[k + 1] - start[k]).to_u64()
+        if all >= most && q + 1 < ls.len() {
+            last = q + 1
+            to = ls[q].to_u64() + 1
+            break
+        }
+    }
+    li = Vec.filled(all, 0)
+    ri = Vec.filled(all, 0)
+    let at: u64 = 0
+    for q in 0..last {
+        let k = ks[q].to_u64()
+        let (a, b) = (start[k].to_u64(), start[k + 1].to_u64())
+        let end = at + b - a
+        if order.len > 0 { put_run(mut li[at..end], mut ri[at..end], ls[q], order[a..b]) } else { put_count(mut li[at..end], mut ri[at..end], ls[q], start[k]) }
+        at = end
+    }
+    to
+}
+/// `put_run` where the stored rows lie one after the other.
+fn put_count(mut left: [u32], mut right: [u32], i: u32, from: u32) {
+    for q in 0..left.len {
+        left[q] = i
+        right[q] = from + q.to_u32()
+    }
+}
+
+/// Which numbers are among the keys of a table: a set as `Col.ready_set` makes it. Its values, in order, only come with it when
+/// they are few. Nothing when they lie too far apart.
+fn Run.key_bits(r: Run, t: Table, e: Expr) -> Option<Col> needs { Store, std.tasks.Tasks } fails { Err } {
+    let env = r.g.env
+    let work = lanes(if t.n < 100000 { 1 } else { r.threads }, t.chunks.len())
+    let all = Reach {}
+    for x in move par_map(work.clone(), { ks => at_work(); try { reach_in(t, ks, e, env)? } }) {
+        // Nor from keys that fail: the join says so if it asks for them.
+        let .Some(one) = x.ok() ?? .None else { return .None }
+        all = all.with(one)
+    }
+    if all.n == 0 || all.span() / 64 > bit_room(all.n) { return .None }
+    let bits: Vec<i64> = Vec.filled(all.span() / 64 + 4, 0)
+    if work.len() < 2 { for c in t.chunks {
+        let v = eval(e, c, env)?
+        let x = v.col(c)
+        set_bits(x.i, x.ok, all.lo, mut bits)
+    } } else if bits.len() * work.len() <= t.n {
+        // Threads that write to the same few words wait for each other most of the time, so each has its own if they are few.
+        let words = bits.len()
+        let lo = all.lo
+        for x in move par_map(work, { ks => at_work(); try {
+            let own: Vec<i64> = Vec.filled(words, 0)
+            for k in ks {
+                let v = eval(e, t.chunks[k], env)?
+                let x = v.col(t.chunks[k])
+                set_bits(x.i, x.ok, lo, mut own)
+            }
+            own
+        } }) {
+            let own = x?
+            for w in 2..words { bits[w] = bits[w] | own[w] }
+        }
+    } else {
+        let words = std.Vec.zeroed_atomic_u64(bits.len())
+        for x in move par_map(work, { ks => at_work(); try { for k in ks {
+            let v = eval(e, t.chunks[k], env)?
+            let x = v.col(t.chunks[k])
+            add_bits(x.i, x.ok, all.lo, words)
+        } } }) { x? }
+        for w in 2..bits.len() { bits[w] = seen_in(words[w]).to_i64() }
+    }
+    bits[0] = all.lo
+    bits[1] = all.span().to_i64()
+    let out = Col { ty: e.ty.clone() }
+    for w in 2..bits.len() { out.n += bits[w].to_u64().popcount() }
+    if out.n <= KEYS { for w in 2..bits.len() {
+        let left = bits[w].to_u64()
+        while left != 0 {
+            out.i.push(all.lo + ((w - 2) * 64 + left.trailing_zeros()).to_i64())
+            left = left & (left - 1)
+        }
+    } }
+    out.hi = move bits
+    .Some(out)
+}
+/// How far the keys in some chunks of a table reach, or nothing when they are no numbers that can have bits.
+fn reach_in(t: Table, ks: Vec<u64>, e: Expr, env: Env) -> Option<Reach> needs { Store } fails { Err } {
+    let all = Reach {}
+    for k in ks {
+        let c = t.chunks[k]
+        let v = eval(e, c, env)?
+        let x = v.col(c)
+        if !signed(x) || !plain_numbers(x) { return .None }
+        all = all.with(reach_of(x.i, x.ok))
+    }
+    .Some(all)
+}
+/// Sets the bit of each number less `lo`, from the third word on.
+@overflow(wrap)
+fn set_bits(xs: [i64], ok: [u8], lo: i64, mut to: [i64]) {
+    for i in 0..xs.len { if ok.len == 0 || ok[i] != 0 {
+        let q = (xs[i] - lo).to_u64()
+        to[2 + (q >> 6)] = to[2 + (q >> 6)] | (1i64 << (q & 63).to_i64())
+    } }
+}
+/// The same where others do so too. Bits that are next to each other are put there together.
+@overflow(wrap)
+fn add_bits(xs: [i64], ok: [u8], lo: i64, to: Vec<std.sync.Atomic<u64>>) {
+    let at: u64 = 0
+    let some: u64 = 0
+    for i in 0..xs.len { if ok.len == 0 || ok[i] != 0 {
+        let q = (xs[i] - lo).to_u64()
+        if q >> 6 != at {
+            if some != 0 { set_bit(to[2 + at], some) }
+            at = q >> 6
+            some = 0
+        }
+        some = some | (1u64 << (q & 63))
+    } }
+    if some != 0 { set_bit(to[2 + at], some) }
+}
+/// Whether such a set has a number from `lo` to `hi`.
+@overflow(wrap)
+fn any_bit(bits: [i64], lo: i64, hi: i64) -> bool {
+    let end = bits[0] + bits[1]
+    if hi < bits[0] || lo > end { return false }
+    let a = (if lo > bits[0] { lo - bits[0] } else { 0 }).to_u64()
+    let b = (if hi < end { hi - bits[0] } else { bits[1] }).to_u64()
+    for w in (a >> 6)..(b >> 6) + 1 {
+        let x = bits[2 + w].to_u64()
+        if w == a >> 6 { x = x & (std.u64.MAX << (a & 63)) }
+        if w == b >> 6 { x = x & (std.u64.MAX >> (63 - (b & 63))) }
+        if x != 0 { return true }
+    }
+    false
+}

@@ -1,0 +1,528 @@
+namespace monodons
+
+// DuckDB hands casts over a CSV file down to its reader: `SELECT price::VARCHAR FROM 'x.csv'` gives the text as the file has it,
+// `price::INTEGER` reads a number of 2.5 as text, which rounds the other way than casting a DOUBLE, and `ignore_errors` drops
+// rows by the types that INSERT needs. It does so where a projection of nothing but columns and casts is all that stands over
+// the file, so that is where it happens here.
+
+/// How a file's text is to be read as another type: what `csv_value` asks of its settings.
+fn csv_ways(f: Sniffed, a: CsvAsk) -> Expr {
+    let c = Col.new(t_list(t_str()))
+    for x in [std.text.from_utf8_lossy([a.thousands]), std.text.from_utf8_lossy([a.decimal]), f.dates.clone(), f.stamps.clone()] { c.kids[0].push_s(x) }
+    c.end_list()
+    e_const(move c)
+}
+
+/// A filter that will be tested further down: itself, which columns it reads, and whether testing it may fail. Such a one stays
+/// above the next projection. An `idle` one tests nothing and is gone in the end, but the columns it reads are read all the same.
+struct Held { e: Expr, refs: Vec<u64>, fails: bool = false, idle: bool = false }
+
+/// Where shared queries are read: the columns asked for, how often, and what is filtered on each time.
+struct Asks { need: Vec<bool>, times: u64 = 0, held: Vec<Held> = [], free: bool = false, few: bool = false }
+
+
+/// Hands the casts of all plans down.
+fn hand_casts(mut g: Program) needs { Store } {
+    if !some_csv(g.plan) && g.subs.find_index({ p => some_csv(p) }) is .None && g.shared.find_index({ p => some_csv(p) }) is .None { return }
+    let asks: Vec<Asks> = []
+    for p in g.shared { asks.push(Asks { need: Vec.filled(p.width(), false) }) }
+    let all: Vec<bool> = Vec.filled(g.plan.width(), true)
+    let gone = skim(mut g.plan, g.env)
+    hand_to(mut g.plan, all, gone, [], false, mut asks, g.env)
+    for p in mut g.subs {
+        let w: Vec<bool> = Vec.filled(p.width(), true)
+        hand_to(mut p, w, [], [], false, mut asks, g.env)
+    }
+    for k in 0..g.shared.len() {
+        let i = g.shared.len() - 1 - k
+        let a = std.mem.replace(mut asks[i], Asks { need: [] })
+        if a.free { need_held(mut a.need, a.held) }
+        hand_to(mut g.shared[i], a.need, if a.free { [] } else { a.held.clone() }, [], a.few && a.times == 1, mut asks, g.env)
+    }
+}
+/// Whether a filter over `p` lets every row through, as far as DuckDB sees that: a list or struct just made is never NULL.
+fn passes(e: Expr, p: Plan) -> bool {
+    if e.k != .Func { return truth(e) == 1 }
+    if e.name == "not" && e.kids[0].k == .Func && e.kids[0].name == "isnull" { return made_here(e.kids[0].kids[0], p) }
+    e.name == "isnotnull" && made_here(e.kids[0], p)
+}
+fn made_here(e: Expr, p: Plan) -> bool {
+    if e.k == .Ref { return made_below(p, e.idx) }
+    if e.k != .Func { return false }
+    match e.name {
+        "list_value" | "struct_pack" | "row" | "array_value" | "struct_insert" | "struct_update" => true,
+        "list_concat" => e.kids.find_index({ k => !made_here(k, p) }) is .None,
+        _ => false,
+    }
+}
+fn made_below(p: Plan, i: u64) -> bool {
+    match p.k {
+        .Project => !facts(p.exprs[i]).volatile && made_here(p.exprs[i], p.kids[0]),
+        .Filter | .Sort | .Limit | .Distinct => i < p.kids[0].width() && made_below(p.kids[0], i),
+        .SetOp => p.kids.find_index({ k => !made_below(k, i) }) is .None,
+        _ => false,
+    }
+}
+/// Takes filters that test nothing out from right above a plan, and says which columns they read.
+fn skim(mut p: Plan, env: Env) -> Vec<Held> needs { Store } {
+    let gone: Vec<Held> = []
+    while p.k == .Filter {
+        let left: Vec<Expr> = []
+        let known: Vec<Expr> = []
+        for i in 0..p.kids[0].width() { known.push(known_at(p.kids[0], i) ?? e_ref(i, p.kids[0].fields[i].ty)) }
+        for e in p.exprs {
+            let f = facts(e)
+            let now = e.clone()
+            inline_refs(mut now, known)
+            fold(mut now, env)
+            if f.volatile || !passes(now, p.kids[0]) { left.push(e.clone()) } else if facts(now).refs.len() > 0 { gone.push(Held { e: now.clone(), refs: facts(now).refs.clone(), idle: true }) }
+        }
+        if left.len() > 0 {
+            p.exprs = move left
+            break
+        }
+        let below = std.mem.replace(mut p.kids[0], Plan { k: .Single })
+        p = move below
+    }
+    gone
+}
+/// Whether nothing stands between a projection that reads the columns `cn` and the file below.
+fn is_clear(held: Vec<Held>, cn: Vec<bool>) -> bool { held.find_index({ h => !h.idle || h.refs.find_index({ r => !cn[r] }) is .Some(_) }) is .None }
+fn some_csv(p: Plan) -> bool { p.path == "csv" || p.kids.find_index({ k => some_csv(k) }) is .Some(_) }
+
+/// `need` says which columns are read, `held` which filters come down from above, and `few` that a small LIMIT does. Right below
+/// inner joins `met` says which columns those compare: a projection of others is moved above them, and its casts with it.
+fn hand_to(mut p: Plan, need: Vec<bool>, held: Vec<Held>, met: Vec<bool>, few: bool, mut asks: Vec<Asks>, env: Env) needs { Store } {
+    if p.path == "csv" || p.kids.len() == 0 && p.k != .CteScan { return }
+    let gone: Vec<Held> = match p.k {
+        .Project | .Sort | .Limit | .Distinct => skim(mut p.kids[0], env),
+        .Agg => if p.kids.len() == 1 { skim(mut p.kids[0], env) } else { [] },
+        _ => [],
+    }
+    match p.k {
+        .Project => {
+            let mine = need.clone()
+            let down: Vec<Held> = []
+            for h in held {
+                let refs: Vec<u64> = []
+                let ok = !h.fails && !swells(h.e, p.exprs)
+                let fails = false
+                for r in h.refs {
+                    let f = facts(p.exprs[r])
+                    if f.volatile || f.unnest { ok = false }
+                    if may_fail(p.exprs[r]) { fails = true }
+                    for x in f.refs { if !refs.contains(x) { refs.push(x) } }
+                }
+                if !ok {
+                    need_held(mut mine, [h.clone()])
+                    continue
+                }
+                let e = h.e.clone()
+                inline_refs(mut e, p.exprs)
+                fold(mut e, env)
+                // One about columns that are always the same is decided here.
+                if truth(e) != 1 { down.push(Held { e: move e, refs: move refs, fails, idle: h.idle }) }
+            }
+            let cn: Vec<bool> = Vec.filled(p.kids[0].width(), false)
+            for i in 0..p.exprs.len() { if mine[i] { for r in facts(p.exprs[i]).refs { cn[r] = true } } }
+            let above = met.len() > 0
+            for i in 0..met.len() { if mine[i] && (may_fail(p.exprs[i]) || facts(p.exprs[i]).volatile || met[i] && p.exprs[i].k != .Ref) { above = false } }
+            for h in gone { down.push(h.clone()) }
+            if is_clear(down, cn) && !few && !above { take_casts(mut p, mine) }
+            // One of nothing but columns goes away, and the next is right below the joins.
+            let on: Vec<bool> = []
+            if above && !need_more(p, mine) {
+                on = Vec.filled(p.kids[0].width(), false)
+                for i in 0..met.len() { if mine[i] && met[i] { on[p.exprs[i].idx] = true } }
+            }
+            hand_to(mut p.kids[0], cn, down, on, few, mut asks, env)
+        }
+        .Filter => {
+            let down = held.clone()
+            for e in p.exprs {
+                let f = facts(e)
+                if f.volatile || f.refs.len() > 0 { down.push(Held { e: e.clone(), refs: f.refs.clone(), fails: may_fail(e) }) }
+            }
+            hand_to(mut p.kids[0], need, down, met, false, mut asks, env)
+        }
+        .Sort => {
+            let cn = need.clone()
+            while cn.len() < p.kids[0].width() { cn.push(false) }
+            for s in p.sorts { for r in facts(s.e).refs { cn[r] = true } }
+            for h in held { gone.push(h.clone()) }
+            hand_to(mut p.kids[0], cn, gone, [], false, mut asks, env)
+        }
+        .Limit => {
+            let cn = need.clone()
+            need_held(mut cn, held)
+            hand_to(mut p.kids[0], cn, gone, [], p.fail == "" && p.limit >= 0 && p.limit < 8192, mut asks, env)
+        }
+        .Distinct => {
+            let all: Vec<bool> = Vec.filled(p.kids[0].width(), true)
+            let down = gone.clone()
+            for h in held { if h.refs.len() > 0 { down.push(h.clone()) } }
+            hand_to(mut p.kids[0], all, down, [], false, mut asks, env)
+        }
+        .SetOp => { for k in mut p.kids {
+            let all: Vec<bool> = if p.setop == .Union && p.all { need.clone() } else { Vec.filled(k.width(), true) }
+            hand_to(mut k, all, held, [], false, mut asks, env)
+        } }
+        .CteScan => {
+            let a = asks[p.id].clone()
+            for i in 0..need.len() { if need[i] && i < a.need.len() { a.need[i] = true } }
+            a.times += 1
+            a.few = few
+            if held.len() == 0 { a.free = true }
+            for h in held { a.held.push(h.clone()) }
+            asks[p.id] = move a
+        }
+        _ => {
+            if p.k == .Agg && p.kids.len() == 1 {
+                count_rows(mut p, env)
+                let all = Facts {}
+                gather_all(p.exprs, mut all)
+                gather_all(p.aggs, mut all)
+                let cn: Vec<bool> = Vec.filled(p.kids[0].width(), false)
+                for r in all.refs { cn[r] = true }
+                if is_clear(gone, cn) { take_casts(mut p, []) }
+            }
+            let read = read_by_groups(p)
+            let side = p.k == .Join && p.kids.len() == 2 && !p.mark && !p.single
+            let w0 = p.kids[0].width()
+            // Which columns of both sides the join compares, and whether it does at all.
+            let used: Vec<bool> = met.clone()
+            let compares = false
+            if side {
+                while used.len() < w0 + p.kids[1].width() { used.push(false) }
+                for r in facts_in(p.exprs).refs { used[r] = true }
+                for r in facts_in(p.rkeys).refs { used[w0 + r] = true }
+                for r in facts_in(p.cond).refs { used[r] = true }
+                compares = p.exprs.len() + p.cond.len() > 0
+                if p.jk == .Inner || p.jk == .Cross { for h in held { if h.refs.find_index({ r => r < w0 }) is .Some(_) && h.refs.find_index({ r => r >= w0 }) is .Some(_) {
+                    compares = true
+                    for r in h.refs { used[r] = true }
+                } } }
+            }
+            let whole = [p.jk == .Inner || p.jk == .Cross || p.jk == .Left || p.jk == .Semi || p.jk == .Anti, p.jk == .Inner || p.jk == .Cross || p.jk == .Right]
+            let wants = need.clone()
+            if side { for h in held {
+                let l = h.refs.find_index({ r => r < w0 }) is .Some(_)
+                let r = h.refs.find_index({ r => r >= w0 }) is .Some(_)
+                if l && r || l && !whole[0] || r && !whole[1] { need_held(mut wants, [h.clone()]) }
+            } }
+            let from = 0u64
+            for i in 0..p.kids.len() {
+                let w = p.kids[i].width()
+                let all: Vec<bool> = Vec.filled(w, p.k != .Agg)
+                for r in read { all[r] = true }
+                if side {
+                    for k in 0..w { all[k] = used[from + k] || from + k < wants.len() && wants[from + k] }
+                }
+                let down = gone.clone()
+                let mine: Vec<bool> = []
+                if side {
+                    // Conditions on one side alone are tested before that side is joined.
+                    if whole[i] { for h in held { if h.refs.len() > 0 && h.refs.find_index({ r => r < from || r >= from + w }) is .None {
+                        let refs: Vec<u64> = []
+                        for r in h.refs { refs.push(r - from) }
+                        let own: Vec<Expr> = []
+                        for _ in 0..from { own.push(e_ref(0, t_big())) }
+                        for k in 0..w { own.push(e_ref(k, p.kids[i].fields[k].ty)) }
+                        let e = h.e.clone()
+                        inline_refs(mut e, own)
+                        down.push(Held { e: move e, refs: move refs, fails: h.fails, idle: h.idle })
+                    } } }
+                    if compares && (p.jk == .Inner || p.jk == .Cross || (p.jk == .Semi || p.jk == .Anti) && i == 0) { for k in 0..w { mine.push(used[from + k]) } }
+                }
+                hand_to(mut p.kids[i], all, down, mine, false, mut asks, env)
+                from += w
+            }
+        }
+    }
+}
+/// Marks the columns that filters read which stay where they are.
+fn need_held(mut need: Vec<bool>, held: Vec<Held>) { for h in held { for r in h.refs { if r < need.len() { need[r] = true } } } }
+/// Counting a column that always has the same value is counting rows, which reads no column.
+fn count_rows(mut p: Plan, env: Env) needs { Store } {
+    if p.aggs.find_index({ a => a.name == "count" }) is .None { return }
+    let w = p.kids[0].width()
+    let known: Vec<Expr> = []
+    for i in 0..w { known.push(known_at(p.kids[0], i) ?? e_ref(i, p.kids[0].fields[i].ty)) }
+    let cases: Vec<bool> = []
+    for i in 0..w { cases.push(known_case(p.kids[0], i)) }
+    for a in mut p.aggs {
+        if a.name != "count" || a.kids.len() != 1 || a.distinct || a.over() { continue }
+        let e = a.kids[0].clone()
+        let all = e.k == .Ref && cases[e.idx]
+        inline_refs(mut e, known)
+        fold(mut e, env)
+        if all || never_null(e) {
+            a.name = "count_star"
+            a.kids = []
+        }
+    }
+}
+/// A constant, or a CASE that has nothing else to give.
+fn never_null(e: Expr) -> bool {
+    if e.k == .Const { return e.lit[0].is_ok(0) }
+    if e.k != .Case || e.kids.len() % 2 == 0 { return false }
+    for i in 0..e.kids.len() { if (i % 2 == 1 || i + 1 == e.kids.len()) && !never_null(e.kids[i]) { return false } }
+    true
+}
+fn known_case(p: Plan, i: u64) -> bool { p.k == .Project && never_null(p.exprs[i]) || (p.k == .Filter || p.k == .Sort) && known_case(p.kids[0], i) }
+fn known_at(p: Plan, i: u64) -> Option<Expr> {
+    match p.k {
+        .Project => {
+            if p.exprs[i].k == .Const { return .Some(p.exprs[i].clone()) }
+            if p.exprs[i].k == .Ref { known_at(p.kids[0], p.exprs[i].idx) } else { .None }
+        }
+        .Filter | .Sort => if i < p.kids[0].width() { known_at(p.kids[0], i) } else { .None },
+        _ => .None,
+    }
+}
+/// Whether an expression may fail for some row, as DuckDB sees it.
+fn may_fail(e: Expr) -> bool {
+    if e.k == .Cast && cast_may_fail(e.kids[0].ty, e.ty) { return true }
+    if e.k == .Func {
+        match e.name {
+            "+" | "-" | "*" | "//" | "%" | "**" | "neg" | "abs" => { if e.ty.k != .Float { return true } }
+            "error" | "strptime" | "chr" | "repeat" | "json_extract" | "json_extract_string" => return true,
+            _ => {}
+        }
+    }
+    inner_exprs(e).find_index({ k => may_fail(k) }) is .Some(_)
+}
+fn cast_may_fail(a: Type, b: Type) -> bool {
+    if a.same(b) || a.k == .Null { return false }
+    if a.k == .Json || b.k == .Json { return true }
+    if b.k == .Str { return false }
+    if a.k == .Str || a.k == .Enum { return true }
+    if b.k == .Dec {
+        let whole = b.p.to_i64() - b.s.to_i64()
+        if a.k == .Dec { return b.s < a.s || whole < a.p.to_i64() - a.s.to_i64() }
+        if a.k != .Int { return true }
+        return whole < (if a.p == 8 { 3 } else if a.p == 16 { 5 } else if a.p == 32 { 10 } else if a.s == 0 { 20 } else { 19 })
+    }
+    if b.k == .Ts { return true }
+    if common(a, b) is .Some(t) { !t.same(b) } else { true }
+}
+
+/// Whether a projection has more than columns to give.
+fn need_more(p: Plan, need: Vec<bool>) -> bool {
+    for i in 0..p.exprs.len() { if need[i] && p.exprs[i].k != .Ref { return true } }
+    false
+}
+fn read_by_groups(p: Plan) -> Vec<u64> {
+    if p.k != .Agg { return [] }
+    let f = facts_in(p.exprs)
+    gather_all(p.aggs, mut f)
+    gather_all(p.cond, mut f)
+    f.refs.clone()
+}
+
+/// Leaves out a filter that lets everything through.
+fn skip_true(mut p: Plan) {
+    while p.kids[0].k == .Filter && p.kids[0].exprs.find_index({ e => truth(e) != 1 }) is .None {
+        let q = kid(mut p)
+        p.kids.push(kid(mut q))
+    }
+}
+
+/// The files right below a projection, or below one more that only passes columns on: which column each of its own is. `used` are
+/// those anybody reads.
+fn files_below(p: Plan, used: Vec<u64>) -> Option<Vec<u64>> {
+    if p.kids[0].path == "csv" { return .Some(identity(p.kids[0].width())) }
+    let q = p.kids[0]
+    if q.k != .Project || q.kids[0].path != "csv" || used.len() == 0 { return .None }
+    let to: Vec<u64> = []
+    for i in 0..q.exprs.len() { if q.exprs[i].k == .Ref { to.push(q.exprs[i].idx) } else if used.contains(i) { return .None } else { to.push(q.kids[0].width()) } }
+    .Some(move to)
+}
+
+fn is_cast(e: Expr) -> bool { e.k == .Cast || e.k == .TryCast }
+
+/// Lets the files give what `p` casts their columns to, if nobody wants them otherwise.
+fn take_casts(mut p: Plan, need: Vec<bool>) {
+    if p.kids[0].path != "csv" && (p.kids[0].k != .Project || p.kids[0].kids[0].path != "csv") { return }
+    let es: Vec<Expr> = []
+    for i in 0..p.exprs.len() { if i >= need.len() || need[i] { es.push(p.exprs[i].clone()) } }
+    let read = Facts {}
+    gather_all(es, mut read)
+    if p.k == .Agg { gather_all(p.aggs, mut read) }
+    let .Some(to) = files_below(p, read.refs) else { return }
+    let plain = p.k == .Project
+    if p.k == .Agg { for e in p.aggs { es.push(e.clone()) } }
+    // What stands there twice is worked out once, by a projection of its own, where the same goes for its parts.
+    loop {
+        let seen: Vec<Vec<Expr>> = []
+        for _ in 0..to.len() { seen.push([]) }
+        let twice = false
+        for e in es { casts_in(e, mut seen, mut twice) }
+        if !twice { break }
+        let all: Vec<(Expr, u64)> = []
+        for e in es { count_parts(e, mut all, false) }
+        let low: Vec<Expr> = []
+        for e in es { repeated(e, all, mut low) }
+        es = move low
+        plain = true
+    }
+    if !plain || es.find_index({ e => e.k != .Ref && !is_cast(e) }) is .Some(_) { return }
+    // For each column of the files what it is cast to, or that it is wanted as it is.
+    let want: Vec<Option<Expr>> = []
+    let lost: Vec<bool> = Vec.filled(to.len(), false)
+    for _ in 0..to.len() { want.push(.None) }
+    // Two columns of the projection in between may be the same one of the files, and then ask for it as one.
+    for e in es { if is_cast(e) && e.kids[0].k == .Ref { for k in 0..to.len() { if to[k] == to[e.kids[0].idx] { want[k] = .Some(e.clone()) } } } }
+    // Casts inside others that stand before the first one of a column are not looked at, only taken away as well.
+    let met: Vec<bool> = Vec.filled(to.len(), false)
+    for e in es {
+        if is_cast(e) && e.kids[0].k == .Ref { for k in 0..to.len() { if to[k] == to[e.kids[0].idx] { met[k] = true } } }
+        note_casts(e, want, met, mut lost)
+    }
+    for i in 0..to.len() { for k in 0..to.len() { if to[k] == to[i] && lost[k] { lost[i] = true } } }
+    // What each column is given as now, if not as before.
+    let now: Vec<Option<Type>> = []
+    for _ in 0..to.len() { now.push(.None) }
+    for i in 0..to.len() {
+        if lost[i] { continue }
+        let .Some(e) = want[i].clone() else { continue }
+        if now[i] is .Some(_) { continue }
+        let direct = p.kids[0].path == "csv"
+        let done = if direct { read_as(mut p.kids[0], to[i], e.ty, e.k == .TryCast) } else { read_as(mut p.kids[0].kids[0], to[i], e.ty, e.k == .TryCast) }
+        if !done { continue }
+        for k in 0..to.len() { if to[k] == to[i] {
+            now[k] = .Some(e.ty.clone())
+            if !direct {
+                p.kids[0].exprs[k].ty = e.ty.clone()
+                p.kids[0].fields[k].ty = e.ty.clone()
+            }
+        } }
+    }
+    for e in mut p.exprs { uncast(mut e, now) }
+    for e in mut p.aggs { uncast(mut e, now) }
+}
+fn same_cast(a: Expr, b: Expr) -> bool { a.k == b.k && a.ty.same(b.ty) }
+
+/// Everything an expression is made of.
+fn inner_exprs(e: Expr) -> Vec<Expr> {
+    let all = e.kids.clone()
+    // It asks for its first value twice.
+    if e.k == .Func && e.name == "nullif" { all.push(e.kids[0].clone()) }
+    for x in e.x {
+        for k in x.filter { all.push(k.clone()) }
+        for k in x.part { all.push(k.clone()) }
+        for s in x.order { all.push(s.e.clone()) }
+        for s in x.worder { all.push(s.e.clone()) }
+    }
+    all
+}
+fn casts_in(e: Expr, mut seen: Vec<Vec<Expr>>, mut twice: bool) {
+    if is_cast(e) && e.kids[0].k == .Ref {
+        if seen[e.kids[0].idx].find_index({ x => same_cast(x, e) }) is .Some(_) { twice = true } else { seen[e.kids[0].idx].push(e.clone()) }
+        return
+    }
+    for k in inner_exprs(e) { casts_in(k, mut seen, mut twice) }
+}
+/// How often each part stands there. What a CASE, AND or OR may never get to does not count the first time.
+fn count_parts(e: Expr, mut all: Vec<(Expr, u64)>, maybe: bool) {
+    if e.k == .Ref || e.k == .Const || e.k == .Lambda || e.k == .Var { return }
+    if !(e.k == .Func && is_agg(e.name)) && !facts(e).volatile {
+        if all.find_index({ x => same_expr(x.0, e) }) is .Some(i) { all[i].1 += 1 } else if !maybe { all.push((e.clone(), 1)) }
+    }
+    let short = e.k == .Case || e.k == .Func && (e.name == "and" || e.name == "or")
+    let first = true
+    for k in inner_exprs(e) {
+        count_parts(k, mut all, maybe || short && !first)
+        first = false
+    }
+}
+/// What the projection below has to give: the parts that stand there more than once, and the columns of all others.
+fn repeated(e: Expr, all: Vec<(Expr, u64)>, mut low: Vec<Expr>) {
+    if e.k == .Ref || all.find_index({ x => x.1 > 1 && same_expr(x.0, e) }) is .Some(_) {
+        if low.find_index({ x => same_expr(x, e) }) is .None { low.push(e.clone()) }
+        return
+    }
+    for k in inner_exprs(e) { repeated(k, all, mut low) }
+}
+fn note_casts(e: Expr, want: Vec<Option<Expr>>, met: Vec<bool>, mut lost: Vec<bool>) {
+    if e.k == .Ref { lost[e.idx] = true }
+    if is_cast(e) && e.kids[0].k == .Ref {
+        let i = e.kids[0].idx
+        if want[i] is .Some(w) { if same_cast(w, e) || !met[i] && (w.ty.same(e.ty) || is_text(w.ty) && is_text(e.ty)) { return } }
+        lost[i] = true
+        return
+    }
+    for k in inner_exprs(e) { note_casts(k, want, met, mut lost) }
+}
+fn is_text(t: Type) -> bool { t.k == .Str || t.k == .Json }
+/// Columns that already are what they are cast to. One that is JSON can still be cast to text, and the other way round.
+fn uncast(mut e: Expr, now: Vec<Option<Type>>) {
+    if is_cast(e) && e.kids[0].k == .Ref {
+        if now[e.kids[0].idx] is .Some(ty) {
+            if !ty.same(e.ty) {
+                e.kids[0].ty = ty.clone()
+                return
+            }
+            let r = typed(e.kids[0].clone(), e.ty)
+            r.alias = e.alias.clone()
+            e = move r
+        }
+        return
+    }
+    for k in mut e.kids { uncast(mut k, now) }
+    for x in mut e.x {
+        for k in mut x.filter { uncast(mut k, now) }
+        for k in mut x.part { uncast(mut k, now) }
+        for s in mut x.order { uncast(mut s.e, now) }
+        for s in mut x.worder { uncast(mut s.e, now) }
+    }
+}
+
+/// Lets files give their column `at` as `ty`, if that can be read from text and does not come from their names.
+fn read_as(mut p: Plan, at: u64, ty: Type, lax: bool) -> bool {
+    let .Ok(q) = (try reads_as(p.clone(), at, ty, lax)) else { return false }
+    p = move q
+    true
+}
+fn reads_as(move p: Plan, at: u64, ty: Type, lax: bool) -> Plan fails { Err } {
+    p.fields[at].ty = ty.clone()
+    if p.k == .SetOp {
+        let kids: Vec<Plan> = []
+        for k in move p.kids { kids.push(reads_as(move k, at, ty, lax)?) }
+        p.kids = move kids
+        return p
+    }
+    let e = p.exprs[at].clone()
+    if e.k == .Const && !e.lit[0].is_ok(0) {
+        p.exprs[at] = typed_null(ty)
+        return p
+    }
+    if e.k != .Ref { fail unsupported("casts of what a file does not hold") }
+    let j = e.idx
+    p.exprs[at] = e_ref(j, ty)
+    p.kids[0].fields[j].ty = ty.clone()
+    let ignore = p.kids[0].kids[0].k == .Filter
+    // What cannot be read stays a row with NULL under TRY_CAST.
+    if ignore && lax { fail unsupported("TRY_CAST beside ignore_errors") }
+    let rows = if ignore { p.kids[0].kids[0].kids[0].kids[0].exprs[0].clone() } else { p.kids[0].kids[0].kids[0].exprs[0].clone() }
+    let ways = rows.kids[5].lit[0].kids[0]
+    let a = CsvAsk {}
+    a.rule.ignore = ignore || lax
+    a.thousands = std.bytes.of_str(ways.text(0))[0]
+    a.decimal = std.bytes.of_str(ways.text(1))[0]
+    let f = Sniffed { o: Style {}, dates: ways.text(2), stamps: ways.text(3) }
+    let was = p.kids[0].exprs[j].ty
+    // DuckDB fails where a date that is written its own way is wanted as another kind of time.
+    if !ignore && (was.k == .Date && f.dates != "" || was.k == .Ts && f.stamps != "") && (ty.k == .Date || ty.k == .Ts || ty.k == .Time) { fail unsupported("casts between times") }
+    let v = csv_value(e_ref(j, t_str()), ty, f, a)?
+    p.kids[0].exprs[j] = v.clone()
+    let set = rows.kids[1].lit[0].kids[0].clone()
+    let bit = 11 + set.i[10].to_u64() + j
+    set.i[bit] = set.i[bit] % 2 + (if is_direct(ty) { 2 } else { 0 }) + set.i[bit] / 4 * 4
+    rows.kids[1].lit[0].kids[0] = move set
+    if ignore {
+        for x in mut p.kids[0].kids[0].exprs { if x.name == "csv_fits" && x.kids[0].idx == j { x.kids[1] = v.clone() } }
+        p.kids[0].kids[0].kids[0].kids[0].exprs[0] = move rows
+    } else { p.kids[0].kids[0].kids[0].exprs[0] = move rows }
+    p
+}

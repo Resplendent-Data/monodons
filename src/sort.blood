@@ -1,0 +1,489 @@
+namespace monodons
+
+// Sorting.
+
+@derive(Copy)
+struct Key { k: u64, i: u32 }
+
+/// Whether a column's order fits a 64-bit word exactly, so equal words mean equal values.
+fn exact_key(c: Col) -> bool { (c.ty.phys() == .I || c.ty.phys() == .F) && c.ok.len() == 0 || c.ty.phys() == .B }
+
+/// Words that sort the way the column does. Different words are in the right order; equal ones may still differ.
+fn prefixes(c: Col, desc: bool, nulls_first: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(c.n)
+    let nullable = c.ok.len() > 0
+    let p = c.ty.phys()
+    let uns = c.ty.k == .Int && c.ty.s == 0 && c.ty.p == 64
+    for i in 0..c.n {
+        if nullable && !c.is_ok(i) {
+            out.push(if nulls_first { 0 } else { 0xFFFFFFFFFFFFFFFF })
+            continue
+        }
+        let q = c.at(i)
+        let v: u64 = match p {
+            .I => if uns { c.i[q].to_u64() } else { c.i[q].to_u64() ^ 0x8000000000000000 },
+            // Halving below must not lose the one bit there is.
+            .B => c.b[q].to_u64() << 1,
+            .F => {
+                let x = c.f[q]
+                if x.is_nan() { 0xFFFFFFFFFFFFFFFF } else {
+                    let b = (if x == 0.0 { 0.0 } else { x }).to_bits()
+                    if b >> 63 == 1 { ~b } else { b | 0x8000000000000000 }
+                }
+            }
+            .H => c.hi[q].to_u64() ^ 0x8000000000000000,
+            .S => first_word(c.str_at(i)),
+            _ => 0,
+        }
+        if desc { v = ~v }
+        // Nulls own the outermost word, so halve the range to stay clear of it.
+        out.push(if !nullable { v } else if nulls_first { (v >> 1) | 0x8000000000000000 } else { v >> 1 })
+    }
+    out
+}
+
+/// The words of the first `n` values without a place for NULL, which gets any: they sort the way the values do, or the other way round.
+fn Col.sort_words(c: Col, n: u64, desc: bool) -> Vec<u64> {
+    let turn: u64 = if desc { 0xFFFFFFFFFFFFFFFF } else { 0 }
+    let out: Vec<u64> = Vec.filled(n, 0)
+    let to = out.slice_mut(0, n)
+    let p = c.ty.phys()
+    if p == .I && !c.konst {
+        let flip = flip_of(c.ty) ^ turn
+        let xs = c.i[0..n]
+        for i in 0..n { to[i] = xs[i].to_u64() ^ flip }
+    } else if p == .F && !c.konst {
+        let xs = c.f[0..n]
+        for i in 0..n { to[i] = word_of_bits(f_bits(xs[i])) ^ turn }
+    } else { for i in 0..n {
+        let q = c.at(i)
+        to[i] = turn ^ (match p {
+            .I => c.i[q].to_u64() ^ flip_of(c.ty),
+            .F => word_of_bits(f_bits(c.f[q])),
+            .B => c.b[q].to_u64(),
+            .H => c.hi[q].to_u64() ^ 0x8000000000000000,
+            .S => first_word(c.str_at(i)),
+            _ => 0,
+        })
+    } }
+    out
+}
+/// The first eight bytes as a number that sorts like them.
+@inline
+fn first_word(s: [u8]) -> u64 {
+    if s.len >= 8 { return std.bytes.load_u64_be(s, 0) }
+    let w: u64 = 0
+    for b in s { w = (w << 8) | b.to_u64() }
+    if s.len == 0 { 0 } else { w << (64 - s.len * 8) }
+}
+/// The order that sorts rows by `keys`; equal rows keep theirs.
+fn sort_order(move keys: Vec<Col>, sorts: Vec<Sort>, n: u64, env: Env) -> Vec<u32> fails { Err } {
+    let at = identity(keys.len())
+    let out = Keyed { c: Chunk { n, cols: keys }, at, sorts: sorts.clone(), flag: env.flag }.order()
+    if n > 65536 { env.check(0)? }
+    out
+}
+
+fn sort_keys(c: Chunk, sorts: Vec<Sort>, env: Env) -> Vec<Col> needs { Store } fails { Err } {
+    let keys: Vec<Col> = []
+    for s in sorts { keys.push(eval_col(s.e, c, env)?) }
+    keys
+}
+
+/// The same without a copy of keys that are columns of `c`.
+fn sort_vals(c: Chunk, sorts: Vec<Sort>, env: Env) -> Vec<Val> needs { Store } fails { Err } {
+    let keys: Vec<Val> = []
+    for s in sorts { keys.push(eval(s.e, c, env)?) }
+    keys
+}
+
+/// The first `most` rows of a chunk in order.
+fn Run.sort_chunk(r: Run, move c: Chunk, sorts: Vec<Sort>, most: u64) -> Chunk needs { Store, std.tasks.Tasks } fails { Err } {
+    let width = c.cols.len()
+    let at: Vec<u64> = []
+    for s in sorts { if s.e.k == .Ref { at.push(s.e.idx) } else {
+        at.push(c.cols.len())
+        let key = eval_col(s.e, c, r.g.env)?
+        c.cols.push(move key)
+    } }
+    let ks = Keyed { c, at, sorts: sorts.clone(), flag: r.g.env.flag }
+    let ix = ks.order()
+    let c = move ks.c
+    if c.n > 65536 { r.g.env.check(0)? }
+    c.cols.truncate(width)
+    balanced("a sort", c.n, ix.len())?
+    if ix.len() > most { ix.truncate(most) }
+    r.take_all(move c, ix)
+}
+/// Gathers every column, on several threads when there is enough to do. Each goes once that is done.
+fn Run.take_all(r: Run, move c: Chunk, sel: [u32]) -> Chunk needs { std.tasks.Tasks } {
+    if c.n < 20000 || c.cols.len() < 2 {
+        for x in mut c.cols { x = x.take(sel) }
+        c.n = sel.len
+        return c
+    }
+    let all: Vec<std.sync.Mutex<Col>> = []
+    for x in move c.cols { all.push(std.sync.Mutex.new(move x)) }
+    let cols = unlace(par_map(lanes(r.threads, all.len()), { ks =>
+        at_work()
+        let out: Vec<Col> = []
+        for k in ks {
+            let x = std.sync.Mutex.with(all[k], { mut x => std.mem.replace(mut x, Col.new(t_null())) })
+            out.push(x.take(sel))
+        }
+        out
+    }))
+    for x in move all { let _ = std.sync.Mutex.into_inner(move x) }
+    Chunk { n: sel.len, cols }
+}
+
+/// The best rows a worker has seen: their columns, sort keys and arrival numbers, and how many it left out for them.
+struct Best { rows: Vec<Col>, keys: Vec<Col>, seq: Vec<u64>, full: bool, gone: u64 = 0 }
+
+/// Leaves the first `k`, `sorted` or with only the last of them in its place.
+fn Best.shrink(mut b: Best, sorts: Vec<Sort>, k: u64, sorted: bool) {
+    let n = b.seq.len()
+    // Where a row came from settles ties.
+    let c = Chunk { n, cols: std.mem.take(mut b.keys) }
+    let place = Col { ty: t_big(), n, i: Vec.with_capacity(n) }
+    for x in b.seq { place.i.push(x.to_i64()) }
+    c.cols.push(move place)
+    let by = sorts.clone()
+    by.push(Sort { e: e_ref(sorts.len(), t_big()) })
+    let ks = Keyed { c, at: identity(by.len()), sorts: by }
+    let ix = if sorted { ks.order() } else { ks.first(k) }
+    if ix.len() > k { ix.truncate(k) }
+    b.gone += n - ix.len()
+    for c in mut b.rows { c = c.take(ix) }
+    for s in 0..sorts.len() { b.keys.push(ks.c.cols[s].take(ix)) }
+    let seq: Vec<u64> = Vec.with_capacity(ix.len())
+    for i in ix { seq.push(b.seq[i.to_u64()]) }
+    b.seq = move seq
+    b.full = ix.len() == k
+}
+/// What the first key, column `col` of a scan, has to meet for a row to be among the first `k`, by the worst that any worker keeps as its last one.
+/// `all` has that as a number which is the smaller the better, and learns from this worker's.
+fn Best.bar(b: Best, k: u64, s: Sort, col: u64, all: std.sync.Atomic<u64>) -> Option<Here> {
+    let text = s.e.ty.k == .Str
+    let turn: u64 = if s.desc { std.u64.MAX } else { 0 }
+    let sign: u64 = 1 << 63
+    if b.full && b.keys[0].is_ok(k - 1) {
+        let c = b.keys[0]
+        let own = (if text { first_word(c.text(k - 1)) } else { c.i[c.at(k - 1)].to_u64() ^ sign }) ^ turn
+        loop {
+            let now = all.load(.Relaxed)
+            if own >= now || all.compare_exchange(now, own, .Relaxed, .Relaxed).1 { break }
+        }
+    }
+    let x = all.load(.Relaxed)
+    if x == std.u64.MAX { return .None }
+    x = x ^ turn
+    if text {
+        let w: Vec<u8> = Vec.with_capacity(8)
+        for j in 0..8u64 { w.push(((x >> (56 - 8 * j)) & 255).to_u8()) }
+        return .Some(Here { col, text: .Some(move w), len: [8], bar: true, not: s.desc })
+    }
+    let v = (x ^ sign).to_i64()
+    .Some(Here { col, lo: if s.desc { v } else { std.i64.MIN }, hi: if s.desc { std.i64.MAX } else { v } })
+}
+/// The column of a table in memory that the first key of an order is, unless rows without one come first.
+fn Run.bar_column(r: Run, ps: Vec<Pipe>, s: Sort) -> Option<u64> {
+    let ty = s.e.ty
+    if ps.len() != 1 || s.nulls_first || s.e.k != .Ref || !(ty.k == .Str || ty.phys() == .I && !(ty.k == .Int && ty.s == 0 && ty.p == 64)) { return .None }
+    let at = s.e.idx
+    for i in 0..ps[0].ops.len() { match r.ops[ps[0].ops[ps[0].ops.len() - 1 - i]] {
+        .Project(es) => {
+            if es[at].k != .Ref { return .None }
+            at = es[at].idx
+        }
+        .Filter(_) => {}
+        _ => return .None,
+    } }
+    let .Scan { path: _, meta, groups: _, cols, filters: _, outs: _ } = ps[0].src else { return .None }
+    if r.g.metas[meta].inside && !r.g.metas[meta].is_made(cols[at]) { .Some(at) } else { .None }
+}
+/// The rows `from..to`, the first of all being number `seq0`, that come before the worst of
+/// the `k` that are kept.
+fn Best.rivals(b: Best, k: u64, c: Chunk, keys: Vec<Val>, sorts: Vec<Sort>, seq0: u64, from: u64, to: u64) -> Vec<u32> {
+    let last = k - 1
+    let out: Vec<u32> = []
+    let plain = sorts.len() == 2
+    if plain { for s in 0..2u64 {
+        let x = keys[s].col(c)
+        if x.ty.phys() != .I || x.konst || x.ok.len() > 0 || !b.keys[s].is_ok(last) || b.keys[s].konst || (x.ty.k == .Int && x.ty.s == 0 && x.ty.p == 64) { plain = false }
+    } }
+    if plain {
+        let (w0, w1) = (b.keys[0].i[last], b.keys[1].i[last])
+        let v0: [i64] = keys[0].col(c).i
+        let v1: [i64] = keys[1].col(c).i
+        for i in from..to {
+            if if sorts[0].desc { v0[i] < w0 } else { v0[i] > w0 } { continue }
+            if v0[i] == w0 {
+                if if sorts[1].desc { v1[i] < w1 } else { v1[i] > w1 } { continue }
+                if v1[i] == w1 && seq0 + i >= b.seq[last] { continue }
+            }
+            out.push(i.to_u32())
+        }
+        return out
+    }
+    for i in first_rivals(keys[0].col(c), b.keys[0], last, sorts[0], from, to) {
+        let o: Ordering = .Equal
+        for s in 0..sorts.len() {
+            o = cmp_sort(keys[s].col(c), i.to_u64(), b.keys[s], last, sorts[s].desc, sorts[s].nulls_first)
+            if o != .Equal { break }
+        }
+        if o == .Less || o == .Equal && seq0 + i.to_u64() < b.seq[last] { out.push(i) }
+    }
+    out
+}
+/// The rows whose first key does not come after `worst[at]`, and perhaps a few that do.
+fn first_rivals(c: Col, worst: Col, at: u64, s: Sort, from: u64, to: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.konst {
+        if cmp_sort(c, 0, worst, at, s.desc, s.nulls_first) != .Greater { for i in from..to { out.push(i.to_u32()) } }
+        return out
+    }
+    let p = c.ty.phys()
+    if p == .I && c.ok.len() == 0 && worst.is_ok(at) && !(c.ty.k == .Int && c.ty.s == 0 && c.ty.p == 64) {
+        let w = worst.i[worst.at(at)]
+        let v: [i64] = c.i
+        if s.desc { for i in from..to { if v[i] >= w { out.push(i.to_u32()) } } } else { for i in from..to { if v[i] <= w { out.push(i.to_u32()) } } }
+        return out
+    }
+    if p == .S && worst.is_ok(at) {
+        let w = worst.str_at(at)
+        let w1 = first_word(w)
+        let no: Ordering = if s.desc { .Less } else { .Greater }
+        if c.dict && (c.off.len() - 1) * 2 <= to - from {
+            let good: Vec<u8> = Vec.with_capacity(c.off.len())
+            for k in 0..c.off.len() - 1 { good.push(if std.bytes.cmp(dict_word(c, k), w) == no { 0 } else { 1 }) }
+            for i in from..to { if if c.is_ok(i) { good[c.codes[i].to_u64()] != 0 } else { s.nulls_first } { out.push(i.to_u32()) } }
+            return out
+        }
+        for i in from..to {
+            if c.is_ok(i) {
+                let t = c.str_at(i)
+                let t1 = first_word(t)
+                if if t1 != w1 { (t1 > w1) == (no == .Greater) } else { std.bytes.cmp(t, w) == no } { continue }
+            } else if !s.nulls_first { continue }
+            out.push(i.to_u32())
+        }
+        return out
+    }
+    for i in from..to { if cmp_sort(c, i, worst, at, s.desc, s.nulls_first) != .Greater { out.push(i.to_u32()) } }
+    out
+}
+
+fn shifted32(n: u64, by: u64) -> Vec<u32> {
+    let r: Vec<u32> = Vec.with_capacity(n)
+    for i in by..by + n { r.push(i.to_u32()) }
+    r
+}
+/// The first `k` rows in sort order and their places, holding only a few times that many in memory. Nothing if even those are
+/// too long to be held side by side.
+/// Where many rows are wanted and hardly more come, they are all left in `rest` for whoever asks to sort them, and `.None` is returned.
+fn Run.top(r: Run, ps: Vec<Pipe>, sorts: Vec<Sort>, types: Vec<Type>, k: u64, mut rest: Vec<Part>) -> Option<(Chunk, Vec<u64>)> needs { Store, std.tasks.Tasks } fails { Err } {
+    let n = total(ps)
+    // Morsels that can have the best rows go first, so most of the others need not be read.
+    let bests = r.bests(ps, sorts[0])
+    let turn: Vec<u64> = []
+    if bests is .Some(c) {
+        turn = identity(n)
+        std.slice.sort_by(mut turn, { a, b => cmp_sort(c, a, c, b, sorts[0].desc, true) })
+    }
+    // Where the first ones may do, the others are only asked for as it shows that they do not.
+    let ahead = r.ahead(ps)
+    let slow = if bests is .Some(_) { r.threads * 2 } else { ahead }
+    let asked = std.sync.Atomic.new(n.min_with(slow).min_with(ahead))
+    for i in 0..n.min_with(slow).min_with(ahead) { r.ask(ps, nth_turn(turn, i)) }
+    r.prof.wide.store(r.threads.min_with(n.max_with(1)), .Relaxed)
+    let next = std.sync.Atomic.new(0u64)
+    let env = r.g.env
+    let ktypes: Vec<Type> = []
+    for s in sorts { ktypes.push(s.e.ty.clone()) }
+    let room = k * 2 + 64
+    let most = (if r.lim.memory > 0 { TOP_BYTES.min_with(r.room() / 2) } else { TOP_BYTES }) / r.threads
+    let heavy = std.sync.Atomic.new(0u64)
+    let sieve = new_sieve(k, sorts)
+    let came = std.sync.Atomic.new(0u64)
+    // The morsels that were left out unread, and the sum of their numbers.
+    let unread = std.sync.Atomic.new(0u64)
+    let places = std.sync.Atomic.new(0u64)
+    let bar = r.bar_column(ps, sorts[0])
+    let worst = std.sync.Atomic.new(std.u64.MAX)
+    let got = par_map(r.light_crew(ps, n, 1 + effort_of(sorts)), { _ =>
+        at_work()
+        let b = Best { rows: [], keys: [], seq: [], full: false }
+        for t in types { b.rows.push(Col.new(t)) }
+        for t in ktypes { b.keys.push(Col.new(t)) }
+        // Chunks as they came, while they are too few for any to be left out.
+        let whole: Vec<Part> = []
+        let first = k > FEW_FIRST
+        let how: Option<Making> = .None
+        let again: u64 = 0
+        let count: u64 = 0
+        let bytes: u64 = 0
+        let w = Walk.new()
+        w.quiet = true
+        let one = Feed.new(0)
+        let end: u64 = 0
+        let bad = try { while k > 0 {
+            if bar is .Some(x) { w.sc.bar = b.bar(k, sorts[0], x, worst) }
+            let .Some(c) = r.pull(ps, one, end, mut w)? else {
+                let i = next.fetch_add(1, .Relaxed)
+                if i >= n { break }
+                // The more is known of the best rows so far, the more of the others need no reading.
+                if (bests is .Some(_) || !b.full) && b.seq.len() > k { b.shrink(sorts, k, false) }
+                while ahead > 0 && asked.load(.Relaxed) < n.min_with(i + (slow + i).min_with(ahead) + 1) {
+                    let x = asked.fetch_add(1, .Relaxed)
+                    if x < n { r.ask(ps, nth_turn(turn, x)) }
+                }
+                one.at.store(nth_turn(turn, i), .Relaxed)
+                end = nth_turn(turn, i) + 1
+                if bests is .Some(x) { if b.full && x.is_ok(nth_turn(turn, i)) { if cmp_sort(x, nth_turn(turn, i), b.keys[0], k - 1, sorts[0].desc, sorts[0].nulls_first) == .Greater {
+                    end = 0
+                    let (z, m) = locate(ps, nth_turn(turn, i))
+                    r.unask_one(ps[z], m)
+                } } }
+                if bests is .Some(x) { if how is .Some(h) { if first && x.is_ok(nth_turn(turn, i)) && sieve.behind(h, x, nth_turn(turn, i)) {
+                    end = 0
+                    let (z, m) = locate(ps, nth_turn(turn, i))
+                    r.unask_one(ps[z], m)
+                } } }
+                if end == 0 {
+                    let _ = unread.fetch_add(1, .Relaxed)
+                    let _ = places.fetch_add(nth_turn(turn, i), .Relaxed)
+                }
+                continue
+            }
+            if first {
+                if how is .Some(h) {
+                    let had = c.n
+                    c = sieve.sift(h, move c, true, false, env)?
+                    b.gone += had - c.n
+                    if c.n == 0 { continue }
+                }
+                count += c.n
+                bytes += c.bytes()
+                let all = came.fetch_add(c.n, .Relaxed) + c.n
+                whole.push(Part { at: w.seq, c })
+                // With few more than are wanted it is no use.
+                if all >= k * 3 && count >= again || bytes > most && how is .Some(_) {
+                    let new = how is .None
+                    let h = if how is .Some(x) { x.clone() } else { sieve.making(whole[0].c, env)? }
+                    how = .Some(h.clone())
+                    let tight = count >= room
+                    count = 0
+                    bytes = 0
+                    for x in move std.mem.take(mut whole) {
+                        let had = x.c.n
+                        let c = sieve.sift(h, move x.c, new, tight, env)?
+                        b.gone += had - c.n
+                        if c.n == 0 { continue }
+                        count += c.n
+                        bytes += c.bytes()
+                        whole.push(Part { at: x.at, c })
+                    }
+                    again = count + (count / 2).max_with(k / r.threads)
+                    // Too many are left where the first key is the same for many rows, so that the others have to tell.
+                    first = !tight || new || count < room
+                }
+                // Rows this wide will not fit, which had better be known now than after most of them.
+                if bytes > most || count > 0 && bytes / count * room > most {
+                    heavy.store(1, .Relaxed)
+                    break
+                }
+                if first { continue }
+                for x in move std.mem.take(mut whole) {
+                    let keys = sort_vals(x.c, sorts, env)?
+                    for s in 0..b.rows.len() { Col.append(mut b.rows[s], x.c.cols[s]) }
+                    for s in 0..b.keys.len() { Col.append(mut b.keys[s], keys[s].col(x.c)) }
+                    for q in 0..x.c.n { b.seq.push(x.at + q) }
+                }
+                b.shrink(sorts, k, false)
+                continue
+            }
+            let keys = sort_vals(c, sorts, env)?
+            // A few rows at a time, so that the first ones already keep most of the others out.
+            let at: u64 = 0
+            while at < c.n {
+                let to = (if b.full { at + 16384 } else { at + room - b.seq.len() }).min_with(c.n)
+                let sel = if b.full { b.rivals(k, c, keys, sorts, w.seq, at, to) } else { shifted32(to - at, at) }
+                b.gone += to - at - sel.len()
+                at = to
+                if sel.len() == 0 { continue }
+                for s in 0..b.rows.len() { Col.append(mut b.rows[s], c.cols[s].take(sel)) }
+                for s in 0..b.keys.len() { Col.append(mut b.keys[s], keys[s].col(c).take(sel)) }
+                for q in sel { b.seq.push(w.seq + q.to_u64()) }
+                if b.seq.len() >= room { b.shrink(sorts, k, false) }
+            }
+            if b.bytes() > most {
+                if b.seq.len() > k { b.shrink(sorts, k, false) }
+                if b.bytes() > most { heavy.store(1, .Relaxed) }
+            }
+            if heavy.load(.Relaxed) > 0 { break }
+        } }
+        r.let_go(mut w)
+        (b, move whole, bad, one.gave.load(.Relaxed), one.morsels.load(.Relaxed), one.places.load(.Relaxed))
+    })
+    Sieve.end(move sieve)
+    for g in got { if g.2 is .Err(e) { fail e.clone() } }
+    if heavy.load(.Relaxed) > 0 { return .None }
+    // Each row is here or was left out for better ones, as many as are wanted.
+    let rows: u64 = 0
+    let gone: u64 = 0
+    for g in got {
+        rows += g.3
+        let _ = unread.fetch_add(g.4, .Relaxed)
+        let _ = places.fetch_add(g.5, .Relaxed)
+    }
+    if k > 0 { all_once(0, n, unread.load(.Relaxed), places.load(.Relaxed))? }
+    for g in got { gone += g.0.gone }
+    let some = k <= FEW_FIRST
+    for g in got { if g.0.seq.len() > 0 { some = true } }
+    if !some {
+        for (_, x, _, _, _, _) in move got { for y in move x { rest.push(move y) } }
+        balanced("the first rows", rows, parts_rows(rest) + gone)?
+        if rest.len() == 0 {
+            let none = Chunk { n: 0, cols: [] }
+            for t in types { none.cols.push(Col.new(t)) }
+            return .Some((none, []))
+        }
+        std.slice.sort_by(mut rest, { a, b => cmp_i(a.at.to_i64(), b.at.to_i64()) })
+        return .None
+    }
+    let all = Best { rows: [], keys: [], seq: [], full: false }
+    for t in types { all.rows.push(Col.new(t)) }
+    for t in ktypes { all.keys.push(Col.new(t)) }
+    for (b, whole, _, _, _, _) in move got {
+        for x in move whole {
+            let keys = sort_vals(x.c, sorts, env)?
+            for s in 0..all.rows.len() { Col.append(mut all.rows[s], x.c.cols[s]) }
+            for s in 0..all.keys.len() { Col.append(mut all.keys[s], keys[s].col(x.c)) }
+            for q in 0..x.c.n { all.seq.push(x.at + q) }
+        }
+        for s in 0..b.rows.len() { Col.append(mut all.rows[s], b.rows[s]) }
+        for s in 0..b.keys.len() { Col.append(mut all.keys[s], b.keys[s]) }
+        all.seq.append_copy(b.seq)
+    }
+    balanced("the first rows", rows, all.seq.len() + gone)?
+    if all.seq.len() > 0 { all.shrink(sorts, k, true) }
+    balanced("the first rows", rows.min_with(k), all.seq.len())?
+    .Some((Chunk { n: all.seq.len(), cols: std.mem.take(mut all.rows) }, all.seq.clone()))
+}
+/// Of an order with a limit up to this, workers keep only the rows that may still be among the first ones. It is high
+/// enough for a program that shows many rows and asks for one more to tell whether there are others.
+const FIRST_ROWS: i64 = 1000000
+/// When more than this are wanted, there may well be fewer rows than that, so that nothing is done to them before it is clear that some
+/// can be left out.
+const FEW_FIRST: u64 = 10000
+/// The most that all workers together hold of the first rows.
+const TOP_BYTES: u64 = 2147483648
+fn Best.bytes(b: Best) -> u64 {
+    let n = b.seq.len() * 8
+    for c in b.rows { n += c.bytes() }
+    for c in b.keys { n += c.bytes() }
+    n
+}
+/// Which morsel comes at place `i`; without an order of their own they come as they are, since there can be more than a list holds.
+fn nth_turn(turn: Vec<u64>, i: u64) -> u64 { if turn.len() == 0 { i } else { turn[i] } }

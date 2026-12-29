@@ -1,0 +1,116 @@
+namespace parquet
+
+/// Bytes kept after what is decompressed, so that pieces can be copied 16 bytes at a time, beyond their end.
+const LZ4_SLACK: u64 = 64
+
+/// Decompresses one LZ4 block, which must come to `expected` bytes.
+pub fn lz4_block(src: [u8], expected: u64, mut out: Vec<u8>) fails { Error } {
+    // No byte stands for more than 255.
+    if expected / 255 > src.len || expected > MAX_PAGE_BYTES { fail .InvalidPage }
+    if out.len() < expected + LZ4_SLACK { out.resize_u8(expected + LZ4_SLACK, 0) }
+    if lz4_run(src, expected, mut out.slice_mut(0, expected + LZ4_SLACK))? != expected { fail .InvalidPage }
+    out.truncate(expected)
+}
+/// Decompresses what Hadoop writes: how long a block is, then pieces of it that each state how many bytes they take. A block of
+/// no length may end it. False when
+/// this is something else.
+pub fn lz4_framed(src: [u8], expected: u64, mut out: Vec<u8>) -> bool {
+    if expected / 255 > src.len || expected > MAX_PAGE_BYTES { return false }
+    if out.len() < expected + LZ4_SLACK { out.resize_u8(expected + LZ4_SLACK, 0) }
+    let at: u64 = 0
+    let to: u64 = 0
+    while at < src.len {
+        if src.len - at < 4 { return false }
+        let left = std.bytes.load_u32_be(src, at).to_u64()
+        at += 4
+        if left > expected - to { return false }
+        if left == 0 {
+            if at != src.len || to != expected { return false }
+            out.truncate(expected)
+            return true
+        }
+        while left > 0 {
+            if src.len - at < 4 { return false }
+            let len = std.bytes.load_u32_be(src, at).to_u64()
+            at += 4
+            if len == 0 || len > src.len - at { return false }
+            let .Ok(got) = (try lz4_run(src[at..at + len], left, mut out.slice_mut(to, to + left + LZ4_SLACK))) else { return false }
+            if got == 0 { return false }
+            at += len
+            to += got
+            left -= got
+        }
+    }
+    if to != expected { return false }
+    out.truncate(expected)
+    true
+}
+/// Every index is checked: before `src.len`, and before `most`, after which `dst` goes on for `LZ4_SLACK` bytes.
+@overflow(wrap)
+fn lz4_run(src: [u8], most: u64, mut dst: [u8]) -> u64 fails { Error } {
+    let at: u64 = 0
+    let to: u64 = 0
+    while at < src.len {
+        let token = src[at].to_u64()
+        at += 1
+        let n = token >> 4
+        if n == 15 { n = lz4_length(src, mut at, n)? }
+        if n > src.len - at || n > most - to { fail .InvalidPage }
+        if n + 16 <= src.len - at {
+            let i: u64 = 0
+            while i < n {
+                std.simd.u8x16.store(std.simd.u8x16.load(src, at + i), mut dst, to + i)
+                i += 16
+            }
+        } else { snappy_copy_lit_slice(mut dst, to, src, at, n) }
+        at += n
+        to += n
+        // The last piece has no copy.
+        if at == src.len { break }
+        if src.len - at < 2 { fail .Truncated }
+        let back = std.bytes.load_u16_le(src, at).to_u64()
+        at += 2
+        let len = token & 15
+        if len == 15 { len = lz4_length(src, mut at, len)? }
+        len += 4
+        if back == 0 || back > to || len > most - to { fail .InvalidPage }
+        if back >= 16 {
+            let i: u64 = 0
+            while i < len {
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, to + i - back), mut dst, to + i)
+                i += 16
+            }
+        } else { copy_near(mut dst, to, back, len) }
+        to += len
+    }
+    to
+}
+/// Copies `len` bytes from `back` bytes before `to`, fewer than 16, on to there, and up to 14 more.
+@inline(always)
+@overflow(wrap)
+fn copy_near(mut dst: [u8], to: u64, back: u64, len: u64) {
+    // What repeats after fewer than 8 bytes also repeats after several times as many.
+    let far = back
+    while far < 8 { far += back }
+    let i: u64 = 0
+    if far > back {
+        for k in 0..far { dst[to + k] = dst[to + k - back] }
+        i = far
+    }
+    while i < len {
+        std.bytes.store_u64_le_slice(mut dst, to + i, std.bytes.load_u64_le(dst, to + i - far))
+        i += 8
+    }
+}
+/// A length whose first four bits are `n`.
+fn lz4_length(src: [u8], mut at: u64, n: u64) -> u64 fails { Error } {
+    if n < 15 { return n }
+    let r = n
+    loop {
+        if at >= src.len { fail .Truncated }
+        let b = src[at]
+        at += 1
+        r += b.to_u64()
+        if b != 255 { return r }
+    }
+}

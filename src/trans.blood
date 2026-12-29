@@ -1,0 +1,310 @@
+namespace monodons
+
+// Transactions. The first statement of one that needs the catalog copies it; everything after works on that copy, which
+// `Conn.take` puts in the place of the shared one. What it changes is claimed, so nobody else can change it meanwhile,
+// and COMMIT carries just the claimed things over.
+
+/// Something an open transaction has changed: a table or view of the database `db`, or something named by its `kind`. Of a
+/// schema `held` is what the transaction knew to be in it. `file` is the attached file whose contents it is about, or 0
+/// for the main database and for a file claim, which names an alias rather than what it holds.
+pub struct Claim { kind: str, db: str, name: str, by: u64, held: Vec<str> = [], file: i64 = 0 }
+fn claim_key(kind: str, db: str, name: str) -> str { "$kind\0\0$db\0\0${low(name)}" }
+/// The attached file a claim belongs to, or 0 for the main database and for a file claim.
+fn claim_file(cat: Catalog, kind: str, db: str) -> i64 { if kind == "file" { 0 } else { cat.attached_oid(base_of(db)) } }
+/// Whether a claim still belongs to the file the catalog has under its name. File claims are about an alias.
+fn Claim.current(x: Claim, cat: Catalog) -> bool { x.kind == "file" || x.file == claim_file(cat, x.kind, x.db) }
+
+/// Takes the shared part for a moment, with the catalog as this connection sees it. `give` puts it back.
+fn Conn.take(mut c: Conn) -> (std.hot.BoxLease<Db>, Db) needs { Mem } {
+    let (lease, d) = db_take(c.db)
+    if c.tx != 0 {
+        if c.mine.len() == 0 {
+            c.mine.push(held_copy(d.cat))
+            for s in d.cat.seqs {
+                if d.counters.find_index({ x => x.0.oid == s.oid }) is .Some(i) { d.counters[i].1.push(c.tx) }
+                else { d.counters.push((s.clone(), [c.tx])) }
+            }
+        } else {
+            for s in mut c.mine[0].seqs { for (q, _) in d.counters { if s.oid == q.oid { s.follow(q) } } }
+        }
+        c.swap(mut d)
+    }
+    (move lease, move d)
+}
+fn Conn.give(mut c: Conn, move lease: std.hot.BoxLease<Db>, move d: Db) {
+    if c.tx != 0 {
+        go_on(d.cat, mut c.mine[0])
+        c.swap(mut d)
+    }
+    std.hot.box_restore(move lease, move d)
+}
+fn Conn.swap(mut c: Conn, mut d: Db) {
+    let x = std.mem.replace(mut d.cat, Catalog {})
+    d.cat = std.mem.replace(mut c.mine[0], Catalog {})
+    c.mine[0] = move x
+}
+
+fn only_reads(db: str) -> Err { Err { kind: "TransactionContext", msg: "Cannot write to database \"${if base_of(db) == "main" || db == "" { "memory" } else { base_of(db) }}\" - transaction is launched in read-only mode" } }
+/// What a catalog has under a name: the same text only for the same version of the same thing, and "" for nothing.
+fn Catalog.stamp(c: Catalog, kind: str, db: str, name: str) -> str {
+    let out = ""
+    match kind {
+        "" => {
+            for t in c.tabs { if t.db == db && eq_ci(t.name, name) { out.push("${t.age}") } }
+            for v in c.views { if v.db == db && eq_ci(v.name, name) {
+                out.push("${v.name}\0${v.text}\0${v.note}")
+                for (n, x) in v.col_notes { out.push("\0$n\0$x") }
+            } }
+        }
+        "macro" => { for m in c.macros { if m.db == db && eq_ci(m.name, name) { out.push("${m.name}\0${m.text}\0") } } }
+        "type" => { for t in c.types { if t.db == db && eq_ci(t.name, name) { out.push("${t.name}\0${t.ty.show()}") } } }
+        "sequence" => { for s in c.seqs { if s.db == db && eq_ci(s.name, name) { out.push("${s.name}\0${s.oid}\0${s.note}") } } }
+        "schema" => { if c.has(name) { out.push(name) } }
+        "index" => { for t in c.tabs { if t.db == db { for x in t.idx { if eq_ci(x.name, name) { out.push("${low(t.name)}\0") } } } } }
+        "file" => { for f in c.files { if eq_ci(f.name, name) { out.push("${f.id}") } } }
+        _ => {}
+    }
+    out
+}
+/// Everything in a schema, as `claim_key` names it.
+fn Catalog.inside(c: Catalog, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in c.tabs { if inside_of(t.db, key) { out.push(claim_key("", t.db, t.name)) } }
+    for v in c.views { if inside_of(v.db, key) { out.push(claim_key("", v.db, v.name)) } }
+    for m in c.macros { if inside_of(m.db, key) { out.push(claim_key("macro", m.db, m.name)) } }
+    for t in c.types { if inside_of(t.db, key) { out.push(claim_key("type", t.db, t.name)) } }
+    for s in c.seqs { if inside_of(s.db, key) { out.push(claim_key("sequence", s.db, s.name)) } }
+    for s in c.schemas { if s.key != key && inside_of(s.key, key) { out.push(claim_key("schema", base_of(key), s.key)) } }
+    out
+}
+/// A schema this transaction has claimed in which somebody has put something meanwhile, or nothing.
+fn moved_in(claims: Vec<Claim>, by: u64, now: Catalog) -> str {
+    for x in claims { if x.by == by && x.kind == "schema" && x.current(now) { for k in now.inside(x.name) {
+        if x.held.contains(k) || claims.find_index({ y => y.by == by && claim_key(y.kind, y.db, y.name) == k }) is .Some(_) { continue }
+        return last_name(x.name)
+    } } }
+    ""
+}
+fn last_name(key: str) -> str {
+    let l = key.split("\0")
+    l[l.len() - 1].clone()
+}
+/// Two transactions want the same thing: its rows, or what the catalog `c` has under a name.
+fn at_odds(c: Catalog, kind: str, db: str, name: str, rows: bool) -> Err {
+    if rows { return not_kept() }
+    Err { kind: "TransactionContext", msg: "Catalog write-write conflict on ${if c.stamp(kind, db, name) == "" { "create" } else { "alter" }} with \"${last_name(name)}\"" }
+}
+/// Says that this connection is about to change something, of a table perhaps just the rows. Fails when another one's open
+/// transaction has, or when somebody did since this one's began.
+fn Conn.claim(mut c: Conn, mut d: Db, kind: str, db: str, name: str, rows: bool = false) fails { Err } {
+    if kind != "file" { c.write_here(d, db)? } else if c.tx != 0 && c.ro { fail only_reads(db) }
+    let at = claim_file(d.cat, kind, db)
+    if d.claims.find_index({ x => x.file == at && x.kind == kind && x.db == db && eq_ci(x.name, name) }) is .Some(i) {
+        if d.claims[i].by != c.tx { fail at_odds(d.cat, kind, db, name, rows) }
+        if kind == "file" { d.claims[i].name = name.clone() }
+        return
+    }
+    // Nothing gets into a schema that somebody is about to drop.
+    let whole = false
+    let home: view str = if kind == "schema" { name } else { db }
+    for x in d.claims { if (x.kind == "schema" && x.file == at || x.kind == "file") && inside_of(home, x.name) {
+        if x.by == c.tx { whole = true } else if x.kind == "schema" { fail at_odds(d.cat, kind, db, name, rows) }
+    } }
+    if c.tx == 0 { return }
+    // What is in a schema that this transaction has made anew has nothing to do with what others see there.
+    if !whole && d.cat.stamp(kind, db, name) != c.mine[0].stamp(kind, db, name) { fail at_odds(d.cat, kind, db, name, rows) }
+    d.claims.push(Claim { kind: kind.clone(), db: db.clone(), name: name.clone(), by: c.tx, held: if kind == "schema" { d.cat.inside(name) } else { [] }, file: at })
+}
+fn two_dbs(own: str, new: str, was: str) -> Err {
+    let l: Vec<str> = []
+    for x in [new.clone(), was.clone()] { l.push(if x == "main" { own.clone() } else { x.clone() }) }
+    Err { kind: "TransactionContext", msg: "Attempting to write to database \"${l[0]}\" in a transaction that has already modified database \"${l[1]}\" - a single transaction can only write to a single attached database." }
+}
+/// Says that this connection writes to a database. The files of two cannot be written in one step, so a transaction writes to one.
+fn Conn.writes(mut c: Conn, cat: Catalog, db: str) fails { Err } {
+    if c.tx == 0 || db == "temp" { return }
+    if c.ro { fail only_reads(db) }
+    let b = base_of(db)
+    let oid = cat.attached_oid(b)
+    if c.wrote == "" { c.wrote = b.clone(); c.wrote_oid = oid }
+    if c.wrote != b || c.wrote_oid != oid { fail two_dbs(cat.own, b, c.wrote) }
+}
+fn Catalog.attached_oid(cat: Catalog, db: str) -> i64 {
+    if db != "main" { for f in cat.files { if eq_ci(f.name, db) { return f.oid } } }
+    0
+}
+/// After another connection detaches the file, a snapshot can still read it, but cannot publish changes to it.
+fn Conn.write_here(mut c: Conn, d: Db, db: str) fails { Err } {
+    c.writes(d.cat, db)?
+    if c.tx != 0 && db != "temp" && c.wrote_oid != 0 && c.mine[0].attached_oid(c.wrote) != c.wrote_oid &&
+        !d.claims.any({ x => x.by == c.tx && x.kind == "file" && eq_ci(x.name, c.wrote) }) { fail at_odds(d.cat, "file", "", c.wrote, false) }
+}
+/// Writes a database file's list of tables again, once it is certain that the change stays.
+fn Conn.save(c: Conn, db: str, cat: Catalog) needs { Mem } fails { Err } { if c.tx == 0 { save_changes(db, cat)? } }
+
+/// A later save can publish even an unrelated change. Keep the old catalog until this write succeeds.
+fn Conn.undo_copy(c: Conn, cat: Catalog, db: str) -> Option<Catalog> needs { Mem } {
+    if c.tx != 0 || cat.files.find_index({ f => f.name == base_of(db) && f.path != "" }) is .None { return .None }
+    .Some(held_copy(cat))
+}
+fn finish_ddl(mut d: Db, move copy: Option<Catalog>, failed: bool) needs { Mem } {
+    if move copy is .Some(before) {
+        if failed { release(d.cat); d.cat = move before } else { release(before) }
+    }
+}
+
+/// `give` passes the numbers to the shared catalog. Even a rollback must write them, once for the whole transaction.
+fn Conn.save_numbers(mut c: Conn, mut d: Db, i: u64, was: Sequence) needs { Mem } fails { Err } {
+    // A failed autocommit reset must not reach another snapshot or a later save of this file.
+    if (try c.save(d.cat.seqs[i].db, d.cat)) is .Err(e) {
+        d.cat.seqs[i].follow(was)
+        fail e.clone()
+    }
+    let s = d.cat.seqs[i]
+    for x in mut d.counters { if x.0.oid == s.oid { x.0.follow(s) } }
+    if c.tx == 0 { return }
+    for f in mut c.mine[0].files {
+        if eq_ci(f.name, c.wrote) && f.path != "" && !f.read_only && !f.drew && c.mine[0].seqs.any({ x => x.oid == s.oid }) { f.drew = true }
+    }
+}
+/// Only the shared catalog can be saved here: no table or sequence made inside the transaction may escape.
+fn Catalog.flush_numbers(mut cat: Catalog, db: str) needs { Mem } fails { Err } {
+    if cat.files.find_index({ f => f.drew && eq_ci(f.name, db) }) is .Some(i) {
+        let name = cat.files[i].name.clone()
+        save_changes(name, cat)?
+        cat.files[i].drew = false
+    }
+}
+
+/// Makes one claimed thing of `c` what it is in `from`.
+fn Catalog.carry(mut c: Catalog, from: Catalog, x: Claim) needs { Mem } {
+    match x.kind {
+        "" => {
+            for t in c.tabs { if t.db == x.db && eq_ci(t.name, x.name) { Mem.drop(t.id) } }
+            c.tabs.retain({ t => !(t.db == x.db && eq_ci(t.name, x.name)) })
+            c.views.retain({ v => !(v.db == x.db && eq_ci(v.name, x.name)) })
+            for t in from.tabs { if t.db == x.db && eq_ci(t.name, x.name) {
+                Mem.keep(t.id)
+                c.tabs.push(t.clone())
+            } }
+            for v in from.views { if v.db == x.db && eq_ci(v.name, x.name) { c.views.push(v.clone()) } }
+        }
+        "macro" => {
+            c.macros.retain({ m => !(m.db == x.db && eq_ci(m.name, x.name)) })
+            for m in from.macros { if m.db == x.db && eq_ci(m.name, x.name) { c.macros.push(m.clone()) } }
+        }
+        "type" => {
+            c.types.retain({ t => !(t.db == x.db && eq_ci(t.name, x.name)) })
+            for t in from.types { if t.db == x.db && eq_ci(t.name, x.name) { c.types.push(t.clone()) } }
+        }
+        "sequence" => {
+            c.seqs.retain({ s => !(s.db == x.db && eq_ci(s.name, x.name)) })
+            for s in from.seqs { if s.db == x.db && eq_ci(s.name, x.name) { c.seqs.push(s.clone()) } }
+        }
+        // They are about what others do, or go with their table.
+        "kept" | "cut" | "index" => {}
+        _ => {
+            // DETACH and ATTACH can change the spelling of the alias. Each catalog uses its own spelling throughout.
+            let old = x.name.clone()
+            for f in c.files { if eq_ci(f.name, x.name) { old = f.name.clone(); Mem.drop(f.id) } }
+            for t in c.tabs { if inside_of(t.db, old) { Mem.drop(t.id) } }
+            c.leave(old)
+            c.files.retain({ f => f.name != old })
+            for t in from.tabs { if inside_of(t.db, x.name) {
+                Mem.keep(t.id)
+                c.tabs.push(t.clone())
+            } }
+            for v in from.views { if inside_of(v.db, x.name) { c.views.push(v.clone()) } }
+            for m in from.macros { if inside_of(m.db, x.name) { c.macros.push(m.clone()) } }
+            for t in from.types { if inside_of(t.db, x.name) { c.types.push(t.clone()) } }
+            for s in from.seqs { if inside_of(s.db, x.name) { c.seqs.push(s.clone()) } }
+            for f in from.files { if f.name == x.name {
+                Mem.keep(f.id)
+                c.files.push(f.clone())
+            } }
+            for s in from.schemas { if inside_of(s.key, x.name) { c.schemas.push(s.clone()) } }
+        }
+    }
+}
+
+/// Something that a transaction made in a schema which somebody else has dropped meanwhile, or nothing.
+fn stray(claims: Vec<Claim>, by: u64, now: Catalog, mine: Catalog) -> str {
+    for x in claims { if x.by == by && x.current(now) {
+        let l = x.name.split("\0")
+        let home = if x.kind == "schema" { std.text.join(l[0..l.len() - 1].to_vec(), "\0") } else { x.db.clone() }
+        if !is_schema(home) || now.has(home) || !mine.has(home) || claims.find_index({ y => y.by == by && y.kind == "schema" && inside_of(home, y.name) }) is .Some(_) { continue }
+        return l[l.len() - 1].clone()
+    } }
+    ""
+}
+
+fn Conn.begin(mut c: Conn) needs { Mem } fails { Err } {
+    c.ro = false
+    if c.tx != 0 { fail Err { kind: "TransactionContext", msg: "cannot start a transaction within a transaction" } }
+    let (lease, d) = db_take(c.db)
+    d.age += 1
+    c.tx = d.age
+    c.wrote = ""
+    c.wrote_oid = 0
+    std.hot.box_restore(move lease, move d)
+    c.broken = false
+    c.was.push(held_copy(c.temp))
+}
+/// Ends a transaction. One in which something failed can only be undone.
+fn Conn.end(mut c: Conn, undo: bool) needs { Mem } fails { Err } {
+    if c.tx == 0 { fail Err { kind: "TransactionContext", msg: "cannot ${if undo { "rollback" } else { "commit" }} - no transaction is active" } }
+    let by = c.tx
+    let keep = !undo && !c.broken
+    let mine = std.mem.take(mut c.mine)
+    let was = std.mem.take(mut c.was)
+    c.tx = 0
+    c.broken = false
+    let (lease, d) = db_take(c.db)
+    let same = c.wrote != "" && d.cat.attached_oid(c.wrote) == c.wrote_oid
+    let saved: std.Result<bool, Err> = .Ok(true)
+    if keep && mine.len() > 0 {
+        go_on(d.cat, mut mine[0])
+        let before = held_copy(d.cat)
+        let lost = stray(d.claims, by, d.cat, mine[0])
+        let full = moved_in(d.claims, by, d.cat)
+        saved = try {
+            if same && (lost != "" || full != "") { d.cat.flush_numbers(c.wrote)? }
+            if lost != "" { fail Err { kind: "TransactionContext", msg: "Failed to commit: Could not commit creation of dependency, subject \"$lost\" has been deleted" } }
+            if full != "" { fail Err { kind: "TransactionContext", msg: "Failed to commit: Could not commit DROP of \"$full\" because a dependency was created after the transaction started" } }
+            for x in d.claims { if x.by == by && x.kind == "file" { d.cat.flush_numbers(x.name)? } }
+            for x in d.claims { if x.by == by && x.current(d.cat) { Catalog.carry(mut d.cat, mine[0], x) } }
+            // DETACH already saved numbers from the old file. Never save its tables through a reused alias.
+            if c.wrote_oid != 0 && d.cat.attached_oid(c.wrote) != c.wrote_oid {
+                if d.claims.any({ x => x.by == by && x.kind != "file" }) { fail at_odds(d.cat, "file", "", c.wrote, false) }
+            } else if c.wrote != "" {
+                save_changes(c.wrote, d.cat)?
+                for f in mut d.cat.files { if eq_ci(f.name, c.wrote) { f.drew = false } }
+            }
+            true
+        }
+        if saved is .Err(_) {
+            release(d.cat)
+            d.cat = move before
+        } else { release(before) }
+    }
+    if !keep && same {
+        saved = try { d.cat.flush_numbers(c.wrote)?; true }
+        // What was added and is not wanted takes room in the table's store.
+        let dir = d.set.temp_dir()
+        for x in d.claims { if x.by == by && x.kind == "" { for t in mut d.cat.tabs { if t.db == x.db && eq_ci(t.name, x.name) {
+            let old = t.id
+            if (try t.compact(dir)) is .Ok(true) { Mem.drop(old) }
+        } } } }
+    }
+    d.claims.retain({ x => x.by != by })
+    for x in mut d.counters { x.1.retain({ id => id != by }) }
+    d.counters.retain({ x => x.1.len() > 0 })
+    std.hot.box_restore(move lease, move d)
+    for x in mine { release(x) }
+    if keep && saved is .Ok(_) { for x in was { release(x) } } else if was.len() > 0 {
+        go_on(c.temp, mut was[0])
+        release(c.temp)
+        c.temp = was[0].clone()
+    }
+    if saved is .Err(e) { fail e.clone() }
+}

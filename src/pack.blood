@@ -1,0 +1,438 @@
+namespace monodons
+
+// The order that sorts rows, found by packing as much of their sort keys as fits into one word per row. Most sorts never
+// look at the keys again: a number takes only the bits by which these rows differ, and the next key goes right behind it.
+
+/// Sort keys of some rows: columns `at` of a chunk. Once `flag` goes up, see `FLAG`, the rows come in any order.
+struct Keyed { c: Chunk, at: Vec<u64>, sorts: Vec<Sort>, flag: u64 = 0 }
+/// Whether so many rows are worth a look at the flag.
+@inline
+fn cut_short(flag: u64, n: u64) -> bool { flag != 0 && n > 65536 && flag_up(flag, false) }
+
+/// Words being packed, one per row, of which the lowest `bits` are in use.
+struct Pack { w: Vec<u64>, bits: u64 = 0 }
+
+/// Puts another number behind what the words have; `most` is the largest of them. Says whether all of it fitted.
+@overflow(wrap)
+fn Pack.add(mut p: Pack, x: [u64], most: u64) -> bool {
+    let need = 64 - most.leading_zeros()
+    if need == 0 { return true }
+    let n = p.w.len()
+    if p.bits == 0 {
+        for j in 0..n { p.w[j] = x[j] }
+        p.bits = need
+        return true
+    }
+    let room = 64 - p.bits
+    if need <= room {
+        for j in 0..n { p.w[j] = (p.w[j] << need) | x[j] }
+        p.bits += need
+        return true
+    }
+    if room > 0 {
+        let less = need - room
+        for j in 0..n { p.w[j] = (p.w[j] << room) | (x[j] >> less) }
+        p.bits = 64
+    }
+    false
+}
+
+/// A number's bits as a word that sorts like it, NaN last and both zeros alike.
+@inline
+fn float_word(x: f64) -> u64 {
+    if x.is_nan() { return 0xFFFFFFFFFFFFFFFF }
+    let b = (if x == 0.0 { 0.0 } else { x }).to_bits()
+    if b >> 63 == 1 { ~b } else { b | 0x8000000000000000 }
+}
+
+/// How many bytes all texts among these rows begin with alike, from byte `off` on, and the longest one's length.
+fn begins_alike(c: Col, ix: [u32], off: u64) -> (u64, u64) {
+    let same: u64 = 0xFFFFFFFFFFFFFFFF
+    let long: u64 = 0
+    let first: Option<u64> = .None
+    for i in ix {
+        if !c.is_ok(i.to_u64()) { continue }
+        let t = c.str_at(i.to_u64())
+        long = long.max_with(t.len)
+        let .Some(f) = first else {
+            first = .Some(i.to_u64())
+            same = t.len
+            continue
+        }
+        if same <= off { continue }
+        let a = c.str_at(f)
+        if t.len >= same && std.slice.eq(a[off..same], t[off..same]) { continue }
+        let k = off
+        let most = same.min_with(t.len)
+        while k < most && a[k] == t[k] { k += 1 }
+        same = k
+    }
+    (same.min_with(long).max_with(off.min_with(long)), long)
+}
+
+@inline
+fn dict_word(c: Col, k: u64) -> [u8] { c.b.view_range(c.off[k].to_u64(), c.off[k + 1].to_u64()) }
+/// Where each word of a dictionary comes among them when sorted.
+fn dict_ranks(c: Col) -> Vec<u32> {
+    let n = c.off.len() - 1
+    let sorted = true
+    for k in 1..n.max_with(1) { if std.bytes.cmp(dict_word(c, k - 1), dict_word(c, k)) != .Less {
+        sorted = false
+        break
+    } }
+    let ids = identity32(n)
+    if sorted { return ids }
+    std.slice.sort_unstable_by(mut ids, { a, b => std.bytes.cmp(dict_word(c, a.to_u64()), dict_word(c, b.to_u64())) })
+    let out: Vec<u32> = Vec.filled(n, 0)
+    let at: u32 = 0
+    for j in 0..n {
+        // A word that is there twice has one place.
+        if j > 0 && std.bytes.cmp(dict_word(c, ids[j - 1].to_u64()), dict_word(c, ids[j].to_u64())) != .Equal { at = j.to_u32() }
+        out[ids[j].to_u64()] = at
+    }
+    out
+}
+
+/// What `pack` could not settle: rows with the same word go on with key `s`, whose texts agree on their first `off` bytes.
+/// `hand` says that only comparing the values will do.
+struct Rest { s: u64, off: u64 = 0, hand: bool = false }
+
+/// Packs the keys from `s0` on for rows `ix`, of which `all` says that they are all rows in order.
+fn Keyed.pack(k: Keyed, ix: [u32], all: bool, s0: u64, off0: u64) -> (Pack, Rest) {
+    let m = ix.len()
+    let p = Pack { w: Vec.filled(m, 0) }
+    for s in s0..k.at.len() {
+        let c = k.c.cols[k.at[s]]
+        if c.konst { continue }
+        let desc = k.sorts[s].desc
+        let off = if s == s0 { off0 } else { 0 }
+        let nulls = false
+        if c.ok.len() > 0 {
+            let first = k.sorts[s].nulls_first
+            let x: Vec<u64> = Vec.with_capacity(m)
+            let some: u64 = 0
+            for i in ix {
+                let y: u64 = if c.ok[i.to_u64()] != 0 { 1 } else { 0 }
+                some += y
+                x.push(if first { y } else { 1 - y })
+            }
+            if some == 0 { continue }
+            nulls = some < m
+            if nulls && !p.add(x, 1) { return (p, Rest { s, off }) }
+        }
+        match c.ty.phys() {
+            .I => {
+                let flip: u64 = if c.ty.k == .Int && c.ty.s == 0 && c.ty.p == 64 { 0 } else { 0x8000000000000000 }
+                let x: Vec<u64> = Vec.with_capacity(m)
+                let v: [i64] = c.i
+                if all { for y in v { x.push(y.to_u64() ^ flip) } } else { for i in ix { x.push(v[i.to_u64()].to_u64() ^ flip) } }
+                if !p.close(mut x, c, ix, nulls, desc) { return (p, Rest { s }) }
+            }
+            .F => {
+                let x: Vec<u64> = Vec.with_capacity(m)
+                let v: [f64] = c.f
+                for i in ix { x.push(float_word(v[i.to_u64()])) }
+                if !p.close(mut x, c, ix, nulls, desc) { return (p, Rest { s }) }
+            }
+            .B => {
+                let x: Vec<u64> = Vec.with_capacity(m)
+                for i in ix { x.push(c.b[i.to_u64()].to_u64()) }
+                if !p.close(mut x, c, ix, nulls, desc) { return (p, Rest { s }) }
+            }
+            .H | .V => {
+                let x: Vec<u64> = Vec.with_capacity(m)
+                let y: Vec<u64> = Vec.with_capacity(m)
+                let iv = c.ty.phys() == .V
+                for i in ix {
+                    let v = if iv { c.iv(i.to_u64()).key() } else { c.big(i.to_u64()) }
+                    x.push(v.hi.to_u64() ^ 0x8000000000000000)
+                    y.push(v.lo)
+                }
+                if !p.close(mut x, c, ix, nulls, desc) || !p.close(mut y, c, ix, nulls, desc) { return (p, Rest { s }) }
+            }
+            .S => {
+                let x: Vec<u64> = Vec.with_capacity(m)
+                if c.dict && off == 0 && (c.off.len() - 1) * 4 <= m {
+                    let ranks = dict_ranks(c)
+                    // Nulls may have a code of nothing.
+                    for i in ix { x.push(if nulls && c.ok[i.to_u64()] == 0 { 0 } else { ranks[c.codes[i.to_u64()].to_u64()].to_u64() }) }
+                    if !p.close(mut x, c, ix, nulls, desc) { return (p, Rest { s }) }
+                    continue
+                }
+                let (same, long) = begins_alike(c, ix, off)
+                if off > 0 { for i in ix { if c.is_ok(i.to_u64()) && c.str_at(i.to_u64()).len < off { return (p, Rest { s, hand: true }) } } }
+                let left = long - same
+                if left == 0 { continue }
+                let b: [u8] = c.b
+                if left < 8 {
+                    // The length settles what bytes of zero would leave open.
+                    for i in ix {
+                        if nulls && c.ok[i.to_u64()] == 0 { x.push(0) } else {
+                            let t = c.str_at(i.to_u64())
+                            x.push(((first_word(t[same..t.len]) >> (64 - left * 8)) << 3) | (t.len - same))
+                        }
+                    }
+                    if !p.close(mut x, c, ix, nulls, desc) { return (p, Rest { s, off: same }) }
+                    continue
+                }
+                for i in ix {
+                    if nulls && c.ok[i.to_u64()] == 0 { x.push(0) } else {
+                        let t = c.str_at(i.to_u64())
+                        x.push(first_word(t[same..t.len]))
+                    }
+                }
+                let fits = p.close(mut x, c, ix, nulls, desc)
+                return (p, Rest { s, off: if fits { same + 8 } else { same } })
+            }
+            _ => return (p, Rest { s, hand: true }),
+        }
+    }
+    (p, Rest { s: k.at.len() })
+}
+/// Adds a key's words, less the smallest of them. Those of nulls mean nothing.
+@overflow(wrap)
+fn Pack.close(mut p: Pack, mut x: Vec<u64>, c: Col, ix: [u32], nulls: bool, desc: bool) -> bool {
+    let lo: u64 = 0xFFFFFFFFFFFFFFFF
+    let hi: u64 = 0
+    if nulls {
+        for j in 0..ix.len() { if c.ok[ix[j].to_u64()] != 0 {
+            let y = x[j]
+            if y < lo { lo = y }
+            if y > hi { hi = y }
+        } }
+        for j in 0..ix.len() { if c.ok[ix[j].to_u64()] == 0 { x[j] = lo } }
+    } else { for y in x {
+        if y < lo { lo = y }
+        if y > hi { hi = y }
+    } }
+    if desc { for y in mut x { y = hi - y } } else { for y in mut x { y = y - lo } }
+    p.add(x, hi - lo)
+}
+
+/// The order that sorts the rows; equal rows keep theirs.
+fn Keyed.order(k: Keyed) -> Vec<u32> {
+    let ix = identity32(k.c.n)
+    k.sort_some(mut ix, true, 0, 0)
+    ix
+}
+/// Sorts rows, which come in ascending order and agree on the keys before `s` and on the first `off` bytes of that one.
+/// The first `most` rows of the order, of which only the last one is where the order has it. Much less work than sorting all.
+fn Keyed.first(k: Keyed, most: u64) -> Vec<u32> {
+    let ix = identity32(k.c.n)
+    if ix.len() <= most || most == 0 {
+        k.sort_some(mut ix, true, 0, 0)
+        ix.truncate(most)
+        return ix
+    }
+    let out: Vec<u32> = Vec.with_capacity(most)
+    let s: u64 = 0
+    let off: u64 = 0
+    let all = true
+    loop {
+        // So many of those that are left belong to the first ones, and `ix` has more than that.
+        let want = most - out.len()
+        if ix.len() < 64 {
+            k.sort_some(mut ix, all, s, off)
+            break
+        }
+        let (p, rest) = k.pack(ix, all, s, off)
+        let ws = p.w.clone()
+        nth_word(mut ws, want - 1)
+        let last = ws[want - 1]
+        let same: Vec<u32> = []
+        for j in 0..ix.len() { if p.w[j] < last { out.push(ix[j]) } else if p.w[j] == last { same.push(ix[j]) } }
+        ix = move same
+        if rest.s >= k.at.len() || cut_short(k.flag, k.c.n) { break }
+        if out.len() + ix.len() == most || rest.hand {
+            if rest.hand { k.sort_by_hand(mut ix, rest.s) } else { k.sort_some(mut ix, false, rest.s, rest.off) }
+            break
+        }
+        s = rest.s
+        off = rest.off
+        all = false
+    }
+    for j in 0..most - out.len() { out.push(ix[j]) }
+    out
+}
+fn Keyed.sort_some(k: Keyed, mut ix: Vec<u32>, all: bool, s: u64, off: u64) {
+    let m = ix.len()
+    if m < 2 || s >= k.at.len() { return }
+    if m < 12 {
+        k.sort_by_hand(mut ix, s)
+        return
+    }
+    let (p, rest) = k.pack(ix, all, s, off)
+    let done = rest.s >= k.at.len()
+    order_words(mut p.w, p.bits, mut ix, !done, k.flag)
+    if done || cut_short(k.flag, m) { return }
+    let w: [u64] = p.w
+    let from: u64 = 0
+    let look: u64 = 65536
+    while from < m {
+        // There may be millions of small groups, none of which looks by itself.
+        if from >= look {
+            if cut_short(k.flag, m) { return }
+            look = from + 65536
+        }
+        let to = from + 1
+        while to < m && w[to] == w[from] { to += 1 }
+        if to - from > 1 {
+            let part = ix[from..to].to_vec()
+            if rest.hand { k.sort_by_hand(mut part, rest.s) } else { k.sort_some(mut part, false, rest.s, rest.off) }
+            for j in from..to { ix[j] = part[j - from] }
+        }
+        from = to
+    }
+}
+fn Keyed.sort_by_hand(k: Keyed, mut ix: Vec<u32>, s0: u64) {
+    if ix.len() == 2 {
+        if k.compare(ix[1].to_u64(), ix[0].to_u64(), s0) == .Less { ix.reverse() }
+        return
+    }
+    let ear = hearing(k.flag, ix.len())
+    std.slice.sort_unstable_by(mut ix, { a, b =>
+        if ear.over() { return if a < b { .Less } else if a == b { .Equal } else { .Greater } }
+        let o = k.compare(a.to_u64(), b.to_u64(), s0)
+        if o != .Equal { o } else if a < b { .Less } else { .Greater }
+    })
+}
+/// Whether two rows agree on the first `np` keys.
+fn Keyed.agree(k: Keyed, i: u64, j: u64, np: u64) -> bool {
+    for s in 0..np {
+        let c = k.c.cols[k.at[s]]
+        if cmp_sort(c, i, c, j, false, false) != .Equal { return false }
+    }
+    true
+}
+/// Compares two rows by the keys from `s0` on.
+fn Keyed.compare(k: Keyed, i: u64, j: u64, s0: u64) -> Ordering {
+    for s in s0..k.at.len() {
+        let c = k.c.cols[k.at[s]]
+        let o = cmp_sort(c, i, c, j, k.sorts[s].desc, k.sorts[s].nulls_first)
+        if o != .Equal { return o }
+    }
+    .Equal
+}
+
+/// Puts words, of which only the lowest `bits` are in use, in order and the row numbers with them. Rows with the same word
+/// stay as they are. Without `keep` the words themselves are lost.
+@overflow(wrap)
+fn order_words(mut w: Vec<u64>, bits: u64, mut ix: Vec<u32>, keep: bool, flag: u64) {
+    let n = w.len()
+    if n < 2 || bits == 0 { return }
+    let up = true
+    let down = true
+    for j in 1..n {
+        if w[j - 1] > w[j] { up = false } else { down = false }
+        if !up && !down { break }
+    }
+    if up { return }
+    if down {
+        w.reverse()
+        ix.reverse()
+        return
+    }
+    let by = 64 - (n - 1).leading_zeros()
+    let out: Vec<u32> = Vec.with_capacity(n)
+    if bits + by <= 64 {
+        // Word and place in one number.
+        for j in 0..n { w[j] = (w[j] << by) | j }
+        sort_numbers(mut w, by, bits, flag)
+        let mask = (1u64 << by) - 1
+        for x in w { out.push(ix[x & mask]) }
+        ix = move out
+        if keep { for x in mut w { x = x >> by } }
+        return
+    }
+    let ks: Vec<Key> = Vec.with_capacity(n)
+    for j in 0..n { ks.push(Key { k: w[j], i: j.to_u32() }) }
+    sort_pairs(mut ks, bits, flag)
+    for x in ks { out.push(ix[x.i.to_u64()]) }
+    ix = move out
+    if keep { for j in 0..n { w[j] = ks[j].k } }
+}
+/// How many of the highest bits to sort `n` numbers by, digit by digit. Few of them agree on that many, and those are
+/// put right one by one.
+fn first_bits(n: u64, bits: u64) -> u64 { bits.min_with((64 - n.leading_zeros() + 5).max_with(16)) }
+/// Sorts different numbers by the `bits` above the lowest `by`; the lower ones ascend already where the others agree.
+@overflow(wrap)
+fn sort_numbers(mut w: Vec<u64>, by: u64, bits: u64, flag: u64) {
+    let n = w.len()
+    if n < 512 {
+        std.slice.sort_unstable(mut w)
+        return
+    }
+    let some = first_bits(n, bits)
+    let low = by + bits - some
+    let passes = (some + 10) / 11
+    let next: Vec<u64> = Vec.filled(n, 0)
+    let at = low
+    for q in 0..passes {
+        if cut_short(flag, n) { return }
+        let digit = (some - (at - low) + passes - q - 1) / (passes - q)
+        let count: Vec<u32> = Vec.filled((1u64 << digit) + 1, 0)
+        let mask = (1u64 << digit) - 1
+        for x in w { count[((x >> at) & mask) + 1] += 1 }
+        for d in 0..mask + 1 { count[d + 1] += count[d] }
+        for x in w {
+            let d = (x >> at) & mask
+            next[count[d].to_u64()] = x
+            count[d] += 1
+        }
+        std.mem.swap(mut w, mut next)
+        at += digit
+    }
+    if some == bits { return }
+    let from: u64 = 0
+    for j in 1..n + 1 {
+        if j < n && w[j] >> low == w[from] >> low { continue }
+        if j - from > 1 {
+            let part = w.slice_mut(from, j)
+            std.slice.sort_unstable(mut part)
+        }
+        from = j
+    }
+}
+/// The same for words that leave no room for the place. Rows with the same word keep their order.
+@overflow(wrap)
+fn sort_pairs(mut ks: Vec<Key>, bits: u64, flag: u64) {
+    let n = ks.len()
+    if n < 512 {
+        let all = ks.slice_mut(0, n)
+        sort_few(mut all)
+        return
+    }
+    let some = first_bits(n, bits)
+    let low = bits - some
+    let passes = (some + 10) / 11
+    let next: Vec<Key> = Vec.filled(n, Key { k: 0, i: 0 })
+    let at = low
+    for q in 0..passes {
+        if cut_short(flag, n) { return }
+        let digit = (some - (at - low) + passes - q - 1) / (passes - q)
+        let count: Vec<u32> = Vec.filled((1u64 << digit) + 1, 0)
+        let mask = (1u64 << digit) - 1
+        for x in ks { count[((x.k >> at) & mask) + 1] += 1 }
+        for d in 0..mask + 1 { count[d + 1] += count[d] }
+        for x in ks {
+            let d = (x.k >> at) & mask
+            next[count[d].to_u64()] = x
+            count[d] += 1
+        }
+        std.mem.swap(mut ks, mut next)
+        at += digit
+    }
+    if some == bits { return }
+    let from: u64 = 0
+    for j in 1..n + 1 {
+        if j < n && ks[j].k >> low == ks[from].k >> low { continue }
+        if j - from > 1 {
+            let part = ks.slice_mut(from, j)
+            sort_few(mut part)
+        }
+        from = j
+    }
+}
+fn sort_few(mut ks: [Key]) {
+    std.slice.sort_unstable_by(mut ks, { a, b => if a.k != b.k { if a.k < b.k { .Less } else { .Greater } } else if a.i < b.i { .Less } else { .Greater } })
+}

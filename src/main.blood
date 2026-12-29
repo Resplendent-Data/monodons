@@ -1,0 +1,97 @@
+namespace monodons
+
+const RS: str = "\x1e"
+const US: str = "\x1f"
+
+/// Runs every script of a case file and prints each result: id, then an error or column names, types and rows.
+fn batch(path: str, threads: u64, plan: bool) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Web, Mem, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let most: u64 = std.num.parse_u64(std.sys.Env.var("MONODONS_ROWS") ?? "") ?? 5000
+    let fixed = std.num.parse_u64(std.sys.Env.var("MONODONS_NOW") ?? "") ?? 0
+    let megabytes = std.num.parse_u64(std.sys.Env.var("MONODONS_MB") ?? "") ?? 0
+    for rec in text.split(RS) {
+        let f = rec.split(US)
+        if f.len() < 3 { continue }
+        let out: Vec<u8> = []
+        out.push_str(f[0])
+        let t0 = std.perf.now_ns()
+        let bad = try {
+            let set = env_settings(threads, megabytes)?
+            set.put("timezone", [f[1].clone()])?
+            let c = Conn.start("", set)?
+            c.now = fixed.to_i64()
+            c.explain = plan
+            let shut = false
+            errdefer { if !shut { let _ = try c.close() } }
+            // Statements split by a line of `;;` run one after the other, each to its end.
+            let parts = f[2].split("\n;;\n")
+            for k in 0..parts.len() {
+                if k > 0 { while c.next()? is .Some(_) {} }
+                c.run(parts[k], [])?
+            }
+            let rows: Vec<u8> = []
+            let n: u64 = 0
+            while c.next()? is .Some(x) {
+                if n < most { push_rows(mut rows, x, most - n, c.live[0].env) }
+                n += x.n
+            }
+            out.push_str("${US}ok$US${(std.perf.now_ns() - t0) / 1000}$US")
+            out.push_str(std.text.join(c.live[0].names, "\x1c"))
+            out.push_str(US)
+            for i in 0..c.live[0].types.len() {
+                if i > 0 { out.push_str("\x1c") }
+                out.push_str(c.live[0].types[i].show())
+            }
+            out.push_str(US)
+            out.append_copy(rows)
+            out.push_str("$US$n")
+            if megabytes > 0 && c.live[0].rows.len() > 0 { std.sys.Stdio.eprintln("held ${c.live[0].rows[0].peak() / 1048576} MB") }
+            shut = true
+            c.close()?
+            if plan { out = move rows }
+        }
+        if bad is .Err(e) {
+            // Closing an attached file can still fail after the result was ready.
+            out.truncate(f[0].len())
+            out.push_str("${US}error$US${e.kind} Error: ${e.msg}")
+        }
+        out.push_str(if plan { "\n" } else { RS })
+        std.sys.Stdio.write_out(std.text.from_utf8_lossy(out))?
+    }
+}
+
+/// The usual AWS variables, and `MONODONS_S3` for another store's address.
+fn env_settings(threads: u64, megabytes: u64) -> Settings needs { std.sys.Env } fails { Err } {
+    let s = Settings {}
+    s.put("threads", ["$threads"])?
+    // Match DuckDB's default for division by zero.
+    s.put("error_on_division_by_zero", ["false"])?
+    if megabytes > 0 { s.put("memory_limit", ["${megabytes}MiB"])? }
+    for (k, v) in [("s3_endpoint", "MONODONS_S3"), ("s3_region", "AWS_REGION"), ("s3_access_key_id", "AWS_ACCESS_KEY_ID"), ("s3_secret_access_key", "AWS_SECRET_ACCESS_KEY"), ("s3_session_token", "AWS_SESSION_TOKEN")] {
+        if std.sys.Env.var(v) is .Some(x) { s.put(k, [x.clone()])? }
+    }
+    s
+}
+
+/// Values separated by control characters: rows by 0x1d, fields by 0x1c, null as 0x00.
+fn push_rows(mut out: Vec<u8>, c: Chunk, most: u64, env: Env) {
+    for i in 0..c.n.min_with(most) {
+        for k in 0..c.cols.len() {
+            if k > 0 { out.push_str("\x1c") }
+            if c.cols[k].is_ok(i) { push_val(mut out, c.cols[k], i, env) } else { out.push_byte(0) }
+        }
+        out.push_str("\x1d")
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("usage: monodons batch|plan CASES [THREADS]\n")?
+        return
+    }
+    let threads: u64 = 1
+    if args.len() > 2 { threads = std.num.parse_u64(args[2]) ?? 1 }
+    let plan = args[0] == "plan"
+    provide { Web, Mem, std.tasks.PoolTasks } { batch(args[1], threads, plan)? }
+}

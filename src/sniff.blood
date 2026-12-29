@@ -1,0 +1,905 @@
+namespace monodons
+
+// Finding out how a CSV file is written, what its columns are called and what they hold: the steps of DuckDB's sniffer in its order,
+// so that the same file has the same columns here.
+
+/// What a column can be taken for, from the plainest to the most particular. The number says how particular.
+struct Guess { no: u8, ty: Type }
+const G_TEXT: u8 = 0
+const G_DOUBLE: u8 = 1
+const G_FLOAT: u8 = 2
+const G_DECIMAL: u8 = 3
+const G_BIGNUM: u8 = 4
+const G_HUGE: u8 = 5
+const G_BIG: u8 = 6
+const G_INT: u8 = 7
+const G_SMALL: u8 = 8
+const G_TINY: u8 = 9
+const G_ZONED: u8 = 10
+const G_STAMP: u8 = 11
+const G_DATE: u8 = 12
+const G_TIME: u8 = 13
+const G_BOOL: u8 = 14
+const G_NULL: u8 = 15
+
+fn all_guesses() -> Vec<Guess> {
+    [
+        Guess { no: G_TEXT, ty: t_str() }, Guess { no: G_DOUBLE, ty: t_f64() }, Guess { no: G_BIGNUM, ty: t_null() }, Guess { no: G_HUGE, ty: Type { k: .Huge, s: 1 } }, Guess { no: G_BIG, ty: t_big() }, Guess { no: G_ZONED, ty: t_k(.TsTz) },
+        Guess { no: G_STAMP, ty: t_k(.Ts) }, Guess { no: G_DATE, ty: t_k(.Date) }, Guess { no: G_TIME, ty: t_k(.Time) }, Guess { no: G_BOOL, ty: t_bool() }, Guess { no: G_NULL, ty: t_null() },
+    ]
+}
+/// How particular a type is that the query names among those to try.
+fn guess_no(t: Type) -> Option<u8> {
+    match t.k {
+        .Str => .Some(G_TEXT),
+        .Float => .Some(if t.p == 64 { G_DOUBLE } else { G_FLOAT }),
+        .Dec => .Some(G_DECIMAL),
+        .Huge => if t.s == 1 { .Some(G_HUGE) } else { .None },
+        .Int => if t.same(t_big()) { .Some(G_BIG) } else if t.same(t_i32()) { .Some(G_INT) } else if t.same(t_int(16)) { .Some(G_SMALL) } else if t.same(t_int(8)) { .Some(G_TINY) } else { .None },
+        .TsTz => .Some(G_ZONED),
+        .Ts => if t.same(t_k(.Ts)) { .Some(G_STAMP) } else { .None },
+        .Date => .Some(G_DATE),
+        .Time => .Some(G_TIME),
+        .Bool => .Some(G_BOOL),
+        .Null => .Some(G_NULL),
+        _ => .None,
+    }
+}
+
+/// What a query says about the CSV files it reads. What it says nothing about is found out.
+struct CsvAsk {
+    o: Style = Style {}
+    has_by: bool = false
+    has_quote: bool = false
+    has_esc: bool = false
+    has_note: bool = false
+    has_ends: bool = false
+    /// Lines to skip can end in `\\r\\n`, as the query says or as another file does.
+    crlf: bool = false
+    has_strict: bool = false
+    header: Option<bool> = .None
+    skip: Option<u64> = .None
+    auto: bool = true
+    rule: CsvRule = CsvRule {}
+    /// Stretches of 2,048 lines to look at.
+    sample: u64 = 10
+    all_text: bool = false
+    dates: str = ""
+    stamps: str = ""
+    decimal: u8 = '.'
+    thousands: u8 = 0
+    /// `columns`: all names with their types.
+    set: bool = false
+    names: Vec<str> = []
+    types: Vec<Type> = []
+    /// Whose types they are, when the query names some columns of its own choice.
+    typed: Vec<str> = []
+    plain_names: bool = false
+    full: Vec<str> = []
+    tries: Vec<Guess> = []
+    /// Of several files.
+    files: Asked = Asked {}
+    looks: i64 = 10
+    many: bool = false
+    buffer: u64 = 0
+    has_longest: bool = false
+    packed: str = "auto"
+    /// Formats that a first look at the file left over.
+    forms: Vec<Forms> = [Forms {}, Forms {}]
+    whole: Vec<u64> = [0, 0]
+    /// Whether a column without values stays one when only some rows were looked at.
+    nulls_stay: bool = false
+}
+
+/// What was found out.
+struct Sniffed {
+    o: Style
+    skip: u64 = 0
+    head: bool = false
+    width: u64 = 0
+    names: Vec<str> = []
+    types: Vec<Type> = []
+    /// The columns whose type is DuckDB's BIGNUM.
+    huge: Vec<u64> = []
+    dates: str = ""
+    stamps: str = ""
+    lines: u64 = 0
+    /// The names and types that were found where the query says others.
+    found: Vec<(str, Type)> = []
+    /// There is no row in it.
+    bare: bool = false
+    forms: Vec<Forms> = [Forms {}, Forms {}]
+    whole: Vec<u64> = [0, 0]
+}
+
+/// Formats to try for dates or times, the last one first.
+struct Forms { on: bool = false, hit: bool = false, list: Vec<str> = [] }
+
+struct Sniffer {
+    a: CsvAsk
+    most: u64 = 0
+    found: Vec<CsvWalk> = []
+    lines: u64 = 0
+    /// Lines that fit, short ones and those left out, of the best way so far.
+    fit: i64 = 0
+    short: i64 = 0
+    left: i64 = -1
+    /// Kinds of what was wrong with lines, whatever the way of writing.
+    seen: Vec<u8> = []
+    best: Option<CsvWalk> = .None
+    strict: bool = false
+    guesses: Vec<Vec<Guess>> = []
+    head: Vec<Option<str>> = []
+    one_row: bool = false
+    forms: Vec<Forms> = [Forms {}, Forms {}]
+    whole: Vec<u64> = [0, 0]
+}
+
+fn no_way(path: str) -> Err { bad_input("Error when sniffing file \"${bare(path)}\".\nIt was not possible to automatically detect the CSV parsing dialect\nThe search space used was the usual delimiters, quotes and comments. Say how the file is written with delim, quote, escape, comment, skip, null_padding or ignore_errors") }
+
+/// What ends the first line.
+fn find_ends(s: [u8]) -> u8 {
+    let cr = false
+    for i in 0..s.len {
+        if s[i] == '\n' { return if cr { ENDS_RN } else { ENDS_N } }
+        if s[i] == '\r' { cr = true } else if cr { return ENDS_R }
+    }
+    if cr { ENDS_R } else { ENDS_N }
+}
+
+fn sniff_csv(s: [u8], a: CsvAsk, path: str, env: Env) -> Sniffed needs { Store } fails { Err } {
+    let g = Sniffer { a: a.clone(), forms: a.forms.clone(), whole: a.whole.clone() }
+    // There cannot be more pieces of that many lines.
+    g.a.sample = g.a.sample.min_with(s.len / 2048 + 3)
+    g.find_style(s, path)?
+    g.find_types(s, path, env)?
+    let types = g.narrow_types(s, env)?
+    let .Some(best) = std.mem.replace(mut g.best, .None) else { fail no_way(path) }
+    let names = g.find_names(mut best, mut types, path, env)?
+    let out = Sniffed { o: best.o.clone(), lines: g.lines, bare: g.one_row && best.head || g.lines == 0 }
+    if out.bare { for t in mut types { t = Guess { no: G_NULL, ty: t_null() } } }
+    while types.len() < names.len() { types.push(Guess { no: G_TEXT, ty: t_str() }) }
+    // Types the query has for some columns.
+    if !a.set && a.types.len() > 0 {
+        if a.typed.len() > 0 {
+            for k in 0..a.typed.len() {
+                let .Some(i) = names.find_index({ x => eq_ci(x, a.typed[k]) }) else {
+                    if a.files.by_name || a.rule.ignore { continue }
+                    fail bind_err("COLUMN_TYPES error: Columns with names: \"${a.typed[k]}\" do not exist in the CSV File")
+                }
+                types[i] = Guess { no: G_TEXT, ty: a.types[k].clone() }
+            }
+        } else {
+            if names.len() < a.types.len() { fail bind_err("read_csv: ${a.types.len()} types were provided, but CSV file only has ${names.len()} columns") }
+            for i in 0..a.types.len() { types[i] = Guess { no: G_TEXT, ty: a.types[i].clone() } }
+        }
+    }
+    let (dates, stamps) = (best.dates.clone(), best.stamps.clone())
+    out.dates = a.dates.clone()
+    out.stamps = a.stamps.clone()
+    out.head = a.header ?? best.head
+    out.skip = a.skip ?? best.skip
+    out.width = best.width
+    for i in 0..types.len() {
+        if types[i].no == G_BIGNUM { out.huge.push(i) }
+        if types[i].ty.k == .Date { out.dates = dates.clone() }
+        if types[i].ty.k == .Ts { out.stamps = stamps.clone() }
+        out.types.push(types[i].ty.clone())
+    }
+    out.names = move names
+    if a.set {
+        for i in 0..out.names.len().min_with(out.types.len()) { out.found.push((out.names[i].clone(), if out.huge.contains(i) { t_list(t_null()) } else { out.types[i].clone() })) }
+        out.names = a.names.clone()
+        out.types = a.types.clone()
+        out.huge = []
+    }
+    out
+}
+
+/// The names and types of a file that is written like `first`, going by its first lines, and how many of those there are.
+fn csv_glance(s: [u8], a: CsvAsk, first: Sniffed, path: str, env: Env) -> Sniffed needs { Store } fails { Err } {
+    let out = Sniffed { o: first.o.clone() }
+    let n = CsvWalk.new(COUNTS, first.o, a.rule)
+    n.count(s)?
+    if n.n == 0 || n.failed { return out }
+    out.lines = n.n
+    let g = Sniffer { a: a.clone() }
+    let all = if a.tries.len() > 0 { a.tries.clone() } else { all_guesses() }
+    let width = n.lines[0].cols
+    for _ in 0..width { g.guesses.push(all.clone()) }
+    let w = CsvWalk.taking(s, first.o, a.rule, width, 0, false, true, true)?
+    w.take(s)?
+    let bad = w.seen.len() > 0
+    let guesses = std.mem.take(mut g.guesses)
+    g.guess(mut w, mut guesses, if n.n > 1 && (a.header ?? true) { 1 } else { 0 }, env)?
+    if w.n > 0 { for c in w.out { g.head.push(if c.is_ok(0) { .Some(c.text(0)) } else { .None }) } }
+    g.guesses = move guesses
+    let types: Vec<Guess> = []
+    for x in g.guesses { types.push(if x.len() == all.len() { Guess { no: G_TEXT, ty: t_str() } } else { x[x.len() - 1].clone() }) }
+    out.names = g.find_names(mut w, mut types, path, env)?
+    while types.len() < out.names.len() { types.push(Guess { no: G_TEXT, ty: t_str() }) }
+    for i in 0..types.len() {
+        if types[i].no == G_BIGNUM { out.huge.push(i) }
+        out.types.push(types[i].ty.clone())
+    }
+    out.forms = g.forms.clone()
+    out.whole = g.whole.clone()
+    if bad {
+        out.names = []
+        out.types = []
+        out.huge = []
+        out.lines = 2
+    }
+    out
+}
+
+// ---------------------------------------------------------------- how it is written
+
+/// Every pair of quote and escape to try, as the query leaves them open.
+fn quote_pairs(a: CsvAsk) -> Vec<(u8, u8)> {
+    let all: Vec<(u8, u8)> = [(0u8, 0u8), ('"', 0u8), ('"', '"'), ('"', '\''), ('"', '\\'), ('\'', 0u8), ('\'', '\''), ('\'', '"'), ('\'', '\\')]
+    if a.has_quote && a.has_esc { return [(a.o.quote, a.o.esc)] }
+    if !a.has_quote && !a.has_esc { return all }
+    let out: Vec<(u8, u8)> = []
+    for x in all { if (if a.has_quote { x.0 == a.o.quote } else { x.1 == a.o.esc }) { out.push(x) } }
+    if out.len() > 0 { return out }
+    let q = a.o.quote
+    let e = a.o.esc
+    if a.has_quote { [(q, q), (q, 0u8), (q, '\\'), (q, '"'), (q, '\'')] } else { [(e, e), ('"', e), ('\'', e)] }
+}
+
+fn Sniffer.find_style(mut g: Sniffer, s: [u8], path: str) fails { Err } {
+    let ends = if g.a.has_ends { g.a.o.ends } else { find_ends(s) }
+    let bys: Vec<str> = if g.a.has_by { [g.a.o.by.clone()] } else { [",", "|", ";", "\t"] }
+    let notes: Vec<u8> = if g.a.has_note { [g.a.o.note] } else { [0, '#'] }
+    let start: Option<(u64, bool)> = .None
+    for note in notes { for (quote, esc) in quote_pairs(g.a) { for by in bys {
+        let o = Style { by: by.clone(), quote, esc, note, ends, strict: g.a.o.strict }
+        let w = CsvWalk.new(COUNTS, o, g.a.rule)
+        if g.a.skip is .Some(rows) {
+            // The first of all ways says where the lines to skip end.
+            if start is .None { start = .Some(past_lines(s, o, rows, g.a.crlf)?) }
+            if start is .Some(x) {
+                w.at = x.0
+                w.done = x.1
+                w.last = x.0
+            }
+        }
+        g.weigh(s, move w)?
+    } } }
+    g.sift(s)?
+    if g.found.len() == 0 {
+        if g.a.set { fail no_way(path).more("The Column types and names were set by the user: there must be ${g.a.names.len()} columns") }
+        fail no_way(path)
+    }
+}
+fn Err.more(move e: Err, s: str) -> Err {
+    e.msg = "${e.msg}\n$s"
+    e
+}
+
+/// Whether `n` values can be a line of the columns the query has.
+fn CsvAsk.wrong_width(a: CsvAsk, n: u64, hollow: bool) -> bool {
+    let size = a.names.len()
+    if !a.set || size == 0 || a.rule.ignore { return false }
+    !(n == size || n == size + (if hollow { 1 } else { 0 }) || a.rule.pad && n > size)
+}
+
+/// Compares one way of writing with the best so far.
+fn Sniffer.weigh(mut g: Sniffer, s: [u8], move w: CsvWalk) fails { Err } {
+    w.count(s)?
+    if w.failed { return }
+    let a = g.a.clone()
+    let ignore = a.rule.ignore
+    let pad = a.rule.pad
+    let n = w.n
+    if w.lines.len() == 0 { w.lines.push(LineKind {}) }
+    let width = if n == 0 { 1 } else { w.lines[0].cols }
+    let common = ignore && !pad
+    if common {
+        width = 1
+        let most: u64 = 0
+        for (cols, rows) in w.by_cols { if rows > most || rows == most && cols > width {
+            most = rows
+            width = cols
+        } }
+    }
+    if a.wrong_width(width, w.lines[0].hollow) { return }
+    let short: i64 = 0
+    let notes: i64 = 0
+    let left: i64 = 0
+    let fit: i64 = 0
+    let dirt: i64 = 0
+    let dirt_only: i64 = 0
+    let empty: i64 = 0
+    let valid = false
+    let head: u64 = 0
+    for row in 0..n {
+        let l = w.lines[row]
+        if a.wrong_width(l.cols, l.hollow) { return }
+        if l.note { notes += 1 } else if l.hollow && l.cols == w.lines[head].cols + 1 { fit += 1 } else if width < l.cols && (a.skip is .None || notes > 0) && (!a.set || pad) && (!valid || !common) {
+            if !valid {
+                valid = true
+                w.until = row
+            }
+            short = 0
+            width = l.cols
+            dirt = (row + l.empty).to_i64()
+            empty = l.empty.to_i64()
+            dirt_only = dirt - notes
+            head = row
+            fit = 1
+        } else if l.cols == width || common {
+            if !valid {
+                valid = true
+                w.until = row
+                dirt = (row + l.empty).to_i64()
+                empty = l.empty.to_i64()
+                dirt_only = dirt - notes
+                width = l.cols
+            }
+            if l.cols != width { left += 1 }
+            fit += 1
+        } else if width >= l.cols { short += 1 }
+    }
+    let skipped = (a.skip ?? 0).to_i64()
+    w.until += skipped.to_u64()
+    fit += short
+    let more_lines = fit > g.fit && width >= g.most
+    let more_cols = fit == g.fit && width > g.most
+    let one_before = g.most < 2 && width > g.most * g.found.len()
+    let even = fit + (dirt_only - skipped) + notes - empty == n.to_i64() - skipped
+    let good_start = g.found.len() > 0 && dirt <= g.found[0].skip.to_i64()
+    let bad_short = !pad && short > 0
+    let fine_notes = notes_fit(w, width, a)
+    let quoted = w.saw_quote && w.o.quote != 0
+    let set = a.names.len()
+    let match_set = !a.set || width == set || width == set + 1 && w.lines[0].hollow
+    if match_set && (even || a.set && ignore) && (one_before || (more_lines || more_cols) && !(short > g.short) || width > 1 && short < g.short || quoted && (notes == 0 || a.has_note)) && !bad_short && fine_notes {
+        if g.found.len() > 0 && a.set && g.most == set && fit <= g.fit && (g.found[0].saw_quote || !w.saw_quote) { return }
+        if g.found.len() > 0 && g.found[0].saw_quote {
+            if !w.saw_quote { return }
+            if !w.saw_escape && g.found[0].saw_escape && w.o.strict { return }
+            if g.fit == fit && width >= g.most {
+                w.width = width
+                if a.skip is .Some(k) {
+                    if dirt != 0 && !pad && !ignore { return }
+                    w.skip = k
+                } else if !pad { w.skip = dirt.to_u64() }
+                g.lines = n
+                g.found.push(move w)
+                g.most = width
+                return
+            }
+        }
+        if g.most == width && left > g.left_min() { return }
+        if g.most > 1 && width > g.most && fit < g.fit / 2 && (pad || ignore) { return }
+        if quoted && width < g.most {
+            let both = w.saw_escape && w.o.strict
+            for x in g.found { if x.saw_quote && (!both || x.saw_escape) { return } }
+        }
+        g.fit = fit
+        g.most = width
+        g.short = short
+        g.left = left
+        if a.skip is .Some(k) {
+            if dirt - empty != 0 && !pad && !ignore && notes == 0 { return }
+            w.skip = k
+        } else if !pad { w.skip = dirt_only.to_u64() }
+        g.found.clear()
+        w.width = width
+        g.lines = n
+        g.found.push(move w)
+        return
+    }
+    if match_set && fit > 1 && width > 1 && good_start && even && !(short > g.short) && !bad_short && width == g.most && fine_notes {
+        if a.skip is .Some(k) {
+            if dirt != 0 && !pad && !ignore { return }
+            w.skip = k
+        } else if !pad { w.skip = dirt.to_u64() }
+        w.width = width
+        g.lines = n
+        g.found.push(move w)
+    }
+}
+fn Sniffer.left_min(g: Sniffer) -> i64 { if g.left < 0 { 0 } else { g.left } }
+
+/// Whether most of what looks like comments can be.
+fn notes_fit(w: CsvWalk, width: u64, a: CsvAsk) -> bool {
+    if a.has_note { return true }
+    let seen: i64 = 0
+    let good: i64 = 0
+    let whole = false
+    for i in 0..w.n {
+        let l = w.lines[i]
+        if !l.note && !l.mid { continue }
+        seen += 1
+        if l.cols != width && l.note {
+            whole = true
+            good += 1
+        }
+        if (l.cols == width || l.cols <= width && a.rule.pad) && l.mid { good += 1 }
+    }
+    if good == 0 || !whole { return w.o.note == 0 }
+    good.to_f64() / seen.to_f64() >= 0.6
+}
+
+/// Of the ways that are equally good, those that hold on for more lines, and of them the one with quotes or escapes.
+fn Sniffer.sift(mut g: Sniffer, s: [u8]) fails { Err } {
+    if g.found.len() < 2 || g.found[0].finished(s) { return }
+    for i in 1..=g.a.sample {
+        let next: Vec<CsvWalk> = []
+        let done = g.found.len() == 0
+        for w in move std.mem.take(mut g.found) {
+            let end = w.finished(s)
+            if next.len() == 0 { g.lines += w.n }
+            if end || i == g.a.sample {
+                if !w.failed { next.push(move w) }
+                done = true
+                continue
+            }
+            let from = w.at
+            w.count(s)?
+            // Nothing is left to tell them apart.
+            if w.at == from && w.n == 0 { done = true }
+            if g.goes_on(w) && !w.failed { next.push(move w) }
+        }
+        g.found = move next
+        if done { break }
+    }
+    let all = std.mem.take(mut g.found)
+    let quoted = false
+    for w in move all {
+        if w.saw_quote {
+            if w.saw_escape {
+                g.found = [move w]
+                return
+            }
+            if !quoted {
+                quoted = true
+                g.found.clear()
+            }
+            g.found.push(move w)
+        } else if !quoted { g.found.push(move w) }
+    }
+    if g.found.len() > 1 {
+        let k = g.found.find_index({ x => x.o.quote == x.o.esc }) ?? 0
+        let some = std.mem.take(mut g.found)
+        let i: u64 = 0
+        for w in move some {
+            if i == k { g.found = [move w] }
+            i += 1
+        }
+    }
+}
+fn Sniffer.goes_on(g: Sniffer, w: CsvWalk) -> bool {
+    for i in 0..w.n {
+        let l = w.lines[i]
+        if g.a.set { return !g.a.wrong_width(l.cols, l.hollow) }
+        if g.most != l.cols && !g.a.rule.pad && !g.a.rule.ignore && !l.note { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- what it holds
+
+fn Sniffer.find_types(mut g: Sniffer, s: [u8], path: str, env: Env) needs { Store } fails { Err } {
+    let least = g.most + 1
+    let fewest = -1i64
+    let all = if g.a.tries.len() > 0 { g.a.tries.clone() } else { all_guesses() }
+    for one in std.mem.take(mut g.found) {
+        let guesses: Vec<Vec<Guess>> = []
+        for _ in 0..g.most { guesses.push(all.clone()) }
+        let w = CsvWalk.taking(s, one.o, g.a.rule, one.width, one.skip, g.a.crlf, true, true)?
+        w.skip = one.skip
+        w.until = one.until
+        w.dates = g.a.dates.clone()
+        w.stamps = g.a.stamps.clone()
+        w.take(s)?
+        for k in w.seen { g.seen.push(k) }
+        w.seen.clear()
+        if g.seen.len() > 0 && !g.seen.contains(TOO_LONG) && !g.a.rule.ignore { continue }
+        let from: u64 = if w.n > 1 && (g.a.header ?? true) { 1 } else { 0 }
+        g.guess(mut w, mut guesses, from, env)?
+        let texts: u64 = 0
+        for x in guesses { if x[x.len() - 1].no == G_TEXT { texts += 1 } }
+        let wrong = g.seen.len().to_i64()
+        if g.best is .None || texts < least && (!g.strict || !w.loose) && (!g.a.rule.ignore || fewest < 0 || wrong < fewest) {
+            fewest = wrong
+            least = texts
+            g.strict = !w.loose
+            g.guesses = move guesses
+            g.head = []
+            if w.n > 0 {
+                g.one_row = w.n == 1
+                for c in w.out { g.head.push(if c.is_ok(0) { .Some(c.text(0)) } else { .None }) }
+            }
+            g.best = .Some(move w)
+        }
+    }
+    if g.best is .None { fail no_way(path) }
+}
+
+/// Takes from the guesses of each column those that one of its values rules out.
+fn Sniffer.guess(mut g: Sniffer, mut w: CsvWalk, mut guesses: Vec<Vec<Guess>>, from: u64, env: Env) needs { Store } fails { Err } {
+    let dated = false
+    let stamped = false
+    for i in 0..w.out.len().min_with(guesses.len()) {
+        for row in from..w.n {
+            let top = guesses[i][guesses[i].len() - 1].no
+            let ok = w.out[i].is_ok(row)
+            let x = if ok { w.out[i].text(row) } else { "" }
+            while guesses[i].len() > 1 {
+                let k = guesses[i].len() - 1
+                let one = guesses[i][k].clone()
+                if ok && (one.no == G_STAMP && !stamped || one.no == G_DATE && !dated) { if first_sep(x) is .Some(sep) { g.try_forms(mut w, one.no == G_STAMP, sep, x, env)? } }
+                if one.no == G_TEXT || !ok || fits(x, one, w.dates, w.stamps, g.a, env)? { break }
+                if row != from && (top == G_BOOL || top == G_DATE || top == G_TIME || top == G_ZONED || top == G_STAMP && guesses[i][k - 1].no != G_ZONED) {
+                    while guesses[i][guesses[i].len() - 1].no != G_TEXT { let _ = guesses[i].try_pop() }
+                    break
+                }
+                let _ = guesses[i].try_pop()
+            }
+        }
+        let last = guesses[i][guesses[i].len() - 1].no
+        if last == G_DATE { dated = true }
+        if last == G_STAMP { stamped = true }
+    }
+}
+
+/// What stands between the three numbers a date starts with, if it is the same twice.
+fn first_sep(x: str) -> Option<str> {
+    let s: [u8] = x
+    let at: u64 = 0
+    while at < s.len && space(s[at]) { at += 1 }
+    let ends: Vec<u64> = []
+    let starts: Vec<u64> = []
+    for k in 0..3u64 {
+        if k > 0 { while at < s.len && !dig(s[at]) { at += 1 } }
+        if at >= s.len || !dig(s[at]) { return .None }
+        starts.push(at)
+        if k == 2 { break }
+        while at < s.len && dig(s[at]) { at += 1 }
+        if at >= s.len { return .None }
+        ends.push(at)
+    }
+    let a = s[ends[0]..starts[1]]
+    if !std.slice.eq(a, s[ends[1]..starts[2]]) { return .None }
+    if a.len == 1 && (a[0] == '-' || a[0] == '.' || a[0] == '/' || a[0] == ' ') { .Some(std.text.from_utf8_lossy(a)) } else { .None }
+}
+const DATE_FORMS: [str; 6] = ["%m-%d-%Y", "%m-%d-%y", "%d-%m-%Y", "%d-%m-%y", "%Y-%m-%d", "%y-%m-%d"]
+const STAMP_FORMS: [str; 7] = ["%Y-%m-%d %H:%M:%S.%f", "%m-%d-%Y %I:%M:%S %p", "%m-%d-%y %I:%M:%S %p", "%d-%m-%Y %H:%M:%S", "%d-%m-%y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%y-%m-%d %H:%M:%S"]
+
+fn CsvWalk.set_form(mut w: CsvWalk, stamp: bool, f: str) { if stamp { w.stamps = f.clone() } else { w.dates = f.clone() } }
+
+/// Finds a format for a value that starts with three numbers.
+fn Sniffer.try_forms(mut g: Sniffer, mut w: CsvWalk, stamp: bool, sep: str, x: str, env: Env) fails { Err } {
+    let k: u64 = if stamp { 1 } else { 0 }
+    let given = if stamp { g.a.stamps.clone() } else { g.a.dates.clone() }
+    if !g.forms[k].on {
+        g.forms[k].on = true
+        if given != "" { g.forms[k].list.push(given.clone()) } else {
+            let all: Vec<str> = []
+            if stamp { for f in STAMP_FORMS { all.push(f.clone()) } } else { for f in DATE_FORMS { all.push(f.clone()) } }
+            for f in all {
+                let form = f.replace("-", sep)
+                if !form.contains("%Y-%m-%d") { g.forms[k].list.push(form) }
+            }
+        }
+        for j in 0..2u64 { g.whole[j] = g.forms[j].list.len() }
+    }
+    let had = g.forms[k].list.clone()
+    if had.len() > 0 { w.set_form(stamp, had[had.len() - 1]) }
+    let list = had.clone()
+    while list.len() > 0 && given == "" {
+        let f = list[list.len() - 1].clone()
+        if meets(f, x, env)? {
+            g.forms[k].hit = true
+            break
+        }
+        let _ = list.try_pop()
+        if list.len() > 0 { w.set_form(stamp, list[list.len() - 1]) }
+    }
+    if list.len() == 0 && had.len() > 0 {
+        if had.len() == g.whole[k] && !g.forms[k].hit {
+            g.forms[k] = Forms {}
+            w.set_form(stamp, "")
+            return
+        }
+        list = had.clone()
+        w.set_form(stamp, list[list.len() - 1])
+    }
+    g.forms[k].list = move list
+}
+/// Whether a text has a format, with years of at least two digits.
+fn meets(form: str, x: str, env: Env) -> bool fails { Err } {
+    let s: [u8] = x
+    let nth: u64 = if low(form).starts_with("%y") { 0 } else { 2 }
+    let at: u64 = 0
+    let k: u64 = 0
+    while at < s.len {
+        if !dig(s[at]) {
+            at += 1
+            continue
+        }
+        let to = at
+        while to < s.len && dig(s[to]) { to += 1 }
+        if k == nth && to - at < 2 { return false }
+        k += 1
+        at = to
+    }
+    let miss = Miss {}
+    if Form.read(std.bytes.of_str(form))?.parse(s, env, mut miss)? is .Some(_) { return true }
+    // A day there is not still has the format.
+    miss.at == NO_DATE
+}
+
+/// Whether a value is written like one of the type: stricter than a cast, so that text stays text.
+fn fits(x0: str, g: Guess, dates: str, stamps: str, a: CsvAsk, env: Env) -> bool needs { Store } fails { Err } {
+    let x = x0.clone()
+    let plus_only = (g.ty.k == .Int || g.ty.k == .Huge) && g.ty.s == 0
+    if a.thousands != 0 && (g.no >= G_DOUBLE && g.no <= G_TINY || plus_only) { x = x.replace(std.text.from_utf8_lossy([a.thousands]), "") }
+    let s: [u8] = x
+    let at: u64 = 0
+    while at < s.len && space(s[at]) { at += 1 }
+    let b = s[at..s.len]
+    let ty = g.ty.clone()
+    if g.no == G_TEXT { return true }
+    if g.no == G_NULL { return false }
+    if g.no == G_BOOL { return match low(x) { "t" | "f" | "no" | "yes" | "true" | "false" => true, _ => false } }
+    if g.no == G_BIGNUM {
+        let t = std.bytes.trim_ascii(s)
+        let from: u64 = if t.len > 0 && t[0] == '-' { 1 } else { 0 }
+        if t.len == from || t.len > from + 1 && t[from] == '0' { return false }
+        for i in from..t.len { if !dig(t[i]) { return false } }
+        return true
+    }
+    if g.no == G_TINY { return whole_there(x, ty, env)? }
+    if g.no >= G_HUGE && g.no <= G_TINY || plus_only {
+        if b.len == 0 { return false }
+        if b.len > 1 && b[0] == '0' && ((b[1] | 32) == 'x' || (b[1] | 32) == 'b') { return whole_there(x, ty, env)? }
+        if b.len > 1 && b[0] == '0' && dig(b[1]) { return false }
+        let i: u64 = if b[0] == '-' { 1 } else { 0 }
+        let from = i
+        while i < b.len && dig(b[i]) { i += 1 }
+        if i == from { return false }
+        while i < b.len && space(b[i]) { i += 1 }
+        // DuckDB finds out that types without a sign cannot hold these only when it reads them.
+        if i == b.len && plus_only && b[0] == '-' { return true }
+        return i == b.len && whole_there(x, ty, env)?
+    }
+    if g.no == G_DOUBLE || g.no == G_FLOAT {
+        if b.len == 0 || b[0] == '+' || b.len > 1 && b[0] == '0' && dig(b[1]) || space(b[b.len - 1]) || std.bytes.find_byte_opt(b, '_') is .Some(_) { return false }
+        return whole_there(if a.decimal == ',' { swap_comma(x) } else { x }, ty, env)?
+    }
+    if g.no == G_DECIMAL { return whole_there(if a.decimal == ',' { swap_comma(x) } else { x }, ty, env)? }
+    if g.no == G_DATE && dates != "" || g.no == G_STAMP && stamps != "" {
+        let miss = Miss {}
+        let said: view str = if g.no == G_DATE { dates } else { stamps }
+        return Form.read(std.bytes.of_str(said))?.parse(s, env, mut miss)? is .Some(_)
+    }
+    if g.no == G_DATE {
+        if b.len == 0 { return false }
+        if !dig(if b[0] == '-' && b.len > 1 { b[1] } else { b[0] }) { return whole_there(x, ty, env)? }
+        let i: u64 = if b[0] == '-' { 1 } else { 0 }
+        if i + 1 >= b.len || !dig(b[i + 1]) { return false }
+        let end = at
+        if scan_date(s, mut end) is .None { return false }
+        while end < s.len && space(s[end]) { end += 1 }
+        return end == s.len
+    }
+    if g.no == G_TIME {
+        let end = at
+        let .Some(t) = scan_time(s, mut end) else { return false }
+        // The minutes are there, with both digits where there are no seconds.
+        let colon = std.bytes.find_byte_opt(b, ':') ?? 0
+        let rest = b[colon + 1..b.len]
+        if rest.len == 0 || !dig(rest[0]) || !t.full && (rest.len != 2 || !dig(rest[1])) { return false }
+        while end < s.len && space(s[end]) { end += 1 }
+        return end == s.len && t.us <= DAY_US
+    }
+    if g.no == G_STAMP {
+        // `infinity` and the like make it one with a zone, and so does every zone but UTC.
+        if scan_stamp(s) is .Some(r) { return r.off is .None && (r.from == r.to || low(std.text.from_utf8_lossy(s[r.from..r.to])) == "utc") && whole_there(x, ty, env)? }
+        return false
+    }
+    whole_there(x, ty, env)?
+}
+fn whole_there(x: str, ty: Type, env: Env) -> bool needs { Store } fails { Err } {
+    let probe = e_cast(e_str(x), ty)
+    probe.k = .TryCast
+    eval_col(probe, Chunk { n: 1, cols: [] }, env)?.is_ok(0)
+}
+/// Numbers written with a comma, as SQL writes them. One with a point is none then.
+fn swap_comma(x: str) -> str { x.replace(".", "x").replace(",", ".") }
+
+/// Looks at more lines, and says what the columns are then.
+fn Sniffer.narrow_types(mut g: Sniffer, s: [u8], env: Env) -> Vec<Guess> needs { Store } fails { Err } {
+    let out: Vec<Guess> = []
+    let .Some(w) = std.mem.replace(mut g.best, .None) else { return out }
+    if g.a.all_text {
+        for _ in 0..w.width { out.push(Guess { no: G_TEXT, ty: t_str() }) }
+        g.best = .Some(move w)
+        return out
+    }
+    for _ in 1..g.a.sample {
+        if w.finished(s) { break }
+        w.take(s)?
+        for i in 0..w.out.len().min_with(g.guesses.len()) {
+            let c = w.out[i]
+            let was_bool = g.guesses[i][g.guesses[i].len() - 1].no == G_BOOL
+            while g.guesses[i].len() > 1 {
+                let k = g.guesses[i].len() - 1
+                let one = g.guesses[i][k].clone()
+                let ok = true
+                for row in 0..w.n { if c.is_ok(row) {
+                    let x = c.text(row)
+                    // Names of zones are not looked up at this point.
+                    if one.no == G_ZONED && scan_stamp(std.bytes.of_str(x)) is .Some(r) { if r.to > r.from && low(std.text.from_utf8_lossy(std.bytes.of_str(x)[r.from..r.to])) != "utc" { ok = false } }
+                    if ok && !fits(x, one, w.dates, w.stamps, g.a, env)? { ok = false }
+                    if !ok { break }
+                } }
+                if ok { break }
+                if one.no == G_BOOL && was_bool {
+                    while g.guesses[i][g.guesses[i].len() - 1].no != G_TEXT { let _ = g.guesses[i].try_pop() }
+                    break
+                }
+                let _ = g.guesses[i].try_pop()
+            }
+        }
+    }
+    // A column without any value so far may have some in the rows nobody looked at.
+    let open = !g.a.nulls_stay && !w.finished(s)
+    for x in g.guesses { out.push(if open && x[x.len() - 1].no == G_NULL { Guess { no: G_TEXT, ty: t_str() } } else { x[x.len() - 1].clone() }) }
+    g.best = .Some(move w)
+    out
+}
+
+// ---------------------------------------------------------------- what its columns are called
+
+fn nameless(all: u64, i: u64) -> str {
+    let n = "$i"
+    let wide = "${if all > 0 { all - 1 } else { 0 }}".len()
+    let zeros = ""
+    for _ in n.len()..wide { zeros.push("0") }
+    "column$zeros$n"
+}
+fn trim_name(s: str) -> str fails { Err } { eval_const(call("trim", [e_str(s)], t_str()))?.text(0) }
+
+/// The names of the columns, and in `w` whether they stand in the file.
+fn Sniffer.find_names(mut g: Sniffer, mut w: CsvWalk, mut types: Vec<Guess>, path: str, env: Env) -> Vec<str> needs { Store } fails { Err } {
+    let a = g.a.clone()
+    let names: Vec<str> = []
+    w.width = g.guesses.len()
+    w.head = false
+    let bad = bad_input("Error when sniffing file \"${bare(path)}\".\nIt was not possible to detect the CSV Header, due to the header having less columns than expected\nNumber of expected columns: ${if a.names.len() > w.width { a.names.len() } else { w.width }}. Actual number of columns ${g.head.len()}")
+    if g.head.len() > 0 {
+        if !a.rule.pad && g.guesses.len() != g.head.len() {
+            if !a.rule.ignore { fail bad }
+            w.until += 1
+        } else { w.head = a.header ?? g.is_head(w, env)? }
+    }
+    if w.head {
+        if a.rule.pad && a.skip is .None && w.skip > 0 { w.skip -= 1 }
+        let seen: Vec<(str, u64)> = []
+        for i in 0..g.head.len() {
+            let x = g.head[i].clone() ?? ""
+            let blank = true
+            for b in std.bytes.of_str(x) { if !space(b) { blank = false } }
+            if x == "" || blank && !a.plain_names { x = nameless(w.width, i) }
+            x = if a.plain_names { plain_name(x)? } else { trim_name(x)? }
+            while seen.find_index({ y => eq_ci(y.0, x) }) is .Some(k) {
+                seen[k].1 += 1
+                x = "${x}_${seen[k].1}"
+            }
+            names.push(x.clone())
+            seen.push((x, 0))
+        }
+        for i in g.head.len()..w.width { names.push(nameless(w.width, i)) }
+    } else { for i in 0..w.width { names.push(nameless(w.width, i)) } }
+    if a.set { return names }
+    // Names the query has for them.
+    if a.files.hive ?? false || a.files.by_name || a.many {
+        for i in 0..names.len().min_with(a.names.len()) { names[i] = a.names[i].clone() }
+        return names
+    }
+    if a.names.len() > w.width {
+        if !a.rule.pad { if a.rule.ignore { return names } else { fail bad } }
+        let col: u64 = 0
+        for _ in w.width..a.names.len() {
+            names.push(nameless(a.names.len(), col))
+            col += 1
+            if types.len() < names.len() { types.push(Guess { no: G_TEXT, ty: t_str() }) }
+        }
+        w.width = a.names.len()
+    }
+    for i in 0..a.names.len() { names[i] = a.names[i].clone() }
+    names
+}
+
+/// Whether the first line has names in it rather than values.
+fn Sniffer.is_head(g: Sniffer, w: CsvWalk, env: Env) -> bool needs { Store } fails { Err } {
+    let texts = true
+    let same = true
+    if g.a.set {
+        let size = g.a.names.len()
+        if g.head.len() != size && g.head.len() != size + 1 { return false }
+        let named = true
+        for i in 0..size {
+            let .Some(x) = g.head[i] else { return false }
+            if !eq_ci(x, g.a.names[i]) {
+                named = false
+                break
+            }
+        }
+        if named { return true }
+        for i in 0..size { if g.a.types[i].k != .Str {
+            texts = false
+            let ty = g.a.types[i].clone()
+            let one = Guess { no: if ty.k == .Json { G_TEXT } else { guess_no(ty) ?? G_ZONED }, ty }
+            if g.head[i] is .Some(x) { if !fits(x, one, g.a.dates, g.a.stamps, g.a, env)? { same = false } }
+        } }
+        return texts || !same
+    }
+    let empty = true
+    for i in 0..g.head.len() {
+        if g.head[i] is .Some(_) { empty = false }
+        let one = g.guesses[i][g.guesses[i].len() - 1].clone()
+        if one.no == G_TEXT { continue }
+        texts = false
+        if g.head[i] is .Some(x) { if !fits(x, one, w.dates, w.stamps, g.a, env)? { same = false } }
+    }
+    texts || empty || !same
+}
+
+/// `normalize_names`: small letters, digits and `_`.
+fn plain_name(x: str) -> str fails { Err } {
+    let v = eval_const(call("strip_accents", [e_str(plain_signs(x.split("\0")[0]))], t_str()))?.text(0)
+    let line = ""
+    for b in std.bytes.of_str(v) { if b == '_' || dig(b) || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' { line.push(std.text.from_utf8_lossy([b])) } else if space(b) { line.push(" ") } }
+    let out = std.text.join(line.split(" ").filter({ w => w != "" }), "_")
+    if out == "" { return "_" }
+    out = low(out)
+    if needs_line(out) { "_$out" } else { out }
+}
+fn needs_line(x: str) -> bool {
+    if dig(x.byte(0)) { return true }
+    if class_of(x) & (RESERVED | NAMES_TYPE) != 0 || listed(OTHER_WORDS, x) { return true }
+    false
+}
+
+/// Characters that stand for plain ones: from which on, how many in a row, and what the first is short for.
+const SHORT_FOR: str = "a0 1  ;a8 1  ;aa 1 a;af 1  ;b2 2 2;b4 1  ;b8 1  ;b9 1 1;ba 1 o;bc 1 14;bd 1 12;be 1 34;132 1 ij;133 1 ij;13f 1 l;140 1 l;149 1 n;17f 1 s;1c4 1 dz;1c5 1 dz;1c6 1 dz;1c7 1 lj;1c8 1 lj;1c9 1 lj;1ca 1 nj;1cb 1 nj;1cc 1 nj;1f1 1 dz;1f2 1 dz;1f3 1 dz;2b0 1 h;2b2 1 j;2b3 1 r;2b7 1 w;2b8 1 y;2d8 1  ;2d9 1  ;2da 1  ;2db 1  ;2dc 1  ;2dd 1  ;2e1 1 l;2e2 1 s;2e3 1 x;37a 1  ;384 1  ;385 1  ;1d2c 1 a;1d2e 1 b;1d30 2 d;1d33 8 g;1d3c 1 o;1d3e 1 p;1d3f 1 r;1d40 2 t;1d42 1 w;1d43 1 a;1d47 1 b;1d48 2 d;1d4d 1 g;1d4f 1 k;1d50 1 m;1d52 1 o;1d56 1 p;1d57 2 t;1d5b 1 v;1d62 1 i;1d63 1 r;1d64 2 u;1d9c 1 c;1da0 1 f;1dbb 1 z;1e9a 1 a;1e9b 1 s;1fbd 1  ;1fbf 1  ;1fc0 1  ;1fc1 1  ;1fcd 1  ;1fce 1  ;1fcf 1  ;1fdd 1  ;1fde 1  ;1fdf 1  ;1fed 1  ;1fee 1  ;1ffd 1  ;1ffe 1  ;2000 1  ;2001 1  ;2002 1  ;2003 1  ;2004 1  ;2005 1  ;2006 1  ;2007 1  ;2008 1  ;2009 1  ;200a 1  ;2017 1  ;202f 1  ;203e 1  ;205f 1  ;2070 1 0;2071 1 i;2074 6 4;207f 1 n;2080 10 0;2090 1 a;2091 1 e;2092 1 o;2093 1 x;2095 1 h;2096 4 k;209a 1 p;209b 2 s;20a8 1 rs;2100 1 ac;2101 1 as;2102 1 c;2103 1 c;2105 1 co;2106 1 cu;2109 3 f;210c 1 h;210d 1 h;210e 1 h;2110 1 i;2111 1 i;2112 1 l;2113 1 l;2115 1 n;2116 1 no;2119 3 p;211c 1 r;211d 1 r;2120 1 sm;2121 1 tel;2122 1 tm;2124 1 z;2128 1 z;212c 2 b;212f 1 e;2130 2 e;2133 1 m;2134 1 o;2139 1 i;213b 1 fax;2145 1 d;2146 2 d;2148 2 i;2150 1 17;2151 1 19;2152 1 110;2153 1 13;2154 1 23;2155 1 15;2156 1 25;2157 1 35;2158 1 45;2159 1 16;215a 1 56;215b 1 18;215c 1 38;215d 1 58;215e 1 78;215f 1 1;2160 1 i;2161 1 ii;2162 1 iii;2163 1 iv;2164 1 v;2165 1 vi;2166 1 vii;2167 1 viii;2168 1 ix;2169 1 x;216a 1 xi;216b 1 xii;216c 1 l;216d 2 c;216f 1 m;2170 1 i;2171 1 ii;2172 1 iii;2173 1 iv;2174 1 v;2175 1 vi;2176 1 vii;2177 1 viii;2178 1 ix;2179 1 x;217a 1 xi;217b 1 xii;217c 1 l;217d 2 c;217f 1 m;2189 1 03;2460 9 1;2469 1 10;246a 1 11;246b 1 12;246c 1 13;246d 1 14;246e 1 15;246f 1 16;2470 1 17;2471 1 18;2472 1 19;2473 1 20;2474 9 1;247d 1 10;247e 1 11;247f 1 12;2480 1 13;2481 1 14;2482 1 15;2483 1 16;2484 1 17;2485 1 18;2486 1 19;2487 1 20;2488 9 1;2491 1 10;2492 1 11;2493 1 12;2494 1 13;2495 1 14;2496 1 15;2497 1 16;2498 1 17;2499 1 18;249a 1 19;249b 1 20;249c 26 a;24b6 26 a;24d0 26 a;24ea 1 0;2c7c 1 j;2c7d 1 v;3000 1  ;309b 1  ;309c 1  ;3250 1 pte;3251 1 21;3252 1 22;3253 1 23;3254 1 24;3255 1 25;3256 1 26;3257 1 27;3258 1 28;3259 1 29;325a 1 30;325b 1 31;325c 1 32;325d 1 33;325e 1 34;325f 1 35;32b1 1 36;32b2 1 37;32b3 1 38;32b4 1 39;32b5 1 40;32b6 1 41;32b7 1 42;32b8 1 43;32b9 1 44;32ba 1 45;32bb 1 46;32bc 1 47;32bd 1 48;32be 1 49;32bf 1 50;32c0 9 1;32c9 1 10;32ca 1 11;32cb 1 12;32cc 1 hg;32cd 1 erg;32ce 1 ev;32cf 1 ltd;3358 10 0;3362 1 10;3363 1 11;3364 1 12;3365 1 13;3366 1 14;3367 1 15;3368 1 16;3369 1 17;336a 1 18;336b 1 19;336c 1 20;336d 1 21;336e 1 22;336f 1 23;3370 1 24;3371 1 hpa;3372 1 da;3373 1 au;3374 1 bar;3375 1 ov;3376 1 pc;3377 1 dm;3378 1 dm2;3379 1 dm3;337a 1 iu;3380 1 pa;3381 1 na;3382 1 a;3383 1 ma;3384 1 ka;3385 1 kb;3386 1 mb;3387 1 gb;3388 1 cal;3389 1 kcal;338a 1 pf;338b 1 nf;338c 2 f;338e 1 mg;338f 1 kg;3390 1 hz;3391 1 khz;3392 1 mhz;3393 1 ghz;3394 1 thz;3395 1 l;3396 1 ml;3397 1 dl;3398 1 kl;3399 1 fm;339a 1 nm;339b 1 m;339c 1 mm;339d 1 cm;339e 1 km;339f 1 mm2;33a0 1 cm2;33a1 1 m2;33a2 1 km2;33a3 1 mm3;33a4 1 cm3;33a5 1 m3;33a6 1 km3;33a7 1 ms;33a8 1 ms2;33a9 1 pa;33aa 1 kpa;33ab 1 mpa;33ac 1 gpa;33ad 1 rad;33ae 1 rads;33af 1 rads2;33b0 1 ps;33b1 1 ns;33b2 1 s;33b3 1 ms;33b4 1 pv;33b5 1 nv;33b6 1 v;33b7 1 mv;33b8 1 kv;33b9 1 mv;33ba 1 pw;33bb 1 nw;33bc 1 w;33bd 1 mw;33be 1 kw;33bf 1 mw;33c0 1 k;33c1 1 m;33c2 1 am;33c3 1 bq;33c4 1 cc;33c5 1 cd;33c6 1 ckg;33c7 1 co;33c8 1 db;33c9 1 gy;33ca 1 ha;33cb 1 hp;33cc 1 in;33cd 1 kk;33ce 1 km;33cf 1 kt;33d0 1 lm;33d1 1 ln;33d2 1 log;33d3 1 lx;33d4 1 mb;33d5 1 mil;33d6 1 mol;33d7 1 ph;33d8 1 pm;33d9 1 ppm;33da 1 pr;33db 1 sr;33dc 1 sv;33dd 1 wb;33de 1 vm;33df 1 am;33e0 9 1;33e9 1 10;33ea 1 11;33eb 1 12;33ec 1 13;33ed 1 14;33ee 1 15;33ef 1 16;33f0 1 17;33f1 1 18;33f2 1 19;33f3 1 20;33f4 1 21;33f5 1 22;33f6 1 23;33f7 1 24;33f8 1 25;33f9 1 26;33fa 1 27;33fb 1 28;33fc 1 29;33fd 1 30;33fe 1 31;33ff 1 gal;a7f2 1 c;a7f3 1 f;a7f4 1 q;fb00 1 ff;fb01 1 fi;fb02 1 fl;fb03 1 ffi;fb04 1 ffl;fb05 1 st;fb06 1 st;fc5e 1  ;fc5f 1  ;fc60 1  ;fc61 1  ;fc62 1  ;fc63 1  ;fdfa 1    ;fdfb 1  ;fe33 1 _;fe34 1 _;fe49 1  ;fe4a 1  ;fe4b 1  ;fe4c 1  ;fe4d 1 _;fe4e 1 _;fe4f 1 _;fe70 1  ;fe72 1  ;fe74 1  ;fe76 1  ;fe78 1  ;fe7a 1  ;fe7c 1  ;fe7e 1  ;ff10 10 0;ff21 26 a;ff3f 1 _;ff41 26 a;ffe3 1  ;107a5 1 q;1d400 26 a;1d41a 26 a;1d434 26 a;1d44e 7 a;1d456 18 i;1d468 26 a;1d482 26 a;1d49c 1 a;1d49e 2 c;1d4a2 1 g;1d4a5 2 j;1d4a9 4 n;1d4ae 8 s;1d4b6 4 a;1d4bb 1 f;1d4bd 7 h;1d4c5 11 p;1d4d0 26 a;1d4ea 26 a;1d504 2 a;1d507 4 d;1d50d 8 j;1d516 7 s;1d51e 26 a;1d538 2 a;1d53b 4 d;1d540 5 i;1d546 1 o;1d54a 7 s;1d552 26 a;1d56c 26 a;1d586 26 a;1d5a0 26 a;1d5ba 26 a;1d5d4 26 a;1d5ee 26 a;1d608 26 a;1d622 26 a;1d63c 26 a;1d656 26 a;1d670 26 a;1d68a 26 a;1d7ce 10 0;1d7d8 10 0;1d7e2 10 0;1d7ec 10 0;1d7f6 10 0;1f100 1 0;1f101 10 0;1f110 26 a;1f12a 1 s;1f12b 1 c;1f12c 1 r;1f12d 1 cd;1f12e 1 wz;1f130 26 a;1f14a 1 hv;1f14b 1 mv;1f14c 1 sd;1f14d 1 ss;1f14e 1 ppv;1f14f 1 wc;1f16a 1 mc;1f16b 1 md;1f16c 1 mr;1f190 1 dj;1fbf0 10 0"
+/// `s` with letters, digits and spaces in place of characters that stand for them.
+fn plain_signs(x: str) -> str {
+    let s: [u8] = x
+    let plain = true
+    for b in s { if b >= 128 { plain = false } }
+    if plain { return x.clone() }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < s.len {
+        let from = at
+        let (code, size) = first_char(s[at..s.len])
+        let c = code.to_u64()
+        at += size
+        let hit = false
+        if c >= 128 { for r in SHORT_FOR.split(";") {
+            let p = r.split(" ")
+            let a = hex_code(p[0])
+            if c < a { break }
+            let n = std.num.parse_u64(p[1]) ?? 1
+            if c >= a + n { continue }
+            if p.len() > 3 || p[2] == "" { out.push(' ') } else if n > 1 { out.push(p[2].byte(0) + (c - a).to_u8()) } else { out.push_bytes(std.bytes.of_str(p[2])) }
+            hit = true
+            break
+        } }
+        if !hit { out.push_bytes(s[from..at]) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+fn hex_code(x: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(x) { n = n * 16 + (if b >= 'a' { b - 'a' + 10 } else { b - '0' }).to_u64() }
+    n
+}

@@ -1,0 +1,26 @@
+name: Slow query or high memory use
+description: A query takes more time or memory than it should.
+labels: [performance]
+body:
+  - type: textarea
+    id: example
+    attributes:
+      label: Query and how to make the data
+      description: Made-up data only. Include the number of rows, the thread count and the memory limit.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: measured
+    attributes:
+      label: What you measured
+      description: Every trial, not just the best one, with the engines and versions you compared. Say whether all of them gave the same answer.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and platform
+      description: Monodons version, processor, operating system and memory.
+    validations:
+      required: true

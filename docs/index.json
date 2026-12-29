@@ -1,0 +1,33 @@
+{
+  "name": "monodons",
+  "version": "0.3.0",
+  "repository": "https://github.com/Resplendent-Data/monodons",
+  "website": "https://monodons.com",
+  "skill": "npx skills add Resplendent-Data/monodons",
+  "wheels": {
+    "macos-arm64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.0/monodons-0.3.0-py3-none-macosx_15_0_arm64.whl",
+    "linux-arm64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.0/monodons-0.3.0-py3-none-manylinux_2_36_aarch64.whl",
+    "linux-x86_64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.0/monodons-0.3.0-py3-none-manylinux_2_36_x86_64.whl"
+  },
+  "stage": "developer-preview",
+  "license": "Apache-2.0",
+  "blood": "0.0.26",
+  "python": ">=3.12",
+  "platforms": ["macOS 15+ arm64", "Linux glibc 2.36+ x86-64-v3", "Linux glibc 2.36+ arm64"],
+  "sql_target": "DuckDB 2.0.1 (partial)",
+  "trusted_inputs_only": true,
+  "working_directory": "repository root",
+  "install_blood": ["curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26", "export PATH=\"$HOME/.blood/bin:$PATH\""],
+  "checkout": ["git clone https://github.com/Resplendent-Data/monodons", "cd monodons"],
+  "install": ["blood pkg fetch", "python3 -m venv .venv", ".venv/bin/python -m pip install ."],
+  "verify": [".venv/bin/python -I tests/preview.py", ".venv/bin/python -I examples/python/recipes.py"],
+  "native": ["blood pkg fetch", "mkdir -p build", "blood build monodons_demo.main -o build/demo", "./build/demo"],
+  "differential": [".venv/bin/python -m pip install duckdb==2.0.1 polars==2.2.0 pyarrow==27.0.0 pytz", ".venv/bin/python tools/preview.py --full"],
+  "guides": {
+    "skill": "skills/monodons/SKILL.md",
+    "python": "docs/python.md",
+    "blood": "examples/blood/README.md",
+    "compatibility": "docs/compatibility.md",
+    "benchmarks": "docs/benchmarks.md"
+  }
+}

@@ -1,0 +1,121 @@
+namespace monodons
+
+// `duckdb_functions()`, `duckdb_types()` and `duckdb_settings()`: DuckDB's own rows out of `LISTING`, and what somebody made or set here.
+
+// How a row is written there: NULL, the end of an element of a list, of a row, and of a column.
+const L_NULL: str = "\u{1}"
+const L_EACH: str = "\u{2}"
+const L_ROW: str = "\u{3}"
+const L_COL: str = "\u{5}"
+
+/// The rows of one of the three, as text.
+fn listing(k: u64) -> str fails { Err } {
+    let packed = match (try std.enc.base64_decode_vec(LISTING, .Standard)) { .Ok(v) => v, .Err(_) => fail unsupported("the list of functions") }
+    let all = match (try std.compress.zstd.decompress(packed, 1u64 << 24)) { .Ok(v) => str.from_utf8_lossy(v), .Err(_) => fail unsupported("the list of functions") }
+    all.split("\u{4}")[k].clone()
+}
+fn l_row(vals: Vec<str>) -> str { std.text.join(vals, L_COL) }
+fn l_list(vals: Vec<str>) -> str {
+    let out = ""
+    for v in vals { out = "$out$v$L_EACH" }
+    out
+}
+
+/// What DuckDB says about a setting: its name, the value it starts with, what it is for, and its type.
+fn listed_setting(name: str) -> Option<Vec<str>> fails { Err } {
+    for r in listing(2)?.split(L_ROW) {
+        let cs = r.split(L_COL)
+        if eq_ci(cs[0], name) { return .Some(cs) }
+    }
+    .None
+}
+/// The value a setting has in DuckDB as long as nobody changes it.
+fn first_value(mut cx: Cx, name: str) -> Option<Expr> needs { Store } fails { Err } {
+    let .Some(cs) = listed_setting(name)? else { return .None }
+    let ty = bind_expr(mut cx, value_of_text("NULL::${cs[3]}")?)?.ty
+    .Some(if cs[1] == L_NULL { e_null() } else { cast_to(e_str(cs[1]), ty)? })
+}
+
+/// What DuckDB calls a type without what it is made of, its kind, and how many bytes a value takes in a row.
+fn Type.base(t: Type) -> (str, str, i64) {
+    match t.k {
+        .Struct => ("STRUCT", "COMPOSITE", 0),
+        .Map => ("MAP", "COMPOSITE", 16),
+        .List => if t.fix > 0 { ("ARRAY", "COMPOSITE", 0) } else { ("LIST", "COMPOSITE", 16) },
+        .Enum => ("ENUM", L_NULL.clone(), if t.names.len() <= 256 { 1 } else if t.names.len() <= 65536 { 2 } else { 4 }),
+        .Dec => ("DECIMAL", "NUMERIC", if t.p <= 4 { 2 } else if t.p <= 9 { 4 } else if t.p <= 18 { 8 } else { 16 }),
+        .Huge => ("HUGEINT", "NUMERIC", 16),
+        .Int => (t.show(), "NUMERIC", (t.p / 8).to_i64()),
+        .Float => (t.show(), "NUMERIC", (t.p / 8).to_i64()),
+        .Bool => ("BOOLEAN", "BOOLEAN", 1),
+        .Str | .Json => ("VARCHAR", "STRING", 16),
+        .Date => ("DATE", "DATETIME", 4),
+        .Interval => ("INTERVAL", "DATETIME", 16),
+        .Time | .TimeTz | .Ts | .TsTz | .TsNs => (t.show(), "DATETIME", 8),
+        _ => (t.show(), L_NULL.clone(), 16),
+    }
+}
+
+fn listing_plan(mut cx: Cx, name: str, words: Vec<str>) -> Plan needs { Store } fails { Err } {
+    let text = listing(match name { "duckdb_functions" => 0, "duckdb_types" => 1, _ => 2 })?
+    let rows: Vec<str> = []
+    match name {
+        "duckdb_functions" => {
+            rows.push(move text)
+            for m in cx.cat.macros {
+                for f in m.forms {
+                    let types: Vec<str> = []
+                    for i in 0..f.params.len() { types.push(if i < f.types.len() && f.types[i].k != .Null { f.types[i].show() } else { L_NULL.clone() }) }
+                    rows.push(l_row([db_label(cx, m.db), "${db_oid(cx, m.db)}", schema_label(cx, m.db), m.name.clone(), L_NULL.clone(), if m.table() { "table_macro" } else { "macro" }, L_NULL.clone(), L_NULL.clone(), L_NULL.clone(), l_list(f.params), l_list(types), L_NULL.clone(),
+                        if m.table() { show_query(f.q[0]) } else { show(f.body[0]) }, L_NULL.clone(), "false", L_NULL.clone(), "${m.oid}", "", L_NULL.clone(), ""]))
+                }
+            }
+        }
+        "duckdb_types" => {
+            let mine = "memory$L_COL"
+            let every: Vec<str> = []
+            for r in text.split(L_ROW) { if r.starts_with(mine) { every.push(r.clone()) } else { rows.push(r.clone()) } }
+            for db in all_dbs(cx) { if !is_schema(db) {
+                for r in every {
+                    let cs = r.split(L_COL)
+                    let own: Vec<str> = [db_label(cx, db), "${db_oid(cx, db)}", "main", "${schema_oid(cx, db)}"]
+                    for i in 4..cs.len() { own.push(if i == 4 && db != "main" { L_NULL.clone() } else { cs[i].clone() }) }
+                    rows.push(l_row(own))
+                }
+            } }
+            for t in cx.cat.types {
+                let (base, kind, size) = t.ty.base()
+                rows.push(l_row([db_label(cx, t.db), "${db_oid(cx, t.db)}", schema_label(cx, t.db), "${schema_oid(cx, t.db)}", "${t.oid}", t.name.clone(), "$size", base, kind, L_NULL.clone(), "false", L_NULL.clone(), if t.ty.k == .Enum { l_list(t.ty.names) } else { L_NULL.clone() }, "", "", L_NULL.clone()]))
+            }
+        }
+        _ => { for r in text.split(L_ROW) {
+            let cs = r.split(L_COL)
+            let key = setting_key(cs[0])
+            if known_setting(key) is .Some(_) {
+                let v = eval_const(cast_to(setting_value(cx, key), t_str())?)?
+                if v.is_ok(0) && v.text(0) != "" { cs[1] = v.text(0) }
+            }
+            rows.push(l_row(cs))
+        } }
+    }
+    let cols: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..words.len() / 2 {
+        let kind = words[2 * i + 1]
+        if kind != "m" && kind != "?" { at += 1 }
+        let c = "nullif(f[$at], chr(1))"
+        cols.push("${match kind {
+            "m" => "MAP {}::MAP(VARCHAR, VARCHAR)",
+            "?" => "NULL",
+            "b" => "$c::BIGINT",
+            "o" => "$c::BOOLEAN",
+            "S" => "CASE WHEN f[$at] <> chr(1) THEN list_transform(string_split(f[$at], chr(2))[:-2], lambda x: nullif(x, chr(1))) END",
+            _ => c.clone(),
+        }} AS \"${words[2 * i]}\"")
+    }
+    let s = parser("SELECT ${std.text.join(cols, ", ")} FROM (SELECT string_split(l, chr(5)) AS f FROM (SELECT unnest(string_split($$rows, chr(3))) AS l))", [("rows", e_str(std.text.join(rows, L_ROW)))])?
+    let q = parse_query(mut s)?
+    let p = bind_apart(mut cx, q, "main")?
+    if name == "duckdb_settings" && p.k == .Project { p.exprs[at] = call("error", [e_str("the column typed_value of duckdb_settings(), which is a VARIANT"), e_str("Not implemented")], t_null()) }
+    p
+}

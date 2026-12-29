@@ -1,0 +1,131 @@
+namespace monodons
+
+// RIGHT and FULL joins. What the stream finds is handed on as it is made; stored rows without a match follow once every row of the
+// stream has been looked up. All workers mark the stored rows that have one in the same place.
+
+/// What a RIGHT or FULL join knows of its stored rows and of the stream.
+struct Track {
+    /// A bit for each stored row: whether it has a match.
+    seen: Vec<std.sync.Atomic<u64>>
+    /// The stream up to the join. Which of its morsels are through, those of one pipe after those of the other, and how many are not.
+    ps: Vec<Pipe>
+    done: Vec<std.sync.Atomic<u32>>
+    left: std.sync.Atomic<u64>
+    /// A morsel that somebody began and gave up, plus one.
+    gone: std.sync.Atomic<u64>
+    /// Whether somebody is looking up what others did not get to.
+    busy: std.sync.Atomic<u64>
+    /// How many stored rows there are, and how many of each piece have no match.
+    rest: Ledger
+}
+/// How long nothing may get done, in nanoseconds, before a worker that waits for the others does their work.
+const STUCK: u64 = 2000000000
+
+/// The pipes of a RIGHT or FULL join: the stream through `j`, then the stored rows that are left. Where none are stored nobody waits for
+/// the stream, so nobody counts its morsels either, and it may still be cut into others.
+fn Run.with_unmatched(mut r: Run, move ps: Vec<Pipe>, move j: Join, pid: u64) -> Vec<Pipe> {
+    if j.rows.n == 0 {
+        r.add_op(mut ps, pid, Op.Probe(move j))
+        return ps
+    }
+    let id = r.ops.len()
+    let from = ps.clone()
+    let marks: u64 = 0
+    for p in mut ps {
+        p.tells.push((id, marks))
+        marks += p.skip + p.morsels
+    }
+    let n = j.rows.n
+    j.track.push(Track { rest: Ledger.new(n, slices_of(n)), seen: std.Vec.zeroed_atomic_u64((n + 63) / 64), left: std.sync.Atomic.new(total(from)), ps: move from, done: std.Vec.zeroed_atomic_u32(marks), gone: std.sync.Atomic.new(0u64), busy: std.sync.Atomic.new(0u64) })
+    r.add_op(mut ps, pid, Op.Probe(move j))
+    ps.push(Pipe { src: Src.Rest(id), ops: [], morsels: slices_of(n), pid })
+    ps
+}
+fn Track.mark(t: Track, rows: [u32]) { for x in rows { set_bit(t.seen[(x >> 6).to_u64()], 1u64 << (x & 63).to_u64()) } }
+/// Those of 64 stored rows without a match.
+fn Track.unseen(t: Track, k: u64) -> u64 { seen_in(t.seen[k]) ^ 0xFFFFFFFFFFFFFFFF }
+/// Notes that every row of a morsel has been looked up.
+fn Track.through(t: Track, at: u64) { if put_in(t.done[at], 1) == 0 { let _ = t.left.fetch_sub(1, .Release) } }
+fn Track.tell(t: Track, at: u64, through: bool) { if through { t.through(at) } else { t.gone.store(at + 1, .Relaxed) } }
+
+/// Which places a morsel of a pipe has in the joins it goes through.
+fn Pipe.places(p: Pipe, m: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for (id, from) in p.tells { out.push((id, from + m)) }
+    out
+}
+/// Tells the joins that the morsel a worker had is through, or that it will not be.
+fn Run.tell(r: Run, mut w: Walk, through: bool) {
+    for (id, at) in w.tells { if r.ops[id] is .Probe(j) {
+        j.track[0].tell(at, through)
+    } }
+    w.tells.clear()
+}
+/// Waits until every row of the stream of join `id` has been looked up. False, if `hasty`, when that is still to come.
+fn Run.all_seen(r: Run, id: u64, hasty: bool) -> bool needs { Store } fails { Err } {
+    if r.ops[id] is .Probe(j) { r.all_through(j, j.track[0], hasty)? } else { true }
+}
+fn Run.all_through(r: Run, j: Join, t: Track, hasty: bool) -> bool needs { Store } fails { Err } {
+    let left = t.left.load(.Acquire)
+    if left == 0 { return true }
+    if hasty { return false }
+    let since = Store.clock()
+    loop {
+        r.check()?
+        let now = t.left.load(.Acquire)
+        if now == 0 { return true }
+        if now != left {
+            left = now
+            since = Store.clock()
+        }
+        let gone = t.gone.load(.Relaxed)
+        let given_up = gone > 0 && row_in(t.done[gone - 1]) == 0
+        if (given_up || Store.clock() - since > STUCK) && t.busy.compare_exchange(0, 1, .Relaxed, .Relaxed).1 {
+            let bad = try r.look_up_left(j, t)
+            t.busy.store(0, .Relaxed)
+            bad?
+        }
+        Store.nap()
+    }
+}
+/// Looks up the rows of the morsels that are not through.
+fn Run.look_up_left(r: Run, j: Join, t: Track) needs { Store } fails { Err } {
+    let seen: Vec<u8> = Vec.filled(j.rows.n, 0)
+    let keys: Vec<u8> = Vec.filled(j.rows.n, 0)
+    let did: Vec<u64> = []
+    let marks: u64 = 0
+    let before: u64 = 0
+    for p in t.ps {
+        for m in p.skip..p.skip + p.morsels { if row_in(t.done[marks + m]) == 0 {
+            let k = before + m - p.skip
+            let one = Feed.new(k)
+            let w = Walk.new()
+            loop {
+                let .Some(x) = r.pull(t.ps, one, k + 1, mut w)? else { break }
+                j.touch(x, r.g.env, mut seen, mut keys)?
+            }
+            did.push(marks + m)
+        } }
+        marks += p.skip + p.morsels
+        before += p.morsels
+    }
+    let rows: Vec<u32> = []
+    for i in 0..seen.len() { if seen[i] != 0 { rows.push(i.to_u32()) } }
+    t.mark(rows)
+    for at in did { t.through(at) }
+}
+/// The `m`th piece of the stored rows, as far as nothing belongs to them, next to nulls.
+fn Join.unmatched_in(j: Join, m: u64) -> Chunk fails { Err } {
+    let sel: Vec<u32> = []
+    let to = ((m + 1) * MORSEL).min_with(j.rows.n)
+    for k in m * MORSEL / 64..(to + 63) / 64 {
+        let left = j.track[0].unseen(k)
+        while left != 0 {
+            let i = k * 64 + left.trailing_zeros()
+            if i < to { sel.push(i.to_u32()) }
+            left = left & (left - 1)
+        }
+    }
+    j.track[0].goes(m, sel.len())?
+    j.alone(sel)
+}

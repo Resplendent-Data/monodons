@@ -1,0 +1,159 @@
+namespace monodons
+
+// A query often asks for the same thing twice: what each group adds up to, and what all of them do. When groupings rest on the
+// same joined rows, those are made once, as a shared query.
+
+/// A grouping, or what one is made of: its number in the order of `find_twins`, a hash of it, and whether nothing above it has
+/// conditions or keys that could go down into it. Sharing it would lose those.
+@derive(Copy)
+struct Twin { n: u64, hash: u64, free: bool }
+
+/// Turns parts of the plan that are the same into shared queries, and returns the number of the first of them.
+fn share_parts(mut g: Program) -> u64 {
+    let first = g.shared.len()
+    while g.shared.len() < first + 4 {
+        let parts: Vec<Twin> = []
+        let n: u64 = 0
+        let _ = find_twins(g.plan, Vec.filled(g.plan.width(), false), mut n, mut parts)
+        if parts.len() < 4 { break }
+        // The outermost come first, since they save the most.
+        parts.sort_by({ a, b => a.n.cmp(b.n) })
+        let same: Vec<u64> = []
+        for i in 0..parts.len() {
+            if !parts[i].free { continue }
+            same.clear()
+            for k in i..parts.len() { if parts[k].free && parts[k].hash == parts[i].hash { same.push(parts[k].n) } }
+            if same.len() > 1 { break }
+        }
+        if same.len() < 2 { break }
+        let kept: Option<Plan> = .None
+        let id = g.shared.len()
+        n = 0
+        let took = take_twins(mut g.plan, same, id, mut n, mut kept)
+        let .Some(p) = move kept else { break }
+        if took < 2 {
+            // The others only had the same hash.
+            put_back(mut g.plan, id, p)
+            break
+        }
+        g.shared.push(p)
+    }
+    first
+}
+/// Lists the parts of a plan with a join in them. `hot` says of which of its columns somebody above wants some values only.
+/// Returns a hash of the plan, and whether it has a join.
+fn find_twins(p: Plan, hot: Vec<bool>, mut n: u64, mut out: Vec<Twin>) -> (u64, bool) {
+    let me = n
+    if p.k == .Agg { n += 2 }
+    let below: Vec<Vec<bool>> = []
+    for k in p.kids { below.push(Vec.filled(k.width(), false)) }
+    match p.k {
+        .Agg => {}
+        .Project => { for i in 0..p.exprs.len() { if hot[i] { warm(p.exprs[i], 0, mut below[0]) } } }
+        .Filter => {
+            below[0] = hot.clone()
+            for e in p.exprs { warm(e, 0, mut below[0]) }
+        }
+        .Join => {
+            let w = below[0].len()
+            for i in 0..hot.len() { if hot[i] { if i < w { below[0][i] = true } else if i - w < below[1].len() { below[1][i - w] = true } } }
+            for e in p.exprs { warm(e, 0, mut below[0]) }
+            for e in p.rkeys { warm(e, 0, mut below[1]) }
+            for e in p.cond {
+                warm(e, 0, mut below[0])
+                warm(e, w, mut below[1])
+            }
+        }
+        .Sort => { below[0] = hot.clone() }
+        _ => { for b in mut below { for x in mut b { x = true } } }
+    }
+    let hash = mix(mix(p.fields.len(), p.exprs.len() * 256 + p.aggs.len() * 16 + p.cond.len()), p.id)
+    if p.path != "" { hash = mix(hash, hash_bytes(std.bytes.of_str(p.path))) }
+    for c in p.cols { hash = mix(hash, c) }
+    let joined = p.k == .Join
+    let under: u64 = 0
+    for i in 0..p.kids.len() {
+        let (h, j) = find_twins(p.kids[i], below[i], mut n, mut out)
+        hash = mix(hash, h)
+        under = h
+        joined = joined || j
+    }
+    if p.k == .Agg && joined {
+        let free = true
+        for i in 0..p.exprs.len() { if i >= hot.len() || hot[i] { free = false } }
+        out.push(Twin { n: me, hash, free })
+        out.push(Twin { n: me + 1, hash: under, free })
+    }
+    (hash, joined)
+}
+fn warm(e: Expr, from: u64, mut hot: Vec<bool>) { for r in facts(e).refs { if r >= from && r - from < hot.len() { hot[r - from] = true } } }
+/// Puts reads of shared query `id` in place of the parts `want`, if they are the same as the first, which goes to `kept`.
+fn take_twins(mut p: Plan, want: Vec<u64>, id: u64, mut n: u64, mut kept: Option<Plan>) -> u64 {
+    if p.k == .Agg {
+        let me = n
+        if want.contains(me) && take_twin(mut p, id, mut kept) {
+            n += twins_in(kept)
+            return 1
+        }
+        n += 2
+        if want.contains(me + 1) && take_twin(mut p.kids[0], id, mut kept) {
+            n += twins_in(kept)
+            return 1
+        }
+    }
+    let took: u64 = 0
+    for k in mut p.kids { took += take_twins(mut k, want, id, mut n, mut kept) }
+    took
+}
+fn take_twin(mut p: Plan, id: u64, mut kept: Option<Plan>) -> bool {
+    if kept is .Some(k) { if !same_plan(k, p) { return false } }
+    let was = std.mem.replace(mut p, Plan { k: .CteScan, id, fields: p.fields.clone() })
+    if kept is .None { kept = .Some(was) }
+    true
+}
+fn twins_in(p: Option<Plan>) -> u64 { if p is .Some(x) { groupings(x) * 2 } else { 0 } }
+fn groupings(p: Plan) -> u64 {
+    let n: u64 = if p.k == .Agg { 1 } else { 0 }
+    for k in p.kids { n += groupings(k) }
+    n
+}
+/// Undoes that.
+fn put_back(mut p: Plan, id: u64, q: Plan) {
+    if p.k == .CteScan && p.id == id {
+        let fields = p.fields.clone()
+        p = q.clone()
+        p.fields = move fields
+        return
+    }
+    for k in mut p.kids { put_back(mut k, id, q) }
+}
+/// The same where filters may go down into it.
+fn put_through(mut p: Plan, id: u64, q: Plan, env: Env) needs { Store } {
+    if !asks_shared(p, id) { return }
+    put_back(mut p, id, q)
+    improve(mut p, [], env)
+}
+fn asks_shared(p: Plan, id: u64) -> bool { p.k == .CteScan && p.id == id || p.kids.find_index({ k => asks_shared(k, id) }) is .Some(_) }
+/// Whether a plan gives the same rows each time it is worked out.
+fn repeats(p: Plan) -> bool {
+    match p.k {
+        .Scan | .Values | .Single | .Filter | .Project | .Join | .Star | .SetOp | .CteScan | .Distinct | .Unnest => {}
+        .Agg => { for a in p.aggs { if a.distinct && a.name != "count" || a.over() || a.x.len() > 0 && a.x[0].order.len() > 0 { return false }
+            match a.name { "count" | "count_star" | "sum" | "min" | "max" | "bool_or" | "bool_and" | "avg" | "grouping" => { if a.name != "count" && a.name != "count_star" && a.ty.phys() == .F && a.name != "min" && a.name != "max" { return false } }, _ => { return false } }
+        } }
+        _ => { return false }
+    }
+    if p.k == .Distinct && p.sorts.len() > 0 { return false }
+    if facts_in(p.exprs).volatile || facts_in(p.aggs).volatile || facts_in(p.cond).volatile || facts_in(p.rkeys).volatile { return false }
+    for s in p.steps { if facts_in(s.keys).volatile || facts_in(s.rkeys).volatile || facts_in(s.cond).volatile { return false } }
+    p.kids.find_index({ k => !repeats(k) }) is .None
+}
+fn plan_steps(p: Plan) -> u64 {
+    let n: u64 = 1
+    for k in p.kids { n += plan_steps(k) }
+    n
+}
+/// From how many bytes on a shared part that is asked for by name is not kept if to make it again is less work.
+const TOO_MUCH: f64 = 2.0e9
+/// How much work, as in `work`, it is to keep a row of a shared part and to read it again.
+const KEEP_ROW: f64 = 8.0

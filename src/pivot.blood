@@ -1,0 +1,516 @@
+namespace monodons
+
+// PIVOT and UNPIVOT, written out as the grouping and the lists they stand for.
+
+fn bind_turned(mut cx: Cx, f: From) -> Plan needs { Store } fails { Err } {
+    let src = bind_from(mut cx, f.l[0])?
+    let at = cx.scopes.len() - 1
+    let old = std.mem.replace(mut cx.scopes[at].fields, src.fields.clone())
+    let items = std.mem.take(mut cx.scopes[at].items)
+    let alias = if f.alias != "" { f.alias.clone() } else { "__unnamed_pivot" }
+    let p = if f.piv[0].up { bind_unpivot(mut cx, f, move src)? } else { bind_pivot(mut cx, f, move src)? }
+    cx.scopes[at].fields = move old
+    cx.scopes[at].items = move items
+    as_named(move p, alias, f.cols)?
+}
+
+/// The names of the columns an expression reads.
+fn read_names(e: Expr, fields: Vec<Field>) -> str {
+    let out: Vec<str> = []
+    for r in facts(e).refs { out.push(fields[r].name.clone()) }
+    std.text.join(out, "_")
+}
+
+/// Marks the columns a part of PIVOT names, which then do not group the rows. A whole row or COLUMNS names none.
+fn mark_named(mut cx: Cx, e: Expr, fields: Vec<Field>, mut used: Vec<bool>) needs { Store } fails { Err } {
+    if e.k == .Col {
+        if e.path.len() != 1 { fail bind_err("PIVOT expression cannot contain qualified columns").placed(e.at, e.to) }
+        for i in 0..fields.len() { if eq_ci(fields[i].name, e.path[0]) { used[i] = true } }
+        return
+    }
+    if e.k == .Scalar || e.k == .Exists || e.k == .InSub {
+        for r in facts(bind_expr(mut cx, e)?).refs { used[r] = true }
+        return
+    }
+    for x in parts_of(e) { mark_named(mut cx, x, fields, mut used)? }
+}
+
+fn bind_unpivot(mut cx: Cx, f: From, move src: Plan) -> Plan needs { Store } fails { Err } {
+    let p = f.piv[0]
+    let n = src.width()
+    let m = p.names.len()
+    let used: Vec<bool> = Vec.filled(n, false)
+    let names = e_func("list_value", [])
+    // One list per column of values, with an element per entry.
+    let cols: Vec<Vec<Expr>> = []
+    for _ in 0..m { cols.push([]) }
+    for e in p.by[0].entries {
+        let sets: Vec<Vec<Expr>> = []
+        if e.k == .Star || has_star(e) {
+            for x in move each_column(mut cx, e)? { sets.push([move x]) }
+        } else if e.k == .Func && e.name == "row" { sets.push(e.kids.clone()) } else { sets.push([e.clone()]) }
+        for x0 in sets {
+            let set = x0.clone()
+            for x in mut set { if x.k == .Const {
+                // A constant is the name of a column.
+                let c = eval_const(cast_to(x.clone(), t_str())?)?
+                let said = if c.is_ok(0) { c.text(0) } else { "NULL" }
+                if said == "" { fail bind_err("UNPIVOT - empty column name not supported") }
+                x = Expr { k: .Col, path: [said], at: x.at, to: x.to }
+            } }
+            if set.len() != m { fail bind_err("UNPIVOT name count mismatch - got $m names but ${set.len()} expressions").placed(f.at, f.to) }
+            let label: Vec<str> = []
+            for k in 0..m {
+                let b = match (try bind_expr(mut cx, set[k])) {
+                    .Ok(x) => x.clone(),
+                    .Err(why) => {
+                        if set[k].k != .Col { fail why.clone() }
+                        fail bind_err("Column \"${set[k].path[set[k].path.len() - 1].replace("\"", "\"\"")}\" referenced in UNPIVOT but no matching entry was found in the table").placed(if f.at > 0 { f.at + 1 } else { -1 }, f.to - 1)
+                    }
+                }
+                if facts(b).sub { fail bind_err("UNPIVOT list cannot contain subqueries").placed(b.at, b.to) }
+                if facts(b).refs.len() == 0 { fail bind_err("UNPIVOT clause must contain exactly one column - expression \"${show(set[k])}\" does not contain any").placed(set[k].at, set[k].to) }
+                if facts(b).refs.len() > 1 { fail bind_err("UNPIVOT clause must contain exactly one column - expression \"${show(set[k])}\" contains multiple (${read_names(b, src.fields).replace("_", ", ")})").placed(set[k].at, set[k].to) }
+                for r in facts(b).refs { used[r] = true }
+                label.push(read_names(b, src.fields))
+                cols[k].push(move b)
+            }
+            names.kids.push(e_str(if e.alias != "" { e.alias.clone() } else { std.text.join(label, "_") }))
+        }
+    }
+    if names.kids.len() == 0 { fail bind_err("UNPIVOT clause must unpivot on at least one column - zero were provided") }
+    let lists: Vec<Expr> = []
+    lists.push(bind_expr(mut cx, names)?)
+    for c in cols {
+        for x in c { if !turns_into(c[0].ty, x.ty) {
+            let all: Vec<str> = []
+            for y in c { all.push("${read_names(y, src.fields)} ${y.ty.show()}") }
+            fail bind_err("Cannot unpivot columns of types ${c[0].ty.show()} and ${x.ty.show()} - an explicit cast is required\nFull list: ${std.text.join(all, ", ")}")
+        } }
+        lists.push(bind_fn("list_value", c.clone())?)
+    }
+    let at = cx.scopes.len() - 1
+    let fields = src.fields.clone()
+    let base = lower_all(mut cx, move src, mut lists)?
+    let w = base.width()
+    let u = plan_1(.Unnest, move base)
+    for l in lists { u.fields.push(anon(elem(l.ty))) }
+    u.exprs = move lists
+    if !p.nulls {
+        let keep: Vec<Expr> = []
+        for k in 0..m { keep.push(bind_fn("isnotnull", [e_ref(w + 1 + k, u.fields[w + 1 + k].ty)])?) }
+        u = with_filters(move u, move keep)
+    }
+    let q = plan_1(.Project, move u)
+    let all = std.mem.take(mut q.fields)
+    for i in 0..n {
+        if used[i] || fields[i].hidden || fields[i].secret { continue }
+        check_using(fields, i)?
+        q.fields.push(fields[i].clone())
+        q.exprs.push(e_ref(i, fields[i].ty))
+    }
+    for k in 0..m + 1 {
+        q.fields.push(Field { name: if k == 0 { p.by[0].name.clone() } else { p.names[k - 1].clone() }, ty: all[w + k].ty.clone() })
+        q.exprs.push(e_ref(w + k, all[w + k].ty))
+    }
+    q
+}
+/// Whether values of two types can share a column without being asked to.
+fn turns_into(a: Type, b: Type) -> bool {
+    a.same(b) || a.k == .Null || b.k == .Null || (a.is_number() && b.is_number()) || (a.is_temporal() && b.is_temporal()) || (a.k == b.k && a.k != .Struct)
+}
+
+fn only(move e: Expr) -> Vec<Expr> {
+    let r: Vec<Expr> = []
+    r.push(move e)
+    r
+}
+/// One value of an entry as text, or `.None` for null.
+fn entry_text(mut cx: Cx, e: Expr) -> Option<str> needs { Store } fails { Err } {
+    if e.k == .Col && e.path.len() == 1 { return .Some(e.path[0].clone()) }
+    let none: Vec<Field> = []
+    let v = bind_over(mut cx, none, e)?
+    if facts(v).sub { fail bind_err("PIVOT IN list cannot contain subqueries") }
+    if facts(v).refs.len() > 0 || facts(v).outers.len() > 0 { fail bind_err("PIVOT IN list must consist only of constant expressions") }
+    let c = eval_const(cast_to(move v, t_str())?)?
+    if c.is_ok(0) { .Some(c.text(0)) } else { .None }
+}
+/// Adds a condition to the aggregate inside an expression and counts the aggregates; `loose` says a column is read outside them.
+fn only_when(mut e: Expr, cond: Expr, mut found: u64, mut loose: bool) {
+    if e.k == .Func && is_agg(e.name) && !e.over() {
+        found += 1
+        if e.x.len() == 0 { e.x.push(Ext {}) }
+        let had = e.x[0].filter.pop() ?? e_bool(true)
+        let one: Vec<Expr> = []
+        one.push(e_2("and", move had, cond.clone()))
+        e.x[0].filter = move one
+        return
+    }
+    if e.k == .Col { loose = true }
+    for k in mut e.kids { only_when(mut k, cond, mut found, mut loose) }
+}
+
+/// Aggregates that give null, or nought, where there are no rows. A PIVOT into many columns works these out once for each value.
+const NULL_OF_NONE: str = " sum min max avg mean any_value first arbitrary last median string_agg group_concat listagg list array_agg bool_and bool_or arg_min arg_max min_by max_by stddev stddev_samp variance var_samp quantile_cont quantile_disc mode product count_if countif "
+const ZERO_OF_NONE: str = " count count_star "
+/// How many columns a PIVOT needs for its rows to be grouped by the values first.
+const MANY_COLUMNS: u64 = 40
+/// Takes the one aggregate out of an expression and leaves in its place what the column `name` says of the rows that `cond` keeps.
+fn swap_agg(mut e: Expr, name: str, cond: Expr) -> Option<Expr> {
+    if e.k == .Func && is_agg(e.name) && !e.over() {
+        let zero = ZERO_OF_NONE.contains(" ${low(e.name)} ")
+        let pick = e_func("any_value", [e_name(name)])
+        let x = Ext {}
+        x.filter = only(cond.clone())
+        pick.x.push(move x)
+        let own = std.mem.replace(mut e, if zero { e_func("coalesce", [move pick, e_int(0)]) } else { move pick })
+        return .Some(own)
+    }
+    for k in mut e.kids { if swap_agg(mut k, name, cond) is .Some(x) { return .Some(x.clone()) } }
+    .None
+}
+fn e_name(n: str) -> Expr {
+    let c = e_of(.Col)
+    c.path.push(n.clone())
+    c
+}
+fn bind_pivot(mut cx: Cx, f: From, move src: Plan) -> Plan needs { Store } fails { Err } {
+    let p = f.piv[0]
+    let used: Vec<bool> = Vec.filled(src.width(), false)
+    let aggs: Vec<Expr> = []
+    for a in p.aggs { for x in move each_column(mut cx, a)? {
+        let y = x.clone()
+        if !has_star(a) { y.alias = a.alias.clone() } else { y.alias = "" }
+        aggs.push(move y)
+    } }
+    let plain = p.aggs.len() == 0 && p.by.len() > 0
+    if plain { aggs.push(e_func("count_star", [])) }
+    for a in p.aggs {
+        if first_call(a, { x => x.over() }) is .Some(x) { fail bind_err("Pivot expression cannot contain window functions").placed(x.at, x.to) }
+        if first_call(a, { x => low(x.name) == "unnest" }) is .Some(_) { fail no_unnest(a) }
+        mark_named(mut cx, a, src.fields, mut used)?
+    }
+    // With many columns the rows are grouped by the values first, and what that gives is spread over the columns.
+    let many = aggs.len()
+    for by in p.by {
+        let n = by.entries.len()
+        for of in by.of { n += cx.real(of)?.names.len() }
+        many *= n
+    }
+    let wide = many >= MANY_COLUMNS
+    for a in aggs { if first_call(a, { x => is_agg(x.name) && !" ${NULL_OF_NONE}${ZERO_OF_NONE}".contains(" ${low(x.name)} ") }) is .Some(_) { wide = false } }
+    let first = Select {}
+    // Every choice of one entry from each list, with its name and what it asks for.
+    let picks: Vec<(str, Expr)> = []
+    picks.push(("", e_bool(true)))
+    for nth in 0..p.by.len() {
+        let by = p.by[nth].clone()
+        for e in by.es { mark_named(mut cx, e, src.fields, mut used)? }
+        if wide { for k in 0..by.es.len() {
+            let x = e_cast(by.es[k].clone(), t_str())
+            first.group.push(x.clone())
+            x.alias = "__by_${nth}_$k"
+            first.items.push(move x)
+        } }
+        if by.open { fail unsupported("a PIVOT here whose columns come from the data: list them with IN ('a', 'b')") }
+        let own: Vec<(str, Expr)> = []
+        let had: std.Set<str> = std.Set.new()
+        for of in by.of {
+            let ty = cx.real(of)?
+            if ty.k != .Enum { fail bind_err("Pivot must reference an ENUM type: \"${of.show()}\" is of type \"${ty.show()}\"") }
+            for n in ty.names { by.entries.push(e_str(n)) }
+        }
+        for e in by.entries {
+            let vals = if e.k == .Func && e.name == "row" { e.kids.clone() } else { only(e.clone()) }
+            if vals.len() != by.es.len() { fail bind_err("PIVOT IN list - inconsistent amount of rows - expected ${by.es.len()} but got ${vals.len()}") }
+            let label: Vec<str> = []
+            let cond = e_bool(true)
+            for k in 0..vals.len() {
+                let t = entry_text(mut cx, vals[k])?
+                let key = by.es[k].clone()
+                let is = if t is .Some(x) {
+                    label.push(x.clone())
+                    e_2("=", if wide { e_name("__by_${nth}_$k") } else { e_cast(move key, t_str()) }, e_str(x))
+                } else {
+                    label.push("NULL")
+                    e_1("isnull", if wide { e_name("__by_${nth}_$k") } else { move key })
+                }
+                cond = e_2("and", move cond, move is)
+            }
+            // An empty text in front leaves no mark: ('', 2000) is called 2000.
+            let name = e.alias.clone()
+            if name == "" { for x in label { name = if name == "" { x.clone() } else { "${name}_$x" } } }
+            // `1` and `'1'` are two values, whatever they are called.
+            let kinds = label.clone()
+            for v in vals { kinds.push(if v.k == .Const { v.lit[0].ty.show() } else if v.k == .Col { "" } else if (try bind_expr(mut cx, v)) is .Ok(b) { b.ty.show() } else { "" }) }
+            let key = std.text.join(kinds, "\x01")
+            if !had.insert(move key) { fail bind_err("The value \"${if label.len() == 1 { label[0].clone() } else { "[${std.text.join(label, ", ")}]" }}\" was specified multiple times in the IN clause") }
+            own.push((name, cond))
+        }
+        let most = std.num.parse_u64(cx.set.get("pivot_limit")) ?? 100000
+        if own.len() > 0 && picks.len() >= (most + own.len() - 1) / own.len() { fail bind_err("Pivot column limit of $most exceeded. Use SET pivot_limit=X to increase the limit.") }
+        let next: Vec<(str, Expr)> = []
+        for a in picks { for b in own { next.push((if nth > 0 { "${a.0}_${b.0}" } else if b.0 == "" { "''" } else { b.0.clone() }, e_2("and", a.1.clone(), b.1.clone()))) } }
+        picks = move next
+    }
+    let s = Select {}
+    for i in 0..src.fields.len() {
+        let x = src.fields[i].clone()
+        if x.hidden || x.secret || (p.groups.len() == 0 && used[i]) { continue }
+        if p.groups.len() > 0 { continue }
+        check_using(src.fields, i)?
+        s.items.push(Expr { k: .Ref, idx: i, ty: x.ty.clone(), alias: x.name.clone() })
+    }
+    for g in p.groups {
+        let c = e_of(.Col)
+        c.path.push(g.clone())
+        let b = bind_expr(mut cx, c)?
+        b.alias = g.clone()
+        s.items.push(move b)
+    }
+    for i in 0..s.items.len() {
+        let k = s.items[i].clone()
+        k.alias = ""
+        if wide {
+            first.group.push(k.clone())
+            k.alias = "__key_$i"
+            first.items.push(move k)
+            let name = s.items[i].alias.clone()
+            s.items[i] = e_name("__key_$i")
+            s.items[i].alias = name
+            k = e_name("__key_$i")
+        }
+        s.group.push(move k)
+    }
+    let given: Vec<bool> = Vec.filled(aggs.len(), false)
+    let taken: std.Set<str> = std.Set.new()
+    for i in s.items { let _ = taken.insert(low(i.alias)) }
+    for pick in picks { for j in 0..aggs.len() {
+        let a = aggs[j].clone()
+        let x = a.clone()
+        let found: u64 = 0
+        let loose = false
+        only_when(mut x, pick.1, mut found, mut loose)
+        if loose { fail bind_err("Columns can only be referenced within the aggregate of a PIVOT expression").placed(a.at, a.to) }
+        if found != 1 { fail bind_err("Pivot expression must contain exactly one aggregate, but $found were found").placed(a.at, a.to) }
+        if wide {
+            x = a.clone()
+            if swap_agg(mut x, "__agg_$j", pick.1) is .Some(own) && !given[j] {
+                given[j] = true
+                let y = own.clone()
+                y.alias = "__agg_$j"
+                first.items.push(move y)
+            }
+        }
+        let what = if a.alias != "" { a.alias.clone() } else { expr_name(a) }
+        let title = if p.by.len() == 0 { what } else if !plain && (p.aggs.len() > 1 || a.alias != "") { "${pick.0}_$what" } else { pick.0.clone() }
+        x.alias = title.clone()
+        let n: u64 = 0
+        while !taken.insert(low(x.alias)) {
+            n += 1
+            x.alias = "${title}_$n"
+        }
+        s.items.push(move x)
+    } }
+    if s.items.len() == 0 { fail bind_err("SELECT list is empty after resolving * expressions!") }
+    let ready: Vec<Plan> = []
+    ready.push(move src)
+    if wide {
+        first.from.push(From { ready })
+        s.from.push(From { sub: [wrap_select(move first)], alias: "__pivoted" })
+    } else { s.from.push(From { ready }) }
+    bind_around(mut cx, wrap_select(move s))?
+}
+/// Binds a query over plans of this scope that are ready, whose columns of enclosing queries keep their numbers.
+fn bind_around(mut cx: Cx, q: Query) -> Plan needs { Store } fails { Err } {
+    let at = cx.scopes.len() - 1
+    let own: Vec<Expr> = []
+    for i in 0..cx.scopes[at].args.len() { own.push(Expr { k: .Outer, idx: i, ty: cx.scopes[at].args[i].ty.clone() }) }
+    cx.scopes.push(Scope { fields: [], args: move own })
+    let p = bind_query(mut cx, q)?
+    let args = std.mem.take(mut cx.scopes[at + 1].args)
+    cx.scopes.truncate(at + 1)
+    bind_plan_outer(mut p, args)
+    p
+}
+
+/// `(DESCRIBE ..)` and `(SUMMARIZE ..)` in FROM.
+fn bind_show(mut cx: Cx, f: From) -> Plan needs { Store } fails { Err } {
+    if f.show == "SHOW_SPECIAL" || f.show == "SHOW_FROM" { return bind_listing(mut cx, f)? }
+    if f.show == "SHOW" && f.name != "" && known_setting(low(f.name)) is .Some(_) && cx.locate([], f.name)? is .None {
+        let p = plan_1(.Project, Plan { k: .Single })
+        let v = setting_value(cx, setting_key(f.name))
+        p.fields = [Field { name: f.name.clone(), ty: v.ty.clone() }]
+        p.exprs = [v]
+        return as_named(move p, f.alias, f.cols)?
+    }
+    let (p, args) = bind_nested(mut cx, f.sub[0])?
+    bind_plan_outer(mut p, args)
+    let seen: Vec<Field> = []
+    for x in p.fields { if !x.hidden && !x.secret { seen.push(x.clone()) } }
+    if f.show != "SUMMARY" {
+        let at: Option<(bool, u64)> = if f.name != "" { cx.locate([], f.name)? } else { .None }
+        let view = at is .Some((true, _))
+        let made = made_there(cx, at)
+        let r = Plan { k: .Values }
+        for n in ["column_name", "column_type", "null", "key", "default", "extra"] { r.fields.push(Field { name: n.clone(), ty: t_str() }) }
+        for i in 0..p.fields.len() { if !p.fields[i].hidden && !p.fields[i].secret {
+            // DuckDB says nothing of what is behind a view that SHOW names.
+            let own: Option<ColDef> = if view { .None } else if i < made.len() && made[i].gen != "" { .Some(made[i].clone()) } else { origin(cx, p, i) }
+            let strict = own is .Some(c) && c.not_null
+            r.rows.push([e_str(p.fields[i].name), e_str(p.fields[i].ty.show()), e_str(if strict { "NO" } else { "YES" }), if own is .Some(c) { text_or_null(c.key) } else { typed_null(t_str()) }, if own is .Some(c) { text_or_null(c.given()) } else { typed_null(t_str()) }, typed_null(t_str())])
+        } }
+        return as_named(move r, f.alias, f.cols)?
+    }
+    // One aggregate over all columns; each output column is a list with an entry per column.
+    let names = ["column_name", "column_type", "min", "max", "approx_unique", "avg", "std", "q25", "q50", "q75", "count", "null_percentage"]
+    let s = Select {}
+    for n in names {
+        let l = e_func("list_value", [])
+        for i in 0..p.fields.len() {
+            if p.fields[i].hidden || p.fields[i].secret { continue }
+            let ty = p.fields[i].ty.clone()
+            let c = Expr { k: .Ref, idx: i, ty: ty.clone() }
+            let whole = e_func("count_star", [])
+            let none = e_null()
+            let mid = ty.is_number() || ty.k == .TsNs || ty.is_clock() || (ty.is_temporal() && ty.k != .Interval && ty.k != .TzNs)
+            l.kids.push(match n {
+                "column_name" => e_str(p.fields[i].name),
+                "column_type" => e_str(ty.show()),
+                "min" | "max" => e_cast(e_1(n, move c), t_str()),
+                "approx_unique" => e_1("approx_count_distinct", move c),
+                "avg" => if mid { e_cast(e_1("avg", move c), t_str()) } else { none },
+                "std" => if ty.is_number() { e_cast(e_1("stddev", e_cast(move c, t_f64())), t_str()) } else { none },
+                "count" => whole,
+                "null_percentage" => e_cast(e_2("/", e_2("*", e_2("-", whole.clone(), e_1("count", move c)), e_int(100)), e_2("nullif", move whole, e_int(0))), t_dec(9, 2)),
+                _ => if mid { e_cast(e_2("approx_quantile", move c, e_cast(e_str(match n { "q25" => "0.25", "q50" => "0.5", _ => "0.75" }), t_f64())), t_str()) } else { none },
+            })
+        }
+        let u = e_1("unnest", move l)
+        u.alias = n.clone()
+        s.items.push(move u)
+    }
+    let ready: Vec<Plan> = []
+    ready.push(move p)
+    s.from.push(From { ready })
+    as_named(bind_around(mut cx, wrap_select(move s))?, f.alias, f.cols)?
+}
+
+// ---------------------------------------------------------------- columns from the data
+
+/// What to say about one in something that is kept.
+fn no_open_pivot(what: str) -> Err {
+    parse_err("PIVOT statements with pivot elements extracted from the data cannot be used in ${what}s.\nIn order to use PIVOT in a $what the PIVOT values must be manually specified, e.g.:\nPIVOT ... ON k IN (val1, val2, ...)")
+}
+
+/// Whether a statement has a PIVOT whose columns nobody listed.
+fn asks(st: Stmt) -> bool {
+    match st {
+        .Select { q } | .Explain { q, .. } => q.asks,
+        .Copy { q, .. } => q.asks,
+        .Table { q, .. } => q.len() > 0 && q[0].asks,
+        .Change { c } => c.body.len() > 0 && c.body[0].asks,
+        _ => false,
+    }
+}
+/// The statement with those columns listed.
+fn Conn.answered(mut c: Conn, st: Stmt, set: Settings, words: Vec<str>) -> Stmt needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    match st {
+        .Select { q } => .Select { q: c.filled(q, set, words)? },
+        .Explain { q, run, form } => .Explain { q: c.filled(q, set, words)?, run: run, form: form.clone() },
+        .Copy { q, path, opts } => .Copy { q: c.filled(q, set, words)?, path: path.clone(), opts: opts.clone() },
+        .Table { name, cols, cons, names, q, replace, quiet, temp } => {
+            let one: Vec<Query> = []
+            one.push(c.filled(q[0], set, words)?)
+            .Table { name: name.clone(), cols: cols.clone(), cons: cons.clone(), names: names.clone(), q: one, replace, quiet, temp }
+        }
+        .Change { c: ch } => {
+            let r = ch.clone()
+            r.body = []
+            r.body.push(c.filled(ch.body[0], set, words)?)
+            .Change { c: r }
+        }
+        _ => st.clone(),
+    }
+}
+fn Conn.filled(mut c: Conn, q: Query, set: Settings, words: Vec<str>) -> Query needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let r = q.clone()
+    c.fill_pivots(mut r, [], set, words)?
+    r
+}
+/// Finds the columns of every open PIVOT of a query, innermost first. `ctes` are the common table expressions around it.
+fn Conn.fill_pivots(mut c: Conn, mut q: Query, ctes: Vec<Cte>, set: Settings, words: Vec<str>) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    q.asks = false
+    let seen = ctes.clone()
+    for x in mut q.ctes {
+        c.fill_pivots(mut x.q, seen, set, words)?
+        seen.push(x.clone())
+    }
+    for b in mut q.body {
+        for l in mut b.l { c.fill_pivots(mut l, seen, set, words)? }
+        for r in mut b.r { c.fill_pivots(mut r, seen, set, words)? }
+        for s in mut b.select {
+            for f in mut s.from { c.fill_from(mut f, seen, set, words)? }
+            c.fill_exprs(mut s.distinct_on, seen, set, words)?
+            c.fill_exprs(mut s.items, seen, set, words)?
+            c.fill_exprs(mut s.wher, seen, set, words)?
+            c.fill_exprs(mut s.group, seen, set, words)?
+            c.fill_exprs(mut s.having, seen, set, words)?
+            c.fill_exprs(mut s.qualify, seen, set, words)?
+            for r in mut s.values { c.fill_exprs(mut r, seen, set, words)? }
+        }
+    }
+    for s in mut q.order { c.fill_expr(mut s.e, seen, set, words)? }
+    c.fill_exprs(mut q.limit, seen, set, words)?
+    c.fill_exprs(mut q.offset, seen, set, words)?
+}
+fn Conn.fill_exprs(mut c: Conn, mut es: Vec<Expr>, ctes: Vec<Cte>, set: Settings, words: Vec<str>) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    for e in mut es { c.fill_expr(mut e, ctes, set, words)? }
+}
+fn Conn.fill_expr(mut c: Conn, mut e: Expr, ctes: Vec<Cte>, set: Settings, words: Vec<str>) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    c.fill_exprs(mut e.kids, ctes, set, words)?
+    for x in mut e.x {
+        for q in mut x.sub { c.fill_pivots(mut q, ctes, set, words)? }
+        c.fill_exprs(mut x.filter, ctes, set, words)?
+        c.fill_exprs(mut x.part, ctes, set, words)?
+        for s in mut x.order { c.fill_expr(mut s.e, ctes, set, words)? }
+        for s in mut x.worder { c.fill_expr(mut s.e, ctes, set, words)? }
+    }
+}
+fn Conn.fill_from(mut c: Conn, mut f: From, ctes: Vec<Cte>, set: Settings, words: Vec<str>) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    for q in mut f.sub { c.fill_pivots(mut q, ctes, set, words)? }
+    for l in mut f.l { c.fill_from(mut l, ctes, set, words)? }
+    for r in mut f.r { c.fill_from(mut r, ctes, set, words)? }
+    c.fill_exprs(mut f.func, ctes, set, words)?
+    c.fill_exprs(mut f.on, ctes, set, words)?
+    if f.piv.len() == 0 { return }
+    for by in mut f.piv[0].by {
+        if !by.open { continue }
+        let q = Query {}
+        if by.ask.len() > 0 {
+            c.fill_pivots(mut by.ask[0], ctes, set, words)?
+            q = by.ask[0].clone()
+        } else {
+            let s = Select { distinct: true }
+            s.items.push(e_cast(by.es[0].clone(), t_str()))
+            s.from.push(f.l[0].clone())
+            s.wher.push(e_1("isnotnull", by.es[0].clone()))
+            q = wrap_select(move s)
+            q.order.push(Sort { e: e_int(1), asc: true })
+        }
+        let own = ctes.clone()
+        own.append_move(std.mem.take(mut q.ctes))
+        q.ctes = move own
+        let cx = c.cx(words, set)
+        let p = bind_query(mut cx, q)?
+        if p.width() != 1 { fail bind_err("PIVOT IN (SELECT ..) takes one column, not ${p.width()}") }
+        let a = c.open(mut cx, move p)?
+        let seen: std.Set<str> = std.Set.new()
+        for x in c.rest(mut a)? {
+            let v = eval_col(e_cast(e_ref(0, x.cols[0].ty), t_str()), x, a.env)?
+            for i in 0..x.n { if v.is_ok(i) && seen.insert(v.text(i)) { by.entries.push(e_str(v.text(i))) } }
+        }
+        by.open = false
+        by.ask = []
+    }
+}

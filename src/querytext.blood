@@ -1,0 +1,179 @@
+namespace monodons
+
+// Queries as the text DuckDB shows for them, which names the column of a subquery that was given no name.
+
+fn show_names(names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for n in names { out.push(quote_ident(n)) }
+    std.text.join(out, ", ")
+}
+
+/// The parts of a table's name in a text: `a."b c".d`.
+fn name_parts(text: str) -> Vec<str> fails { Err } {
+    let out: Vec<str> = []
+    let s: [u8] = text
+    let n = s.len()
+    let cur: Vec<u8> = []
+    let inside = false
+    let closed = false
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        if inside {
+            if c != '"' { cur.push_byte(c) } else if i + 1 < n && s[i + 1] == '"' {
+                cur.push_byte(c)
+                i += 1
+            } else {
+                inside = false
+                closed = true
+            }
+        } else if c == '.' {
+            out.push(std.text.from_utf8_lossy(cur))
+            cur = []
+            closed = false
+        } else if c == '"' && cur.len() == 0 && !closed { inside = true } else if c == '"' || closed { fail parse_err("Unexpected quote in the middle of a qualified name component! (input: $text)") } else { cur.push_byte(c) }
+        i += 1
+    }
+    if inside { fail parse_err("Unterminated quote in qualified name! (input: $text)") }
+    if cur.len() > 0 || closed || out.len() == 0 { out.push(std.text.from_utf8_lossy(cur)) }
+    out
+}
+fn show_path(path: Vec<str>) -> str { std.text.join(path.map({ n => quote_ident(n) }), ".") }
+
+fn show_item(e: Expr) -> str {
+    let s = show(e)
+    if e.alias != "" { s = "$s AS ${quote_ident(e.alias)}" }
+    s
+}
+
+fn show_items(es: Vec<Expr>) -> str {
+    let out: Vec<str> = []
+    for e in es { out.push(show_item(e)) }
+    std.text.join(out, ", ")
+}
+
+fn show_star(e: Expr) -> str {
+    if e.name == "columns" {
+        let what = e.clone()
+        what.name = ""
+        return "COLUMNS(${if e.kids.len() > 0 { show(e.kids[0]) } else { show_star(what) }})"
+    }
+    let s = if e.path.len() > 0 { "${show_names(e.path)}.*" } else { "*" }
+    if e.x.len() == 0 { return s }
+    let x = e.x[0].clone()
+    if x.exclude.len() > 0 { s = "$s EXCLUDE (${std.text.join(x.exclude.map({ p => show_path(p) }), ", ")})" }
+    if x.replace.len() > 0 { s = "$s REPLACE (${show_items(x.replace)})" }
+    if x.rename.len() > 0 {
+        let out: Vec<str> = []
+        for r in x.rename { out.push("${show_path(r.path)} AS ${quote_ident(r.to)}") }
+        s = "$s RENAME (${std.text.join(out, ", ")})"
+    }
+    s
+}
+
+fn show_sub(e: Expr) -> str { if e.x.len() > 0 && e.x[0].sub.len() > 0 { show_query(e.x[0].sub[0]) } else { "..." } }
+
+pub fn show_query(q: Query) -> str {
+    let s = ""
+    if q.ctes.len() > 0 {
+        let out: Vec<str> = []
+        let deep = false
+        for c in q.ctes {
+            if c.recursive { deep = true }
+            out.push("${quote_ident(c.name)}${if c.cols.len() > 0 { " (${show_names(c.cols)})" } else { "" }} AS ${c.how}(${show_query(c.q)})")
+        }
+        s = "WITH ${if deep { "RECURSIVE " } else { "" }}${std.text.join(out, ", ")} "
+    }
+    if q.body.len() > 0 { s.push(show_body(q.body[0])) }
+    if q.order.len() > 0 { s.push(" ORDER BY ${show_sorts(q.order)}") }
+    if q.limit.len() > 0 { s.push(if q.percent { " LIMIT (${show(q.limit[0])}) %" } else { " LIMIT ${show(q.limit[0])}" }) }
+    if q.offset.len() > 0 { s.push(" OFFSET ${show(q.offset[0])}") }
+    s
+}
+
+fn show_body(b: Body) -> str {
+    if b.select.len() > 0 { return show_select(b.select[0]) }
+    // A query in parentheses, with modifiers of its own.
+    if b.l.len() == 0 { return show_query(b.r[0]) }
+    let op = match b.op { .Union => "UNION", .Intersect => "INTERSECT", .Except => "EXCEPT" }
+    // DuckDB leaves out the space before every operation but the first.
+    let word = "$op${if b.all { " ALL" } else { "" }}${if b.by_name { " BY NAME" } else { "" }} "
+    let out = ""
+    for q in set_sides(b) { out = if out == "" { "(${show_query(q)}) " } else { "$out$word(${show_query(q)})" } }
+    out
+}
+
+/// DESCRIBE, SHOW or SUMMARIZE and what they are about.
+fn show_shown(f: From) -> str {
+    if f.show == "SHOW_FROM" { return "SHOW TABLES FROM ${std.text.join(f.quals.map({ x => quote_ident(x) }), ".")}" }
+    let word = match f.show { "SUMMARY" => "SUMMARIZE", "SHOW" => "SHOW", _ => "DESCRIBE" }
+    if f.show == "SHOW" && f.said { return "$word ${show_from(f.sub[0].body[0].select[0].from[0])}" }
+    "$word ${if f.sub.len() > 0 { "(${show_query(f.sub[0])})" } else if f.name == "all tables" { "" } else { "\"${f.name}\"" }}"
+}
+fn show_select(q: Select) -> str {
+    if q.bare_show { return show_shown(q.from[0]) }
+    if q.values.len() > 0 {
+        let rows: Vec<str> = []
+        for r in q.values { rows.push("(${shows(r, 0)})") }
+        return "SELECT * FROM (VALUES ${std.text.join(rows, ", ")}) AS valueslist"
+    }
+    let s = "SELECT "
+    if q.distinct_on.len() > 0 { s.push("DISTINCT ON (${shows(q.distinct_on, 0)}) ") } else if q.distinct { s.push("DISTINCT ") }
+    s.push(show_items(q.items))
+    if q.from.len() > 0 { s.push(" FROM ${show_from(q.from[0])}") }
+    if q.wher.len() > 0 { s.push(" WHERE ${show(q.wher[0])}") }
+    if q.group_all { s.push(" GROUP BY ALL") } else if q.sets.len() > 0 {
+        let out: Vec<str> = []
+        for one in q.sets {
+            let keys: Vec<Expr> = []
+            for i in one { keys.push(q.group[i].clone()) }
+            out.push("(${shows(keys, 0)})")
+        }
+        s.push(" GROUP BY GROUPING SETS (${std.text.join(out, ",")})")
+    } else if q.group.len() > 0 { s.push(" GROUP BY ${shows(q.group, 0)}") }
+    if q.having.len() > 0 { s.push(" HAVING ${show(q.having[0])}") }
+    if q.qualify.len() > 0 { s.push(" QUALIFY ${show(q.qualify[0])}") }
+    s
+}
+
+/// `t PIVOT (sum(v) FOR (k) IN ('a', 'b') GROUP BY g)`
+fn show_turned(f: From) -> str {
+    let p = f.piv[0]
+    let named: fn(Vec<Expr>) -> str = { es =>
+        let out: Vec<str> = []
+        for e in es { out.push(if e.alias != "" { "${show(e)} AS ${quote_ident(e.alias)}" } else { show(e) }) }
+        std.text.join(out, ", ")
+    }
+    let s = "${show_from(f.l[0])} ${if p.up { "UNPIVOT ${if p.nulls { "INCLUDE NULLS " } else { "" }}(" } else { "PIVOT (" }}"
+    if p.up { s.push("${if p.names.len() > 1 { "(${show_names(p.names)})" } else { quote_ident(p.names[0]) }} FOR ${quote_ident(p.by[0].name)} IN (${named(p.by[0].entries)})") } else {
+        s.push("${if p.aggs.len() == 0 && p.by.len() > 0 { "count_star()" } else { named(p.aggs) }}${if p.by.len() > 0 { " FOR" } else { "" }}")
+        for by in p.by { s.push(" (${shows(by.es, 0)}) IN ${if by.of.len() > 0 { by.of[0].show() } else { "(${named(by.entries)})" }}") }
+    }
+    if p.groups.len() > 0 { s.push(" GROUP BY ${show_names(p.groups)}") }
+    s.push(")")
+    if f.alias != "" { s.push(" AS ${quote_ident(f.alias)}") }
+    if f.cols.len() > 0 { s.push("(${show_names(f.cols)})") }
+    s
+}
+fn show_from(f: From) -> str {
+    if f.piv.len() > 0 { return show_turned(f) }
+    if f.l.len() > 0 && f.r.len() > 0 {
+        let l = show_from(f.l[0])
+        let r = show_from(f.r[0])
+        if f.jk == .Cross && f.at < 0 { return "$l , $r" }
+        let how = match f.jk { .Inner => "INNER JOIN", .Left => "LEFT JOIN", .Right => "RIGHT JOIN", .Full => "FULL JOIN", .Cross => "CROSS JOIN", .Semi => "SEMI JOIN", .Anti => "ANTI JOIN", .Positional => "POSITIONAL JOIN" }
+        let on = if f.using.len() > 0 { " USING (${show_names(f.using)})" } else if f.on.len() > 0 { " ON (${show(f.on[0])})" } else { "" }
+        return "($l ${if f.natural { "NATURAL " } else { "" }}${if f.asof { "ASOF " } else { "" }}$how $r$on)"
+    }
+    let s = ""
+    if f.show != "" { s = "(${show_shown(f)})" } else if f.sub.len() > 0 { s = "(${show_query(f.sub[0])})" } else if f.func.len() > 0 { s = show(f.func[0]) } else {
+        let parts = f.quals.clone()
+        parts.push(f.name.clone())
+        for p in mut parts { p = quote_ident(p) }
+        s = std.text.join(parts, ".")
+    }
+    if f.ordinality { s.push(" WITH ORDINALITY") }
+    if f.alias != "" { s.push(" AS ${quote_ident(f.alias)}") }
+    if f.cols.len() > 0 { s.push("(${show_names(f.cols)})") }
+    s
+}

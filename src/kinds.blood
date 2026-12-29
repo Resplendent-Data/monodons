@@ -1,0 +1,299 @@
+namespace monodons
+
+// Grouping joined rows by the number of a row. A join can make many rows of each row of an input, and to group by columns of that
+// input is to hash, compare and keep the same few values over and over. Its rows are told apart once instead, by all keys that come
+// from it, and take the number of their kind along; the keys are looked up by number for each group at the end. The numbers of
+// several inputs are one key: that of the first, plus that of the second times how many kinds the first has, and so on.
+
+/// How many joined rows there have to be for each row of an input, and at all, for its rows to be told apart first.
+const FOLD: f64 = 4.0
+const ENOUGH_ROWS: f64 = 65536.0
+/// How many rows of the stream are read ahead to be told apart.
+const AHEAD_ROWS: u64 = 131072
+/// How much less there has to be to hash, compare and keep, in `weight`.
+const FEWER: i64 = 1
+
+/// What is grouped instead, the star that brings the keys back, and where to find what was asked for in what that gives.
+struct Numbered { ps: Vec<Pipe>, p: Plan, back: Vec<Star>, outs: Vec<Expr> }
+/// The keys `of` the kinds of an input's rows, the slot that has their numbers times `by`, and the keys of each kind. Rows a left
+/// join makes up have no number, and count as one kind more. The first of the inputs that make one key together has a `by` of 1.
+struct Kinds { of: Vec<u64>, slot: u64, rows: Chunk, gaps: bool, by: i64 }
+fn Kinds.many(x: Kinds) -> i64 { x.rows.n.to_i64() + (if x.gaps { 1 } else { 0 }) }
+/// No key made of numbers gets larger.
+const TOPMOST: f64 = 4.0e18
+
+/// Tells rows apart by `es`, which read `slots`. With `gaps` the kind of a row that is not there gets no number.
+struct Teller { es: Vec<Expr>, slots: Vec<u64>, g: Groups, gaps: bool }
+fn Teller.new(es: Vec<Expr>, w: u64, gaps: bool) -> Teller {
+    let types: Vec<Type> = []
+    for e in es { types.push(e.ty.clone()) }
+    let (small, slots) = compact(es, w)
+    let g = Groups.new(types, [])
+    g.placed = false
+    Teller { es: small, slots, g, gaps }
+}
+/// The numbers of the rows whose columns begin at slot `at`, times `by`. `.None` where equal rows do not look the same.
+fn Teller.number(mut t: Teller, cols: Vec<Col>, at: u64, n: u64, by: i64, env: Env) -> Option<Col> needs { Store } fails { Err } {
+    let out = Col.new(t_big())
+    let done: u64 = 0
+    let last: u64 = 0
+    let x = Chunk { n, cols: [] }
+    for k in t.slots { x.cols.push(if n > BATCH { cols[k - at].clone() } else { cols[k - at].together() }) }
+    while done < n {
+        env.hear(mut last)?
+        let m = (n - done).min_with(BATCH)
+        let c = if m == n { x.clone() } else { x.rows(done, done + m) }
+        let vals: Vec<Val> = []
+        for e in t.es { vals.push(eval(e, c, env)?) }
+        let ids: Vec<u32> = []
+        Groups.assign(mut t.g, vals, c, done, mut ids)
+        for j in 0..vals.len() { if loose(t.g.keys[j].ty) { for i in 0..m { if !same_look(vals[j].col(c), i, t.g.keys[j], ids[i].to_u64()) { return .None } } } }
+        let none: Vec<bool> = []
+        if t.gaps { for k in 0..t.g.n {
+            let all = true
+            for q in t.g.keys { if q.is_ok(k) { all = false } }
+            none.push(all)
+        } }
+        for id in ids { if t.gaps && none[id.to_u64()] { Col.push_null(mut out) } else { Col.push_i(mut out, id.to_i64() * by) } }
+        done += m
+    }
+    .Some(out)
+}
+
+/// How many rows the sources of these pipes have at most.
+fn Run.source_rows(r: Run, ps: Vec<Pipe>) -> Option<u64> {
+    let n: u64 = 0
+    for p in ps {
+        if p.tells.len() > 0 { return .None }
+        match p.src {
+            .Tab(id) => { n += r.tables[id].n }
+            .Scan { path: _, meta, groups, cols: _, filters: _, outs: _ } => { for g in groups { n += r.g.metas[meta].group_rows(g) } }
+            _ => { return .None }
+        }
+        for id in p.ops { match r.ops[id] {
+            .Project(_) | .Filter(_) | .Star(_) => {}
+            _ => { return .None }
+        } }
+    }
+    .Some(n)
+}
+/// How many rows the last `tail` steps of these pipes get: `guess`, but no more than the sources have, and as many as they have
+/// where those are stored and nothing on the way drops any or adds some.
+fn Run.rows_into(r: Run, ps: Vec<Pipe>, tail: u64, guess: f64) -> f64 {
+    let .Some(n) = r.source_rows(ps) else { return guess }
+    for p in ps {
+        if p.skip > 0 || !(p.src is .Tab(_)) { return guess.min(n.to_f64()) }
+        for id in p.ops[0..p.ops.len() - tail] { if !(r.ops[id] is .Project(_)) { return guess.min(n.to_f64()) } }
+    }
+    n.to_f64().max(1.0)
+}
+
+/// Grouping by `p` with the kinds of rows of its inputs for keys, where that is less. `held` are slots that somebody still reads.
+fn Run.numbered(mut r: Run, ps: Vec<Pipe>, p: Plan, held: Vec<bool>) -> Option<Numbered> needs { Store, std.tasks.Tasks } fails { Err } {
+    if ps.len() == 0 || p.exprs.len() == 0 || p.sets.len() > 0 || r.g.pids > 0 || p.kids[0].k != .Star || ps[0].ops.len() == 0 { return .None }
+    for a in p.aggs { if a.name == "grouping" || a.name == "grouping_id" { return .None } }
+    let id = ps[0].ops[ps[0].ops.len() - 1]
+    for q in ps { if q.ops.len() == 0 || q.ops[q.ops.len() - 1] != id { return .None } }
+    let below = p.kids[0].clone()
+    let Some(first) = r.source_rows(ps) else { return .None }
+    let .Star(s) = r.ops[id] else { return .None }
+    if below.steps.len() != s.steps.len() { return .None }
+    let w = s.types.len()
+    let made = r.rows_into(ps, 1, est(r.g, below.kids[0]).max(1.0))
+    for t in s.steps { made = made * t.fan }
+    if made < ENOUGH_ROWS { return .None }
+    // Which keys come from one input alone.
+    let mine: Vec<Vec<u64>> = Vec.filled(s.steps.len() + 1, [])
+    for i in 0..p.exprs.len() {
+        let e = p.exprs[i]
+        let f = facts(e)
+        if f.refs.len() == 0 || f.volatile || f.sub || f.unnest || f.outers.len() > 0 || has_lambda(e) || !sure(e) { continue }
+        let x = s.from[f.refs[0]]
+        let one = e.ty.phys() != .L || e.k == .Ref
+        for k in f.refs { one = one && s.from[k] == x && !(e.k != .Ref && loose(s.types[k])) && (x == 0 || k < s.steps[x - 1].at + s.steps[x - 1].j.rows.cols.len()) }
+        if one && (!loose(e.ty) || e.ty.phys() == .F) { mine[x].push(i) }
+    }
+    // Slots that are read otherwise.
+    let busy: Vec<bool> = Vec.filled(w, false)
+    for k in 0..held.len() { busy[k] = held[k] }
+    let f = facts_in(below.exprs)
+    gather_all(p.aggs, mut f)
+    gather_all(p.cond, mut f)
+    for t in below.steps {
+        gather_all(t.keys, mut f)
+        gather_all(t.cond, mut f)
+        for k in facts_in(t.rkeys).refs { busy[t.at + k] = true }
+        if t.mark { busy[t.flag] = true }
+    }
+    for k in f.refs { busy[k] = true }
+    let picked: Vec<(u64, u64, Teller)> = []
+    let less: i64 = -1
+    for x in 0..mine.len() {
+        let rows = if x == 0 { first } else { s.steps[x - 1].j.rows.n }
+        let gaps = false
+        if x > 0 {
+            let t = s.steps[x - 1]
+            let q = t.j.p
+            if q.mark || q.single || (q.jk != .Inner && q.jk != .Left && q.jk != .Cross) || t.out is .Some(_) || t.j.near.len() > 0 { continue }
+            gaps = q.jk == .Left
+            if r.lim.memory > 0 && t.j.rows.bytes() > r.room() / 16 { continue }
+        } else if first > AHEAD_ROWS || (r.lim.memory > 0 && first * s.w * 32 > r.room() / 16) { continue }
+        if rows == 0 || rows.to_f64() * FOLD > made { continue }
+        let es: Vec<Expr> = []
+        let of: Vec<u64> = []
+        for i in mine[x] { if !gaps || p.exprs[i].k == .Ref {
+            es.push(p.exprs[i].clone())
+            of.push(i)
+        } }
+        if of.len() == 0 { continue }
+        mine[x] = move of
+        // Its numbers go where nobody looks any more once these keys are gone.
+        for i in 0..p.exprs.len() { if !mine[x].contains(i) { for k in facts(p.exprs[i]).refs { if s.from[k] == x { busy[k] = true } } } }
+        let slot: Option<u64> = .None
+        for k in 0..w { if s.from[k] == x && !busy[k] && facts_in(es).refs.contains(k) { slot = .Some(k) } }
+        let .Some(k) = slot else { continue }
+        for e in es { less += weight(e.ty) }
+        picked.push((x, k, Teller.new(es, w, gaps)))
+    }
+    if less < FEWER { return .None }
+    let (at, types) = (s.at, s.types[s.at..s.at + s.w].to_vec())
+    let from = ps.clone()
+    let stored: Vec<u64> = []
+    for t in s.steps { stored.push(t.j.rows.n) }
+    let kinds: Vec<Kinds> = []
+    for (x, slot, teller) in move picked {
+        let by: i64 = if kinds.len() == 0 { 1 } else { kinds[kinds.len() - 1].by * kinds[kinds.len() - 1].many() }
+        if by.to_f64() * ((if x == 0 { first } else { stored[x - 1] }) + 1).to_f64() > TOPMOST { by = 1 }
+        let t = move teller
+        let to = types.clone()
+        if x == 0 {
+            for q in mut from { let _ = try q.ops.pop() }
+            let tab = r.collect(from, to, -1)?
+            let cols: Vec<Col> = []
+            for c in tab.chunks {
+                let got = try t.number(c.cols, at, c.n, by, r.g.env)
+                if move got is .Ok(.Some(o)) { cols.push(move o) } else { break }
+            }
+            let good = cols.len() == tab.chunks.len()
+            if good { for k in 0..cols.len() { tab.chunks[k].cols[slot - at] = cols[k].clone() } }
+            r.kept += r.grown(0, tab.bytes())?
+            // What was read is there now, whether that helps or not.
+            from = r.tab(move tab)
+            for q in mut from { q.ops.push(id) }
+            if !good { continue }
+        }
+        let none = Op.Filter([])
+        if move std.mem.replace(mut r.ops[id], move none) is .Star(z) {
+            let was = z.bytes()
+            let good = true
+            if x > 0 {
+                let y = x - 1
+                let got = try t.number(z.steps[y].j.rows.cols, z.steps[y].at, z.steps[y].j.rows.n, by, r.g.env)
+                if move got is .Ok(.Some(o)) { z.steps[y].j.rows.cols[slot - z.steps[y].at] = move o } else { good = false }
+            }
+            if good { z.types[slot] = t_big() }
+            // Numbers may take more than the short texts that were there.
+            r.star_back(id, was, move z)?
+            if !good { continue }
+        }
+        let gaps = t.gaps
+        let g = move t.g
+        kinds.push(Kinds { of: mine[x].clone(), slot, rows: Chunk { n: g.n, cols: move g.keys }, gaps, by })
+    }
+    .Some(r.by_kinds(move from, p, move kinds, id)?)
+}
+
+/// The grouping by numbers instead, and the way back.
+fn Run.by_kinds(mut r: Run, move ps: Vec<Pipe>, p: Plan, move kinds: Vec<Kinds>, id: u64) -> Numbered needs { Store, std.tasks.Tasks } fails { Err } {
+    let q = p.clone()
+    q.exprs = []
+    q.fields = []
+    let types: Vec<Type> = []
+    // Where each key is in the end: with its kind, or among what the grouping gives.
+    let at: Vec<u64> = Vec.filled(p.exprs.len(), NOWHERE)
+    let starts: Vec<u64> = []
+    for x in kinds {
+        starts.push(types.len())
+        for z in 0..x.of.len() {
+            at[x.of[z]] = types.len()
+            types.push(p.exprs[x.of[z]].ty.clone())
+        }
+        types.push(t_big())
+        let one = e_ref(x.slot, t_big())
+        if x.gaps { one = typed(e_2("coalesce", move one, e_const_i(x.rows.n.to_i64() * x.by)), t_big()) }
+        if x.by > 1 {
+            let k = q.exprs.len() - 1
+            q.exprs[k] = typed(e_2("+", q.exprs[k].clone(), move one), t_big())
+            continue
+        }
+        q.exprs.push(move one)
+        let f = p.fields[x.of[0]].clone()
+        f.ty = t_big()
+        q.fields.push(move f)
+    }
+    let w = types.len()
+    for i in 0..p.exprs.len() { if at[i] == NOWHERE {
+        at[i] = w + q.exprs.len()
+        q.exprs.push(p.exprs[i].clone())
+        q.fields.push(p.fields[i].clone())
+    } }
+    let outs: Vec<Expr> = []
+    for i in 0..p.exprs.len() { outs.push(e_ref(at[i], p.exprs[i].ty)) }
+    for z in 0..p.aggs.len() {
+        let f = p.fields[p.exprs.len() + z].clone()
+        outs.push(e_ref(w + q.exprs.len() + z, f.ty))
+        q.fields.push(move f)
+    }
+    // The star leaves out what only the keys needed.
+    let reads = facts_in(q.exprs)
+    gather_all(q.aggs, mut reads)
+    gather_all(q.cond, mut reads)
+    if move std.mem.replace(mut r.ops[id], Op.Filter([])) is .Star(z) {
+        for k in 0..z.outs.len() { z.outs[k] = reads.refs.contains(k) }
+        r.ops[id] = Op.Star(move z)
+    }
+    if kinds.len() == 0 { return Numbered { ps, p: q, back: [], outs } }
+    for f in q.fields { types.push(f.ty.clone()) }
+    let all = types.len()
+    let back = Star { steps: [], filters: [], at: w, w: all - w, types, outs: Vec.filled(all, true), from: Vec.filled(all, 0), waits: [], fixed: [] }
+    let bys: Vec<i64> = []
+    let many: Vec<i64> = []
+    for x in kinds {
+        bys.push(x.by)
+        many.push(x.many())
+    }
+    let (k, key) = (0u64, w)
+    for x in move kinds {
+        let m = x.of.len()
+        let start = starts[k]
+        let nr = Col.new(t_big())
+        for z in 0..x.rows.n { Col.push_i(mut nr, z.to_i64()) }
+        let rows = move x.rows
+        rows.cols.push(move nr)
+        let ts: Vec<Type> = []
+        for c in rows.cols { ts.push(c.ty.clone()) }
+        // Which of the keys has its number, and how to get that out of there.
+        if x.by == 1 && k > 0 { key += 1 }
+        let one = e_ref(0, t_big())
+        if x.by > 1 { one = typed(e_2("//", move one, e_const_i(x.by)), t_big()) }
+        if k + 1 < bys.len() && bys[k + 1] > 1 { one = typed(e_2("%", move one, e_const_i(many[k])), t_big()) }
+        let j = r.join_of(Plan { k: .Join, exprs: [e_ref(key, t_big())], rkeys: [e_ref(m, t_big())], jk: if x.gaps { .Left } else { .Inner } }, Table { types: ts, n: rows.n, chunks: [move rows] })?
+        r.kept += r.grown(0, j.bytes())?
+        for z in 0..m + 1 { back.from[start + z] = k + 1 }
+        back.outs[start + m] = false
+        back.outs[key] = false
+        back.steps.push(StarStep { j, keys: [move one], kslots: [key], cond: [], cslots: [], at: start, flag: 0, needs: [0], uniq: true, fan: 1.0 })
+        k += 1
+    }
+    Numbered { ps, p: q, back: [move back], outs }
+}
+
+/// Groups the rows of these pipes, by the numbers of kinds of rows where that is less. `held` as in `numbered`.
+fn Run.grouped(mut r: Run, ps: Vec<Pipe>, p: Plan, held: Vec<bool>) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let x = r.numbered(ps, p, held)?
+    let .Some(q) = move x else { return r.aggregate(ps, p)? }
+    let out = r.aggregate(q.ps, q.p)?
+    for s in move q.back { r.add_op(mut out, 0, Op.Star(move s)) }
+    if out.len() > 0 { r.add_op(mut out, 0, Op.Project(move q.outs)) }
+    out
+}

@@ -1,0 +1,447 @@
+namespace monodons
+
+// PRIMARY KEY, UNIQUE and CHECK, and what INSERT does about rows whose key is taken.
+
+/// `kind` is PRIMARY KEY, UNIQUE, CHECK or FOREIGN KEY. A key is the names of its columns; a check is `text` and the columns it
+/// reads; a foreign key refers to the columns `keys` of the table `to`, which `way` leads to until that is settled. `apart` is a
+/// key that does not stand behind its column.
+pub struct Con { kind: str, cols: Vec<str>, text: str = "", to: str = "", keys: Vec<str> = [], way: Vec<str> = [], apart: bool = false }
+/// What CREATE INDEX made. Looking up goes without one, so a plain one is only remembered; a unique one says that `cols` are a
+/// key. `keys` are its expressions as DuckDB writes them.
+pub struct Index { name: str, unique: bool, cols: Vec<str>, keys: Vec<str>, oid: i64 = 0 }
+/// What queries of our own call the rows that are there and those that come, where no table of a user can be meant.
+const OLD: str = "\x01old"
+const NEW: str = "\x01new"
+/// ON CONFLICT: a row whose key is there already is left out or, with `update`, changes the one that is there.
+/// With no `cols` every key counts. `whole` sets each column the statement gives.
+pub struct Clash { cols: Vec<str> = [], update: bool = false, whole: bool = false, sets: Vec<(str, str)> = [], wher: str = "" }
+
+/// A constraint, if one starts here. `own` is the column it is written after, or empty.
+fn parse_con(mut s: Parser, own: str) -> Option<Con> fails { Err } {
+    // DuckDB does not keep their names either.
+    let named = s.kw("constraint")
+    if named { let _ = s.ident()? }
+    if own != "" && s.is_kw("references") { return .Some(parse_link(mut s, [own.clone()])?) }
+    if own == "" && s.kw2("foreign", "key") {
+        s.want_op("(")?
+        let cols = name_list(mut s)?
+        return .Some(parse_link(mut s, cols)?)
+    }
+    if s.kw("check") {
+        s.want_op("(")?
+        let at = s.p
+        let e = parse_expr(mut s)?
+        let text = s.text(at, s.p)
+        s.want_op(")")?
+        if has_sub(e) { fail parse_err("subqueries prohibited in CHECK constraints") }
+        // Which columns it reads shows when all of them are known.
+        return .Some(Con { kind: "CHECK", cols: [], text })
+    }
+    let kind = if s.kw2("primary", "key") { "PRIMARY KEY" } else if s.kw("unique") { "UNIQUE" } else if named && (own == "" || !(s.is_kw("not") || s.is_kw("null") || s.is_kw("default"))) { fail s.error() } else { return .None }
+    let cols: Vec<str> = []
+    if own != "" { cols.push(own.clone()) } else {
+        s.want_op("(")?
+        cols = name_list(mut s)?
+    }
+    for i in 0..cols.len() { for j in 0..i { if eq_ci(cols[i], cols[j]) { fail parse_err("column \"${cols[i]}\" appears twice in primary key constraint") } } }
+    .Some(Con { kind, cols, apart: own == "" })
+}
+/// Every column that `e` names.
+fn read_columns(e: Expr, mut into: Vec<Expr>) {
+    if e.k == .Col { into.push(e.clone()) }
+    for k in e.kids { read_columns(k, mut into) }
+}
+/// Which part of `a.b.c` in a check on the table `name` is one of its columns.
+fn column_at(path: Vec<str>, name: str, cols: Vec<ColDef>) -> Option<u64> {
+    if path.len() > 1 && eq_ci(path[0], name) && cols.find_index({ c => eq_ci(c.name, path[1]) }) is .Some(_) { return .Some(1) }
+    if cols.find_index({ c => eq_ci(c.name, path[0]) }) is .Some(_) { .Some(0) } else { .None }
+}
+/// The text of a check on the table `name` once its column `col`, or with no `col` the table itself, is called `to`.
+fn Con.renamed(c: Con, name: str, cols: Vec<ColDef>, col: str, to: str) -> str fails { Err } {
+    let toks = lex(c.text)?
+    let named: Vec<Expr> = []
+    read_columns(value_of_text(c.text)?, mut named)
+    let spots: Vec<u64> = []
+    for x in named { if column_at(x.path, name, cols) is .Some(at) {
+        if col == "" && at == 0 || col != "" && !eq_ci(x.path[at], col) { continue }
+        let .Some(first) = toks.find_index({ k => k.at.to_i64() == x.at }) else { fail unsupported("renaming what the constraint ${c.show()} reads") }
+        spots.push(if col == "" { first } else { first + 2 * at })
+    } }
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..toks.len() { if spots.contains(i) {
+        out.push(c.text[from..toks[i].at])
+        out.push(quote(to))
+        from = toks[i].end
+    } }
+    out.push(c.text[from..])
+    out
+}
+/// `ON CONFLICT ..` after the word CONFLICT.
+fn parse_clash(mut s: Parser) -> Clash fails { Err } {
+    let c = Clash {}
+    if s.op("(") {
+        c.cols = name_list(mut s)?
+        if s.is_kw("where") { fail unsupported("ON CONFLICT (..) WHERE") }
+    }
+    s.want_kw("do")?
+    if s.kw("nothing") { return c }
+    s.want_kw("update")?
+    s.want_kw("set")?
+    c.update = true
+    c.sets = parse_sets(mut s)?
+    if s.kw("where") { c.wher = s.expr_text()? }
+    c
+}
+
+/// A constraint as DuckDB writes it.
+fn Con.show(c: Con) -> str { if c.is_link() { "FOREIGN KEY (${show_names(c.cols)}) REFERENCES ${quote_ident(c.to)}(${show_names(c.keys)})" } else if c.kind == "CHECK" { "CHECK(${c.said()})" } else { "${c.kind}(${show_names(c.cols)})" } }
+/// What a check asks, as DuckDB writes it.
+fn Con.said(c: Con) -> str { match (try value_of_text(c.text)) { .Ok(e) => show(e), .Err(_) => c.text.trim().clone() } }
+fn Con.has(c: Con, name: str) -> bool { c.cols.find_index({ x => eq_ci(x, name) }) is .Some(_) }
+
+/// The constraints that changes to the rows have to keep.
+fn Tab.rules(t: Tab) -> Vec<Con> {
+    let out: Vec<Con> = []
+    for k in t.cons { if !k.is_link() { out.push(k.clone()) } }
+    for x in t.idx { if x.unique { out.push(Con { kind: "UNIQUE", cols: x.cols.clone() }) } }
+    out
+}
+
+/// `CREATE [UNIQUE] INDEX` after these words.
+fn parse_index(mut s: Parser, unique: bool) -> Stmt fails { Err } {
+    let _ = s.kw("concurrently")
+    let quiet = s.kw2("if", "not")
+    if quiet { s.want_kw("exists")? }
+    if s.kw("on") { fail unsupported("CREATE INDEX without a name for it") }
+    let name = s.ident()?
+    s.want_kw("on")?
+    let table = s.table_name()?
+    if s.kw("using") {
+        let how = s.ident()?
+        if !eq_ci(how, "art") { fail bind_err("Unknown index type: $how") }
+    }
+    s.want_op("(")?
+    let keys: Vec<Expr> = []
+    loop {
+        keys.push(parse_expr(mut s)?)
+        if !s.kw("asc") { let _ = s.kw("desc") }
+        if s.closed()? { break }
+    }
+    if s.is_kw("where") { fail unsupported("CREATE INDEX with WHERE") }
+    if s.kw("with") {
+        s.want_op("(")?
+        while !s.op(")") { if s.kind() == .End { fail s.error() } else { s.p += 1 } }
+    }
+    .Index { name, table, unique, quiet, keys }
+}
+fn Conn.make_index(mut c: Conn, name: str, table: Vec<str>, unique: bool, quiet: bool, keys: Vec<Expr>, set: Settings, words: Vec<str>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let cx = c.cx(words, set)
+    let plain = table[table.len() - 1].clone()
+    if cx.locate(table[0..table.len() - 1].to_vec(), plain)? is .Some((true, _)) { fail bind_err("can only create an index on a base table") }
+    let t = target(cx, table, "CREATE INDEX on")?
+    let was = t.age
+    for x in c.cx(["duckdb_tables"], set).cat.tabs { if x.db == t.db && x.idx.find_index({ y => eq_ci(y.name, name) }) is .Some(_) {
+        if quiet { return count_answer(0)? }
+        fail Err { kind: "Catalog", msg: "Index with name \"$name\" already exists!" }
+    } }
+    let new = Index { name: name.clone(), unique, cols: [], keys: [] }
+    let all = t.all_cols()
+    for k in keys {
+        if k.k == .Col {
+            let n = k.path[k.path.len() - 1]
+            let .Some(i) = all.find_index({ x => eq_ci(x.name, n) }) else { fail bind_err("Table \"${t.name}\" does not have a column named \"$n\"") }
+            if !new.cols.contains(all[i].name) { new.cols.push(all[i].name.clone()) }
+            new.keys.push(quote_ident(all[i].name))
+            if unique && all[i].gen != "" { fail unsupported("a UNIQUE INDEX on a generated column") }
+        } else {
+            let named: Vec<Expr> = []
+            read_columns(k, mut named)
+            for x in named { if column_at(x.path, t.name, all) is .Some(at) { if !new.cols.contains(x.path[at]) { new.cols.push(x.path[at].clone()) } } }
+            new.keys.push("(${show(k)})")
+            if unique { fail unsupported("a UNIQUE INDEX on an expression") }
+        }
+        let q = parse_text("SELECT 1 FROM ${cx.sql(t)}", [])?
+        q.body[0].select[0].items = [k.clone()]
+        let probe = cx.clone()
+        probe.ret = "index expressions"
+        let p = bind_query(mut probe, q)?
+        if facts(p.exprs[0]).volatile { fail bind_err("Index keys cannot contain expressions with side effects.") }
+        match p.fields[0].ty.k { .List | .Struct | .Map | .Interval => fail Err { kind: "Invalid Type", msg: "Invalid Type [${p.fields[0].ty.show()}]: Invalid type for index key." }, _ => {} }
+    }
+    if new.cols.len() == 0 { fail bind_err("CREATE INDEX does not refer to any columns in the base table!") }
+    if unique { c.no_doubles(cx, t, Con { kind: "UNIQUE", cols: new.cols.clone() })? }
+    t.idx.push(move new)
+    t.add_sieves()?
+    let (lease, d) = c.take()
+    let free = try { if t.db != "temp" { c.claim(mut d, "index", t.db, name)? } }
+    c.give(move lease, move d)
+    if free is .Err(e) { fail e.clone() }
+    c.publish(move t, was)?
+    done("Count")
+}
+/// Fails unless the rows of a table are fit for a new key.
+fn Conn.no_doubles(mut c: Conn, cx: Cx, t: Tab, k: Con) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let probe = t.clone()
+    probe.idx = []
+    probe.cons = [k.clone()]
+    if (try c.keep_cons(cx, probe, 0, k.cols, Fresh { many: true })) is .Err(e) { fail doubled(e) }
+}
+/// What went wrong when a key was tried on rows that are there already.
+fn doubled(e: Err) -> Err { if e.kind == "Constraint" { Err { kind: "Constraint", msg: "Data contains duplicates on indexed column(s)" } } else { e.clone() } }
+fn Conn.drop_index(mut c: Conn, cx: Cx, name: Vec<str>, quiet: bool) -> Answer needs { Store, Mem, std.tasks.Tasks } fails { Err } {
+    let plain = name[name.len() - 1].clone()
+    for db in (try cx.places(name[0..name.len() - 1].to_vec(), plain)).ok() ?? [] { for x in cx.cat.tabs {
+        if x.db != db || x.idx.find_index({ y => eq_ci(y.name, plain) }) is .None { continue }
+        writable(cx, db, "DROP")?
+        let t = x.clone()
+        let was = t.age
+        t.idx.retain({ y => !eq_ci(y.name, plain) })
+        c.publish(move t, was)?
+        return done("Success")
+    } }
+    if quiet { return done("Success") }
+    fail Err { kind: "Catalog", msg: "Index with name $plain does not exist!" }
+}
+
+fn uses_lambda(e: Expr) -> bool { e.k == .Lambda || parts_of(e).find_index({ k => uses_lambda(k) }) is .Some(_) }
+/// Whether a new table can have its constraints. The columns of a primary key take no nulls.
+fn check_cons(cx: Cx, name: str, mut cols: Vec<ColDef>, mut cons: Vec<Con>) needs { Store } fails { Err } {
+    let first = true
+    for i in 0..cons.len() {
+        let k = cons[i].clone()
+        if k.is_link() { continue }
+        if k.kind == "CHECK" {
+            let e = value_of_text(k.text)?
+            if uses_lambda(e) { fail unsupported("Lambda functions are currently not supported in CHECK constraints.") }
+            if has_star(e) { fail bind_err("STAR expression is not supported here") }
+            let named: Vec<Expr> = []
+            read_columns(e, mut named)
+            for x in named {
+                let .Some(at) = column_at(x.path, name, cols) else { fail bind_err("Table does not contain column \"${x.path[0]}\" referenced in check constraint!") }
+                if !cons[i].has(x.path[at]) { cons[i].cols.push(x.path[at].clone()) }
+            }
+            if first_call(e, { x => is_agg(canon(low(x.name))) }) is .Some(_) { fail bind_err("aggregate functions are not allowed in check constraints") }
+            if first_call(e, { x => x.over() }) is .Some(_) { fail bind_err("window functions are not allowed in check constraints") }
+            if first_call(e, { x => low(x.name) == "unnest" }) is .Some(_) { fail bind_err("UNNEST not supported here") }
+            let row: Vec<str> = []
+            for c in cols { row.push("CAST(NULL AS ${c.ty.show()})${coll_told(c.ty)} AS ${quote(c.name)}") }
+            let probe = cx.clone()
+            // Whoever adds a row later knows nothing of macros.
+            probe.cat.macros = []
+            let _ = bind_query(mut probe, parse_text("SELECT CAST((${k.text}) AS BOOLEAN) FROM (SELECT ${std.text.join(row, ", ")}) AS ${quote(name)}", [])?)?
+            continue
+        }
+        if k.kind == "PRIMARY KEY" {
+            if !first { fail parse_err("table \"$name\" has more than one primary key") }
+            first = false
+        }
+        for n in k.cols {
+            let .Some(j) = cols.find_index({ x => eq_ci(x.name, n) }) else { fail Err { kind: "Catalog", msg: "table \"$name\" does not have a column named \"$n\"" } }
+            match cols[j].ty.k { .List | .Struct | .Map | .Interval => fail Err { kind: "Invalid Type", msg: "Invalid Type [${cols[j].ty.show()}]: Invalid type for index key." }, _ => {} }
+            if k.kind == "PRIMARY KEY" { cols[j].not_null = true }
+        }
+    }
+}
+
+fn Tab.key_sql(t: Tab, k: Con, of: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in k.cols { out.push("$of.${quote(n)}") }
+    out
+}
+fn all_there(cols: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for c in cols { out.push("$c IS NOT NULL") }
+    std.text.join(out, " AND ")
+}
+fn same_key(a: Vec<str>, b: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..a.len() { out.push("${a[i]} = ${b[i]}") }
+    std.text.join(out, " AND ")
+}
+
+/// The columns a change gives other values in the rows that are there.
+fn Tab.touched(t: Tab, ch: Change) -> Vec<str> {
+    let out: Vec<str> = []
+    if ch.merge {
+        for w in ch.whens { if w.act == .Update {
+            for (n, _) in w.sets { out.push(n.clone()) }
+            if w.star { for d in t.cols { out.push(d.name.clone()) } }
+        } }
+    } else if ch.act == .Update { for (n, _) in ch.sets { out.push(n.clone()) } } else { for h in ch.clash { if h.update {
+        for (n, _) in h.sets { out.push(n.clone()) }
+        // The key it goes by stays the same.
+        if h.whole { for d in t.cols { if t.rules().find_index({ k => k.kind != "CHECK" && k.has(d.name) }) is .None { out.push(d.name.clone()) } } }
+    } } }
+    out
+}
+/// Fails if a change broke a constraint of `t`, which is the table after it. New rows are numbered from `first`; the others
+/// have other values in the columns `set`, which those are that `f` names.
+fn Conn.keep_cons(mut c: Conn, cx: Cx, t: Tab, first: i64, set: Vec<str>, f: Fresh) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let rules: Vec<Con> = []
+    for k in t.rules() {
+        let old = set.find_index({ s => k.has(s) }) is .Some(_)
+        if !old && t.next <= first { continue }
+        if k.is_key() { if t.key_holds(k, first, if old { f } else { Fresh {} }, cx.set.threads())? { continue } }
+        rules.push(k.clone())
+    }
+    if rules.len() == 0 { return }
+    let own = cx.clone()
+    let i = own.cat.tabs.find_index({ y => y.db == t.db && y.name == t.name }) ?? 0
+    own.cat.tabs[i] = t.clone()
+    own.files = []
+    let me = quote(t.name)
+    let from = "FROM ${cx.sql(t)} AS $me"
+    for k in rules {
+        let old = set.find_index({ s => k.has(s) }) is .Some(_)
+        if !old && t.next <= first { continue }
+        let new = if old { "true" } else { "$me.${quote(t.row_name())} >= $first" }
+        own.exact = false
+        if k.kind == "CHECK" {
+            if c.one_text(own, "SELECT '' $from WHERE $new AND NOT CAST((${k.text}) AS BOOLEAN) LIMIT 1")? is .Some(_) { fail Err { kind: "Constraint", msg: "CHECK constraint failed on table \"${t.name}\" with expression ${k.show()}" } }
+            continue
+        }
+        own.exact = true
+        let cols = t.key_sql(k, me)
+        let names: Vec<str> = []
+        let bare: Vec<str> = []
+        for j in 0..cols.len() {
+            names.push("${e_text("${k.cols[j]}: ")} || CAST(${cols[j]} AS VARCHAR)")
+            bare.push("CAST(${cols[j]} AS VARCHAR)")
+        }
+        let long = "concat_ws(', ', ${std.text.join(names, ", ")})"
+        let short = "concat_ws(', ', ${std.text.join(bare, ", ")})"
+        if !old && first > 0 {
+            let theirs = t.key_sql(k, quote(OLD))
+            let hit = c.one_text(own, "SELECT $long $from SEMI JOIN (SELECT * FROM ${cx.sql(t)} WHERE ${quote(t.row_name())} < $first) AS ${quote(OLD)} ON ${same_key(cols, theirs)} WHERE $new LIMIT 1")?
+            if hit is .Some(x) { fail taken_key(k, x) }
+        }
+        if c.one_text(own, "SELECT ${if old { long } else { short }} $from WHERE $new AND ${all_there(cols)} GROUP BY ${std.text.join(cols, ", ")} HAVING count(*) > 1 LIMIT 1")? is .Some(x) {
+            fail if old { taken_key(k, x) } else { Err { kind: "Constraint", msg: "PRIMARY KEY or UNIQUE constraint violation: duplicate key \"$x\"" } }
+        }
+    }
+}
+fn e_text(s: str) -> str { "'${s.replace("'", "''")}'" }
+fn taken_key(k: Con, x: str) -> Err { Err { kind: "Constraint", msg: "Duplicate key \"$x\" violates ${if k.kind == "UNIQUE" { "unique" } else { "primary key" }} constraint." } }
+/// The text in the first row of a query's answer, if it has rows.
+fn Conn.one_text(mut c: Conn, cx: Cx, sql: str) -> Option<str> needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let own = cx.clone()
+    let a = c.query(mut own, sql, [])?
+    for x in c.rest(mut a)? { if x.n > 0 { return .Some(eval_col(e_ref(0, t_str()), x, a.env)?.text(0)) } }
+    .None
+}
+
+/// The keys a conflict is about.
+fn Tab.clash_keys(t: Tab, h: Clash) -> Vec<Con> fails { Err } {
+    let out: Vec<Con> = []
+    let own: Vec<str> = []
+    for n in h.cols { if own.find_index({ x => eq_ci(x, n) }) is .None { own.push(n.clone()) } }
+    for n in h.cols { if t.col(n) is .None {
+        if t.made_as(n) is .Some(_) { fail bind_err("Cannot specify a generated column as ON CONFLICT target") }
+        let all: Vec<str> = []
+        for x in t.cols { all.push(x.name.clone()) }
+        fail bind_err("Table \"${t.name}\" does not have a column with name \"${n.replace("\"", "\"\"")}\"${suggest_near("\nDid you mean", all, n)}")
+    } }
+    for k in t.rules() { if k.kind != "CHECK" && (h.cols.len() == 0 || (k.cols.len() == own.len() && h.cols.find_index({ n => !k.has(n) }) is .None)) && !(h.cols.len() > 0 && out.len() > 0) { out.push(k.clone()) } }
+    if out.len() == 0 { fail bind_err(if h.cols.len() > 0 { "The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT or INDEX" } else { "There are no UNIQUE/PRIMARY KEY constraints that refer to this table, specify ON CONFLICT columns manually" }) }
+    if h.update && out.len() > 1 { fail bind_err("Conflict target has to be provided for a DO UPDATE operation when the table has multiple UNIQUE/PRIMARY KEY constraints") }
+    out
+}
+
+/// Inserts those of `rows` whose key is free. Of rows with the same key the first one counts. `into` are the columns the statement
+/// gives. Returns how many rows are new or changed, which `seen` gets when somebody wants them.
+fn Conn.insert_over(mut c: Conn, cx: Cx, mut t: Tab, ch: Change, rows: Chunk, into: Vec<u64>, args: Vec<(str, Expr)>, threads: u64, mut seen: Vec<Chunk>) -> u64 needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let h = ch.clash[0].clone()
+    let keys = t.clash_keys(h)?
+    for k in keys { for d in t.cols { if d.ty.picky() && k.has(d.name) { fail unsupported("ON CONFLICT by the column \"${d.name}\", which has a COLLATE") } } }
+    if rows.n == 0 && !h.update { return 0 }
+    let own = cx.clone()
+    own.cat.tabs.push(c.aside(t, rows)?)
+    let last = own.cat.tabs.len() - 1
+    let new = own.cat.tabs[last].clone()
+    let items: Vec<str> = []
+    let types: Vec<Type> = []
+    for k in keys {
+        let a = t.key_sql(k, quote(NEW))
+        items.push("(SELECT ${quote(OLD)}.${quote(t.row_name())} FROM ${cx.sql(t)} AS ${quote(OLD)} WHERE ${same_key(t.key_sql(k, quote(OLD)), a)})")
+        items.push("CASE WHEN ${all_there(a)} THEN dense_rank() OVER (ORDER BY ${std.text.join(a, ", ")}) END")
+        types.push(t_big())
+        types.push(t_big())
+    }
+    let probe = own.clone()
+    let q = c.query(mut probe, "SELECT ${std.text.join(items, ", ")} FROM ${cx.sql(new)} AS ${quote(NEW)} ORDER BY ${quote(NEW)}.${quote(t.row_name())}", [])?
+    let x = merge_chunks(c.rest(mut q)?, types)
+    let found: Vec<Col> = []
+    for y in x.cols { found.push(y.clone().flat()) }
+    let taken: Vec<std.Set<i64>> = []
+    for _ in keys { taken.push(std.Set.new()) }
+    let changed: std.Set<i64> = std.Set.new()
+    let add: Vec<u32> = []
+    let change: Vec<u32> = []
+    for i in 0..rows.n {
+        let free = true
+        for j in 0..keys.len() {
+            if found[2 * j].is_ok(i) {
+                if free && h.update && changed.insert(found[2 * j].i[i]) { change.push(i.to_u32()) }
+                free = false
+            } else if found[2 * j + 1].is_ok(i) && taken[j].contains(found[2 * j + 1].i[i]) { free = false }
+        }
+        if !free { continue }
+        add.push(i.to_u32())
+        for j in 0..keys.len() { if found[2 * j + 1].is_ok(i) { let _ = taken[j].insert(found[2 * j + 1].i[i]) } }
+    }
+    let count = add.len()
+    // Mistakes in it count even when it has nothing to change.
+    if h.update {
+        // DuckDB makes a MERGE of it, and so what draws numbers does it for the new rows too.
+        let drawn = h.sets.find_index({ s => draws([if s.1 == "" { t.cols[t.col(s.0) ?? 0].dflt.clone() } else { s.1.clone() }]) }) is .Some(_)
+        let mine = change.clone()
+        if drawn {
+            for i in add { mine.push(i) }
+            std.slice.sort(mut mine)
+        }
+        own.cat.tabs[last] = c.aside(t, rows.take(mine))?
+        let called: view str = if ch.alias == "" { t.name } else { ch.alias }
+        let me = quote(called)
+        let u = Change { act: .Update, table: ch.table.clone(), alias: ch.alias.clone(), ret: ch.ret.clone(), sets: h.sets.clone() }
+        if h.whole { for i in into { if !keys[0].has(t.cols[i].name) { u.sets.push((t.cols[i].name.clone(), "excluded.${quote(t.cols[i].name)}")) } } }
+        // With nothing but the key in it a row stays as it is. A change that sets nothing would drop it.
+        let same = u.sets.len() == 0
+        if same { u.sets.push((keys[0].cols[0].clone(), "$me.${quote(keys[0].cols[0])}")) }
+        let row: Vec<str> = []
+        for d in t.cols { row.push("${quote(d.name)} := ${quote(d.name)}") }
+        // One column with the whole new row in it: a name alone means the row that is there.
+        u.from = "(SELECT struct_pack(${std.text.join(row, ", ")}) AS excluded FROM ${cx.sql(new)}) AS ${quote(NEW)}"
+        u.wher = same_key(t.key_sql(keys[0], me), t.key_sql(keys[0], "excluded"))
+        if drawn {
+            u.whens = [When { side: 0, cond: h.wher.clone(), act: .Update, sets: std.mem.take(mut u.sets) }, When { side: 1 }]
+            let from = seen.len()
+            count += c.merge(mut own, mut t, u, args, mut seen)?
+            // Without what became of each row.
+            for k in from..seen.len() { let _ = try seen[k].cols.pop() }
+        } else if h.wher != "" { u.wher = "${u.wher} AND (${h.wher})" }
+        if !drawn { count += if same && ch.ret == "" { change.len() } else { c.rewrite(mut own, mut t, u, args, mut seen)? } }
+    }
+    if add.len() > 0 {
+        let y = rows.take(add)
+        // What is left out may break any rule.
+        t.check(y)?
+        if ch.ret != "" { seen.push(y.clone()) }
+        t.add(move y, threads)?
+    }
+    count
+}
+/// Rows in a table of their own beside `t`, with its columns.
+fn Conn.aside(mut c: Conn, t: Tab, rows: Chunk) -> Tab needs { Mem, std.tasks.Tasks } fails { Err } {
+    let x = t.bare()
+    x.db = "temp"
+    x.name = "__new rows"
+    x.next = 0
+    x.cons = []
+    x.idx = []
+    x.made = []
+    x.id = Mem.fresh()
+    c.held.push(x.id)
+    x.add(rows.clone(), 1)?
+    x
+}

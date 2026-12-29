@@ -1,0 +1,700 @@
+namespace monodons
+
+// Turning subqueries into joins.
+
+/// Wraps `p` in a filter, splitting the condition so EXISTS and IN become semi and anti joins.
+pub fn filter_plan(mut cx: Cx, move p: Plan, move cond: Expr) -> Plan needs { Store } fails { Err } {
+    let parts: Vec<Expr> = []
+    conjuncts(move cond, mut parts)
+    let plain: Vec<Expr> = []
+    let subs: Vec<Expr> = []
+    // What can fail waits until the subqueries have dropped their rows.
+    let risky: Vec<Expr> = []
+    for e in move parts { if facts(e).sub { subs.push(move e) } else { plain.push(move e) } }
+    if subs.len() > 0 {
+        for e in move std.mem.take(mut plain) { if can_fail(e) || !only_overflows(e) || takes_next(e) { risky.push(move e) } else { plain.push(move e) } }
+    }
+    if plain.len() > 0 {
+        p = plan_1(.Filter, move p)
+        p.exprs = move plain
+    }
+    let rest: Vec<Expr> = []
+    for whole in subs {
+        // Only `true` keeps a row, so one of the two questions is enough.
+        let e = if whole.k == .Func && whole.name == "in_rows" { whole.kids[0].clone() } else if whole.k == .Func && whole.name == "not" && whole.kids[0].k == .Func && whole.kids[0].name == "in_rows" { typed(e_1("not", whole.kids[0].kids[1].clone()), t_bool()) } else { whole.clone() }
+        let neg = e.k == .Func && e.name == "not" && (e.kids[0].k == .Exists || e.kids[0].k == .InSub)
+        let q = if neg { e.kids[0].clone() } else { e.clone() }
+        if q.k != .Exists && q.k != .InSub || facts_in(q.kids).sub {
+            rest.push(e.clone())
+            continue
+        }
+        if semi_join(mut cx, mut p, q, neg)? { continue }
+        rest.push(e.clone())
+    }
+    if rest.len() > 0 {
+        p = lower_all(mut cx, move p, mut rest)?
+        p = plan_1(.Filter, move p)
+        p.exprs = move rest
+    }
+    if risky.len() > 0 {
+        p = plan_1(.Filter, move p)
+        p.exprs = move risky
+    }
+    p
+}
+/// In WHERE, a NULL from a correlated comparison drops the row before the next scalar reads it.
+/// Keep the order as written: even coalesce(a AND b, false) can need both answers.
+fn filters_first(cx: Cx, p: Plan, w: Expr) -> bool {
+    if w.k != .Func || w.name != "and" || w.kids.len() != 2 { return false }
+    let first = w.kids[0]
+    let next = w.kids[1]
+    if !null_if_either(first) || !null_if_either(next) { return false }
+    let .Some(i) = first.kids.find_index({ k => k.k == .Scalar && k.kids.len() > 0 }) else { return false }
+    let k = first.kids[1 - i]
+    // Widening this column cannot fail. Moving other casts could hide an earlier error.
+    if k.k != .Cast || k.ty.k != .Huge || k.kids[0].k != .Ref { return false }
+    let from = k.kids[0].ty.k
+    if from != .Int && from != .Dec || plan_takes(cx.subs[first.kids[i].idx]) { return false }
+    let .Some(j) = next.kids.find_index({ a => a.k == .Scalar && a.kids.len() > 0 }) else { return false }
+    let b = next.kids[1 - j]
+    (b.k == .Ref || b.k == .Const) && row_value(cx.subs[next.kids[j].idx]) && plain_input(p)
+}
+/// An earlier filter must not hide an error computing the input row itself.
+fn plain_input(p: Plan) -> bool {
+    if p.k == .Scan { return p.exprs.len() == 0 }
+    if p.k == .Values { return p.rows.all({ r => r.all({ e => e.k == .Const || bare_null(e) }) }) }
+    if p.k != .Join || p.mark || p.single || p.asof { return false }
+    for k in p.exprs { if k.k != .Ref { return false } }
+    for k in p.rkeys { if k.k != .Ref { return false } }
+    for e in p.cond { if !null_if_either(e) || !e.kids.all({ k => k.k == .Ref || k.k == .Const }) { return false } }
+    p.kids.all({ k => plain_input(k) })
+}
+/// A value computed from the outer row itself. A separate input or nested query can fail independently.
+fn row_value(p: Plan) -> bool {
+    if p.k != .Project || plan_takes(p) { return false }
+    let q = p.kids[0]
+    if q.k == .Single { return has_outer_in(p.exprs) }
+    if !always_one(q) || q.aggs.len() != 1 || !whole_agg(q.aggs[0]) || !has_outer(q.aggs[0]) { return false }
+    let f = q.kids[0]
+    if f.k != .Filter || f.exprs.len() != 1 || f.kids[0].k == .Join || !plain_input(f.kids[0]) { return false }
+    let on = f.exprs[0]
+    on.k == .Func && on.name == "=" && on.kids.any({ k => k.k == .Ref }) && on.kids.any({ k => k.k == .Outer })
+}
+fn facts_in(es: Vec<Expr>) -> Facts {
+    let f = Facts {}
+    gather_all(es, mut f)
+    f
+}
+
+/// What pulling correlation out of a subplan leaves: pairs that must be equal, and conditions over both sides.
+struct Pulled {
+    /// Expressions over the subplan's outer columns, and the output column each must equal.
+    outer: Vec<Expr> = []
+    inner: Vec<u64> = []
+    /// Conditions whose columns are the subplan's outputs, still reading outer columns.
+    rest: Vec<Expr> = []
+    /// Where nothing matches, an aggregate without keys still gives a row, and its pulled form none. Whoever asks makes up for it.
+    gaps: bool = false
+    /// The outer columns in `outer` have been put in their places already.
+    bound: bool = false
+    /// Whether to take apart, too, what is mostly faster when it looks up the rows of each key (`at_once`).
+    wide: bool = false
+}
+/// Whether this gives exactly one row whatever it reads.
+fn always_one(p: Plan) -> bool { p.k == .Agg && p.exprs.len() == 0 && p.sets.len() == 0 }
+/// The same where the row is of nulls when there was nothing to read, so that it is as good as none for a comparison.
+fn null_of_none(p: Plan) -> bool {
+    if p.k == .Project {
+        for e in p.exprs { if e.k != .Ref { return false } }
+        return null_of_none(p.kids[0])
+    }
+    if !always_one(p) { return false }
+    for a in p.aggs { if a.name != "max" && a.name != "min" && a.name != "sum" && a.name != "avg" && a.name != "first" && a.name != "last" && a.name != "any_value" { return false } }
+    true
+}
+
+fn has_outer(e: Expr) -> bool { facts(e).outers.len() > 0 }
+fn has_outer_in(es: Vec<Expr>) -> bool { facts_in(es).outers.len() > 0 }
+
+/// Rewrites a correlated plan into one without outer columns. `.None` when its shape needs row-by-row evaluation.
+fn pull(move p: Plan, mut out: Pulled) -> Option<Plan> fails { Err } {
+    if !plan_has_outer(p) { return .Some(p) }
+    let gaps = out.gaps
+    out.gaps = false
+    match p.k {
+        .Filter => {
+            let kid = pull((try p.kids.pop()).ok() ?? Plan { k: .Single }, mut out)?
+            let .Some(c) = kid else { return .None }
+            let keep: Vec<Expr> = []
+            let width = c.width()
+            let extra: Vec<Expr> = []
+            for e in p.exprs {
+                if !has_outer(e) {
+                    keep.push(e.clone())
+                    continue
+                }
+                if e.k == .Func && e.name == "=" {
+                    let a = facts(e.kids[0])
+                    let b = facts(e.kids[1])
+                    let l = a.outers.len() > 0 && a.refs.len() == 0 && b.outers.len() == 0
+                    let r = b.outers.len() > 0 && b.refs.len() == 0 && a.outers.len() == 0
+                    if (l || r) && !a.sub && !b.sub {
+                        let o = if l { e.kids[0].clone() } else { e.kids[1].clone() }
+                        let i = if l { e.kids[1].clone() } else { e.kids[0].clone() }
+                        out.outer.push(move o)
+                        if i.k == .Ref { out.inner.push(i.idx) } else {
+                            out.inner.push(width + extra.len())
+                            extra.push(move i)
+                        }
+                        continue
+                    }
+                }
+                if facts(e).sub { return .None }
+                out.rest.push(e.clone())
+            }
+            let r = move c
+            if keep.len() > 0 {
+                r = plan_1(.Filter, move r)
+                r.exprs = move keep
+            }
+            if extra.len() > 0 {
+                let q = plan_1(.Project, move r)
+                for i in 0..width { q.exprs.push(e_ref(i, q.fields[i].ty)) }
+                for x in extra {
+                    q.fields.push(anon(x.ty))
+                    q.exprs.push(x.clone())
+                }
+                r = move q
+            }
+            .Some(r)
+        }
+        .Project => {
+            for e in p.exprs { if has_outer(e) { return .None } }
+            out.gaps = gaps
+            let kid = pull((try p.kids.pop()).ok() ?? Plan { k: .Single }, mut out)?
+            let .Some(c) = kid else { return .None }
+            // Columns the pulled conditions read have to come through.
+            let at: Vec<u64> = Vec.filled(c.width(), 0)
+            let need: Vec<u64> = out.inner.clone()
+            for e in out.rest { for r in facts(e).refs { need.push(r) } }
+            for n in need {
+                let pos = p.exprs.len()
+                for i in 0..p.exprs.len() { if p.exprs[i].k == .Ref && p.exprs[i].idx == n { pos = i } }
+                if pos == p.exprs.len() {
+                    p.exprs.push(e_ref(n, c.fields[n].ty))
+                    p.fields.push(anon(c.fields[n].ty))
+                }
+                at[n] = pos
+            }
+            for i in mut out.inner { i = at[i] }
+            remap_all(mut out.rest, at)
+            p.kids.push(move c)
+            .Some(p)
+        }
+        .Agg => {
+            if p.sets.len() > 0 || always_one(p) && !gaps { return .None }
+            for e in p.exprs { if has_outer(e) { return .None } }
+            for e in p.aggs { if has_outer(e) { return .None } }
+            let kid = pull((try p.kids.pop()).ok() ?? Plan { k: .Single }, mut out)?
+            let .Some(c) = kid else { return .None }
+            if out.rest.len() > 0 { return .None }
+            // The correlated columns become extra group keys, after the existing outputs.
+            let nk = p.exprs.len()
+            let na = p.aggs.len()
+            let fields = p.fields.clone()
+            let q = Plan { k: .Agg, exprs: p.exprs.clone(), aggs: p.aggs.clone() }
+            for k in 0..nk { q.fields.push(fields[k].clone()) }
+            for i in out.inner {
+                q.exprs.push(e_ref(i, c.fields[i].ty))
+                q.fields.push(anon(c.fields[i].ty))
+            }
+            let ni = out.inner.len()
+            for k in 0..na { q.fields.push(fields[nk + k].clone()) }
+            q.kids.push(move c)
+            // Put the columns back in the order the parent expects.
+            let r = plan_1(.Project, move q)
+            r.fields = move fields
+            for k in 0..nk { r.exprs.push(e_ref(k, r.fields[k].ty)) }
+            for k in 0..na { r.exprs.push(e_ref(nk + ni + k, r.fields[nk + k].ty)) }
+            for k in 0..ni {
+                let f = r.kids[0].fields[nk + k].clone()
+                r.exprs.push(e_ref(nk + k, f.ty))
+                r.fields.push(move f)
+                out.inner[k] = nk + na + k
+            }
+            .Some(r)
+        }
+        .Join if (p.jk == .Semi || p.jk == .Anti || p.mark) && !p.asof && !p.single => {
+            // Whether a left row stays, or what its mark is, does not depend on what other left rows there are.
+            if has_outer_in(p.exprs) || has_outer_in(p.rkeys) || has_outer_in(p.cond) || plan_has_outer(p.kids[1]) { return .None }
+            let r = (try p.kids.pop()).ok() ?? Plan { k: .Single }
+            let l0 = (try p.kids.pop()).ok() ?? Plan { k: .Single }
+            let lw = l0.width()
+            let lp = pull(move l0, mut out)?
+            let .Some(l) = lp else { return .None }
+            let w = l.width()
+            let m = identity(lw)
+            for i in 0..r.width() { m.push(w + i) }
+            remap_all(mut p.cond, m)
+            let flag = p.fields[p.width() - 1].clone()
+            p.fields = l.fields.clone()
+            p.kids.push(move l)
+            p.kids.push(move r)
+            if !p.mark { return .Some(p) }
+            // The mark comes after the left side, which may have grown, and before what was added to that.
+            p.fields.push(move flag)
+            let back = plan_1(.Project, move p)
+            let all = std.mem.take(mut back.fields)
+            let order = identity(lw)
+            order.push(w)
+            for i in lw..w { order.push(i) }
+            let at: Vec<u64> = Vec.filled(w + 1, 0)
+            for i in 0..order.len() {
+                at[order[i]] = i
+                back.exprs.push(e_ref(order[i], all[order[i]].ty))
+                back.fields.push(all[order[i]].clone())
+            }
+            for i in mut out.inner { i = at[i] }
+            remap_all(mut out.rest, at)
+            .Some(back)
+        }
+        .Join => {
+            if p.jk != .Inner && p.jk != .Cross && p.jk != .Left || p.asof || p.mark || p.single { return .None }
+            for e in p.cond { if has_outer(e) && p.jk == .Left { return .None } }
+            // The keys are those of a subquery further in, which may read what this one stands in.
+            for e in p.exprs { if has_outer(e) { return .None } }
+            if p.jk == .Left && plan_has_outer(p.kids[1]) { return .None }
+            let r0 = (try p.kids.pop()).ok() ?? Plan { k: .Single }
+            let l0 = (try p.kids.pop()).ok() ?? Plan { k: .Single }
+            let lw = l0.width()
+            let a = Pulled { wide: out.wide }
+            let b = Pulled { wide: out.wide }
+            let lp = pull(move l0, mut a)?
+            let .Some(l) = lp else { return .None }
+            let rp = pull(move r0, mut b)?
+            let .Some(r) = rp else { return .None }
+            // The left side may have grown: outputs are left, right, then whatever was added.
+            let grown = l.width() - lw
+            let rw = p.width() - lw
+            let m = identity(lw)
+            for i in 0..rw { m.push(l.width() + i) }
+            let cond = p.cond.clone()
+            remap_all(mut cond, m)
+            let q = join_plans(move l, move r, p.jk)
+            q.exprs = p.exprs.clone()
+            q.rkeys = p.rkeys.clone()
+            let still: Vec<Expr> = []
+            for e in cond { if has_outer(e) { out.rest.push(e.clone()) } else { still.push(e.clone()) } }
+            q.cond = move still
+            // Restore the original column order in front.
+            let back = plan_1(.Project, move q)
+            let all = std.mem.take(mut back.fields)
+            let pos: Vec<u64> = Vec.filled(all.len(), 0)
+            for i in 0..lw + rw {
+                pos[m[i]] = i
+                back.exprs.push(e_ref(m[i], all[m[i]].ty))
+                back.fields.push(p.fields[i].clone())
+            }
+            for i in 0..all.len() {
+                if (i >= lw && i < lw + grown) || i >= lw + grown + rw {
+                    pos[i] = back.exprs.len()
+                    back.exprs.push(e_ref(i, all[i].ty))
+                    back.fields.push(anon(all[i].ty))
+                }
+            }
+            for i in 0..a.outer.len() {
+                out.outer.push(a.outer[i].clone())
+                out.inner.push(pos[a.inner[i]])
+            }
+            for i in 0..b.outer.len() {
+                out.outer.push(b.outer[i].clone())
+                out.inner.push(pos[lw + grown + b.inner[i]])
+            }
+            remap_all(mut out.rest, pos)
+            for e in a.rest {
+                let x = e.clone()
+                remap(mut x, pos)
+                out.rest.push(move x)
+            }
+            let sh: Vec<u64> = []
+            for i in 0..all.len() - lw - grown { sh.push(pos[lw + grown + i]) }
+            for e in b.rest {
+                let x = e.clone()
+                remap(mut x, sh)
+                out.rest.push(move x)
+            }
+            .Some(back)
+        }
+        .Distinct => {
+            if !whole_rows(p) { return .None }
+            let kid = pull((try p.kids.pop()).ok() ?? Plan { k: .Single }, mut out)?
+            let .Some(c) = kid else { return .None }
+            if out.rest.len() > 0 { return .None }
+            let q = plan_1(.Distinct, move c)
+            for i in 0..q.width() { q.exprs.push(e_ref(i, q.fields[i].ty)) }
+            .Some(q)
+        }
+        .Sort => {
+            for s in p.sorts { if has_outer(s.e) { return .None } }
+            let kid = pull((try p.kids.pop()).ok() ?? Plan { k: .Single }, mut out)?
+            let .Some(c) = kid else { return .None }
+            let q = plan_1(.Sort, move c)
+            q.sorts = move p.sorts
+            .Some(q)
+        }
+        .Limit => {
+            let one = p.limit == 1 && p.offset == 0
+            if !one && !out.wide || p.fail != "" { return .None }
+            let kid = pull((try p.kids.pop()).ok() ?? Plan { k: .Single }, mut out)?
+            let .Some(c) = kid else { return .None }
+            if out.rest.len() > 0 { return .None }
+            if !one {
+                // The rows of each key are numbered as they come.
+                let w = c.width()
+                let n = typed(e_func("row_number", []), t_big())
+                n.x.push(Ext { over: true, part: inner_refs(out, c) })
+                let r = plan_1(.Window, move c)
+                r.exprs.push(move n)
+                r.fields.push(anon(t_big()))
+                let f = plan_1(.Filter, move r)
+                f.exprs.push(typed(e_2(">", e_ref(w, t_big()), e_const_i(p.offset)), t_bool()))
+                if p.limit >= 0 { f.exprs.push(typed(e_2("<=", e_ref(w, t_big()), e_const_i(p.offset + p.limit)), t_bool())) }
+                return .Some(only_columns(move f, identity(w)))
+            }
+            // One row for each outer row: the first per correlated key.
+            let q = plan_1(.Distinct, move c)
+            for i in out.inner { q.exprs.push(e_ref(i, q.fields[i].ty)) }
+            .Some(q)
+        }
+        .Window if out.wide && !has_outer_in(p.exprs) => {
+            let kid = pull((try p.kids.pop()).ok() ?? Plan { k: .Single }, mut out)?
+            let .Some(c) = kid else { return .None }
+            if out.rest.len() > 0 { return .None }
+            let part = inner_refs(out, c)
+            for e in mut p.exprs { for x in mut e.x { for y in part { x.part.push(y.clone()) } } }
+            // What the rows have more now goes behind the windows' columns.
+            let w = c.width()
+            let more = p.exprs.len()
+            let was = p.width() - more
+            let fields = c.fields.clone()
+            for i in 0..more { fields.push(p.fields[was + i].clone()) }
+            p.fields = move fields
+            p.kids.push(move c)
+            let order = identity(was)
+            for i in 0..more { order.push(w + i) }
+            for i in was..w { order.push(i) }
+            for i in mut out.inner { if i >= was { i += more } }
+            .Some(only_columns(move p, order))
+        }
+        .SetOp if out.wide && p.setop == .Union && p.all => {
+            // Both sides have to ask for the same.
+            let b = Pulled { wide: true }
+            let r0 = (try p.kids.pop()).ok() ?? Plan { k: .Single }
+            let l0 = (try p.kids.pop()).ok() ?? Plan { k: .Single }
+            let w = p.width()
+            let lp = pull(move l0, mut out)?
+            let .Some(l) = lp else { return .None }
+            let rp = pull(move r0, mut b)?
+            let .Some(r) = rp else { return .None }
+            if out.rest.len() + b.rest.len() > 0 || out.outer.len() != b.outer.len() { return .None }
+            let left = identity(w)
+            let right = identity(w)
+            // One side may ask the same twice, `a = o.x AND b = o.x`: each of its conditions has one of its own on the other.
+            let free = identity(b.outer.len())
+            for i in 0..out.outer.len() {
+                let .Some(j) = free.find_index({ k => same_expr(b.outer[k], out.outer[i]) }) else { return .None }
+                let k = (try free.remove(j)).ok() ?? 0
+                if !l.fields[out.inner[i]].ty.same(r.fields[b.inner[k]].ty) { return .None }
+                left.push(out.inner[i])
+                right.push(b.inner[k])
+                out.inner[i] = w + i
+            }
+            let fields = p.fields.clone()
+            for i in w..left.len() { fields.push(anon(l.fields[left[i]].ty)) }
+            p.fields = move fields
+            p.kids = [only_columns(move l, left), only_columns(move r, right)]
+            .Some(p)
+        }
+        _ => .None,
+    }
+}
+fn inner_refs(o: Pulled, c: Plan) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    for i in o.inner { out.push(e_ref(i, c.fields[i].ty)) }
+    out
+}
+
+/// Drops what cannot change whether a subquery has rows.
+fn for_exists(move p: Plan) -> Plan {
+    let q = move p
+    loop {
+        let drop = q.k == .Sort || (q.k == .Limit && q.limit != 0 && q.offset == 0) || (q.k == .Project && !facts_in(q.exprs).unnest) || q.k == .Distinct
+        if !drop || q.kids.len() == 0 { return q }
+        q = (try q.kids.pop()).ok() ?? Plan { k: .Single }
+    }
+}
+
+fn keyed_join(move l: Plan, move r: Plan, jk: JK, o: Pulled, args: Vec<Expr>) -> Plan {
+    let lw = l.width()
+    let p = join_plans(move l, move r, jk)
+    for i in 0..o.outer.len() {
+        let e = o.outer[i].clone()
+        if !o.bound { bind_outer(mut e, args) }
+        p.exprs.push(move e)
+        p.rkeys.push(e_ref(o.inner[i], p.kids[1].fields[o.inner[i]].ty))
+    }
+    let m = shifted(p.kids[1].width(), lw)
+    for e in o.rest {
+        let x = e.clone()
+        remap(mut x, m)
+        bind_outer(mut x, args)
+        p.cond.push(move x)
+    }
+    p
+}
+
+/// Tries to express `[NOT] EXISTS` or `[NOT] IN` as a semi or anti join on `p`.
+fn semi_join(mut cx: Cx, mut p: Plan, q: Expr, neg: bool) -> bool fails { Err } {
+    let sub = cx.subs[q.idx].clone()
+    let n = if q.k == .InSub { 1u64 } else { 0u64 }
+    let args: Vec<Expr> = []
+    for i in n..q.kids.len() { args.push(q.kids[i].clone()) }
+    if q.k == .InSub && neg && args.len() > 0 { return false }
+    let o = Pulled { gaps: q.k == .InSub && null_of_none(sub) }
+    let s = if q.k == .Exists { for_exists(move sub) } else { sub }
+    if q.k == .Exists && always_one(s) {
+        if neg {
+            p = plan_1(.Filter, std.mem.replace(mut p, Plan { k: .Single }))
+            p.exprs.push(e_bool(false))
+        }
+        return true
+    }
+    let r = pull(move s, mut o)?
+    let .Some(inner) = r else { return false }
+    if q.k == .Exists && o.outer.len() == 0 && o.rest.len() == 0 {
+        // Uncorrelated: one row answers for the whole query.
+        inner = plan_1(.Limit, move inner)
+        inner.limit = 1
+    }
+    if q.k == .InSub {
+        o.outer.push(q.kids[0].clone())
+        o.inner.push(0)
+        // The IN operand reads this query, not the subquery's outer columns.
+        for i in 0..o.outer.len() - 1 { bind_outer(mut o.outer[i], args) }
+        o.bound = true
+    }
+    let l = std.mem.replace(mut p, Plan { k: .Single })
+    let j = keyed_join(move l, move inner, if neg { JK.Anti } else { JK.Semi }, o, args)
+    j.null_aware = q.k == .InSub && neg
+    p = move j
+    true
+}
+/// Replaces every subquery in `es` by a column joined onto `p`.
+pub fn lower_all(mut cx: Cx, move p: Plan, mut es: Vec<Expr>) -> Plan needs { Store } fails { Err } {
+    let q = move p
+    for e in mut es { if facts(e).sub { lower_in(mut cx, mut q, mut e)? } }
+    q
+}
+fn lower_in(mut cx: Cx, mut p: Plan, mut e: Expr) needs { Store } fails { Err } {
+    for k in mut e.kids { lower_in(mut cx, mut p, mut k)? }
+    for x in mut e.x {
+        for k in mut x.filter { lower_in(mut cx, mut p, mut k)? }
+        for k in mut x.part { lower_in(mut cx, mut p, mut k)? }
+        for s in mut x.order { lower_in(mut cx, mut p, mut s.e)? }
+        for s in mut x.worder { lower_in(mut cx, mut p, mut s.e)? }
+        for k in mut x.lo_e { lower_in(mut cx, mut p, mut k)? }
+        for k in mut x.hi_e { lower_in(mut cx, mut p, mut k)? }
+    }
+    if e.k != .Scalar && e.k != .Exists && e.k != .InSub { return }
+    let r = lower_one(mut cx, mut p, e)?
+    r.alias = e.alias.clone()
+    e = move r
+}
+
+fn count_star() -> Expr { typed(e_func("count_star", []), t_big()) }
+
+fn lower_one(mut cx: Cx, mut p: Plan, e: Expr) -> Expr fails { Err } {
+    let sub = cx.subs[e.idx].clone()
+    let n = if e.k == .InSub { 1u64 } else { 0u64 }
+    let args: Vec<Expr> = []
+    for i in n..e.kids.len() { args.push(e.kids[i].clone()) }
+    let w = p.width()
+    if e.k == .Scalar && e.name == "array" {
+        // Collect the rows into a list, empty when there are none.
+        let ty = sub.fields[0].ty.clone()
+        let a = plan_1(.Agg, move sub)
+        let l = typed(e_1("list", e_ref(0, ty)), t_list(ty.clone()))
+        a.fields = []
+        a.fields.push(anon(l.ty))
+        a.aggs.push(move l)
+        sub = move a
+        let v = attach_scalar(mut cx, mut p, move sub, args)?
+        let none = typed(e_func("list_value", []), t_list(ty.clone()))
+        return typed(e_2("coalesce", move v, move none), t_list(ty.clone()))
+    }
+    if e.k == .Scalar { return attach_scalar(mut cx, mut p, move sub, args)? }
+    if e.k == .Exists {
+        let s = for_exists(sub.clone())
+        if always_one(s) { return e_bool(true) }
+        let o = Pulled {}
+        if args.len() > 0 && pull(move s, mut o)? is .Some(inner) {
+            let l = std.mem.replace(mut p, Plan { k: .Single })
+            let j = keyed_join(move l, inner.clone(), .Left, o, args)
+            return mark_join(mut p, move j, w)
+        }
+        let a = plan_1(.Agg, for_exists(move sub))
+        a.fields = []
+        a.fields.push(anon(t_big()))
+        a.aggs.push(count_star())
+        let v = attach_scalar(mut cx, mut p, move a, args)?
+        return typed(e_2(">", move v, e_const_i(0)), t_bool())
+    }
+    if args.len() == 0 {
+        let l = std.mem.replace(mut p, Plan { k: .Single })
+        let j = join_plans(move l, move sub, .Left)
+        j.exprs.push(e.kids[0].clone())
+        j.rkeys.push(e_ref(0, j.kids[1].fields[0].ty))
+        j.null_aware = true
+        return mark_join(mut p, move j, w)
+    }
+    let lhs = e.kids[0].clone()
+    if in_by_keys(mut cx, mut p, sub, lhs, args)? is .Some(r) { return r }
+    // A correlated IN: evaluate it for each distinct outer row as a mark over the subquery's rows.
+    let ty = sub.fields[0].ty.clone()
+    let at = args.len()
+    let eq = typed(e_2("=", e_ref(0, ty), Expr { k: .Outer, idx: at, ty: ty.clone() }), t_bool())
+    let a = plan_1(.Agg, move sub)
+    a.fields = []
+    a.fields.push(anon(t_bool()))
+    a.fields.push(anon(t_big()))
+    a.fields.push(anon(t_big()))
+    a.aggs.push(typed(e_1("bool_or", eq.clone()), t_bool()))
+    a.aggs.push(count_star())
+    a.aggs.push(typed(e_1("count", move eq), t_big()))
+    let c = e_of(.Case)
+    c.kids.push(e_ref(0, t_bool()))
+    c.kids.push(e_bool(true))
+    c.kids.push(typed(e_2("=", e_ref(1, t_big()), e_ref(2, t_big())), t_bool()))
+    c.kids.push(e_bool(false))
+    c.kids.push(typed_null(t_bool()))
+    let pr = plan_1(.Project, move a)
+    pr.fields = []
+    pr.fields.push(anon(t_bool()))
+    pr.exprs.push(typed(move c, t_bool()))
+    args.push(move lhs)
+    attach_scalar(mut cx, mut p, move pr, args)?
+}
+/// A correlated IN whose outer columns only have to equal something: whether there is such a row is a mark, and where there is none, how many rows
+/// the subquery has for them and how many are no nulls says whether it is false or unknown.
+fn in_by_keys(mut cx: Cx, mut p: Plan, sub: Plan, lhs: Expr, args: Vec<Expr>) -> Option<Expr> fails { Err } {
+    let o = Pulled { wide: true }
+    if null_of_none(sub) || facts(lhs).volatile { return .None }
+    let .Some(inner) = pull(sub.clone(), mut o)? else { return .None }
+    if o.rest.len() > 0 || o.outer.len() == 0 { return .None }
+    let w = p.width()
+    let ty = sub.fields[0].ty.clone()
+    for i in 0..o.outer.len() { bind_outer(mut o.outer[i], args) }
+    o.bound = true
+    o.outer.push(lhs.clone())
+    o.inner.push(0)
+    let l = std.mem.replace(mut p, Plan { k: .Single })
+    let j = keyed_join(move l, move inner, .Left, o, args)
+    let hit = mark_join(mut p, move j, w)
+    let a = plan_1(.Agg, sub.clone())
+    a.fields = [anon(t_big()), anon(t_big())]
+    a.aggs.push(count_star())
+    a.aggs.push(typed(e_1("count", e_ref(0, ty)), t_big()))
+    let q = plan_1(.Project, move a)
+    q.fields = [anon(t_big())]
+    // 0 where there are no rows, 1 where none of them is null, and 2.
+    let c = e_of(.Case)
+    c.kids.push(typed(e_2("=", e_ref(0, t_big()), e_const_i(0)), t_bool()))
+    c.kids.push(e_const_i(0))
+    c.kids.push(typed(e_2("=", e_ref(0, t_big()), e_ref(1, t_big())), t_bool()))
+    c.kids.push(e_const_i(1))
+    c.kids.push(e_const_i(2))
+    q.exprs.push(typed(move c, t_big()))
+    let kind = attach_scalar(mut cx, mut p, move q, args)?
+    let r = e_of(.Case)
+    r.kids.push(move hit)
+    r.kids.push(e_bool(true))
+    r.kids.push(typed(e_2("=", kind.clone(), e_const_i(0)), t_bool()))
+    r.kids.push(e_bool(false))
+    r.kids.push(typed(e_2("or", typed(e_1("isnull", lhs.clone()), t_bool()), typed(e_2("=", move kind, e_const_i(2)), t_bool())), t_bool()))
+    r.kids.push(typed_null(t_bool()))
+    r.kids.push(e_bool(false))
+    .Some(typed(move r, t_bool()))
+}
+fn e_const_i(x: i64) -> Expr {
+    let c = Col.new(t_big())
+    c.push_i(x)
+    e_const(move c)
+}
+fn typed_null(ty: Type) -> Expr {
+    let c = Col.new(ty)
+    c.push_null()
+    e_const(move c)
+}
+
+fn mark_join(mut p: Plan, move j: Plan, w: u64) -> Expr {
+    j.mark = true
+    j.fields.truncate(w)
+    j.fields.push(anon(t_bool()))
+    p = move j
+    e_ref(w, t_bool())
+}
+
+/// Adds a one-row-per-outer-row subquery's value as a column of `p` and returns an expression for it.
+fn attach_scalar(mut cx: Cx, mut p: Plan, move sub: Plan, args: Vec<Expr>) -> Expr fails { Err } {
+    let w = p.width()
+    let ty = sub.fields[0].ty.clone()
+    if args.len() == 0 {
+        let l = std.mem.replace(mut p, Plan { k: .Single })
+        let j = join_plans(move l, move sub, .Left)
+        j.single = true
+        p = move j
+        return e_ref(w, ty)
+    }
+    // Over a plain aggregate, an outer row with no matching rows still gets the aggregate of nothing.
+    let post = e_ref(0, ty)
+    let core = sub.clone()
+    while core.k == .Project && core.kids[0].k != .Scan {
+        let f = facts_in(core.exprs)
+        if f.sub || swells(post, core.exprs) { break }
+        inline_refs(mut post, core.exprs)
+        core = (try core.kids.pop()).ok() ?? Plan { k: .Single }
+    }
+    if always_one(core) {
+        // What is above it would run for each of the values that it reads from outside.
+        let o = Pulled { gaps: true, wide: has_outer(post) }
+        let aggs = core.aggs.clone()
+        if pull(core.clone(), mut o)? is .Some(inner) {
+            let l = std.mem.replace(mut p, Plan { k: .Single })
+            p = keyed_join(move l, inner.clone(), .Left, o, args)
+            let vals: Vec<Expr> = []
+            for i in 0..aggs.len() {
+                vals.push(of_nothing(aggs[i], e_ref(w + i, aggs[i].ty)))
+            }
+            inline_refs(mut post, vals)
+            bind_outer(mut post, args)
+            return post
+        }
+    } else {
+        let o = Pulled {}
+        if pull(sub.clone(), mut o)? is .Some(inner) {
+            let l = std.mem.replace(mut p, Plan { k: .Single })
+            p = keyed_join(move l, inner.clone(), .Left, o, args)
+            p.single = true
+            return e_ref(w, ty)
+        }
+    }
+    let l = std.mem.replace(mut p, Plan { k: .Single })
+    let a = plan_1(.Apply, move l)
+    a.fields.push(anon(ty))
+    a.exprs = args.clone()
+    cx.subs.push(move sub)
+    a.id = cx.subs.len() - 1
+    a.outer = true
+    p = move a
+    e_ref(w, ty)
+}

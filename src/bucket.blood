@@ -1,0 +1,162 @@
+namespace monodons
+
+// Which files of a bucket a pattern stands for. A bucket has no directories, only names with slashes in them, of which it lists a
+// thousand at a time: all that begin with something, or those up to the next slash.
+
+const BUCKETS: [str; 6] = ["s3://", "s3a://", "s3n://", "gs://", "gcs://", "r2://"]
+/// The part of a path that says which bucket it is about, as in `s3://name`, or nothing.
+fn bucket_of(path: str) -> Option<str> {
+    for b in BUCKETS { if path.starts_with(b) {
+        let s: [u8] = path
+        let end = b.len()
+        while end < s.len && s[end] != '/' { end += 1 }
+        return .Some(path[0..end].clone())
+    } }
+    .None
+}
+
+fn query_text(s: [u8]) -> str {
+    let out = ""
+    let digits: [u8] = "0123456789ABCDEF"
+    for c in s { if c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' || c == '_' || c == '.' || c == '~' { out.push_byte(c) } else {
+        out.push_byte('%')
+        out.push_byte(digits[(c >> 4).to_u64()])
+        out.push_byte(digits[(c & 15).to_u64()])
+    } }
+    out
+}
+/// What is asked of a bucket, its parts in the order they are signed in.
+fn list_query(prefix: str, deep: bool, token: str) -> str {
+    let from = if token == "" { "" } else { "continuation-token=${query_text(token)}&" }
+    "$from${if deep { "" } else { "delimiter=%2F&" }}encoding-type=url&list-type=2&prefix=${query_text(prefix)}"
+}
+fn text_between(s: str, a: str, b: str) -> Option<str> {
+    let .Ok(x) = (try std.text.split_once(s, a)) else { return .None }
+    let .Ok(y) = (try std.text.split_once(x.after, b)) else { return .None }
+    .Some(y.before.clone())
+}
+/// A name as it is, from how it stands in a list: percent-encoded if the bucket does that, or else like any text in XML.
+fn listed_name(s: str, coded: bool) -> str {
+    if !coded {
+        let t = s.clone()
+        for (a, b) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"), ("&#34;", "\""), ("&#13;", "\r"), ("&#xD;", "\r"), ("&#10;", "\n"), ("&amp;", "&")] { t = std.text.replace(t, a, b) }
+        return t
+    }
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '%' && i + 2 < b.len && hex_digit(b[i + 1]) is .Some(x) && hex_digit(b[i + 2]) is .Some(y) {
+            out.push(x * 16 + y)
+            i += 3
+            continue
+        }
+        out.push(if b[i] == '+' { ' ' } else { b[i] })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A part of a list: names of files, names up to the next slash, and what to ask for the rest with, if there is more.
+struct Listed { files: Vec<str> = [], dirs: Vec<str> = [], next: str = "" }
+fn read_listed(bucket: str, x: str) -> Listed fails { Err } {
+    if !x.contains("</ListBucketResult>") && !x.contains("<ListBucketResult") { fail Err { kind: "IO", msg: "Cannot list the files of \"$bucket\": this is no bucket" } }
+    if !x.contains("</ListBucketResult>") { fail Err { kind: "IO", msg: "Cannot list the files of \"$bucket\": the list is cut short" } }
+    let coded = x.contains("<EncodingType>url</EncodingType>")
+    let out = Listed {}
+    let parts = std.text.split(x, "<Contents>")
+    for i in 1..parts.len() { if text_between(parts[i], "<Key>", "</Key>") is .Some(k) { out.files.push(listed_name(k, coded)) } }
+    let dirs = std.text.split(x, "<CommonPrefixes>")
+    for i in 1..dirs.len() { if text_between(dirs[i], "<Prefix>", "</Prefix>") is .Some(k) { out.dirs.push(listed_name(k, coded)) } }
+    if x.contains("<IsTruncated>true</IsTruncated>") {
+        out.next = listed_name(text_between(x, "<NextContinuationToken>", "</NextContinuationToken>") ?? "", false)
+        if out.next == "" { fail Err { kind: "IO", msg: "Cannot list the files of \"$bucket\": it says there are more, but not how to get them" } }
+    }
+    out
+}
+/// All that begins with `prefix`, or the same up to the next slash.
+fn list_all(bucket: str, prefix: str, deep: bool, move first: Option<Listed>) -> Listed needs { Store } fails { Err } {
+    let all = first ?? read_listed(bucket, Store.page(bucket, list_query(prefix, deep, ""))?)?
+    while all.next != "" {
+        let more = read_listed(bucket, Store.page(bucket, list_query(prefix, deep, all.next))?)?
+        if more.next == all.next { fail Err { kind: "IO", msg: "Cannot list the files of \"$bucket\": the list goes in circles" } }
+        all.next = more.next.clone()
+        for f in move more.files { all.files.push(move f) }
+        for d in move more.dirs { all.dirs.push(move d) }
+    }
+    all
+}
+/// What a pattern begins with before its first sign that stands for something else.
+fn plain_start(p: str) -> str {
+    let b: [u8] = p
+    for i in 0..b.len { if b[i] == '*' || b[i] == '?' || b[i] == '[' { return p[0..i].clone() } }
+    p.clone()
+}
+/// Whether the parts of a name match those of a pattern, in which `**` stands for any number of them.
+fn parts_match(name: Vec<str>, from: u64, pat: Vec<str>, at: u64) -> bool {
+    if at == pat.len() { return from == name.len() }
+    if pat[at] == "**" {
+        if at + 1 == pat.len() { return from < name.len() }
+        for i in from..name.len() { if parts_match(name, i, pat, at + 1) { return true } }
+        return false
+    }
+    from < name.len() && glob(name[from], pat[at]) && parts_match(name, from + 1, pat, at + 1)
+}
+fn names_after(s: str, from: u64) -> Vec<str> { std.text.split(s[from..s.len()].clone(), "/") }
+/// More directories than this are not looked through one by one.
+const MANY_DIRS: u64 = 256
+
+/// The files of a bucket that a pattern stands for, by name.
+fn bucket_files(given: str) -> Vec<str> needs { Store } fails { Err } {
+    let bucket = bucket_of(given) ?? ""
+    if has_glob(bucket) { fail unsupported("a pattern for the name of a bucket") }
+    let key = if given.len() > bucket.len() { given[bucket.len() + 1..given.len()].clone() } else { "" }
+    let parts = key.split("/")
+    let g: u64 = 0
+    while g + 1 < parts.len() && !has_glob(parts[g]) { g += 1 }
+    let start = if g == 0 { "" } else { "${std.text.join(parts[0..g].to_vec(), "/")}/" }
+    let left = parts[g..].to_vec()
+    // Most often a single answer has all of it, however many directories there are.
+    let near = left.len() == 1 && left[0] != "**"
+    let prefix = "$start${plain_start(left[0])}"
+    let first = read_listed(bucket, Store.page(bucket, list_query(prefix, !near, ""))?)?
+    let found: Vec<str> = []
+    let all: Option<Listed> = .None
+    if near || first.next == "" || left[0] == "**" { all = .Some(list_all(bucket, prefix, !near, .Some(move first))?) } else {
+        let dirs: Vec<str> = [start.clone()]
+        for i in 0..left.len() {
+            let p = left[i]
+            let last = i + 1 == left.len()
+            if p == "**" || dirs.len() > MANY_DIRS {
+                // The names below these have to be looked at one by one.
+                let whole: Vec<str> = dirs.clone()
+                if dirs.len() > MANY_DIRS { whole = [start.clone()] }
+                let pat = if dirs.len() > MANY_DIRS { left.clone() } else { left[i..].to_vec() }
+                for d in whole { Store.ask_page(bucket, list_query(d, true, "")) }
+                for d in whole { for f in list_all(bucket, d, true, .None)?.files { if parts_match(names_after(f, d.len()), 0, pat, 0) { found.push(f.clone()) } } }
+                break
+            }
+            if !last && !has_glob(p) {
+                for d in mut dirs { d = "$d$p/" }
+                continue
+            }
+            let next: Vec<str> = []
+            for d in dirs { Store.ask_page(bucket, list_query("$d${plain_start(p)}", false, "")) }
+            for d in dirs {
+                let l = list_all(bucket, "$d${plain_start(p)}", false, .None)?
+                if last { for f in l.files { if glob(f[d.len()..f.len()], p) { found.push(f.clone()) } } } else { for f in l.dirs { if glob(f[d.len()..f.len() - 1], p) { next.push(f.clone()) } } }
+            }
+            dirs = move next
+        }
+    }
+    if all is .Some(l) { for f in l.files {
+        let rest = names_after(f, start.len())
+        // A name that looks like a pattern is found by it too.
+        if parts_match(rest, 0, left, 0) || f == key { found.push(f.clone()) }
+    } }
+    let out: Vec<str> = []
+    // Some programs put empty files where they would like a directory.
+    for f in found { if !f.ends_with("/") { out.push("$bucket/$f") } }
+    std.slice.sort_by(mut out, { a, b => a.cmp(b) })
+    out
+}

@@ -1,0 +1,342 @@
+namespace monodons
+
+// UHUGEINT: 128 bits without a sign. A column keeps every number with its highest bit turned over, as if it had a sign and
+// started at the lowest one there is, so that whatever compares, sorts, groups and stores wide numbers works on them as it is.
+// `flipped` turns that bit back. What it gives is a pattern of 128 bits, whose `hi` is below zero from 2^127 on.
+
+fn t_uhuge() -> Type { Type { k: .UHuge } }
+@inline
+fn flipped(v: I128) -> I128 { I128 { lo: v.lo, hi: v.hi ^ std.i64.MIN } }
+fn Type.is_number(t: Type) -> bool { t.k == .UHuge || t.is_num() }
+fn has_uhuge(kids: Vec<Expr>) -> bool { kids.any({ k => k.ty.k == .UHuge }) }
+
+/// The numbers of a column as they are, for who takes 128 bits.
+fn bare_col(c: Col) -> Col {
+    let r = c.clone().as_type(Type { k: .Huge, s: 1 })
+    for h in mut r.hi { h = h ^ std.i64.MIN }
+    r
+}
+
+fn bare_text(v: I128, mut out: Vec<u8>) {
+    if v.hi >= 0 {
+        v.push_text(mut out)
+        return
+    }
+    let (q, r) = v.divrem_u(10_000_000_000_000_000_000)
+    q.push_text(mut out)
+    let t: Vec<u8> = []
+    t.push_u64(r)
+    for _ in t.len()..19u64 { out.push_byte('0') }
+    out.push_bytes(t)
+}
+fn bare_words(v: I128) -> str {
+    let t: Vec<u8> = []
+    bare_text(v, mut t)
+    std.text.from_utf8_lossy(t)
+}
+fn bare_f(v: I128) -> f64 {
+    if v.hi >= 0 { return v.to_f() }
+    (v.hi.to_u64() | (if v.lo != 0 { 1u64 } else { 0u64 })).to_f64() * 18446744073709551616.0
+}
+fn bare_of_f(x: f64) -> Option<I128> {
+    if !(x >= 0.0 && x < 340282366920938463463374607431768211456.0) { return .None }
+    let h = (x / 18446744073709551616.0).floor()
+    .Some(I128 { lo: (x - h * 18446744073709551616.0).to_u64(), hi: h.to_u64().to_i64() })
+}
+fn bare_less(a: I128, b: I128) -> bool { flipped(a).cmp(flipped(b)) == .Less }
+
+@overflow(wrap)
+fn bare_sum(a: I128, b: I128) -> Option<I128> {
+    let r = a.add(b)
+    if bare_less(r, a) { .None } else { .Some(r) }
+}
+@overflow(wrap)
+fn bare_product(a: I128, b: I128) -> Option<I128> {
+    let (ah, bh) = (a.hi.to_u64(), b.hi.to_u64())
+    if ah != 0 && bh != 0 { return .None }
+    let w = a.lo.mul_wide(b.lo)
+    let c = if ah != 0 { ah.mul_wide(b.lo) } else { bh.mul_wide(a.lo) }
+    let hi = w.hi + c.lo
+    if c.hi != 0 || hi < w.hi { .None } else { .Some(I128 { lo: w.lo, hi: hi.to_i64() }) }
+}
+fn bare_divrem(a: I128, b: I128) -> (I128, I128) {
+    if b.hi == 0 {
+        let (q, r) = a.divrem_u(b.lo)
+        return (q, I128.of_u(r))
+    }
+    let q: u64 = 0
+    let r = I128.of_u(a.hi.to_u64())
+    // The divisor has more than 64 bits, so the first 64 of these give nothing.
+    for k in 0..64u64 {
+        let full = r.hi < 0
+        r = I128 { lo: (r.lo << 1) | ((a.lo >> (63 - k)) & 1), hi: ((r.hi.to_u64() << 1) | (r.lo >> 63)).to_i64() }
+        q = q << 1
+        if full || !bare_less(r, b) {
+            r = r.sub(b)
+            q = q | 1
+        }
+    }
+    (I128.of_u(q), r)
+}
+
+/// Whether the digits after the point are too many for 128 bits, for which DuckDB takes no text as a number.
+fn bare_long(s: [u8]) -> bool {
+    if s.len < 40 { return false }
+    let i: u64 = 0
+    while i < s.len && s[i] != '.' { i += 1 }
+    if s.len - i < 40 { return false }
+    let v = I128.of(0)
+    for c in s[i + 1..] {
+        if c == '_' { continue }
+        if !dig(c) { return false }
+        let Some(x) = bare_product(v, I128.of(10)) else { return true }
+        let Some(y) = bare_sum(x, I128.of((c - '0').to_i64())) else { return true }
+        v = y
+    }
+    false
+}
+/// Reads text as a number without a sign, the way DuckDB does: rounded, with an exponent, or in base 16 or 2.
+fn bare_read(s0: [u8]) -> Option<I128> {
+    if bare_long(s0) { return .None }
+    if whole_text(s0, false) is .Some(v) { if v.hi >= 0 { return .Some(v) } }
+    let i: u64 = 0
+    while i < s0.len && space(s0[i]) { i += 1 }
+    let n = s0.len
+    while n > i && space(s0[n - 1]) { n -= 1 }
+    let s = s0[i..n]
+    let ten = I128.of(10)
+    let v = I128.of(0)
+    if s.len > 2 && s[0] == '0' && (s[1] | 32 == 'x' || s[1] | 32 == 'b') {
+        // As for other whole numbers, a space may come before these but not behind them.
+        if n < s0.len { return .None }
+        let by: i64 = if s[1] | 32 == 'x' { 16 } else { 2 }
+        for k in 2..s.len {
+            if s[k] == '_' {
+                if k == 2 || k + 1 == s.len || s[k - 1] == '_' { return .None }
+                continue
+            }
+            let .Some(d) = hex_digit(s[k]) else { return .None }
+            if d.to_i64() >= by { return .None }
+            let .Some(x) = bare_product(v, I128.of(by)) else { return .None }
+            v = x.add(I128.of(d.to_i64()))
+        }
+        return .Some(v)
+    }
+    // The digits, where the point is among them, and by how much the exponent moves it.
+    let ds: Vec<u8> = []
+    let point: i64 = -1
+    let e: i64 = 0
+    let k: u64 = if s.len > 0 && s[0] == '+' { 1 } else { 0 }
+    while k < s.len {
+        let c = s[k]
+        if dig(c) { ds.push(c - '0') } else if c == '_' {
+            if k == 0 || k + 1 == s.len || !dig(s[k - 1]) || !dig(s[k + 1]) { return .None }
+        } else if c == '.' && point < 0 { point = ds.len().to_i64() } else if c | 32 == 'e' && ds.len() > 0 {
+            k += 1
+            let neg = k < s.len && s[k] == '-'
+            if k < s.len && (s[k] == '-' || s[k] == '+') { k += 1 }
+            if k >= s.len || s.len - k > 6 { return .None }
+            while k < s.len {
+                if !dig(s[k]) { return .None }
+                e = e * 10 + (s[k] - '0').to_i64()
+                k += 1
+            }
+            if neg { e = 0 - e }
+        } else { return .None }
+        k += 1
+    }
+    if ds.len() == 0 { return .None }
+    let whole = (if point < 0 { ds.len().to_i64() } else { point }) + e
+    if whole > 400 { if ds.find_index({ d => d != 0 }) is .None { return .Some(v) } else { return .None } }
+    for j in 0..i_max(whole, 0) {
+        let .Some(x) = bare_product(v, ten) else { return .None }
+        let .Some(y) = bare_sum(x, I128.of(if j < ds.len().to_i64() { ds[j.to_u64()].to_i64() } else { 0 })) else { return .None }
+        v = y
+    }
+    if whole >= 0 && whole < ds.len().to_i64() && ds[whole.to_u64()] >= 5 { return bare_sum(v, I128.of(1)) }
+    .Some(v)
+}
+
+/// Casts to UHUGEINT and from it, but for those by way of text.
+fn cast_uhuge(c: Col, to: Type, soft: bool, env: Env) -> Col fails { Err } {
+    let from = c.ty
+    let m = c.stored()
+    let r = Col.new(to)
+    if from.k == .UHuge {
+        for i in 0..m {
+            if !c.is_ok(i) {
+                r.push_null()
+                continue
+            }
+            let v = flipped(c.big(i))
+            match to.k {
+                .Bool => { r.push_b(!v.is_zero()) }
+                .Float => {
+                    // Half way between two FLOATs the digits decide, which the DOUBLE may have lost.
+                    let x = bare_f(v)
+                    r.push_f(if to.p != 32 { x } else if halfway(x) { single_text(bare_words(v)) } else { x.to_f32().to_f64() })
+                }
+                .Uuid => {
+                    let b: Vec<u8> = []
+                    for k in 0..8u64 { b.push(((v.hi.to_u64() >> (56 - k * 8)) & 255).to_u8()) }
+                    for k in 0..8u64 { b.push(((v.lo >> (56 - k * 8)) & 255).to_u8()) }
+                    push_uuid(mut r, b)
+                }
+                _ => {
+                    let x = if v.hi < 0 { Option<I128>.None } else if to.k == .Dec { (try rescale(v, 0, to.s.to_u64())).ok() } else { Option.Some(v) }
+                    if x is .Some(y) { if big_fits(y, to) {
+                        r.push_big(y)
+                        continue
+                    } }
+                    if soft { r.push_null() } else { fail if to.k == .Dec { conv_err("Could not cast value ${bare_words(v)} to ${to.show()}") } else { no_range(c, i, to) } }
+                }
+            }
+        }
+        return move r.like(c)
+    }
+    for i in 0..m {
+        if !c.is_ok(i) {
+            r.push_null()
+            continue
+        }
+        let v: Option<I128> = .None
+        let was: Option<I128> = .None
+        match from.k {
+            .Bool => { v = .Some(I128.of(if c.b[c.at(i)] != 0 { 1 } else { 0 })) }
+            .Float => { v = bare_of_f(round_even_i(c.f[c.at(i)])) }
+            .Uuid => { if uuid_bytes(c.str_at(i)) is .Some(b) {
+                let (hi, lo) = (0u64, 0u64)
+                for k in 0..8u64 {
+                    hi = hi << 8 | b[k].to_u64()
+                    lo = lo << 8 | b[k + 8].to_u64()
+                }
+                v = .Some(I128 { lo, hi: hi.to_i64() })
+            } }
+            _ => {
+                let x = if from.k == .Int && from.s == 0 { I128.of_u(c.i[c.at(i)].to_u64()) } else { c.big(i) }
+                if from.k == .Dec { x = rescale(x, from.s.to_u64(), 0)? }
+                was = .Some(x)
+                if x.hi >= 0 { v = .Some(x) }
+            }
+        }
+        if v is .Some(x) { r.push_big(flipped(x)) } else if soft { r.push_null() } else {
+            if from.k == .Dec && was is .Some(x) {
+                let t: Vec<u8> = []
+                x.push_text(mut t)
+                fail conv_err("Failed to cast decimal value ${std.text.from_utf8_lossy(t)} to type UINT128")
+            }
+            fail no_range(c, i, to)
+        }
+    }
+    move r.like(c)
+}
+
+/// An argument of an operator that works on UHUGEINT, as one, if it becomes one by itself.
+fn as_uhuge(e: Expr) -> Option<Expr> fails { Err } {
+    let t = e.ty
+    let low = e.k == .Const && e.literal && t.is_integral() && Col.is_ok(e.lit[0], 0) && Col.big(e.lit[0], 0).is_neg()
+    if t.k == .UHuge || t.k == .Null || is_str_literal(e) || t.k == .Int && t.s == 0 || e.k == .Const && e.literal && t.is_integral() && !low { .Some(cast_to(e.clone(), t_uhuge())?) } else { .None }
+}
+/// The functions that work on UHUGEINT as it is. Those that take a DOUBLE get one before they come here.
+fn bind_uhuge(name: str, kids: Vec<Expr>) -> Option<Expr> fails { Err } {
+    let first = kids[0].ty
+    match name {
+        "&" | "|" | "xor" | "<<" | ">>" if kids.len() == 2 => {
+            let (Some(a), Some(b)) = (as_uhuge(kids[0])?, as_uhuge(kids[1])?) else { fail no_match(name, kids) }
+            .Some(call("u$name", [a.clone(), b.clone()], t_uhuge()))
+        }
+        "abs" if kids.len() == 1 => .Some(kids[0].clone()),
+        "trunc" if first.k == .UHuge => .Some(if kids.len() == 1 { kids[0].clone() } else { call("utrunc", [kids[0].clone(), cast_to(kids[1].clone(), t_big())?], t_uhuge()) }),
+        "bit_not" => .Some(call("u~", kids.clone(), t_uhuge())),
+        "sign" => .Some(call("usign", kids.clone(), t_int(8))),
+        "hex" | "to_hex" => .Some(call("uhex", kids.clone(), t_str())),
+        "bin" | "to_binary" => .Some(call("ubin", kids.clone(), t_str())),
+        "pow" | "power" | "^" | "**" => {
+            let all: Vec<Expr> = []
+            for k in kids { all.push(if k.ty.k == .UHuge { cast_to(k.clone(), t_f64())? } else { k.clone() }) }
+            .Some(bind_fn(name, move all)?)
+        }
+        _ => .None,
+    }
+}
+/// `+`, `-`, `*`, `//` and `%` of two numbers, one of which is a UHUGEINT and none a DECIMAL or a FLOAT.
+fn arith_uhuge(op: str, kids: Vec<Expr>) -> Expr fails { Err } {
+    if as_uhuge(kids[0])? is .Some(a) { if as_uhuge(kids[1])? is .Some(b) { return call("u$op", [a.clone(), b.clone()], t_uhuge()) } }
+    arith(op, cast_all(kids.clone(), t_f64())?)?
+}
+
+fn bare_op(name: str, a: I128, b: I128, zero_fails: bool) -> Option<I128> fails { Err } {
+    let v: Option<I128> = .None
+    let what = ""
+    match name {
+        "u+" => {
+            v = bare_sum(a, b)
+            what = "addition of UINT128 (${bare_words(a)} + ${bare_words(b)})"
+        }
+        "u-" => {
+            if !bare_less(a, b) { v = .Some(a.sub(b)) }
+            what = "subtraction of UINT128 (${bare_words(a)} - ${bare_words(b)})"
+        }
+        "u*" => {
+            v = bare_product(a, b)
+            what = "multiplication of UINT128 (${bare_words(a)} * ${bare_words(b)})"
+        }
+        "u//" | "u%" => {
+            if b.is_zero() {
+                if zero_fails { fail by_zero("(${bare_words(a)} ${if name == "u%" { "%" } else { "//" }} 0)") }
+                return .None
+            }
+            let (q, r) = bare_divrem(a, b)
+            return .Some(if name == "u%" { r } else { q })
+        }
+        "u&" => return .Some(I128 { lo: a.lo & b.lo, hi: a.hi & b.hi }),
+        "u|" => return .Some(I128 { lo: a.lo | b.lo, hi: a.hi | b.hi }),
+        "uxor" => return .Some(I128 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi }),
+        "u<<" => {
+            if a.is_zero() { return .Some(a) }
+            if b.hi != 0 || b.lo > 128 {
+                fail out_of("Left-shift value ${bare_words(b)} is out of range")
+            }
+            let r = shift_up(a, b.lo)
+            if b.lo == 128 || !bare_down(r, b.lo).same(a) { fail out_of("Overflow in left shift (${bare_words(a)} << ${bare_words(b)})") }
+            return .Some(r)
+        }
+        _ => return .Some(if b.hi != 0 || b.lo >= 128 { I128.of(0) } else { bare_down(a, b.lo) }),
+    }
+    if v is .None { fail out_of_range(what) }
+    v
+}
+fn bare_down(v: I128, by: u64) -> I128 {
+    if by == 0 { return v }
+    let hi = v.hi.to_u64()
+    if by >= 64 { I128.of_u(hi >> (by - 64)) } else { I128 { lo: (v.lo >> by) | (hi << (64 - by)), hi: (hi >> by).to_i64() } }
+}
+/// The functions `bind_uhuge` and `arith_uhuge` make, whose names nobody can write.
+fn eval_uhuge(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Col fails { Err } {
+    let x = vals[0].col(c)
+    match e.name {
+        "uhex" | "ubin" => return each(env, vals, c, e.ty, { i, mut r =>
+            let v = flipped(x.big(i))
+            push_bits(mut r.b, v.hi.to_u64(), v.lo, if e.name == "uhex" { 4 } else { 1 })
+            r.end_s()
+        }),
+        "usign" => return each(env, vals, c, e.ty, { i, mut r => r.push_i(if flipped(x.big(i)).is_zero() { 0 } else { 1 }) }),
+        "u~" => return each(env, vals, c, e.ty, { i, mut r => r.push_big(I128.of(-1).sub(x.big(i))) }),
+        "uneg" => return each(env, vals, c, e.ty, { i, mut r => if flipped(x.big(i)).is_zero() { r.push_big(x.big(i)) } else { fail out_of("Overflow in negation of numeric value!") } })?,
+        "utrunc" => {
+            let y = vals[1].col(c)
+            return each(env, vals, c, e.ty, { i, mut r =>
+                let n = y.i[y.at(i)]
+                let v = flipped(x.big(i))
+                if n < -38 { v = I128.of(0) } else if n < 0 {
+                    let (q, _) = bare_divrem(v, pow10((0 - n).to_u64()))
+                    v = bare_product(q, pow10((0 - n).to_u64())) ?? I128.of(0)
+                }
+                r.push_big(flipped(v))
+            })
+        }
+        _ => {}
+    }
+    let y = vals[1].col(c)
+    each(env, vals, c, e.ty, { i, mut r => if bare_op(e.name, flipped(x.big(i)), flipped(y.big(i)), env.zero_fails)? is .Some(v) { r.push_big(flipped(v)) } else { r.push_null() } })?
+}

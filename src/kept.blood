@@ -1,0 +1,199 @@
+namespace monodons
+
+// Rows that aggregates keep, put together by group in the order they are asked for.
+
+/// Where rows come in the order of all, in 4 bytes each: rows that follow each other are mostly of one morsel, whose number is
+/// the upper half of their places. In each piece they rise.
+struct Seqs { low: Vec<u32> = [], from: Vec<u32> = [], top: Vec<u32> = [] }
+fn Seqs.bytes(p: Seqs) -> u64 { (p.low.len() + p.from.len() + p.top.len()) * 4 }
+@inline(always)
+fn Seqs.push(mut p: Seqs, x: u64) {
+    let (top, low, n) = ((x >> 32).to_u32(), (x & 0xFFFFFFFF).to_u32(), p.low.len())
+    if n == 0 || p.top[p.top.len() - 1] != top || low < p.low[n - 1] {
+        p.from.push(place(n))
+        p.top.push(top)
+    }
+    p.low.push(low)
+}
+/// Adds the places of `n` more rows, as `seq_of` gives them.
+fn Seqs.add(mut p: Seqs, seqs: [i64], seq0: u64, n: u64) {
+    p.low.reserve(n)
+    if seqs.len > 0 {
+        for i in 0..n { p.push(seqs[i].to_u64()) }
+        return
+    }
+    if n == 0 { return }
+    p.push(seq0)
+    for i in 1..n { p.low.push(((seq0 + i) & 0xFFFFFFFF).to_u32()) }
+}
+/// Adds the places `rows` of `o`, which rise, or all.
+fn Seqs.join(mut p: Seqs, o: Seqs, rows: [u32], whole: bool) {
+    let n = if whole { o.low.len() } else { rows.len }
+    p.low.reserve(n)
+    let z: u64 = 0
+    for i in 0..n {
+        let j = if whole { i.to_u32() } else { rows[i] }
+        while z + 1 < o.from.len() && o.from[z + 1] <= j { z += 1 }
+        p.push((o.top[z].to_u64() << 32) | o.low[j.to_u64()].to_u64())
+    }
+}
+/// The pieces sorted by where they begin: from which row to which. There are few, as a morsel's rows come from one thread.
+/// Nothing if two lie across each other.
+fn Seqs.pieces(p: Seqs) -> Option<Vec<(u32, u32)>> {
+    let ks: Vec<Key> = Vec.with_capacity(p.from.len())
+    for z in 0..p.from.len() { ks.push(Key { k: (p.top[z].to_u64() << 32) | p.low[p.from[z].to_u64()].to_u64(), i: z.to_u32() }) }
+    std.slice.sort_unstable_by(mut ks, { a, b => if a.k < b.k { .Less } else if a.k > b.k { .Greater } else if a.i < b.i { .Less } else { .Greater } })
+    let out: Vec<(u32, u32)> = Vec.with_capacity(ks.len())
+    let last: u64 = 0
+    for x in ks {
+        let z = x.i.to_u64()
+        let to = if z + 1 < p.from.len() { p.from[z + 1] } else { p.low.len().to_u32() }
+        if x.k < last { return .None }
+        last = (p.top[z].to_u64() << 32) | p.low[to.to_u64() - 1].to_u64()
+        out.push((p.from[z], to))
+    }
+    .Some(out)
+}
+fn Seqs.all(p: Seqs) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(p.low.len())
+    for z in 0..p.from.len() {
+        let to = if z + 1 < p.from.len() { p.from[z + 1].to_u64() } else { p.low.len() }
+        for j in p.from[z].to_u64()..to { out.push((p.top[z].to_u64() << 32) | p.low[j].to_u64()) }
+    }
+    out
+}
+/// The rows of each group one group after another, those of a group in the order of their places, if they have any.
+/// `start` says where each group begins.
+fn rows_of_groups(gid: [u32], start: [u32], at: Seqs) -> Vec<u32> {
+    let next: Vec<u32> = Vec.with_capacity(start.len)
+    for x in start { next.push(x) }
+    let rows: Vec<u32> = Vec.filled(gid.len, 0)
+    let pieces: Vec<(u32, u32)> = [(0, gid.len.to_u32())]
+    if at.low.len() > 0 {
+        match at.pieces() {
+            .Some(ps) => { pieces = ps }
+            .None => {
+                for r in order_of(at.all(), 0) {
+                    let g = gid[r.to_u64()].to_u64()
+                    rows[next[g].to_u64()] = r
+                    next[g] += 1
+                }
+                return rows
+            }
+        }
+    }
+    for (a, b) in pieces { for r in a..b {
+        let g = gid[r.to_u64()].to_u64()
+        rows[next[g].to_u64()] = r
+        next[g] += 1
+    } }
+    rows
+}
+/// Sorts the rows of each group by the columns `keys`. Equal ones stay as they are.
+fn sort_within(mut rows: Vec<u32>, start: [u32], keys: [Col], o: [Sort], env: Env) fails { Err } {
+    // Without rows, columns that are constants are not there either.
+    if rows.len() < 2 { return }
+    let words = prefixes(keys[0], o[0].desc, o[0].nulls_first)
+    // The word says all there is about the first column, or its values have to be compared where words are the same.
+    let from = if exact_key(keys[0]) { 1u64 } else { 0 }
+    let ks: Vec<Key> = []
+    let last: u64 = 0
+    for g in 0..start.len - 1 {
+        if g % 16 == 0 || ks.len() > 4096 { env.hear(mut last)? }
+        let part = rows.slice_mut(start[g].to_u64(), start[g + 1].to_u64())
+        if part.len < 2 { continue }
+        ks.clear()
+        let there = true
+        for i in part {
+            let k = words[i.to_u64()]
+            if ks.len() > 0 && k <= ks[ks.len() - 1].k { there = false }
+            ks.push(Key { k, i })
+        }
+        if there { continue }
+        if ks.len() > 4096 {
+            // Many go by the bits in which their words differ, and those with the same word by the columns.
+            let least = ks[0].k
+            let most = ks[0].k
+            for x in ks {
+                least = least.min_with(x.k)
+                most = most.max_with(x.k)
+            }
+            let old = part.to_vec()
+            for j in 0..ks.len() { ks[j] = Key { k: ks[j].k - least, i: j.to_u32() } }
+            if most > least { sort_pairs(mut ks, 64 - (most - least).leading_zeros(), env.flag) }
+            env.check(0)?
+            let a: u64 = 0
+            // Texts are compared where they are, which may be on disk, so one group of them or all the small ones can take minutes.
+            let ear = hearing(env.flag, ks.len())
+            while from < o.len && a < ks.len() && !ear.over() {
+                let b = a + 1
+                while b < ks.len() && ks[b].k == ks[a].k { b += 1 }
+                if b - a > 1 { std.slice.sort_by(mut ks.slice_mut(a, b), { x, y =>
+                    if ear.over() { return cmp_i(x.i.to_i64(), y.i.to_i64()) }
+                    for s in from..o.len {
+                        let c = cmp_sort(keys[s], old[x.i.to_u64()].to_u64(), keys[s], old[y.i.to_u64()].to_u64(), o[s].desc, o[s].nulls_first)
+                        if c != .Equal { return c }
+                    }
+                    .Equal
+                }) }
+                a = b
+            }
+            ear.end(env)?
+            for j in 0..ks.len() { part[j] = old[ks[j].i.to_u64()] }
+            continue
+        }
+        std.slice.sort_by(mut ks, { a, b =>
+            if a.k != b.k { return if a.k < b.k { .Less } else { .Greater } }
+            for s in from..o.len {
+                let c = cmp_sort(keys[s], a.i.to_u64(), keys[s], b.i.to_u64(), o[s].desc, o[s].nulls_first)
+                if c != .Equal { return c }
+            }
+            .Equal
+        })
+        for j in 0..ks.len() { part[j] = ks[j].i }
+    }
+}
+/// The texts of each group's rows with `sep` between them.
+@overflow(wrap)
+fn join_texts(ty: Type, x: Col, sep: [u8], rows: [u32], start: [u32], env: Env) -> Col fails { Err } {
+    let n = start.len - 1
+    let r = Col { ty: ty.clone(), n, off: Vec.with_capacity(n + 1) }
+    let codes: [u32] = x.codes
+    let off: [u32] = x.off
+    let b: [u8] = x.b
+    let size: u64 = 0
+    for i in rows {
+        let q = if x.konst { 0 } else { i.to_u64() }
+        let p = if x.dict { codes[q].to_u64() } else { q }
+        size += (off[p + 1] - off[p]).to_u64() + sep.len
+    }
+    env.fits(size.to_f64())?
+    let out: Vec<u8> = Vec.filled(size + 32, 0)
+    let at: u64 = 0
+    let next: u64 = 8388608
+    r.off.push(0)
+    for g in 0..n {
+        for z in start[g]..start[g + 1] {
+            if at > next || z % 65536 == 65535 {
+                env.check(0)?
+                next = at + 8388608
+            }
+            if z > start[g] {
+                if sep.len == 1 { out[at] = sep[0] } else { copy_text(sep, 0, sep.len, mut out, at) }
+                at += sep.len
+            }
+            let i = rows[z.to_u64()].to_u64()
+            let q = if x.konst { 0 } else { i }
+            let p = if x.dict { codes[q].to_u64() } else { q }
+            let len = (off[p + 1] - off[p]).to_u64()
+            copy_text(b, off[p].to_u64(), len, mut out, at)
+            at += len
+        }
+        r.off.push(at.to_u32())
+        if start[g] == start[g + 1] && r.ok.len() == 0 { r.ok = Vec.filled(n, 1) }
+        if start[g] == start[g + 1] { r.ok[g] = 0 }
+    }
+    out.truncate(at)
+    r.b = move out
+    r
+}

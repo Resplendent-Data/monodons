@@ -1,0 +1,15 @@
+/// An embeddable analytical SQL engine over Parquet, targeting DuckDB's SQL dialect.
+Package {
+    name: "monodons"
+    src: "src"
+    entry: "monodons.main"
+    ffi: Ffi {
+        symbols: ["monodons_*"]
+        common: Link { c_sources: ["c/level.c", "c/heap.c", "c/web.c", "c/file.c", "c/mem.c", "c/edit.c", "c/arrow.c", "c/deep.c"] }
+    }
+    deps: [
+        Dep { name: "brotli", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+}

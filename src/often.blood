@@ -1,0 +1,146 @@
+namespace monodons
+
+// Rows of which nobody can tell how often they come. `SELECT count(DISTINCT a.x) FROM a JOIN b ON b.k = a.k` gives the same whether
+// a row of `a` finds one row of `b` or a thousand alike, and so does all between the join and the DISTINCT that asks each row
+// only about itself, a window's `max` or `bool_or` too. Such a join leaves out stored rows of which it has one already, and
+// where rows still find many, the stream goes without repeats as well. The first of several alike is the one that stays, so
+// what comes first still does.
+
+/// From how many rows found by each it is worth telling the stream's rows apart first, and how many joined rows there have to be.
+const OFTEN: f64 = 8.0
+const OFTEN_ROWS: f64 = 1000000.0
+/// How many times as many rows as an input has must be found in it for its rows to be told apart. Fewer than for weights: here
+/// nothing goes along with the rows that stay.
+const OFTEN_FOUND: f64 = 2.0
+
+fn all_steady(es: Vec<Expr>) -> bool { es.find_index({ e => !steady(e) }) is .None }
+fn steady_sorts(ss: Vec<Sort>) -> bool { ss.find_index({ s => !steady(s.e) }) is .None }
+/// Whether an aggregate stays the same when a row that came before does not come again.
+fn deaf(a: Expr) -> bool {
+    if !all_steady(a.kids) { return false }
+    if a.x.len() > 0 {
+        let x = a.x[0]
+        if !all_steady(x.filter) || x.order.len() > 0 { return false }
+        if a.over() && (x.rows || x.leave != .Nothing || !all_steady(x.part) || !steady_sorts(x.worder) || !all_steady(x.lo_e) || !all_steady(x.hi_e)) { return false }
+    }
+    if a.distinct { return a.kids.len() == 1 }
+    match a.name {
+        "min" | "max" | "bool_or" | "bool_and" | "bit_or" | "bit_and" => a.kids.len() == 1,
+        "first" | "any_value" | "arg_min" | "arg_max" => !a.over() && a.kids.len() < 3,
+        "grouping" | "grouping_id" => true,
+        "dense_rank" => a.over(),
+        _ => false,
+    }
+}
+/// Marks every step of which nobody above can tell how often a row comes, as long as it comes. `free` says so of `p`. What `lax`
+/// says of a shared part becomes false when somebody can tell.
+fn note_often(mut p: Plan, free: bool, mut lax: Vec<bool>) {
+    let on = free && p.fail == ""
+    p.often = on
+    match p.k {
+        .CteScan => { if !on && p.id < lax.len() { lax[p.id] = false } }
+        .Project | .Unnest => note_often(mut p.kids[0], on && all_steady(p.exprs), mut lax),
+        .Filter => {
+            // The first row of a partition is so without those like it as well.
+            let win = p.kids[0]
+            let one = on && all_steady(p.exprs)
+            if one && win.k == .Window && win.exprs.len() == 1 && top_of(p) is .Some(k) && k == 1 && steady(win.exprs[0]) {
+                p.kids[0].often = false
+                note_often(mut p.kids[0].kids[0], true, mut lax)
+            } else { note_often(mut p.kids[0], one, mut lax) }
+        }
+        .Window => {
+            for e in p.exprs { if !deaf(e) { on = false } }
+            note_often(mut p.kids[0], on, mut lax)
+        }
+        .Agg => {
+            let own = p.fail == "" && all_steady(p.exprs) && all_steady(p.cond)
+            for a in p.aggs { if !deaf(a) { own = false } }
+            note_often(mut p.kids[0], own, mut lax)
+        }
+        .Distinct => note_often(mut p.kids[0], p.fail == "" && p.exprs.len() > 0 && p.limit < 0 && all_steady(p.exprs) && steady_sorts(p.sorts), mut lax),
+        .Sort => note_often(mut p.kids[0], on && p.limit < 0 && steady_sorts(p.sorts), mut lax),
+        .SetOp => {
+            let own = on
+            if p.all { own = on && p.setop == .Union } else { own = p.fail == "" }
+            for k in mut p.kids { note_often(mut k, own, mut lax) }
+        }
+        .Join => {
+            let es = all_steady(p.exprs) && all_steady(p.rkeys) && all_steady(p.cond) && p.jk != .Positional
+            let there = p.jk == .Semi || p.jk == .Anti || p.mark
+            note_often(mut p.kids[0], on && es, mut lax)
+            note_often(mut p.kids[1], es && !p.single && !p.asof && (on || there), mut lax)
+        }
+        .Star => {
+            let es = all_steady(p.exprs)
+            for s in p.steps { if !all_steady(s.keys) || !all_steady(s.rkeys) || !all_steady(s.cond) { es = false } }
+            p.often = on && es
+            note_often(mut p.kids[0], on && es, mut lax)
+            for i in 0..p.steps.len() {
+                let s = p.steps[i]
+                let there = s.jk == .Semi || s.jk == .Anti || s.mark
+                note_often(mut p.kids[i + 1], es && !s.single && (on || there), mut lax)
+            }
+        }
+        _ => { for k in mut p.kids { note_often(mut k, false, mut lax) } }
+    }
+}
+/// The same for a whole query, whose shared parts come after all that read them.
+fn Program.note_all_often(mut g: Program) {
+    let lax: Vec<bool> = Vec.filled(g.shared.len(), true)
+    note_often(mut g.plan, false, mut lax)
+    for p in mut g.subs { note_often(mut p, false, mut lax) }
+    for k in 0..g.shared.len() {
+        let i = g.shared.len() - 1 - k
+        let free = lax[i] && g.shared[i].k != .RecCte
+        note_often(mut g.shared[i], free, mut lax)
+    }
+}
+
+/// The slots of a star that somebody reads: whoever takes its rows, its conditions and its steps.
+fn Star.read_slots(s: Star) -> Vec<bool> {
+    let out = s.outs.clone()
+    while out.len() < s.types.len() { out.push(false) }
+    for f in s.filters { for x in f.slots { out[x] = true } }
+    for t in s.steps {
+        for x in t.kslots { out[x] = true }
+        for x in t.cslots { out[x] = true }
+        for x in t.wslots { out[x] = true }
+    }
+    out
+}
+/// Leaves out stored rows that are like an earlier one of the same key in all that is read of them.
+fn Run.once_each(r: Run, mut s: Star, left: f64) needs { Store } fails { Err } {
+    let read: Vec<bool> = []
+    for i in 0..s.steps.len() {
+        let t = s.steps[i]
+        if !t.tellable() || left * t.fan < t.j.rows.n.to_f64() * OFTEN_FOUND { continue }
+        if read.len() == 0 { read = s.read_slots() }
+        if r.alike_rows(t, read)? is .Some(a) { s.steps[i].keep(a, false) }
+    }
+}
+/// The stream without rows like an earlier one in all that is read of them, where the inputs would make many of each.
+fn Run.stream_once(mut r: Run, move ps: Vec<Pipe>, p: Plan, s: Star) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let each: f64 = 1.0
+    for t in s.steps { if t.j.ways.len() == 0 { each = each * t.fan.max(1.0) } }
+    let kid = p.kids[0]
+    let n = est(r.g, kid)
+    if each < OFTEN || each * n < OFTEN_ROWS || kid.k == .Agg || kid.k == .Distinct { return ps }
+    let read = s.read_slots()
+    let keys: Vec<Expr> = []
+    let sure = true
+    for k in 0..s.w { if read[s.at + k] {
+        let ty = kid.fields[k].ty
+        if loose(ty) { return ps }
+        keys.push(e_ref(k, ty))
+        if !many_of(r.g, kid, keys[keys.len() - 1], n).sure { sure = false }
+    } }
+    // Of a stream that nobody reads anything of, one row does.
+    if keys.len() == 0 { keys.push(e_const_big(0)) } else if sure && groups_of(r.g, kid, keys, n) * 1.5 > n { return ps }
+    let used = r.used.load(.Relaxed)
+    let kept = r.kept
+    let q = Plan { k: .Distinct, fields: kid.fields.clone(), exprs: move keys, pid: kid.pid, any_order: p.any_order }
+    let out = r.distinct(ps, q)?
+    r.settle_at(used, kept)
+    out
+}

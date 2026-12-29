@@ -1,0 +1,627 @@
+namespace monodons
+
+// ASOF joins: of the stored rows with a left row's keys, the one that comes nearest in one more column. The stored rows are
+// kept in the order of that column, so that a few looks at a key's rows find it. What else is asked of a pair is tried from
+// there outwards until a row fits.
+
+/// What an ASOF join comes close in.
+struct Near {
+    /// The stored rows' values, smallest first and nulls last; `n` of them are not null.
+    y: Col
+    n: u64
+    /// What has to come close to them, of the left rows.
+    e: Expr
+    /// Whether a stored value must be at most the left one, rather than at least; `same` lets them be equal.
+    below: bool
+    same: bool
+    first_tie: bool
+    /// What is asked of a left row alone, whichever stored row it would get.
+    gate: Vec<Expr> = []
+    /// What else is asked of a pair. It reads these columns of the left row, then these of the stored one, where `own` go on after its columns:
+    /// what the condition works out of the stored row alone.
+    rest: Vec<Expr> = []
+    left: Vec<u64> = []
+    right: Vec<u64> = []
+    own: Vec<Col> = []
+    /// Those of the rest that hold for no row farther away than one they do not hold for.
+    stops: Vec<Expr> = []
+    /// Whether that may fail for some pair: 0 for never, 1 for sums and products that come out too large, 2 for all else.
+    risk: u8 = 0
+    /// The order of stored rows that are in order.
+    none: Vec<u32> = []
+}
+/// Whether a condition compares the two sides of a join, whose left one has `n` columns: 1, or 2 with the right side first.
+fn nears(c: Expr, n: u64) -> u8 {
+    if c.k != .Func || c.kids.len() != 2 || !(c.name == "<" || c.name == "<=" || c.name == ">" || c.name == ">=") { return 0 }
+    let a = side_of(facts(c.kids[0]).refs, n)
+    let b = side_of(facts(c.kids[1]).refs, n)
+    if a == 1 && b == 2 { 1 } else if a == 2 && b == 1 { 2 } else { 0 }
+}
+/// 1 for columns of the left side only, 2 for the right side only.
+fn side_of(refs: Vec<u64>, n: u64) -> u8 {
+    let s: u8 = 0
+    for x in refs { s = s | (if x < n { 1 } else { 2 }) }
+    s
+}
+/// What the condition of an ASOF join says about its stored rows, which are not in order yet.
+fn near_of(p: Plan, rows: Chunk, env: Env) -> Near needs { Store } fails { Err } {
+    let lw = p.limit.to_u64()
+    let k: u64 = 0
+    while nears(p.cond[k], lw) == 0 { k += 1 }
+    let c = p.cond[k]
+    let flip = nears(c, lw) == 2
+    let own: Vec<u64> = Vec.filled(lw, 0)
+    for i in 0..rows.cols.len() { own.push(i) }
+    let e = if flip { c.kids[0].clone() } else { c.kids[1].clone() }
+    remap(mut e, own)
+    let y = eval_col(e, rows, env)?
+    if y.konst { y = y.flat() }
+    let less = c.name == "<" || c.name == "<="
+    let x = Near { y, n: rows.n, e: if flip { c.kids[1].clone() } else { c.kids[0].clone() }, below: less == flip, same: c.name == "<=" || c.name == ">=", first_tie: p.first_tie }
+    // Whether differences go up step by step from row to row. Two endless ones are none apart, or rather NaN.
+    let steps = x.y.f.find_index({ v => v.is_infinite() }) is .None
+    let k_us = x.y.ty.in_us().k
+    let away = Outward { y: c.kids[if flip { 0 } else { 1 }].clone(), x: x.e.clone(), below: x.below, lw, still: env.tz_name == "UTC" || env.tz_name == "GMT" || fixed_zone(env.tz_name) is .Some(_), odd: x.y.f.find_index({ v => v.is_nan() }) is .Some(_) || x.y.i.find_index({ v => endless(k_us, v) }) is .Some(_), room: x.y.i.find_index({ v => (v > NEAR_END || v < 0 - NEAR_END) && !endless(k_us, v) }) is .None }
+    for i in 0..p.cond.len() {
+        if i == k { continue }
+        let e = p.cond[i].clone()
+        let f = facts(e)
+        let side = if f.volatile { 3 } else { side_of(f.refs, lw) }
+        if side == 2 {
+            // Stored rows it does not hold for are like those that have nothing to come close to. Where it fails, only the pairs tell whether anybody asks.
+            let r = e.clone()
+            remap(mut r, own)
+            if (try eval_col(r, rows, env)) is .Ok(ok) {
+                if x.y.ok.len() == 0 { x.y.ok = Vec.filled(rows.n, 1) }
+                let to: Vec<u8> = Vec.filled(rows.n, 0)
+                for q in true_rows(ok) { to[q.to_u64()] = x.y.ok[q.to_u64()] }
+                x.y.ok = move to
+                continue
+            }
+        }
+        if side < 2 {
+            x.gate.push(move e)
+            continue
+        }
+        let stop = side == 3 && !f.volatile && steps && away.near_only_by(e)
+        lift(mut e, lw, rows, env, mut x.own)
+        let risk = if f.volatile { 2 } else { risk_of(e, lw, false) }
+        if risk > x.risk { x.risk = risk }
+        if stop {
+            x.stops.push(if away.still { e.clone() } else { at_least_away(e.clone(), lw, x.below)? })
+        }
+        x.rest.push(move e)
+    }
+    if x.y.ok.len() > 0 {
+        x.n = 0
+        for o in x.y.ok { x.n += o.to_u64() }
+    }
+    let f = facts_in(x.rest)
+    let to: Vec<u64> = Vec.filled(lw + rows.cols.len() + x.own.len(), 0)
+    for i in 0..to.len() { if f.refs.contains(i) {
+        to[i] = x.left.len() + x.right.len()
+        if i < lw { x.left.push(i) } else { x.right.push(i - lw) }
+    } }
+    remap_all(mut x.rest, to)
+    remap_all(mut x.stops, to)
+    x
+}
+/// Works out once for each stored row what an expression needs of it alone, unless that fails.
+fn lift(mut e: Expr, lw: u64, rows: Chunk, env: Env, mut own: Vec<Col>) needs { Store } {
+    if e.k == .Ref || e.k == .Const { return }
+    let f = facts(e)
+    if side_of(f.refs, lw) == 2 && !f.volatile {
+        let m: Vec<u64> = Vec.filled(lw, 0)
+        for i in 0..rows.cols.len() { m.push(i) }
+        let r = e.clone()
+        remap(mut r, m)
+        if move (try eval_col(r, rows, env)) is .Ok(c) {
+            e = e_ref(lw + rows.cols.len() + own.len(), e.ty)
+            own.push(if c.konst { c.flat() } else { move c })
+            return
+        }
+    }
+    for k in mut e.kids { lift(mut k, lw, rows, env, mut own) }
+}
+/// `Near.risk` of an expression. What reads the left row alone fails for the first pair or for none, unless it is worked out for some pairs only.
+fn risk_of(e: Expr, lw: u64, some: bool) -> u8 {
+    if sure(e) || !some && side_of(facts(e).refs, lw) < 2 { return 0 }
+    let lazy = some || e.k == .Case || e.k == .Func && (e.name == "and" || e.name == "or" || e.name == "coalesce")
+    let r: u8 = if sure_itself(e) { 0 } else if e.k == .Func && (e.name == "+" || e.name == "-" || e.name == "*" || e.name == "neg" || e.name == "abs" || e.name == "ts_diff" || e.name == "date_diff" && e.kids[0].k == .Const && !e.kids[0].lit[0].text(0).starts_with("n")) { 1 } else { 2 }
+    for k in e.kids {
+        let q = risk_of(k, lw, lazy)
+        if q > r { r = q }
+    }
+    r
+}
+/// Stored rows that get farther and farther away from a left one.
+struct Outward {
+    /// What comes near, and what it comes near to.
+    y: Expr
+    x: Expr
+    below: bool
+    lw: u64
+    /// Whether clocks are never changed in this zone.
+    still: bool
+    /// Whether some `y` are not a number or endless times. Those have no difference to another column of the left row, and what comes
+    /// after them has one again. To `x` itself nothing has one then.
+    odd: bool
+    /// Whether there are weeks from every `y` to the first and the last instant there is.
+    room: bool
+}
+/// Whether a condition says how far a pair may be apart at most: `l.x - r.x < 5`, where `y` is what comes near to `x`.
+fn Outward.near_only_by(a: Outward, c: Expr) -> bool {
+    if c.k != .Func || c.kids.len() != 2 { return false }
+    let up = c.name == ">" || c.name == ">="
+    if !up && c.name != "<" && c.name != "<=" { return false }
+    let k: u64 = if up { 1 } else { 0 }
+    side_of(facts(c.kids[1 - k]).refs, a.lw) < 2 && a.grows(c.kids[k])
+}
+/// Whether an expression comes to no less for a stored row that is farther away.
+fn Outward.grows(a: Outward, e: Expr) -> bool {
+    if e.k == .Cast && a.keeps_order(e.kids[0].ty, e.ty) { return a.grows(e.kids[0]) }
+    if e.k != .Func { return false }
+    let n = e.kids.len()
+    if e.name == "abs" {
+        let d = e.kids[0]
+        return d.k == .Func && d.name == "-" && (same_expr(d.kids[0], a.x) && same_expr(d.kids[1], a.y) || same_expr(d.kids[0], a.y) && same_expr(d.kids[1], a.x))
+    }
+    if e.name != "-" && e.name != "ts_diff" && e.name != "date_diff" || n < 2 || n == 3 && e.kids[0].k != .Const { return false }
+    if !a.still && by_calendar(e) && (!a.room || e.kids[n - 1].ty.k != .TsTz) { return false }
+    // The later of the two comes first in a difference and last in `date_diff`.
+    let late = if e.name == "date_diff" { n - 1 } else { 0 }
+    let soon = if e.name == "date_diff" { n - 2 } else { 1 }
+    let (from, to) = if a.below { (soon, late) } else { (late, soon) }
+    a.same_way(e.kids[from], a.y) && (if a.odd { a.same_way(e.kids[to], a.x) } else { side_of(facts(e.kids[to]).refs, a.lw) < 2 })
+}
+/// `y`, or the same as another type that has its order.
+fn Outward.same_way(a: Outward, e: Expr, y: Expr) -> bool { same_expr(e, y) || e.k == .Cast && a.keeps_order(e.kids[0].ty, e.ty) && a.same_way(e.kids[0], y) }
+/// Whether a cast makes no value larger than one that comes after it. The time of a day begins anew with the next, an enum has the order it
+/// was written down in, and a clock that is set back or forth shows a later time first.
+fn Outward.keeps_order(a: Outward, from: Type, to: Type) -> bool {
+    let k = a.scale(from)
+    k > 0 && k == a.scale(to)
+}
+/// Types that cut one scale into finer or coarser steps have the same number.
+fn Outward.scale(a: Outward, t: Type) -> u8 {
+    match t.k {
+        .Int | .Huge | .UHuge | .Dec | .Float => 1,
+        .Date | .Ts | .TsNs => 2,
+        .TsTz | .TzNs => if a.still { 2 } else { 3 },
+        .Time | .TimeNs => 4,
+        _ => 0,
+    }
+}
+/// Whether it is a `date_diff` that counts what the clocks of a zone show. Hours, days and all that is longer begin anew when a clock is set back
+/// past where they began, so an earlier instant can be fewer of them away. Minutes and less are counted by the time that goes by.
+fn by_calendar(e: Expr) -> bool {
+    if e.name != "date_diff" || e.kids[e.kids.len() - 1].ty.k != .TsTz && e.kids[e.kids.len() - 1].ty.k != .TzNs { return false }
+    if e.kids[0].k != .Const || !e.kids[0].lit[0].is_ok(0) { return true }
+    match u_named(e.kids[0].lit[0].text(0)) { .Some(.Minute) | .Some(.Second) | .Some(.Epoch) | .Some(.Milli) | .Some(.Micro) => false, _ => true }
+}
+/// Makes a difference no more than that of any stored row farther away, so that a limit is only met by what may still be near enough. Between two
+/// instants are so many days on the calendar and some hours, which can come to less for a later one when a clock was set back in between. No
+/// clock was ever changed by more than 26 hours, so it is that much less than the time that went by. What counts by the calendar is asked for
+/// an instant that is nearer by a week, or 54 hours for a count of hours: whatever is farther away than the stored one is then in the same unit or
+/// in one before it, and by more than twice what clocks can be changed by.
+/// A limit that is a difference itself stays.
+fn at_least_away(move e: Expr, lw: u64, below: bool) -> Expr fails { Err } {
+    if side_of(facts(e).refs, lw) != 3 { return e }
+    if e.k == .Func && e.name == "ts_diff" && (e.kids[0].ty.k == .TsTz || e.kids[0].ty.k == .TzNs) {
+        let us = bind_fn("-", [bind_fn("epoch_us", [e.kids[0].clone()])?, bind_fn("epoch_us", [e.kids[1].clone()])?])?
+        return bind_fn("to_microseconds", [bind_fn("-", [us, e_const_big(26 * HOUR_US)])?])?
+    }
+    let to = e
+    if to.k == .Func && by_calendar(to) {
+        let y = to.kids.len() - (if below { 2 } else { 1 })
+        let hours = if u_named(to.kids[0].lit[0].text(0)) is .Some(.Hour) { 54 } else { 168 }
+        to.kids[y] = bind_fn(if below { "+" } else { "-" }, [to.kids[y].clone(), bind_fn("to_microseconds", [e_const_big(hours * HOUR_US)])?])?
+        return to
+    }
+    for i in 0..to.kids.len() { to.kids[i] = at_least_away(to.kids[i].clone(), lw, below)? }
+    to
+}
+/// In microseconds: three weeks before the last instant, and after the first one.
+const NEAR_END: i64 = 9223370000000000000
+fn near_sort() -> Vec<Sort> { [Sort { e: e_int(0) }] }
+fn Near.in_order(x: Near) -> bool { steps_up(Chunk { n: x.y.n, cols: [x.y.clone()] }, [0], near_sort(), x.y.n) }
+fn Near.order(x: Near, flag: u64) -> Vec<u32> { Keyed { c: Chunk { n: x.y.n, cols: [x.y.clone()] }, at: [0], sorts: near_sort(), flag }.order() }
+fn Near.sorted(move x: Near, ix: [u32]) -> Near {
+    x.y = x.y.take(ix)
+    for c in mut x.own { c = c.take(ix) }
+    x
+}
+/// Whether DuckDB would join these by a loop, which takes the first of rows that come equally near and not the last.
+fn Run.first_tie(r: Run, p: Plan) -> bool { p.asof && (p.cond.len() > 1 || p.jk != .Right && p.jk != .Full && est(r.g, p.kids[0]) < 64.0) }
+
+/// The rows of a key: `order[from..to]`, or the row numbers themselves when `order` is empty.
+struct Kin { order: [u32], from: u64, to: u64 }
+@inline
+fn Kin.row(k: Kin, q: u64) -> u64 { if k.order.len == 0 { q } else { k.order[q].to_u64() } }
+
+/// How far a left row has come among the stored rows of its key, which begin at `from` and are in the order of share `of`. It looks
+/// at `at..end` next, first to last, which are equally near when it goes down, and then at what comes before `low`.
+struct Seek { i: u32, of: u32, from: u64, low: u64, at: u64, end: u64 }
+fn Join.order_of(j: Join, of: u32) -> [u32] from { j } {
+    if j.dense.len() > 0 { return j.dense[0].order }
+    if of == SKIP { return j.near[0].none }
+    j.shares[of.to_u64()].order
+}
+/// What `nearest` found: pairs, or from where to go on looking for one.
+struct Close { li: Vec<u32> = [], ri: Vec<u32> = [], ws: Vec<Seek> = [] }
+
+/// Pairs each row of `c` that has one with its nearest stored row.
+fn Join.nearest(j: Join, move ks: Vec<Val>, c: Chunk, env: Env) -> (Vec<u32>, Vec<u32>) needs { Store } fails { Err } {
+    let to = Close {}
+    let near = j.near[0]
+    let v = eval(near.e, c, env)?
+    let x = v.col(c)
+    // Whether hashes stand for keys, of which each row must then be asked.
+    let mixed = false
+    if ks.len() == 0 {
+        for i in 0..c.n { j.near_row(near, x, ks, c, i, Kin { order: [], from: 0, to: j.rows.n }, SKIP, mut to) }
+    } else if j.dense.len() > 0 {
+        let d = j.dense[0]
+        let at: Vec<u32> = []
+        let no: Vec<u32> = []
+        d.hits(ks[0].col(c), c.n, mut at, mut no)
+        for q in 0..at.len() {
+            let k = no[q].to_u64()
+            let one = d.start.len() == 0
+            j.near_row(near, x, [], c, at[q].to_u64(), Kin { order: d.order, from: if one { k } else { d.start[k].to_u64() }, to: if one { k + 1 } else { d.start[k + 1].to_u64() } }, SKIP, mut to)
+        }
+    } else {
+        let hs = hashes(ks, c)
+        let null = null_rows(ks, c)
+        let n = j.shares.len()
+        for i in 0..c.n {
+            if null.len() > 0 && null[i] != 0 { continue }
+            let h = hs[i]
+            let of = share_of(h, n)
+            let t = j.shares[of]
+            let room = t.slots.len()
+            let p = slot_of(h, room)
+            while t.slots[p] != 0 {
+                let s = t.slots[p]
+                if (s ^ h) >> 32 == 0 {
+                    let k = (s & 0xFFFFFFFF) - 1
+                    if t.start.len() == 0 {
+                        j.near_row(near, x, ks, c, i, Kin { order: [], from: k, to: k + 1 }, SKIP, mut to)
+                        break
+                    }
+                    if t.hs[k].to_u64() == h & 0xFFFFFFFF {
+                        let kin = Kin { order: t.order, from: t.start[k].to_u64(), to: t.start[k + 1].to_u64() }
+                        if !t.alike { j.near_row(near, x, ks, c, i, kin, of.to_u32(), mut to) } else if j.same_keys(ks, c, i, kin.row(kin.from)) { j.near_row(near, x, [], c, i, kin, of.to_u32(), mut to) }
+                        break
+                    }
+                }
+                p += 1
+                if p == room { p = 0 }
+            }
+        }
+        mixed = j.shares.find_index({ t => !t.alike }) is .Some(_)
+    }
+    let Close { li, ri, ws } = move to
+    if near.gate.len() > 0 {
+        let ask: Vec<u32> = if near.rest.len() > 0 { ws.map({ w => w.i }) } else { li.clone() }
+        if ask.len() > 0 { if select_rows(near.gate, c.take(ask), env)? is .Some(sel) {
+            if near.rest.len() > 0 { ws = sel.map({ s => ws[s.to_u64()] }) } else {
+                li = take_u(li, sel)
+                ri = take_u(ri, sel)
+            }
+        } }
+    }
+    if !mixed { ks.clear() }
+    if ws.len() > 0 { j.seek(near, ks, c, mut ws, env, mut li, mut ri)? }
+    (move li, move ri)
+}
+/// Where the rows of a key begin to be too large for row `i`: everything before is too small, or as large as allowed.
+@inline
+fn Near.place(near: Near, x: Col, i: u64, kin: Kin) -> u64 {
+    let a = kin.from
+    let b = kin.to
+    let most = near.below == near.same
+    if x.ty.phys() == .I && !(x.ty.k == .Int && x.ty.s == 0 && x.ty.p == 64) {
+        let ys: [i64] = near.y.i
+        let v = x.i[x.at(i)]
+        while a < b {
+            let m = (a + b) / 2
+            let row = kin.row(m)
+            if row < near.n && (ys[row] < v || (most && ys[row] == v)) { a = m + 1 } else { b = m }
+        }
+    } else {
+        while a < b {
+            let m = (a + b) / 2
+            let row = kin.row(m)
+            let how = if row < near.n { cmp_val(near.y, row, x, i) } else { Ordering.Greater }
+            if how == .Less || (most && how == .Equal) { a = m + 1 } else { b = m }
+        }
+    }
+    a
+}
+/// Looks for the nearest row to row `i` among those of its key.
+fn Join.near_row(j: Join, near: Near, x: Col, ks: Vec<Val>, c: Chunk, i: u64, kin: Kin, of: u32, mut to: Close) {
+    if !x.is_ok(i) { return }
+    if near.rest.len() > 0 { near.seek_from(near.place(x, i, kin), i, kin, of, mut to.ws) } else { j.near_one(near, x, ks, c, i, kin, mut to.li, mut to.ri) }
+}
+fn Near.seek_from(near: Near, a: u64, i: u64, kin: Kin, of: u32, mut ws: Vec<Seek>) {
+    if near.below {
+        if a > kin.from { ws.push(Seek { i: i.to_u32(), of, from: kin.from, low: a, at: a, end: a }) }
+        return
+    }
+    // Rows without a value come last.
+    let end = a
+    let b = kin.to
+    while end < b {
+        let m = (end + b) / 2
+        if kin.row(m) < near.n { end = m + 1 } else { b = m }
+    }
+    if a < end { ws.push(Seek { i: i.to_u32(), of, from: kin.from, low: kin.from, at: a, end }) }
+}
+fn Join.near_one(j: Join, near: Near, x: Col, ks: Vec<Val>, c: Chunk, i: u64, kin: Kin, mut li: Vec<u32>, mut ri: Vec<u32>) {
+    let a = near.place(x, i, kin)
+    // Rows whose keys only share a hash may lie among them.
+    if near.below {
+        while a > kin.from && !j.same_keys(ks, c, i, kin.row(a - 1)) { a -= 1 }
+        if a == kin.from { return }
+        let q = a - 1
+        if near.first_tie {
+            let k = near.first_like(kin, q)
+            while !j.same_keys(ks, c, i, kin.row(k)) { k += 1 }
+            q = k
+        }
+        li.push(i.to_u32())
+        ri.push(kin.row(q).to_u32())
+        return
+    }
+    while a < kin.to && kin.row(a) < near.n && !j.same_keys(ks, c, i, kin.row(a)) { a += 1 }
+    if a == kin.to || kin.row(a) >= near.n { return }
+    li.push(i.to_u32())
+    ri.push(kin.row(a).to_u32())
+}
+/// Whether two stored rows come equally near.
+@inline
+fn Near.level(near: Near, a: u64, b: u64) -> bool { if near.y.ty.phys() == .I { near.y.i[a] == near.y.i[b] } else { cmp_val(near.y, a, near.y, b) == .Equal } }
+/// The first of a key's rows that come as near as its `q`th.
+fn Near.first_like(near: Near, kin: Kin, q: u64) -> u64 {
+    let y = kin.row(q)
+    if q == kin.from || !near.level(kin.row(q - 1), y) { return q }
+    let b = q
+    let step: u64 = 1
+    while b >= kin.from + step && near.level(kin.row(b - step), y) {
+        b -= step
+        step *= 2
+    }
+    let a = b - (b - kin.from).min_with(step)
+    while a < b {
+        let m = (a + b) / 2
+        if near.level(kin.row(m), y) { b = m } else { a = m + 1 }
+    }
+    b
+}
+/// Whether there are more rows to look at, going on to the next ones when these are done.
+@inline
+fn Near.more(near: Near, kin: Kin, mut w: Seek) -> bool {
+    if w.at < w.end { return true }
+    if !near.below || w.low == w.from { return false }
+    w.end = w.low
+    w.low = near.first_like(kin, w.low - 1)
+    w.at = w.low
+    true
+}
+
+/// How many stored rows a left row tries together with others before it gets blocks of them to itself, and how large those are.
+const FEW_TRIES: u64 = 64
+const TRIES: u64 = 2048
+/// Finds for each of `ws` the nearest row that also fits.
+fn Join.seek(j: Join, near: Near, ks: Vec<Val>, c: Chunk, mut ws: Vec<Seek>, env: Env, mut li: Vec<u32>, mut ri: Vec<u32>) needs { Store } fails { Err } {
+    // DuckDB tries every pair, and fails if one of them does. Where any match will do it stops at the first one as well.
+    let how = if j.p.jk == .Semi || j.p.jk == .Anti { Search.First } else { near.search(c, j.rows, mut ws) }
+    if how == .None { return }
+    let all = how == .All
+    let hit: Vec<u32> = Vec.filled(ws.len(), SKIP)
+    let last: u64 = 0
+    let go = first_n(ws.len())
+    let tries: u64 = 1
+    while go.len() > 0 && (tries <= FEW_TRIES || ks.len() > 0) {
+        let on: Vec<u32> = []
+        let at: u64 = 0
+        while at < go.len() {
+            env.hear(mut last)?
+            let from = at
+            let who: Vec<u32> = []
+            let a: Vec<u32> = []
+            let b: Vec<u32> = []
+            while at < go.len() && a.len() < BATCH {
+                let q = go[at].to_u64()
+                let to = a.len() + tries
+                let w = ws[q]
+                let of = w.of
+                let kin = Kin { order: j.order_of(of), from: w.from, to: w.end }
+                while a.len() < to && near.more(kin, mut w) {
+                    let row = kin.row(w.at)
+                    w.at += 1
+                    if ks.len() > 0 && !j.same_keys(ks, c, w.i.to_u64(), row) { continue }
+                    who.push(go[at])
+                    a.push(w.i)
+                    b.push(row.to_u32())
+                }
+                ws[q] = w
+                at += 1
+            }
+            for s in near.fits(j.pair_up(near, c, a, b), env)? {
+                let q = who[s.to_u64()].to_u64()
+                if hit[q] == SKIP { hit[q] = b[s.to_u64()] }
+            }
+            let past: Vec<u8> = []
+            if near.stops.len() > 0 && !all { past = j.too_far(near, c, who, a, b, ws.len(), env)? }
+            for q in go[from..at] { if (all || hit[q.to_u64()] == SKIP) && (past.len() == 0 || past[q.to_u64()] == 0) && (ws[q.to_u64()].at < ws[q.to_u64()].end || near.below && ws[q.to_u64()].low > ws[q.to_u64()].from) { on.push(q) } }
+        }
+        go = move on
+        tries = (tries * 4).min_with(BATCH)
+    }
+    for q in go {
+        let found = j.seek_far(near, c, ws[q.to_u64()], all, env, mut last)?
+        if hit[q.to_u64()] == SKIP { hit[q.to_u64()] = found }
+    }
+    for q in 0..ws.len() { if hit[q] != SKIP {
+        li.push(ws[q].i)
+        ri.push(hit[q])
+    } }
+}
+fn Join.pair_up(j: Join, near: Near, c: Chunk, a: [u32], b: [u32]) -> Chunk {
+    let pair = Chunk { n: a.len, cols: [] }
+    for x in near.left { pair.cols.push(c.cols[x].take(a)) }
+    for x in near.right { pair.cols.push(near.stored(j.rows, x).take(b)) }
+    pair
+}
+fn Near.stored(near: Near, rows: Chunk, x: u64) -> view Col from { near, rows } {
+    if x < rows.cols.len() { return rows.cols[x] }
+    near.own[x - rows.cols.len()]
+}
+/// Marks those of `who` whose last pair is too far apart, so that no later one can be near enough.
+fn Join.too_far(j: Join, near: Near, c: Chunk, who: [u32], a: [u32], b: [u32], n: u64, env: Env) -> Vec<u8> needs { Store } fails { Err } {
+    let ends: Vec<u32> = []
+    for k in 0..who.len { if k + 1 == who.len || who[k + 1] != who[k] { ends.push(k.to_u32()) } }
+    let out: Vec<u8> = Vec.filled(n, 0)
+    for k in ends { out[who[k.to_u64()].to_u64()] = 1 }
+    let pair = j.pair_up(near, c, take_u(a, ends), take_u(b, ends))
+    for s in select_rows(near.stops, pair, env)? ?? first_n(ends.len()) { out[who[ends[s.to_u64()].to_u64()].to_u64()] = 0 }
+    out
+}
+/// The rows of `pair` that everything else asked of a pair holds for.
+fn Near.fits(near: Near, pair: Chunk, env: Env) -> Vec<u32> needs { Store } fails { Err } { select_rows(near.rest, pair, env)? ?? first_n(pair.n) }
+/// The rest of the way for one left row, many stored rows at a time: the row that fits, or `SKIP`.
+fn Join.seek_far(j: Join, near: Near, c: Chunk, w: Seek, all: bool, env: Env, mut last: u64) -> u32 needs { Store } fails { Err } {
+    let own: Vec<Col> = []
+    for x in near.left { own.push(c.cols[x].take([w.i])) }
+    let kin = Kin { order: j.order_of(w.of), from: w.from, to: w.end }
+    let found = SKIP
+    let at = w.at
+    while at < w.end && (all || found == SKIP) {
+        let to = (at + TRIES).min_with(w.end)
+        let sel = j.try_some(near, own, kin, at, to, env, mut last)?
+        if found == SKIP && sel.len() > 0 { found = kin.row(at + sel[0].to_u64()).to_u32() }
+        at = to
+    }
+    let low = if near.below { w.low } else { kin.from }
+    while low > kin.from && (all || found == SKIP) {
+        let from = low - (low - kin.from).min_with(TRIES)
+        let sel = j.try_some(near, own, kin, from, low, env, mut last)?
+        if found == SKIP && sel.len() > 0 {
+            // The first that fits of those as near as the last one that does.
+            let first = near.first_like(kin, from + sel[sel.len() - 1].to_u64())
+            at = first
+            while at < from && found == SKIP {
+                let to = (at + TRIES).min_with(from)
+                let some = j.try_some(near, own, kin, at, to, env, mut last)?
+                if some.len() > 0 { found = kin.row(at + some[0].to_u64()).to_u32() }
+                at = to
+            }
+            for s in sel { if found == SKIP && from + s.to_u64() >= first { found = kin.row(from + s.to_u64()).to_u32() } }
+        }
+        low = from
+    }
+    found
+}
+/// Which of a key's rows `from..to` fit a left row, whose columns are `own`.
+fn Join.try_some(j: Join, near: Near, own: Vec<Col>, kin: Kin, from: u64, to: u64, env: Env, mut last: u64) -> Vec<u32> needs { Store } fails { Err } {
+    env.hear(mut last)?
+    let n = to - from
+    let pair = Chunk { n, cols: [] }
+    for x in own { pair.cols.push(x.clone().repeated(n)) }
+    for x in near.right { pair.cols.push(if kin.order.len == 0 { near.stored(j.rows, x).slice(from, to) } else { near.stored(j.rows, x).take(kin.order[from..to]) }) }
+    near.fits(pair, env)?
+}
+@derive(Copy, Eq)
+enum Search { None, First, All }
+/// The bounds that rule out overflow can also rule out every match, saving a search through all stored rows for each left row.
+fn Near.search(near: Near, c: Chunk, rows: Chunk, mut ws: Vec<Seek>) -> Search {
+    if near.risk != 1 { return if near.risk == 2 { .All } else { .First } }
+    let most: Vec<f64> = []
+    for x in near.left { most.push(largest(c.cols[x])) }
+    for x in near.right { most.push(largest(near.stored(rows, x))) }
+    if near.rest.find_index({ e => at_most(e, most) > 1e300 }) is .Some(_) { return .All }
+    // Only a single comparison of the columns themselves: skipping another expression could hide an error.
+    if near.rest.len() == 1 && near.misses_all(near.rest[0], most, c, mut ws) { return .None }
+    .First
+}
+/// Rule out a whole batch first, then individual left rows against the same bound on the stored side.
+fn Near.misses_all(near: Near, e: Expr, most: Vec<f64>, c: Chunk, mut ws: Vec<Seek>) -> bool {
+    if !bounds(e) { return false }
+    let a = e.kids[0]
+    if a.k != .Func || a.kids.len() != 2 || (a.name != "+" && a.name != "-") || a.ty.k != .Int || a.ty.s == 0 || !a.ty.same(e.kids[1].ty) { return false }
+    for k in a.kids { if k.k != .Ref || !k.ty.same(a.ty) { return false } }
+    if out_of_reach(e, most[a.kids[0].idx] + most[a.kids[1].idx]) { return true }
+    // Pair columns are left then right, whichever way round the sum or difference was written.
+    if near.left.len() != 1 || near.right.len() != 1 { return false }
+    let x = c.cols[near.left[0]]
+    let right = most[1]
+    ws.retain({ w =>
+        let i = w.i.to_u64()
+        x.is_ok(i) && !out_of_reach(e, x.i[x.at(i)].to_f64().abs() + right)
+    })
+    ws.len() == 0
+}
+fn out_of_reach(e: Expr, top: f64) -> bool {
+    if top >= 9007199254740992.0 { return false } // Above this the sum need not be exact.
+    let v = e.kids[1].lit[0].i[0].to_f64()
+    match e.name {
+        ">" => top <= v,
+        ">=" => top < v,
+        "<" => -top >= v,
+        "<=" => -top > v,
+        _ => v.abs() > top,
+    }
+}
+/// How far from zero the numbers go that a column of whole numbers, decimals or times is made of.
+fn largest(x: Col) -> f64 {
+    if x.ty.phys() != .I && x.ty.phys() != .H { return 0.0 }
+    if x.hi.len() > 0 {
+        let top: f64 = 1.0
+        for v in x.hi { top = top.max(v.to_f64().abs() + 1.0) }
+        return top * 18446744073709551616.0
+    }
+    let lo: i64 = 0
+    let hi: i64 = 0
+    for v in x.i {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    if x.ty.k == .Int && x.ty.s == 0 && lo < 0 { limit_of(x.ty) } else { hi.to_f64().max(-lo.to_f64()) }
+}
+fn limit_of(t: Type) -> f64 { if t.k == .Huge || t.k == .UHuge { 1.7e38 } else if t.k == .Dec { std.f64.pow(10.0, t.p.to_f64()) } else if t.k == .Int { std.f64.pow(2.0, t.p.to_f64() - (if t.s == 0 { 0.0 } else { 1.0 })) } else { 0.0 } }
+/// The same for an expression whose columns go as far as `most`; endless when a sum or a product in it may have no room.
+fn at_most(e: Expr, most: Vec<f64>) -> f64 {
+    if e.k == .Ref { return most[e.idx] }
+    if e.k == .Const { return largest(e.lit[0]) }
+    let ks = e.kids.map({ k => at_most(k, most) })
+    let top: f64 = 0.0
+    for k in ks { top = top.max(k) }
+    if top > 1e300 { return top }
+    let r = limit_of(e.ty)
+    // Far enough from either end of time for any two to have a difference; endless times are not.
+    if e.k == .Func && (e.name == "ts_diff" || e.name == "date_diff") { return if top < 4.6e18 { r } else { 1e301 } }
+    let huge = e.ty.k == .Huge || e.ty.k == .UHuge
+    if e.ty.k != .Int && e.ty.k != .Dec && !huge { return top }
+    if e.k == .Case || e.k == .Func && (e.name == "coalesce" || e.name == "greatest" || e.name == "least" || e.name == "nullif" || e.name == "%") { return top }
+    if e.k == .Cast {
+        let from = e.kids[0].ty
+        if from.k != .Int && from.k != .Dec && from.k != .Huge { return r }
+        r = top * std.f64.pow(10.0, (if e.ty.k == .Dec { e.ty.s.to_f64() } else { 0.0 }) - (if from.k == .Dec { from.s.to_f64() } else { 0.0 })) + 1.0
+    } else if e.k == .Func {
+        match e.name {
+            "+" => { r = ks[0] + ks[1] }
+            "-" => { r = if e.ty.k == .UHuge || e.ty.k == .Int && e.ty.s == 0 { 1e301 } else { ks[0] + ks[1] } }
+            "*" => { r = ks[0] * ks[1] }
+            "neg" | "abs" => { r = top }
+            _ => { return r }
+        }
+    }
+    // A little less than there is room for, since these are not counted to the last digit.
+    if r < limit_of(e.ty) * 0.999 { r } else { 1e301 }
+}
+fn Join.same_keys(j: Join, ks: Vec<Val>, c: Chunk, i: u64, row: u64) -> bool {
+    for q in 0..ks.len() { if !same_val(ks[q].col(c), i, j.keys[q].col(j.rows), row) { return false } }
+    true
+}

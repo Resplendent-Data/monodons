@@ -1,0 +1,755 @@
+namespace monodons
+
+// `read_csv`: what the query says about its files, what the files themselves show, and the plan that reads them.
+
+const CSV_OPTIONS: str = "sep delim separator delimiter null date_format timestamp_format quote new_line escape nullstr columns auto_type_candidates header auto_detect sample_size all_varchar dateformat timestampformat normalize_names compression skip max_line_size maximum_line_size ignore_errors store_rejects rejects_table rejects_scan rejects_limit rejects_line_size_limit force_not_null buffer_size decimal_separator parallel null_padding allow_quoted_nulls column_types dtypes types names column_names comment encoding strict_mode thousands files_to_sniff"
+const FILES_OPTIONS: str = "filename hive_partitioning union_by_name hive_types hive_types_autocast"
+
+fn said_bool(v: Col, key: str) -> bool fails { Err } {
+    if v.ty.k == .List && v.is_ok(0) && v.kids[0].n < 2 { return v.kids[0].n == 0 || said_bool(v.kids[0], key)? }
+    if !v.is_ok(0) { fail bind_err("\"$key\" expects a non-null boolean value (e.g. TRUE or 1)") }
+    if v.ty.k == .Float || v.ty.k == .Dec || v.ty.k == .List { fail bind_err("\"$key\" expects a boolean value (e.g. TRUE or 1)") }
+    eval_const(cast_to(e_const(v.clone()), t_bool())?)?.b[0] != 0
+}
+fn said_text(v: Col, key: str) -> str fails { Err } {
+    if v.ty.k == .List && v.is_ok(0) {
+        if v.kids[0].n != 1 { fail bind_err("\"$key\" expects a single argument as a string value") }
+        return said_text(v.kids[0], key)?
+    }
+    if !v.is_ok(0) { return "" }
+    if v.ty.k != .Str { fail bind_err("\"$key\" expects a string argument!") }
+    v.text(0)
+}
+fn said_int(v: Col, key: str) -> i64 fails { Err } {
+    if v.ty.k == .List && v.is_ok(0) {
+        if v.kids[0].n != 1 { fail bind_err("\"$key\" expects a single argument as an integer value") }
+        return said_int(v.kids[0], key)?
+    }
+    if !v.is_ok(0) { fail bind_err("\"$key\" expects a non-null integer value") }
+    eval_const(cast_to(e_const(v.clone()), t_big())?)?.i[0]
+}
+/// A byte, or 0 for none.
+fn said_byte(v: Col, key: str) -> u8 fails { Err } {
+    let s = said_text(v, key)?
+    if s.len() > 1 { fail bad_input("The $key option cannot exceed a size of 1 byte.") }
+    if s == "" { 0 } else { s.byte(0) }
+}
+fn said_texts(v: Col, why: str, none: str) -> Vec<str> fails { Err } {
+    let one = v
+    if one.ty.k == .List && one.is_ok(0) && one.kids[0].ty.k == .List && one.kids[0].n == 1 { return said_texts(one.kids[0], why, none)? }
+    if one.ty.k != .List || !one.is_ok(0) || one.kids[0].n == 0 || one.kids[0].ty.k != .Str && one.kids[0].ty.k != .Null { fail bind_err(why) }
+    let out: Vec<str> = []
+    for i in 0..one.kids[0].n {
+        if !one.kids[0].is_ok(i) { fail bind_err(none) }
+        out.push(one.kids[0].text(i))
+    }
+    out
+}
+fn said_type_text(cx: Cx, text: str) -> Type fails { Err } {
+    let p = parser(text, [])?
+    let ty = parse_type(mut p)?
+    if p.p < p.toks.len() && p.kind() != .End { fail bad_input("Value \"$text\" can not be converted to a DuckDB Type.") }
+    cx.real(ty)?
+}
+/// Names with types, as in `{'a': 'INTEGER'}`.
+fn said_types(cx: Cx, v: Col, key: str) -> (Vec<str>, Vec<Type>) fails { Err } {
+    let names: Vec<str> = []
+    let types: Vec<Type> = []
+    if !v.is_ok(0) { fail bind_err("read_csv $key cannot be NULL") }
+    for i in 0..v.kids.len() {
+        let k = v.kids[i]
+        if k.ty.k != .Str && k.ty.k != .Null { fail bind_err("read_csv $key requires a type specification as string") }
+        if !k.is_ok(0) { fail bind_err("read_csv $key cannot have a NULL type") }
+        names.push(v.ty.names[i].clone())
+        types.push(said_type_text(cx, k.text(0))?)
+    }
+    (names, types)
+}
+
+/// Takes in one option.
+fn CsvAsk.set_option(mut a: CsvAsk, cx: Cx, key: str, v: Col) fails { Err } {
+    match key {
+        "sep" | "delim" | "separator" | "delimiter" => {
+            let s = said_text(v, key)?.replace("\\t", "\t")
+            if s.len() > 4 { fail bad_input("The delimiter option cannot exceed a size of 4 bytes.") }
+            if a.has_by { fail bind_err("CSV Reader function option delim and sep are aliases, only one can be supplied") }
+            a.o.by = move s
+            a.has_by = true
+        }
+        "quote" => {
+            a.o.quote = said_byte(v, key)?
+            a.has_quote = true
+        }
+        "escape" => {
+            a.o.esc = said_byte(v, key)?
+            a.has_esc = true
+        }
+        "comment" => {
+            a.o.note = said_byte(v, key)?
+            a.has_note = true
+        }
+        "new_line" => {
+            let s = said_text(v, key)?
+            a.o.ends = match s { "\\n" => ENDS_N, "\\r" => ENDS_R, "\\r\\n" => ENDS_RN, _ => fail bad_input("This is not accepted as a newline: $s") }
+            a.has_ends = true
+            a.crlf = a.o.ends == ENDS_RN
+        }
+        "header" => { a.header = .Some(said_bool(v, key)?) }
+        "null" | "nullstr" => {
+            if v.ty.k != .List {
+                if v.ty.k != .Str { fail bind_err("CSV Reader function option \"$key\" requires a string or a list as input") }
+                a.rule.none = [said_text(v, key)?]
+            } else { a.rule.none = said_texts(v, "CSV Reader function option \"$key\" requires a non-empty list of possible null strings (varchar) as input", "CSV Reader function option \"$key\" does not accept NULL values as a valid nullstr option")? }
+        }
+        "strict_mode" => {
+            a.o.strict = said_bool(v, key)?
+            a.has_strict = true
+        }
+        "auto_detect" => { a.auto = said_bool(v, key)? }
+        "sample_size" => {
+            let n = said_int(v, key)?
+            if n < 1 && n != -1 { fail bind_err("Unsupported parameter for SAMPLE_SIZE: cannot be smaller than 1") }
+            a.sample = if n < 0 { 1u64 << 60 } else { (n.to_u64() + 2047) / 2048 }
+        }
+        "skip" => {
+            let n = said_int(v, key)?
+            if n < 0 { fail bad_input("skip_rows option from read_csv scanner, must be equal or higher than 0") }
+            a.skip = .Some(n.to_u64())
+        }
+        "max_line_size" | "maximum_line_size" => {
+            let n = said_int(v, key)?
+            if n < 0 { fail bind_err("Invalid value for MAX_LINE_SIZE parameter: it cannot be smaller than 0") }
+            if a.buffer > 0 && n.to_u64() > a.buffer { fail bad_input("Buffer Size of ${a.buffer} must be a higher value than the maximum line size $n") }
+            if n >= 1i64 << 60 { fail bind_err("MAX_LINE_SIZE option was set to $n, which is too large") }
+            a.rule.longest = n.to_u64()
+            a.has_longest = true
+        }
+        "buffer_size" => {
+            let n = said_int(v, key)?
+            if n <= 0 { fail bad_input("Buffer Size option must be higher than 0") }
+            a.buffer = n.to_u64()
+            if a.has_longest && a.rule.longest > a.buffer { fail bad_input("Buffer Size of $n must be a higher value than the maximum line size ${a.rule.longest}") }
+            if !a.has_longest { a.rule.longest = a.buffer }
+        }
+        "date_format" | "dateformat" => {
+            let f = said_text(v, key)?
+            if low(f) != "auto" {
+                if (try Form.read(std.bytes.of_str(f))) is .Err(e) { fail bad_input("Could not parse DATEFORMAT: ${e.msg}") }
+                a.dates = move f
+            }
+        }
+        "timestamp_format" | "timestampformat" => {
+            let f = said_text(v, key)?
+            if low(f) != "auto" {
+                if (try Form.read(std.bytes.of_str(f))) is .Err(e) { fail bad_input("Could not parse DATEFORMAT: ${e.msg}") }
+                a.stamps = move f
+            }
+        }
+        "ignore_errors" => { a.rule.ignore = said_bool(v, key)? }
+        "decimal_separator" => {
+            let s = said_text(v, key)?
+            if s != "." && s != "," { fail bind_err("Unsupported parameter for DECIMAL_SEPARATOR: should be '.' or ','") }
+            a.decimal = s.byte(0)
+        }
+        "thousands" => {
+            let s = said_text(v, key)?
+            if s.len() > 1 { fail bind_err("Unsupported parameter for THOUSANDS: should be max one character") }
+            if s != "" { a.thousands = s.byte(0) }
+        }
+        "null_padding" => { a.rule.pad = said_bool(v, key)? }
+        "parallel" => { a.rule.split = said_bool(v, key)? }
+        "allow_quoted_nulls" => { a.rule.quoted_none = said_bool(v, key)? }
+        "force_not_null" => { a.full = if v.ty.k == .List && v.is_ok(0) && v.kids[0].n == 0 { [] } else { said_texts(v, "Invalid value for 'force_not_null' parameter", "Invalid value for 'force_not_null' parameter")? } }
+        "store_rejects" => { if said_bool(v, key)? { fail unsupported("the option store_rejects of read_csv") } }
+        "rejects_table" | "rejects_scan" | "rejects_limit" | "rejects_line_size_limit" => fail unsupported("the option $key of read_csv"),
+        "encoding" => {
+            let s = low(said_text(v, key)?)
+            if s != "utf-8" && s != "utf8" { fail unsupported("CSV files in the encoding \"$s\"") }
+        }
+        "compression" => {
+            a.packed = low(said_text(v, key)?)
+            if a.packed == "" { a.packed = "auto" }
+            if !"auto auto_detect none uncompressed infer gzip zstd".split(" ").contains(a.packed) { fail unsupported("CSV files with the compression \"${a.packed}\"") }
+        }
+        "columns" => {
+            if a.names.len() > 0 { fail bind_err("read_csv column_names/names can only be supplied once") }
+            if v.ty.k != .Struct { fail bind_err("read_csv columns requires a struct as input") }
+            let (names, types) = said_types(cx, v, key)?
+            if names.len() == 0 { fail bind_err("read_csv requires at least a single column as input!") }
+            if a.types.len() > 0 && !same_types(a.types, types) { fail bind_err("The names of columns and types do not match") }
+            a.set = true
+            a.names = names.clone()
+            a.typed = move names
+            a.types = move types
+        }
+        "names" | "column_names" => {
+            if a.names.len() > 0 { fail bind_err("read_csv column_names/names can only be supplied once") }
+            if !v.is_ok(0) { fail bind_err("read_csv $key cannot be NULL") }
+            let l = eval_const(cast_to(e_const(v.clone()), t_list(t_str()))?)?
+            for i in 0..l.kids[0].n {
+                if !l.kids[0].is_ok(i) { fail bind_err("read_csv $key parameter cannot have a NULL value") }
+                let n = l.kids[0].text(i)
+                let blank = true
+                for b in std.bytes.of_str(n) { if !space(b) { blank = false } }
+                if blank { fail bind_err("read_csv $key cannot have empty (or all whitespace) value") }
+                if a.names.find_index({ x => eq_ci(x, n) }) is .Some(_) { fail bind_err("read_csv $key must have unique values. $n is repeated.") }
+                a.names.push(n)
+            }
+        }
+        "types" | "dtypes" | "column_types" => {
+            if v.ty.k != .Struct && v.ty.k != .List { fail bind_err("read_csv $key requires a struct or list as input") }
+            if !a.set && a.types.len() > 0 { fail bind_err("read_csv column_types/types/dtypes can only be supplied once") }
+            let names: Vec<str> = []
+            let types: Vec<Type> = []
+            if v.ty.k == .Struct {
+                let (n, t) = said_types(cx, v, key)?
+                names = move n
+                types = move t
+            } else {
+                if !v.is_ok(0) { fail bind_err("read_csv $key cannot be NULL") }
+                if v.kids[0].n > 0 { for t in said_texts(v, "read_csv $key requires a list of types (varchar) as input", "read_csv $key cannot have a NULL type")? { types.push(said_type_text(cx, t)?) } }
+            }
+            if a.set {
+                if !same_types(a.types, types) { fail bind_err("The names of columns and types do not match") }
+            } else {
+                a.typed = move names
+                a.types = move types
+            }
+        }
+        "all_varchar" => { a.all_text = said_bool(v, key)? }
+        "normalize_names" => { a.plain_names = said_bool(v, key)? }
+        "files_to_sniff" => {
+            a.looks = said_int(v, key)?
+            if a.looks < 1 && a.looks != -1 { fail bind_err("Unsupported parameter for files_to_sniff: value must be -1 for all files or higher than one.") }
+        }
+        "auto_type_candidates" => {
+            if v.ty.k != .List { fail bind_err("read_csv auto_types requires a list as input") }
+            if !v.is_ok(0) { fail bind_err("auto_type_candidates cannot be NULL") }
+            if v.kids[0].n == 0 { fail bind_err("auto_type_candidates requires at least one type") }
+            let some: Vec<Guess> = [Guess { no: G_TEXT, ty: t_str() }, Guess { no: G_NULL, ty: t_null() }]
+            for t in said_texts(v, "auto_type_candidates requires a type specification as string", "auto_type_candidates cannot contain NULL types")? {
+                let g = if low(t) == "bignum" || low(t) == "varint" { Guess { no: G_BIGNUM, ty: t_null() } } else {
+                    let ty = said_type_text(cx, t)?
+                    let .Some(no) = guess_no(ty) else { fail bind_err("Auto Type Candidate of type ${ty.show()} is not accepted as a valid input") }
+                    Guess { no, ty }
+                }
+                if some.find_index({ x => x.no == g.no }) is .Some(k) { some[k] = move g } else { some.push(move g) }
+            }
+            std.slice.sort_by(mut some, { x, y => x.no.cmp(y.no) })
+            a.tries = move some
+        }
+        _ => fail bind_err("Unrecognized option for CSV reader $key"),
+    }
+}
+
+/// What a call to `read_csv` says beside its files.
+fn csv_asked(mut cx: Cx, name: str, kids: Vec<Expr>) -> CsvAsk needs { Store } fails { Err } {
+    let a = CsvAsk {}
+    let files: Vec<Expr> = [kids[0].clone()]
+    let seen: Vec<str> = []
+    for i in 1..kids.len() {
+        let e = kids[i]
+        let key = if e.k == .Named { low(e.name) } else if e.k == .Func && e.name == "=" && e.kids[0].k == .Col { low(e.kids[0].path[0]) } else { fail no_match(name, [bind_over(mut cx, [], kids[0])?, bind_over(mut cx, [], e)?]) }
+        if FILES_OPTIONS.split(" ").contains(key) {
+            files.push(e.clone())
+            continue
+        }
+        let known = CSV_OPTIONS.split(" ")
+        if !known.contains(key) { fail bind_err("Invalid named parameter \"$key\" for function $name${suggest_near("\nDid you mean", known, key)}") }
+        if seen.contains(key) { fail bind_err("Duplicate named argument \"$key\" for function $name") }
+        seen.push(key.clone())
+        a.set_option(cx, key, eval_const(bind_over(mut cx, [], e.kids[e.kids.len() - 1])?)?)?
+    }
+    a.files = asked(mut cx, name, files)?
+    if a.has_longest && a.buffer > 0 && a.buffer < a.rule.longest { fail bind_err("BUFFER_SIZE option was set to ${a.buffer}, while MAX_LINE_SIZE was set to ${a.rule.longest}. BUFFER_SIZE must have always be set to value bigger than MAX_LINE_SIZE") }
+    a
+}
+
+/// Bytes that must not stand in one another.
+fn Style.check(o: Style, a: CsvAsk) fails { Err } {
+    let by: [u8] = o.by
+    if o.quote != 0 && std.bytes.find_byte_opt(by, o.quote) is .Some(_) { fail csv_clash("QUOTE", "DELIMITER") }
+    if o.esc != 0 && std.bytes.find_byte_opt(by, o.esc) is .Some(_) { fail csv_clash("ESCAPE", "DELIMITER") }
+    if o.note != 0 && o.note == o.quote { fail csv_clash("COMMENT", "QUOTE") }
+    if o.note != 0 && std.bytes.find_byte_opt(by, o.note) is .Some(_) { fail csv_clash("COMMENT", "DELIMITER") }
+    if a.thousands != 0 && a.thousands == a.decimal { fail csv_clash("THOUSANDS", "DECIMAL_SEPARATOR") }
+    for x in a.rule.none {
+        if x == "" { continue }
+        let s: [u8] = x
+        if o.by != "" && x.contains(o.by) { fail csv_clash("DELIMITER", "NULL") }
+        if o.quote != 0 && std.bytes.find_byte_opt(s, o.quote) is .Some(_) { fail csv_clash("QUOTE", "NULL") }
+        if !o.strict && s.len == 2 && s[0] == o.esc && s[1] != 0 { continue }
+        if o.esc != 0 && std.bytes.find_byte_opt(s, o.esc) is .Some(_) { fail csv_clash("ESCAPE", "NULL") }
+    }
+}
+fn csv_clash(x: str, y: str) -> Err { bind_err("$x must not appear in the $y specification and vice versa") }
+
+/// All bytes of a file, unpacked if its name or the query says that it is packed.
+fn CsvAsk.packed_as(a: CsvAsk, path: str, kind: str, end: str) -> bool {
+    a.packed == kind || (a.packed == "auto" || a.packed == "auto_detect" || a.packed == "infer") && low(path.split("?")[0]).ends_with(end)
+}
+fn CsvAsk.packing(a: CsvAsk, path: str) -> str { if a.packed_as(path, "gzip", ".gz") { "gzip" } else if a.packed_as(path, "zstd", ".zst") { "zstd" } else { "" } }
+fn csv_bytes(path: str, a: CsvAsk) -> Vec<u8> needs { Store } fails { Err } { unpacked(path, a.packing(path))? }
+fn unpacked(path: str, how: str) -> Vec<u8> needs { Store } fails { Err } {
+    let size = Store.tail(path, 1)?.size
+    let all: Vec<u8> = []
+    if size > 0 { all = Store.read(path, 0, size)? }
+    if how == "gzip" {
+        let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 1u64 << 32 })
+        // The end of a file says how long it is unpacked, which is never more than 1,032 times as long.
+        let most = 0u64
+        if size > 4 { for k in 1..5u64 { most = most * 256 + all[size - k].to_u64() } }
+        let out: Vec<u8> = Vec.with_capacity(most.min_with(size * 1032))
+        let done = try {
+            let at: u64 = 0
+            while at < all.len() && !Store.stopped() {
+                let (took, _) = d.push_bounded(all[at..all.len()], 1u64 << 24, mut out)?
+                at += took
+            }
+            let _ = d.finish(mut out)?
+        }
+        heard()?
+        if done is .Err(_) { fail Err { kind: "IO", msg: "\"${bare(path)}\" is no GZIP file, or a damaged one" } }
+        all = move out
+    } else if how == "zstd" {
+        let .Ok(out) = (try std.compress.zstd.decompress(all, 1u64 << 32)) else { fail Err { kind: "IO", msg: "\"${bare(path)}\" is no ZSTD file, or a damaged one" } }
+        all = move out
+    }
+    if all.len() >= 1u64 << 32 { fail unsupported("CSV files of 4 GB and more") }
+    all
+}
+
+/// Types that DuckDB makes directly of what stands in the file, so that there can be no escapes in it.
+fn is_direct(t: Type) -> bool {
+    match t.k { .Int | .Huge | .Float | .Dec | .Date | .Time | .Bool => true, .Ts => t.same(t_k(.Ts)), _ => false }
+}
+
+/// The value of a column from its text.
+fn csv_value(raw: Expr, ty: Type, f: Sniffed, a: CsvAsk) -> Expr fails { Err } {
+    let e = raw.clone()
+    let number = ty.k == .Int || ty.k == .Huge || ty.k == .Float || ty.k == .Dec
+    if ty.k == .Str { return call(if a.rule.ignore { "try_csv_text" } else { "csv_text" }, [move e], ty) }
+    if number && a.thousands != 0 { e = bind_fn("replace", [move e, e_str(std.text.from_utf8_lossy([a.thousands])), e_str("")])? }
+    if (ty.k == .Float || ty.k == .Dec) && a.decimal == ',' { e = bind_fn("replace", [bind_fn("replace", [move e, e_str("."), e_str("x")])?, e_str(","), e_str(".")])? }
+    let form = if ty.k == .Date { f.dates.clone() } else if ty.same(t_k(.Ts)) { f.stamps.clone() } else { "" }
+    if form != "" { e = call(if a.rule.ignore { "try_csv_time" } else { "csv_time" }, [move e, e_str(form)], t_k(.Ts)) }
+    // Whatever follows a whole date counts for nothing here.
+    if ty.k == .Date && form == "" { return call(if a.rule.ignore { "try_csv_date" } else { "csv_date" }, [move e], ty) }
+    let r = cast_to(move e, ty)?
+    if a.rule.ignore && ty.k != .Str { r = if r.k == .Func { call("try", [move r], ty) } else { tried(move r) } }
+    r
+}
+fn tried(move e: Expr) -> Expr {
+    if e.k == .Cast { e.k = .TryCast }
+    e
+}
+
+/// How many bytes of a file to read at once.
+const CSV_PIECE: u64 = 1000000
+
+/// The rows of one file, whose bytes are `s`.
+fn csv_part(path: str, move s: Vec<u8>, f: Sniffed, a: CsvAsk, flag: u64) -> Plan fails { Err } {
+    let first = f.skip + (if f.head { 1 } else { 0 })
+    // About how many lines there are, and where each piece ends and how many lines come before it.
+    let cuts = Col.new(t_list(t_big()))
+    cuts.kids[0].push_i(lines_in(s).to_i64())
+    for (to, line) in csv_cuts(s, f.o, first, if a.buffer > 0 { a.buffer } else { CSV_PIECE }, flag)? {
+        cuts.kids[0].push_i(to.to_i64())
+        cuts.kids[0].push_i(line.to_i64())
+    }
+    cuts.end_list()
+    let width = f.names.len()
+    let row = t_k(.Struct)
+    for i in 0..width {
+        row.names.push("c$i")
+        row.kids.push(t_str())
+    }
+    let o = f.o
+    let set = Col.new(t_list(t_big()))
+    let by: [u8] = o.by
+    for x in [o.quote.to_i64(), o.esc.to_i64(), o.note.to_i64(), o.ends.to_i64(), if o.strict { 1 } else { 0 }, first.to_i64(), if a.rule.quoted_none { 1 } else { 0 }, if a.rule.pad { 1 } else { 0 }, (if a.rule.ignore { 1 } else { 0 }) + (if a.rule.split { 2 } else { 0 }), a.rule.longest.to_i64(), by.len.to_i64()] { set.kids[0].push_i(x) }
+    for b in by { set.kids[0].push_i(b.to_i64()) }
+    for i in 0..width { set.kids[0].push_i((if a.full.find_index({ x => eq_ci(x, f.names[i]) }) is .Some(_) { 1 } else { 0 }) + (if is_direct(f.types[i]) { 2 } else { 0 })) }
+    set.end_list()
+    let none = Col.new(t_list(t_str()))
+    for x in a.rule.none { none.kids[0].push_s(x) }
+    none.end_list()
+    // A packed file is unpacked again when the query runs, since its text would be copied with each copy of the plan.
+    let how = a.packing(path)
+    let text = Col.new(t_str())
+    if how == "" { text.push_null() } else { text.push_s(how) }
+    let u = plan_1(.Unnest, Plan { k: .Single })
+    u.fields.push(anon(row))
+    u.exprs.push(call("csv_rows", [e_const(move text), e_const(move set), e_const(move none), e_str(path), e_const(move cuts), csv_ways(f, a)], t_list(row.clone())))
+    let q = plan_1(.Project, move u)
+    // Without the names of all columns in each of them, which would be too much for thousands.
+    let one = e_ref(0, t_k(.Struct))
+    q.fields = []
+    for i in 0..width {
+        q.exprs.push(call("field", [one.clone()], t_str()))
+        q.exprs[i].idx = i
+        q.fields.push(Field { name: "c$i", ty: t_str() })
+    }
+    let values: Vec<Expr> = []
+    for i in 0..width { values.push(csv_value(e_ref(i, t_str()), f.types[i], f, a)?) }
+    if a.rule.ignore {
+        // Rows with a value that is none are left out if somebody asks for its column.
+        let l = plan_1(.Filter, move q)
+        for i in 0..width { { l.exprs.push(call("csv_fits", [e_ref(i, t_str()), values[i].clone()], t_bool())) } }
+        if l.exprs.len() > 0 { q = move l } else { q = kid(mut l) }
+    }
+    let p = plan_1(.Project, move q)
+    p.fields = []
+    for i in 0..width { p.fields.push(Field { name: f.names[i].clone(), ty: f.types[i].clone() }) }
+    p.exprs = move values
+    p
+}
+
+/// Whether a plan makes the rows of a CSV file.
+fn reads_csv(p: Plan) -> bool { p.k == .Unnest && p.exprs.len() == 1 && p.exprs[0].k == .Func && p.exprs[0].name == "csv_rows" && p.kids[0].k == .Single && !p.outer }
+/// Leaves out the columns that nobody asks for in `es`, whose values come from the rows of a file.
+fn csv_only(mut e: Expr, es: Vec<Expr>) {
+    let row = e.ty.kids[0]
+    let used: Vec<bool> = Vec.filled(row.kids.len(), false)
+    for x in es { if !csv_uses(x, mut used) { return } }
+    let set = e.kids[1].lit[0].kids[0].clone()
+    let at = 11 + set.i[10].to_u64()
+    for i in 0..used.len() { set.i[at + i] = set.i[at + i] % 4 + (if used[i] { 0 } else { 4 }) }
+    e.kids[1].lit[0].kids[0] = move set
+}
+fn csv_uses(e: Expr, mut used: Vec<bool>) -> bool {
+    if e.k == .Ref { return false }
+    if e.k == .Func && e.name == "field" && e.kids[0].k == .Ref {
+        used[e.idx] = true
+        return true
+    }
+    if e.x.len() > 0 { return false }
+    for k in e.kids { if !csv_uses(k, mut used) { return false } }
+    true
+}
+/// The text of a packed file.
+fn csv_unpacked(e: Expr) -> Vec<u8> needs { Store } fails { Err } { if e.kids[0].lit[0].is_ok(0) { unpacked(e.kids[3].lit[0].text(0), e.kids[0].lit[0].text(0))? } else { [] } }
+fn csv_pieces(e: Expr) -> u64 { (e.kids[4].lit[0].kids[0].n - 1) / 2 }
+/// The rows of piece `k`, as text: `csv_rows(how it is packed, settings, null texts, path, pieces, how to read other types)`. `text` is a packed file's.
+fn csv_piece(e: Expr, text: Vec<u8>, k: u64) -> Chunk needs { Store } fails { Err } {
+    let cuts = e.kids[4].lit[0].kids[0]
+    let to = cuts.i[1 + k * 2].to_u64()
+    let from = if k == 0 { 0 } else { cuts.i[k * 2 - 1].to_u64() }
+    let packed = e.kids[0].lit[0].is_ok(0)
+    if packed && to > text.len() { fail Err { kind: "IO", msg: "the file changed while it was being read" } }
+    let own: Vec<u8> = if packed || to == from { [] } else { Store.read(e.kids[3].lit[0].text(0), from, to - from)? }
+    let r = Col.new(e.ty)
+    // `Vec.slice` would copy the text.
+    if packed { csv_rows_in(text[from..to], e.kids[1].lit[0].kids[0], e.kids[2].lit[0].kids[0], cuts.i[2 + k * 2], k == 0, mut r)? } else { csv_rows_in(own, e.kids[1].lit[0].kids[0], e.kids[2].lit[0].kids[0], cuts.i[2 + k * 2], k == 0, mut r)? }
+    let row = std.mem.replace(mut r.kids[0], Col.new(t_null()))
+    Chunk { n: row.n, cols: [move row] }
+}
+fn csv_rows_in(s: [u8], set: Col, none: Col, line: i64, start: bool, mut r: Col) fails { Err } {
+    let v = set.i
+    let n = v[10].to_u64()
+    let by: Vec<u8> = []
+    for i in 0..n { by.push(v[11 + i].to_u8()) }
+    let o = Style { by: std.text.from_utf8_lossy(by), quote: v[0].to_u8(), esc: v[1].to_u8(), note: v[2].to_u8(), ends: v[3].to_u8(), strict: v[4] != 0 }
+    let rule = CsvRule { none: [], quoted_none: v[6] != 0, pad: v[7] != 0, ignore: v[8] % 2 == 1, split: v[8] > 1, longest: v[9].to_u64() }
+    for i in 0..none.n { rule.none.push(none.text(i)) }
+    let width = r.kids[0].kids.len()
+    for i in 0..width {
+        rule.full.push(v[11 + n + i] % 2 == 1)
+        rule.bare.push(v[11 + n + i] % 4 >= 2)
+        rule.idle.push(v[11 + n + i] >= 4)
+    }
+    let w = CsvWalk.taking(s, o, rule, width, if start { v[5].to_u64() } else { 0 }, o.ends == ENDS_RN, false, start)?
+    w.line = if start { v[5].to_u64() } else { line.to_u64() }
+    loop {
+        w.take(s)?
+        for k in 0..width { Col.append(mut r.kids[0].kids[k], w.out[k]) }
+        for _ in 0..w.n { Col.end_struct(mut r.kids[0]) }
+        if w.done { break }
+    }
+    r.end_list()
+}
+
+/// What `read_csv` is told and finds out about one file.
+fn csv_look(s: [u8], a: CsvAsk, path: str) -> Sniffed needs { Store } fails { Err } {
+    let f = Sniffed { o: a.o.clone() }
+    if a.auto || a.files.by_name {
+        f = sniff_csv(s, a, path, Env.of_files())?
+    } else {
+        if !a.set { fail bind_err("read_csv requires columns to be specified through the 'columns' option. Use read_csv_auto or set read_csv(..., AUTO_DETECT=TRUE) to automatically guess columns.") }
+        if !a.has_ends { f.o.ends = find_ends(s) }
+        f.skip = a.skip ?? 0
+        f.head = a.header ?? false
+        f.names = a.names.clone()
+        f.types = a.types.clone()
+        f.dates = a.dates.clone()
+        f.stamps = a.stamps.clone()
+    }
+    if f.names.len() != f.types.len() { fail bind_err("read_csv: mismatch between the number of column names (${f.names.len()}) and column types (${f.types.len()})") }
+    f
+}
+
+/// The rows of all files a call to `read_csv` names.
+fn bind_read_csv(mut cx: Cx, c: Expr) -> Plan needs { Store } fails { Err } {
+    if c.kids.len() == 0 || c.kids[0].k == .Named { fail no_match(c.name, []) }
+    let a = csv_asked(mut cx, c.name, c.kids)?
+    a.rule.flag = cx.flag
+    a.files.csv = true
+    let parts: Vec<FilePart> = []
+    for p in given_paths(mut cx, c.name, c.kids[0])? { for f in files_at(p, ".csv")? { parts.push(FilePart { path: f.clone(), at: 0, says: if a.files.hive is .Some(on) && !on { [] } else { partitions(f) } }) } }
+    a.many = parts.len() > 1
+    let said = said_fields(a.files, parts)?
+    if a.files.hive is .None && said.len() > 0 { a.files.hive = .Some(true) }
+    let guessed = a.auto || a.files.by_name
+    // What the first files look like says what all of them have, or with `union_by_name` what all look like.
+    let some = if a.files.by_name || a.looks < 0 { parts.len() } else { parts.len().min_with(a.looks.to_u64()) }
+    let found: Vec<Sniffed> = []
+    let sizes: Vec<u64> = []
+    // What is there to read the only file, too.
+    let kept: Vec<Vec<u8>> = []
+    for i in 0..(if guessed { some } else { 1 }) {
+        let s = csv_bytes(parts[i].path, a)?
+        found.push(csv_look(s, a, parts[i].path)?)
+        sizes.push(s.len())
+        if parts.len() == 1 { kept.push(move s) }
+    }
+    let all: Vec<Field> = []
+    if a.files.by_name {
+        for f in found { join_fields(mut all, f.fields(), true)? }
+        for k in 0..a.typed.len() {
+            let .Some(i) = all.find_index({ x => eq_ci(x.name, a.typed[k]) }) else { fail bind_err("COLUMN_TYPES error: Columns with names: \"${a.typed[k]}\" do not exist in the CSV File") }
+            all[i].ty = a.types[k].clone()
+        }
+    } else {
+        // The first file with rows, whose types become wide enough for the others.
+        let best = found[0].clone()
+        for i in 1..found.len() {
+            if sizes[i] == 0 { found[i].names = [] }
+            if best.names.len() == 0 || best.rows() == 0 { best = found[i].clone() } else if found[i].rows() != 0 { best.widen(found[i], a.rule.pad) }
+        }
+        if best.names.len() == 0 { fail bad_input("No columns found in CSV files. Provide the columns option or ensure at least one file contains a header or data row.") }
+        all = best.fields()
+    }
+    for n in a.full { if all.find_index({ x => eq_ci(x.name, n) }) is .None { fail bind_err("\"force_not_null\" expected to find $n, but it was not found in the table") } }
+    for f in mut all {
+        if f.ty.same(huge_mark()) { fail unsupported("the type BIGNUM, which the column \"${f.name}\" of \"${parts[0].path}\" has: give it another one with types = {'${f.name}': 'VARCHAR'}") }
+    }
+    // Only when several files were looked at does a column without values count as text for the others.
+    let raw = all.clone()
+    for f in mut all { if f.ty.k == .Null { f.ty = t_str() } }
+    if a.looks != 1 { raw = all.clone() }
+    let plans: Vec<Plan> = []
+    for i in 0..parts.len() {
+        let path = parts[i].path
+        let s = if kept.try_pop() is .Some(x) { move x } else { csv_bytes(path, a)? }
+        let f = if a.files.by_name { found[i].clone() } else if !guessed || parts.len() == 1 { found[0].clone() } else { csv_again(s, a, found[0], raw, path)? }
+        f.o.check(a)?
+        // Text becomes what all files together have at once.
+        for k in 0..f.names.len() {
+            if all.find_index({ x => eq_ci(x.name, f.names[k]) }) is .Some(j) { f.types[k] = all[j].ty.clone() } else if f.types[k].k == .Null || f.huge.contains(k) { f.types[k] = t_str() }
+        }
+        let own = f.names.len()
+        plans.push(file_columns(csv_part(path, move s, f, a, cx.flag)?, own, parts, i, a.files, all, said)?)
+    }
+    let p = union_of(move plans)
+    // This is where casts can be handed down to.
+    p.path = "csv"
+    p
+}
+/// Stands for DuckDB's type BIGNUM.
+fn huge_mark() -> Type { t_list(t_null()) }
+fn Sniffed.fields(f: Sniffed) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in 0..f.names.len() { out.push(Field { name: f.names[i].clone(), ty: if f.huge.contains(i) { huge_mark() } else { f.types[i].clone() } }) }
+    out
+}
+/// How many lines were looked at that are rows.
+fn Sniffed.rows(f: Sniffed) -> i64 { f.lines.to_i64() - f.skip.to_i64() - (if f.head { 1 } else { 0 }) }
+/// How far a type goes among those that numbers in text can have, BIGNUM between HUGEINT and DOUBLE; 0 for any other.
+fn csv_reach(t: Type) -> u64 {
+    match t.k {
+        .Int => if t.s == 0 { 0 } else if t.p == 8 { 1 } else if t.p == 16 { 2 } else if t.p == 32 { 3 } else { 4 },
+        .Huge => if t.s == 1 { 7 } else { 0 },
+        .Float => if t.p == 32 { 9 } else { 10 },
+        .Dec => 6,
+        _ => if t.same(huge_mark()) { 8 } else { 0 },
+    }
+}
+/// Whether values of the first type can be taken for the second without looking.
+fn csv_goes(a: Type, b: Type) -> bool {
+    if b.k == .Str || a.k == .Null || a.k == b.k && a.k != .Int && a.k != .Float || a.same(b) { return true }
+    let (x, y) = (csv_reach(a), csv_reach(b))
+    if x == 0 || y == 0 { return false }
+    match x {
+        1 | 2 | 3 | 4 => y > x,
+        7 => y == 8 || y == 10,
+        8 | 9 => y == 10,
+        _ => false,
+    }
+}
+/// Makes the types wide enough for one more file, column by column.
+fn Sniffed.widen(mut f: Sniffed, g: Sniffed, pad: bool) {
+    let (mine, more) = (f.fields(), g.fields())
+    for i in 0..mine.len().min_with(more.len()) {
+        let (x, y) = (mine[i].ty.clone(), more[i].ty.clone())
+        if x.same(y) || !csv_goes(x, y) && csv_goes(y, x) { continue }
+        let to = t_str()
+        if csv_goes(x, y) { to = move y } else { for t in [t_bool(), t_big(), Type { k: .Huge, s: 1 }, huge_mark(), t_f64()] { if csv_goes(x, t) && csv_goes(y, t) {
+            to = t.clone()
+            break
+        } } }
+        f.huge = f.huge.filter({ k => k != i })
+        if to.same(huge_mark()) { f.huge.push(i) }
+        f.types[i] = move to
+    }
+    if pad { for i in mine.len()..more.len() {
+        f.names.push(g.names[i].clone())
+        f.types.push(g.types[i].clone())
+        if g.huge.contains(i) { f.huge.push(i) }
+    } }
+}
+/// Whether a file has all columns of `all` with types that go there, by its name and for the error.
+fn Sniffed.suits(f: Sniffed, all: Vec<Field>) -> Option<str> {
+    let mine = f.fields()
+    let bad = ""
+    for c in all {
+        // A name that is there twice counts for the last.
+        let at: Option<u64> = .None
+        for i in 0..mine.len() { if mine[i].name == c.name { at = .Some(i) } }
+        if at is .Some(i) { if !csv_goes(mine[i].ty, c.ty) { bad = "${bad}Column with name: \"${c.name}\" is expected to have type: ${c.ty.show()} But has type: ${mine[i].ty.show()}\n" } } else { bad = "${bad}Column with name: \"${c.name}\" is missing\n" }
+    }
+    if bad == "" { .None } else { .Some(bad) }
+}
+
+/// One of several files: written like the first if that gives the columns `all`, or else as it looks itself.
+fn csv_again(s: [u8], a: CsvAsk, first: Sniffed, all: Vec<Field>, path: str) -> Sniffed needs { Store } fails { Err } {
+    let like = first.clone()
+    if s.len == 0 {
+        like.names = []
+        like.types = []
+        like.huge = []
+        for c in all {
+            like.names.push(c.name.clone())
+            like.types.push(c.ty.clone())
+        }
+        return like
+    }
+    if a.set { return like }
+    let quick = csv_glance(s, a, first, path, Env.of_files())?
+    like.names = quick.names.clone()
+    like.types = quick.types.clone()
+    like.huge = quick.huge.clone()
+    if quick.lines < 2 {
+        if all.find_index({ c => like.names.find_index({ x => x == c.name }) is .None }) is .None { return like }
+        let mine = like.fields()
+        if mine.len() == all.len() && all.find_index({ c => !c.ty.same(mine[all.find_index({ d => d.name == c.name }) ?? 0].ty) }) is .None {
+            for i in 0..all.len() { like.names[i] = all[i].name.clone() }
+            return like
+        }
+    }
+    if like.suits(all) is .None { return like }
+    let b = a.clone()
+    b.crlf = first.o.ends == ENDS_RN
+    b.forms = quick.forms.clone()
+    b.whole = quick.whole.clone()
+    b.nulls_stay = true
+    let f = csv_look(s, b, path)?
+    if f.types.find_index({ t => t.k == .Date }) is .None { f.dates = first.dates.clone() }
+    if f.types.find_index({ t => t.k == .Ts }) is .None { f.stamps = first.stamps.clone() }
+    let sure = !a.rule.ignore && a.files.named == "" && !(a.files.hive ?? false)
+    if sure { if f.suits(all) is .Some(bad) { fail bad_input("Schema mismatch between globbed files.\nCurrent file: $path\n${bad}Potential Fixes\n* Consider setting union_by_name=true.\n* Consider setting files_to_sniff to a higher value (e.g., files_to_sniff = -1)") } }
+    f
+}
+
+/// `sniff_csv(path)`: what is found out about a file.
+fn bind_sniff_csv(mut cx: Cx, c: Expr) -> Plan needs { Store } fails { Err } {
+    if c.kids.len() == 0 || c.kids[0].k == .Named { fail no_match(c.name, []) }
+    let kids: Vec<Expr> = []
+    let said: Vec<(str, str)> = []
+    let match_all = true
+    for k in c.kids {
+        let key = if k.k == .Named { low(k.name) } else if k.k == .Func && k.name == "=" && k.kids[0].k == .Col { low(k.kids[0].path[0]) } else { "" }
+        if key == "auto_detect" || key == "force_match" {
+            let on = said_bool(eval_const(bind_over(mut cx, [], k.kids[k.kids.len() - 1])?)?, key)?
+            if key == "auto_detect" && !on { fail bad_input("sniff_csv function does not accept auto_detect variable set to false") }
+            if key == "force_match" { match_all = on }
+            continue
+        }
+        if key != "" && !"columns names column_names types dtypes column_types auto_type_candidates".split(" ").contains(key) && !FILES_OPTIONS.split(" ").contains(key) && CSV_OPTIONS.split(" ").contains(key) {
+            let v = eval_const(bind_over(mut cx, [], k.kids[k.kids.len() - 1])?)?
+            if " header all_varchar normalize_names ignore_errors null_padding allow_quoted_nulls parallel strict_mode store_rejects ".contains(" $key ") { v = eval_const(cast_to(e_const(move v), t_bool())?)? } else if " skip max_line_size maximum_line_size buffer_size sample_size files_to_sniff rejects_limit ".contains(" $key ") { v = eval_const(cast_to(e_const(move v), t_big())?)? }
+            said.push((key, sql_value(v)))
+        }
+        kids.push(k.clone())
+    }
+    std.slice.sort_by(mut said, { x, y => x.0.cmp(y.0) })
+    let a = csv_asked(mut cx, c.name, kids)?
+    a.rule.flag = cx.flag
+    let one = bind_over(mut cx, [], c.kids[0])?
+    if one.ty.k != .Str && one.ty.k != .Null { fail no_match(c.name, [one]) }
+    let paths = files_at(given_paths(mut cx, c.name, c.kids[0])?[0], ".csv")?
+    if paths.len() > 1 { fail unsupported("sniff_csv does not operate on more than one file yet") }
+    let f = csv_look(csv_bytes(paths[0], a)?, a, paths[0])?
+    if match_all && a.set {
+        let off = false
+        if f.head && f.found.len() == a.names.len() { for i in 0..a.names.len() { if !eq_ci(a.names[i], f.found[i].0) { off = true } } }
+        if off { fail bad_input("The Column names set by the user do not match the ones found by the sniffer. ") }
+        if f.found.len() == a.types.len() { for i in 0..a.types.len() { if f.found[i].1.k == .Null || !f.found[i].1.same(a.types[i]) { fail bad_input("The Column types set by the user do not match the ones found by the sniffer. \nColumn at position: $i Set type: ${a.types[i].show()} Sniffed type: ${f.found[i].1.show()}") } } }
+    }
+    let ends = match f.o.ends { 1 => "\\n", 2 => "\\r", _ => "\\r\\n" }
+    let cols = Col.new(t_list(Type { k: .Struct, names: ["name", "type"], kids: [t_str(), t_str()] }))
+    let dated = false
+    let text: Vec<str> = []
+    for i in 0..f.names.len() {
+        let ty = if f.huge.contains(i) { "BIGNUM" } else if f.types[i].k == .Null { "VARCHAR" } else { f.types[i].show() }
+        if ty == "DATE" { dated = true }
+        cols.kids[0].kids[0].push_s(f.names[i])
+        cols.kids[0].kids[1].push_s(ty)
+        cols.kids[0].end_struct()
+        text.push("'${f.names[i]}': '$ty'")
+    }
+    cols.end_list()
+    let more: Vec<str> = []
+    for (k, v) in said { more.push("$k=$v") }
+    let all: Vec<str> = ["FROM read_csv('${paths[0]}'", "auto_detect=false"]
+    if !a.has_by { all.push("delim='${if f.o.by == "'" { "''" } else { f.o.by }}'") }
+    if !a.has_quote { all.push("quote='${csv_option(f.o.quote)}'") }
+    if !a.has_esc { all.push("escape='${csv_option(f.o.esc)}'") }
+    if !a.has_ends { all.push("new_line='$ends'") }
+    if a.skip is .None { all.push("skip=${f.skip}") }
+    if !a.has_note { all.push("comment='${csv_option(f.o.note)}'") }
+    if a.header is .None { all.push("header=${f.head}") }
+    all.push("columns={${std.text.join(text, ", ")}}")
+    if a.dates != "" { f.dates = a.dates.clone() }
+    if a.stamps != "" { f.stamps = a.stamps.clone() }
+    let dates = if f.dates == "" && dated { "%Y-%m-%d" } else { f.dates.clone() }
+    if a.dates == "" && dates != "" { all.push("dateformat='$dates'") }
+    if a.stamps == "" && f.stamps != "" { all.push("timestampformat='${f.stamps}'") }
+    if more.len() > 0 { all.push(std.text.join(more, ", ")) }
+    let p = Plan { k: .Project, kids: [Plan { k: .Single }] }
+    let row: Vec<(str, Expr)> = [
+        ("Delimiter", e_str(if f.o.by == "" { "(empty)" } else { f.o.by })), ("Quote", e_str(csv_mark(f.o.quote))), ("Escape", e_str(csv_mark(f.o.esc))), ("NewLineDelimiter", e_str(ends)), ("Comment", e_str(csv_mark(f.o.note))),
+        ("SkipRows", cast_to(e_int(f.skip.to_i64()), t_uint(64))?), ("HasHeader", e_bool(f.head)), ("Columns", e_const(move cols)), ("DateFormat", if dates == "" { typed_null(t_str()) } else { e_str(dates) }),
+        ("TimestampFormat", if f.stamps == "" { typed_null(t_str()) } else { e_str(f.stamps) }), ("UserArguments", if more.len() == 0 { typed_null(t_str()) } else { e_str(std.text.join(more, ", ")) }), ("Prompt", e_str("${std.text.join(all, ", ")});")),
+    ]
+    for (n, e) in row {
+        p.fields.push(Field { name: n.clone(), ty: e.ty.clone() })
+        p.exprs.push(e.clone())
+    }
+    p
+}
+/// A value as SQL has it: text in quotes, and lists of such.
+fn sql_value(v: Col) -> str {
+    if !v.is_ok(0) { return "NULL" }
+    if v.ty.k == .Str { return e_text(v.text(0)) }
+    if v.ty.k == .List {
+        let c = v.clone().flat()
+        let all: Vec<str> = []
+        for i in 0..c.kids[0].n { all.push(sql_value(c.kids[0].slice(i, i + 1))) }
+        return "[${std.text.join(all, ", ")}]"
+    }
+    let out: Vec<u8> = []
+    push_val(mut out, v, 0, Env.utc())
+    std.text.from_utf8_lossy(out)
+}
+fn csv_mark(b: u8) -> str { if b == 0 { "(empty)" } else { std.text.from_utf8_lossy([b]) } }
+fn csv_option(b: u8) -> str { if b == 0 { "" } else if b == '\'' { "''" } else { std.text.from_utf8_lossy([b]) } }

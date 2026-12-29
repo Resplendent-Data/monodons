@@ -1,0 +1,157 @@
+namespace monodons
+
+// Whether a call is one DuckDB would accept: the right number of arguments, each of a type that turns into what the
+// function takes by itself.
+
+fn sig_of(name: str) -> Option<str> {
+    let lo: u64 = 0
+    let hi: u64 = SIGS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if SIGS[mid].0 == name { return .Some(SIGS[mid].1.clone()) }
+        if SIGS[mid].0 < name { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// The arguments of `f(b := 2, a := 1)` in the order the function has them.
+fn by_names(e: Expr) -> Vec<Expr> fails { Err } {
+    let name = low(e.name)
+    let lists: Vec<str> = []
+    let i = PARAMS.partition_point({ p => p.0 < name })
+    if i < PARAMS.len() && PARAMS[i].0 == name { for l in PARAMS[i].1.split("|") { lists.push(l.clone()) } }
+    // Of a function that is not there, that is what to say.
+    if lists.len() == 0 && !function_names().contains(name) { return e.kids.map({ k => if k.k == .Named { k.kids[0].clone() } else { k.clone() } }) }
+    let shown: Vec<str> = []
+    let first = e.kids.len()
+    for i in 0..e.kids.len() {
+        let k = e.kids[i]
+        if k.k == .Named { first = first.min_with(i) } else if first < i { fail bind_err("Positional argument '${show(k)}' cannot follow named arguments in function call.").placed(e.at, e.to) }
+        shown.push(if k.k == .Named { "\"${k.name}\" := ${show(k.kids[0])}" } else { show(k) })
+    }
+    let window = name == "lag" || name == "lead"
+    let options = name == "json_serialize_sql"
+    for l in lists {
+        let names: Vec<str> = []
+        for n in l.split(" ") { names.push(n.clone()) }
+        if names.len() < e.kids.len() || names.len() > e.kids.len() && !window && !options { continue }
+        let out = e.kids[0..first].to_vec()
+        let left = e.kids.len() - first
+        for j in first..names.len() {
+            if e.kids[first..].to_vec().find_index({ k => eq_ci(k.name, names[j]) }) is .Some(at) {
+                out.push(e.kids[first + at].kids[0].clone())
+                left -= 1
+            } else if window && j == 1 && left > 0 {
+                // How far to go may be left out.
+                out.push(e_int(1))
+            } else if options && j > 0 { out.push(e_bool(false)) } else { break }
+        }
+        if left == 0 { return out }
+    }
+    fail bind_err("No function matches the given name and argument types '$name(${std.text.join(shown, ", ")})'. You might need to add explicit type casts.").placed(e.at, e.to)
+}
+
+/// Whether a value of type `t` can stand for the letter at `at` of a signature.
+fn fits_letter(sig: str, at: u64, t: Type) -> bool {
+    if t.k == .Null { return true }
+    let c = sig.byte(at)
+    match c {
+        '*' => true,
+        '[' => t.k == .List && fits_letter(sig, at + 1, t.kids[0]),
+        'i' => t.k == .Int,
+        'h' => t.k == .Int || t.k == .Huge,
+        'n' => t.k == .Int || t.k == .Huge || t.k == .Dec,
+        'f' => t.is_num(),
+        's' => t.k == .Str || t.k == .Json || t.k == .Enum,
+        'b' => t.k == .Blob,
+        'o' => t.k == .Bool,
+        'd' => t.k == .Date,
+        't' => t.k == .Date || t.k == .Ts || t.k == .TsNs,
+        'z' => t.k == .Date || t.k == .Ts || t.k == .TsNs || t.k == .TsTz || t.k == .TzNs,
+        'm' => t.k == .Time || t.k == .TimeNs,
+        'T' => t.k == .TimeTz,
+        'H' => t.k == .UHuge,
+        'B' => t.k == .Bit,
+        'v' => t.k == .Interval,
+        // Anything can be written as JSON.
+        'j' => true,
+        'S' => t.k == .Struct,
+        'M' => t.k == .Map,
+        _ => false,
+    }
+}
+
+/// The arguments of a call as the function takes them, or the error DuckDB gives when none of its signatures covers them.
+fn check_call(name: str, move kids: Vec<Expr>) -> Vec<Expr> fails { Err } {
+    let .Some(sig) = sig_of(name) else { return kids }
+    // DuckDB takes these as BIGNUM.
+    if kids.len() == 1 && kids[0].ty.k == .Float && (name == "hex" || name == "to_hex" || name == "bin" || name == "to_binary") { return kids }
+    beside_null(name, mut kids)
+    if name.starts_with("list_has_a") && kids.len() == 2 && (is_null(kids[0]) || is_null(kids[1])) && (is_str_literal(kids[0]) || is_str_literal(kids[1])) { return kids }
+    // A literal can be the list that is looked through, of what is looked for.
+    if (canon(name) == "list_contains" || canon(name) == "list_position") && kids.len() == 2 && is_str_literal(kids[0]) { kids[0] = cast_to(kids[0].clone(), t_list(kids[1].ty.clone()))? }
+    // A literal is text first, and only then whatever else a function asks for.
+    let some = kids.find_index({ k => is_str_literal(k) }) is .Some(_)
+    if some && suited(sig, kids, false, false, false)? is .Some(r) { return r.clone() }
+    // Arithmetic has rules of its own for them.
+    let own = match name { "add" | "subtract" | "multiply" | "divide" | "mod" | "xor" | "fmod" | "nextafter" => true, _ => false }
+    if suited(sig, kids, true, !own, name == "fmod" || name == "nextafter")? is .Some(r) { return r.clone() }
+    fail no_match(name, kids)
+}
+fn suited(sig: str, kids: Vec<Expr>, loose: bool, turning: bool, dear: bool) -> Option<Vec<Expr>> fails { Err } {
+    let lists = has_list(kids)
+    let has = has_uhuge(kids)
+    let i: u64 = 0
+    let n = sig.len()
+    loop {
+        // One signature, against the arguments in order.
+        let good = true
+        let k: u64 = 0
+        let again: Option<u64> = .None
+        let turn: Vec<(u64, Type)> = []
+        loop {
+            if i < n && sig.byte(i) == '+' {
+                i += 1
+                again = .Some(i)
+            }
+            if again is .None && (i >= n || sig.byte(i) == ' ') { break }
+            let at = i
+            if again is .Some(a) { at = a }
+            if k >= kids.len() {
+                if again is .None { good = false }
+                break
+            }
+            if is_str_literal(kids[k]) {
+                match sig.byte(at) {
+                    '*' | 's' | 'j' => {}
+                    // A list only next to another.
+                    '[' => { if !lists { good = false } }
+                    _ if !loose => { good = false }
+                    _ if !turning => {}
+                    'i' | 'h' => turn.push((k, t_big())),
+                    'f' => turn.push((k, t_f64())),
+                    'v' => turn.push((k, t_k(.Interval))),
+                    'o' => turn.push((k, t_bool())),
+                    _ => {}
+                }
+            } else if has && sig.byte(at) == 'H' && kids[k].ty.k != .UHuge && as_uhuge(kids[k])? is .Some(_) { if turning { turn.push((k, t_uhuge())) } } else if sig.byte(at) == 'f' && kids[k].ty.k == .UHuge { if turning || dear { turn.push((k, t_f64())) } } else if at + 1 < n && sig.byte(at) == '[' && sig.byte(at + 1) == 'f' && kids[k].ty.k == .List && kids[k].ty.fix == 0 && kids[k].ty.kids[0].k == .UHuge {
+                let floats = kids[k].ty.clone()
+                floats.kids[0] = t_f64()
+                turn.push((k, floats))
+            } else if !fits_letter(sig, at, kids[k].ty) { good = false } else if kids[k].ty.k == .Enum && sig.byte(at) == 's' { turn.push((k, t_str())) } else if sig.byte(at) == 'j' && kids[k].ty.k != .Str && kids[k].ty.k != .Json && kids[k].ty.k != .Null { turn.push((k, t_k(.Json))) }
+            k += 1
+            if again is .None {
+                while i < n && sig.byte(i) == '[' { i += 1 }
+                i += 1
+            }
+        }
+        if good && k == kids.len() {
+            let r = kids.clone()
+            for (q, ty) in turn { r[q] = cast_to(r[q].clone(), ty)? }
+            return .Some(move r)
+        }
+        while i < n && sig.byte(i) != ' ' { i += 1 }
+        if i >= n { return .None }
+        i += 1
+    }
+}

@@ -1,0 +1,141 @@
+namespace monodons
+
+/// Where rows of a star are compared with the one row of a subquery, that is worked out first. The condition then has only constants
+/// beside columns of one input, and keeps rows from being read or joined that it would drop in the end.
+fn Run.single_first(mut r: Run, p: Plan) -> Option<Plan> needs { Store, std.tasks.Tasks } fails { Err } {
+    let q = p.clone()
+    let some = false
+    for i in 0..p.kids[0].steps.len() {
+        let t = p.kids[0].steps[i]
+        let below = p.kids[0].kids[i + 1]
+        if !t.single || t.mark || t.rkeys.len() > 0 || t.cond.len() > 0 || below.k == .Values { continue }
+        let to = t.at + below.width()
+        let asked = false
+        for k in facts_in(p.exprs).refs { if k >= t.at && k < to { asked = true } }
+        if !asked { continue }
+        let (rows, put) = r.stored(below, [], false)?
+        if put.len() > 0 { return .None }
+        let c = r.whole(move rows)?
+        // More rows than one are an error, which is up to the join.
+        let v = Plan { k: .Values, fields: below.fields.clone() }
+        for k in 0..c.n.min_with(2) { v.rows.push(constants(c, k)) }
+        if c.n < 2 {
+            let one = if c.n == 1 { v.rows[0].clone() } else { nulls_of(below) }
+            for e in mut q.exprs { put_values(mut e, t.at, one) }
+            some = true
+        }
+        q.kids[0].kids[i + 1] = move v
+    }
+    if !some { return .None }
+    let all: Vec<Expr> = []
+    for e in move std.mem.take(mut q.exprs) {
+        fold(mut e, r.g.env)
+        conjuncts(move e, mut all)
+    }
+    // What holds for no row leaves nothing to join.
+    if all.find_index({ e => truth(e) == 0 || truth(e) == 2 }) is .Some(_) { if r.at_most_one(mut q.kids[0]) {
+        nothing(mut q)
+        return .Some(move q)
+    } }
+    for e in move all { if !r.goes_down(mut q.kids[0], e) { q.exprs.push(move e) } }
+    if q.exprs.len() == 0 { q.exprs.push(e_bool(true)) }
+    .Some(move q)
+}
+/// The same for the conditions that a star asks itself, as it does where another step came on top of them. What does not go down stays there.
+fn Run.single_inside(mut r: Run, p: Plan) -> Option<Plan> needs { Store, std.tasks.Tasks } fails { Err } {
+    let own: Vec<Expr> = []
+    let rest: Vec<Expr> = []
+    for e in p.exprs {
+        let asks = false
+        for x in facts(e).refs { if step_with(p, x) is .Some(d) { if p.steps[d].single && p.kids[d + 1].k != .Values { asks = true } } }
+        if asks { own.push(e.clone()) } else { rest.push(e.clone()) }
+    }
+    if own.len() == 0 { return .None }
+    let s = p.clone()
+    s.exprs = move rest
+    let f = Plan { k: .Filter, fields: p.fields.clone(), exprs: move own }
+    f.kids.push(move s)
+    let used = r.used.load(.Relaxed)
+    // One that fails does so again when its turn comes, which may never be.
+    let .Ok(got) = (try r.single_first(f)) else {
+        r.used.store(used, .Relaxed)
+        return .None
+    }
+    let .Some(q) = move got else { return .None }
+    if q.k != .Filter || q.kids[0].k != .Star { return .Some(move q) }
+    let star = std.mem.replace(mut q.kids[0], Plan { k: .Single })
+    for e in move std.mem.take(mut q.exprs) { if truth(e) != 1 { star.exprs.push(move e) } }
+    .Some(move star)
+}
+/// Whether no other subquery of a star has more than one row, which is an error as soon as a joined row asks for it. They are worked out for that,
+/// as they would be anyway, and their rows stay.
+fn Run.at_most_one(mut r: Run, mut s: Plan) -> bool needs { Store, std.tasks.Tasks } {
+    for i in 0..s.steps.len() {
+        if !s.steps[i].single { continue }
+        if s.steps[i].rkeys.len() > 0 || s.steps[i].cond.len() > 0 { return false }
+        if s.kids[i + 1].k != .Values {
+            let used = r.used.load(.Relaxed)
+            let got = try {
+                let (rows, put) = r.stored(s.kids[i + 1], [], false)?
+                if put.len() > 0 { Option<Chunk>.None } else { Option<Chunk>.Some(r.whole(move rows)?) }
+            }
+            // One that fails does so again when its turn comes.
+            let .Ok(.Some(c)) = move got else {
+                r.used.store(used, .Relaxed)
+                return false
+            }
+            let v = Plan { k: .Values, fields: s.kids[i + 1].fields.clone() }
+            for k in 0..c.n.min_with(2) { v.rows.push(constants(c, k)) }
+            s.kids[i + 1] = move v
+        }
+        if s.kids[i + 1].rows.len() > 1 { return false }
+    }
+    true
+}
+/// Puts a condition over a star's rows on the input that it is about, if there is one.
+fn Run.goes_down(r: Run, mut s: Plan, e: Expr) -> bool needs { Store } {
+    if !steady(e) || !sure(e) || facts(e).refs.len() == 0 { return false }
+    for i in 0..s.kids.len() {
+        let from = if i == 0 { s.id } else { s.steps[i - 1].at }
+        let left = i > 0 && s.steps[i - 1].jk == .Left
+        if i > 0 && (s.steps[i - 1].jk != .Inner && !left || s.steps[i - 1].mark || s.steps[i - 1].single) { continue }
+        if over_only(e, from, s.kids[i].width()) is .Some(own) {
+            if left {
+                // Rows without a partner still have to be told from those that lost theirs.
+                if drops_gaps(own, just_true(), 0, s.kids[i].width()) { keep_kid(mut s, i, own, just_true()) }
+                return false
+            }
+            let k = std.mem.replace(mut s.kids[i], Plan { k: .Single })
+            if straight(k) { push_filters(mut k, [own], r.g.env) } else {
+                // Further down as well, if there is a join in between that may make many rows of one.
+                keep_keys(mut k, own, just_true())
+                k = with_filters(move k, [own])
+            }
+            s.kids[i] = move k
+            return true
+        }
+    }
+    false
+}
+fn constants(c: Chunk, k: u64) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    for x in c.cols {
+        let one = x.slice(k, k + 1).flat()
+        out.push(e_const(move one))
+    }
+    out
+}
+fn nulls_of(p: Plan) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    for f in p.fields { out.push(typed_null(f.ty)) }
+    out
+}
+fn put_values(mut e: Expr, at: u64, vals: Vec<Expr>) {
+    if e.k == .Ref && e.idx >= at && e.idx < at + vals.len() {
+        let alias = e.alias.clone()
+        e = vals[e.idx - at].clone()
+        e.alias = alias
+        return
+    }
+    for k in mut e.kids { put_values(mut k, at, vals) }
+}

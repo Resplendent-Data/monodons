@@ -1,0 +1,335 @@
+namespace monodons
+
+@derive(Copy, Eq)
+pub enum EK {
+    Const, Col, Star, Func, Cast, TryCast, Case, Lambda, Param
+    /// Subqueries: one value, any row, membership of `kids[0]`.
+    Scalar, Exists, InSub
+    /// After binding: input column `idx`; a lambda's variable `idx`; an outer query's column `idx`.
+    Ref, Var, Outer
+    /// `name := value`
+    Named
+    /// An argument of a macro inside a subquery or a lambda; `idx` tells where the macro was called.
+    Arg
+    /// What DuckDB's tree has a node for and ours has a call or a rewrite: only `Parser.tree` makes it. `name` is its type there.
+    Node
+}
+
+@derive(Copy, Eq)
+pub enum FrameB { Unbounded, Current, Pre, Fol }
+
+/// `plain` when the query leaves the place of nulls to `default_null_order`; `asc` when it says ASC, which only a title shows.
+pub struct Sort { e: Expr, desc: bool = false, nulls_first: bool = false, plain: bool = false, asc: bool = false }
+
+/// Which rows EXCLUDE takes out of a window's frame.
+@derive(Copy, Eq)
+pub enum Leave { Nothing, Current, Group, Ties }
+
+/// The column of a star that `path` names is called `to`.
+@derive(Eq)
+pub struct Rename { path: Vec<str>, to: str }
+
+/// The parts few expressions have.
+pub struct Ext {
+    filter: Vec<Expr> = []
+    order: Vec<Sort> = []
+    over: bool = false
+    wname: str = ""
+    /// `OVER w` is the window w itself, `OVER (w …)` one that starts from it.
+    itself: bool = false
+    part: Vec<Expr> = []
+    worder: Vec<Sort> = []
+    /// The window frame: ROWS, GROUPS or RANGE, its bounds and their offsets.
+    rows: bool = false
+    groups: bool = false
+    lo: FrameB = .Unbounded
+    hi: FrameB = .Current
+    lo_e: Vec<Expr> = []
+    hi_e: Vec<Expr> = []
+    framed: bool = false
+    leave: Leave = .Nothing
+    ignore_nulls: bool = false
+    /// Says IGNORE NULLS, or RESPECT NULLS, which changes nothing.
+    minds_nulls: bool = false
+    sub: Vec<Query> = []
+    /// The columns a star leaves out, by their paths.
+    exclude: Vec<Vec<str>> = []
+    rename: Vec<Rename> = []
+    replace: Vec<Expr> = []
+    /// The aggregate a list function runs over its elements. Its columns are the elements, so plan rewrites leave it alone.
+    each: Vec<Expr> = []
+}
+
+pub struct Expr {
+    k: EK
+    name: str = ""
+    alias: str = ""
+    path: Vec<str> = []
+    kids: Vec<Expr> = []
+    ty: Type = t_null()
+    lit: Vec<Col> = []
+    idx: u64 = 0
+    distinct: bool = false
+    /// A constant written in the query, which takes the type of what it meets.
+    literal: bool = false
+    /// A call written after its first argument, a column: `s.upper()`.
+    dotted: bool = false
+    /// The spelling permits filtering before mapping. Unlike `idx`, this does not distinguish grouping keys.
+    filter_first: bool = false
+    x: Vec<Ext> = []
+    /// The bytes of the statement it was written with, for errors; below zero when it was not written there.
+    at: i64 = -1
+    to: i64 = -1
+}
+
+@derive(Copy, Eq)
+pub enum JK { Inner, Left, Right, Full, Cross, Semi, Anti, Positional }
+
+/// A random part of a relation's rows: so many, or so many in a hundred. The same seed gives the same rows again.
+pub struct Sample { size: f64, percent: bool = false, how: str = "", seed: i64 = -1 }
+
+pub struct From {
+    /// Exactly one of: `name` (a table), `func`, `sub`, or `l`/`r` (a join).
+    name: str = ""
+    /// The catalog and schema written before `name`.
+    quals: Vec<str> = []
+    alias: str = ""
+    cols: Vec<str> = []
+    func: Vec<Expr> = []
+    sub: Vec<Query> = []
+    l: Vec<From> = []
+    r: Vec<From> = []
+    jk: JK = .Cross
+    on: Vec<Expr> = []
+    using: Vec<str> = []
+    natural: bool = false
+    /// Written in parentheses, which nothing joins into.
+    closed: bool = false
+    asof: bool = false
+    ordinality: bool = false
+    sample: Vec<Sample> = []
+    /// Turns the rows and columns of `l`.
+    piv: Vec<Pivot> = []
+    /// `SHOW`, `DESCRIBE` or `SUMMARY`: tells about the columns of `sub` instead of giving its rows. `SHOW` may mean a setting
+    /// called `name`. `SHOW_SPECIAL` lists what `name` says, `SHOW_FROM` the tables in `quals`.
+    show: str = ""
+    /// `SHOW` before a name rather than a query.
+    said: bool = false
+    /// A relation that is bound already.
+    ready: Vec<Plan> = []
+    /// Has a column `HERE` that says of a joined row whether this table has a part in it, for `count(t.*)`.
+    here: bool = false
+    /// A comma with a chain of joins after it that was bound first, for the chain to read from its left.
+    comma: bool = false
+    at: i64 = -1
+    to: i64 = -1
+}
+
+/// `es IN (entries)`. An UNPIVOT gives the column of names a `name` instead of `es`.
+///
+/// With `open` the entries come from the data: from the rows of `ask`, or else they are all the values there are.
+pub struct PivotBy { es: Vec<Expr> = [], name: str = "", entries: Vec<Expr> = [], open: bool = false, ask: Vec<Query> = [], of: Vec<Type> = [] }
+/// PIVOT makes a column of each aggregate for each entry; UNPIVOT (`up`) makes rows of columns, with values called `names`.
+pub struct Pivot { up: bool = false, aggs: Vec<Expr> = [], names: Vec<str> = [], by: Vec<PivotBy> = [], groups: Vec<str> = [], nulls: bool = false }
+
+pub struct NamedWin { name: str, w: Ext }
+
+pub struct Select {
+    distinct: bool = false
+    distinct_on: Vec<Expr> = []
+    items: Vec<Expr> = []
+    from: Vec<From> = []
+    wher: Vec<Expr> = []
+    group: Vec<Expr> = []
+    group_all: bool = false
+    /// Each grouping set names positions in `group`. Empty for a plain GROUP BY.
+    sets: Vec<Vec<u64>> = []
+    having: Vec<Expr> = []
+    qualify: Vec<Expr> = []
+    values: Vec<Vec<Expr>> = []
+    sample: Vec<Sample> = []
+    /// Parameters of a macro it reads by their names alone.
+    given: Vec<str> = []
+    /// Written as DESCRIBE, SHOW or SUMMARIZE alone, without a SELECT around it.
+    bare_show: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum SetOp { Union, Intersect, Except }
+
+/// Either a `select`, or `op` over `l` and `r`.
+pub struct Body {
+    select: Vec<Select> = []
+    op: SetOp = .Union
+    all: bool = false
+    by_name: bool = false
+    l: Vec<Query> = []
+    r: Vec<Query> = []
+}
+
+/// `change` is there instead of `q` where the body is an INSERT, UPDATE or DELETE.
+/// `how` has what it says about MATERIALIZED, which only a title shows.
+pub struct Cte { name: str, cols: Vec<str>, q: Query, recursive: bool = false, change: Vec<Change> = [], how: str = "", keys: Vec<Expr> = [] }
+
+pub struct Query {
+    ctes: Vec<Cte> = []
+    body: Vec<Body> = []
+    order: Vec<Sort> = []
+    /// ORDER BY ALL, whose direction the only element of `order` has.
+    order_all: bool = false
+    /// The ORDER BY of the query around this one, `(SELECT … LIMIT 3) ORDER BY …`: it reads the same columns once the limit is taken.
+    later: Vec<Sort> = []
+    limit: Vec<Expr> = []
+    /// The limit says how many rows in a hundred.
+    percent: bool = false
+    offset: Vec<Expr> = []
+    /// Some PIVOT in it, or before it in the statement, takes its columns from the data.
+    asks: bool = false
+    /// Whether a WITH clause of it, however deep, holds an INSERT, UPDATE or DELETE.
+    writes: bool = false
+    /// Written in parentheses as a side of a set operation.
+    closed: bool = false
+}
+
+pub enum Stmt {
+    Select { q: Query }
+    View { name: Vec<str>, v: View, replace: bool, quiet: bool, temp: bool, params: Vec<str>, stable: bool }
+    Type { name: Vec<str>, ty: Type, q: Vec<Query>, replace: bool, quiet: bool, temp: bool }
+    Macro { name: Vec<str>, m: Macro, replace: bool, quiet: bool, temp: bool, params: Vec<str>, stable: bool }
+    Set { name: str, values: Vec<str> }
+    Reset { name: str }
+    /// `SET VARIABLE name = e`.
+    Let { name: str, e: Expr }
+    Unlet { name: str }
+    Prepare { name: str, text: str }
+    Execute { name: str, args: Vec<Expr> }
+    Deallocate { name: str }
+    Copy { q: Query, path: str, opts: Vec<(str, Expr)> }
+    Load { table: Vec<str>, cols: Vec<str>, path: str, opts: Vec<(str, Expr)> }
+    Table { name: Vec<str>, cols: Vec<ColDef>, cons: Vec<Con>, names: Vec<str>, q: Vec<Query>, replace: bool, quiet: bool, temp: bool }
+    Sequence { name: Vec<str>, q: Sequence, replace: bool, quiet: bool, temp: bool }
+    Index { name: str, table: Vec<str>, unique: bool, quiet: bool, keys: Vec<Expr> }
+    Change { c: Change }
+    Alter { table: Vec<str>, quiet: bool, a: Alteration }
+    Drop { what: str, name: Vec<str>, quiet: bool, all: bool }
+    Schema { path: Vec<str>, quiet: bool, replace: bool }
+    Attach { path: str, alias: str, read_only: bool, quiet: bool, more: Vec<(str, str)> }
+    Detach { alias: str, quiet: bool }
+    Note { what: str, path: Vec<str>, text: str }
+    /// A query that is not written as one: CALL and some PRAGMAs.
+    Call { q: Query }
+    /// `form` is a format DuckDB knows; with `run` the query is run and what its steps cost is told.
+    Explain { q: Query, run: bool, form: str }
+    /// The same for a statement that is not a query.
+    Explained { of: Vec<Stmt>, run: bool, form: str }
+    /// VACUUM or ANALYZE of a table.
+    Tidy { f: From, cols: Vec<str> }
+    Begin { ro: bool }
+    End { undo: bool }
+    Skip
+    /// Statements about files elsewhere: `LOAD` and `INSTALL`, for which everything is built in, and `EXPORT` and `IMPORT`.
+    Elsewhere { what: str, path: str }
+    Checkpoint { db: str }
+}
+
+pub fn e_of(k: EK) -> Expr { Expr { k } }
+pub fn e_func(name: str, move kids: Vec<Expr>) -> Expr { Expr { k: .Func, name: name.clone(), kids } }
+pub fn e_1(name: str, move a: Expr) -> Expr {
+    let kids: Vec<Expr> = []
+    kids.push(move a)
+    e_func(name, move kids)
+}
+pub fn e_2(name: str, move a: Expr, move b: Expr) -> Expr {
+    let kids: Vec<Expr> = []
+    kids.push(move a)
+    kids.push(move b)
+    e_func(name, move kids)
+}
+pub fn e_const(move c: Col) -> Expr {
+    c.konst = true
+    let ty = c.ty.clone()
+    let lit: Vec<Col> = []
+    lit.push(move c)
+    Expr { k: .Const, ty, lit }
+}
+pub fn e_str(s: str) -> Expr {
+    let c = Col.new(t_str())
+    c.push_s(s)
+    let e = e_const(move c)
+    e.literal = true
+    e
+}
+pub fn e_int(x: i64) -> Expr {
+    let c = Col.new(if x >= -2147483648 && x <= 2147483647 { t_i32() } else { t_big() })
+    c.push_i(x)
+    let e = e_const(move c)
+    e.literal = true
+    e
+}
+pub fn e_bool(x: bool) -> Expr {
+    let c = Col.new(t_bool())
+    c.push_b(x)
+    e_const(move c)
+}
+pub fn e_null() -> Expr {
+    let c = Col.new(t_null())
+    c.push_null()
+    e_const(move c)
+}
+/// Its `path` is the column it casts, for errors.
+pub fn e_cast(move e: Expr, ty: Type) -> Expr {
+    let r = Expr { k: .Cast, ty: ty.clone() }
+    if e.k == .Ref && e.name != "" && !e.ty.k.nested() { r.path.push(e.name.clone()) }
+    r.kids.push(move e)
+    r
+}
+pub fn e_ref(idx: u64, ty: Type) -> Expr { Expr { k: .Ref, idx, ty: ty.clone() } }
+
+pub fn Expr.is_null_const(e: Expr) -> bool { e.k == .Const && e.lit[0].ty.k == .Null }
+pub fn Expr.over(e: Expr) -> bool { e.x.len() > 0 && e.x[0].over }
+
+/// The text of a string constant, or `.None`.
+pub fn Expr.str_const(e: Expr) -> Option<str> {
+    if e.k == .Const && e.lit[0].ty.phys() == .S && e.lit[0].is_ok(0) { .Some(e.lit[0].text(0)) } else { .None }
+}
+
+/// Structural equality, used to match grouped and windowed expressions.
+pub fn same_expr(a: Expr, b: Expr) -> bool {
+    if a.k != b.k || a.idx != b.idx || a.distinct != b.distinct || a.kids.len() != b.kids.len() || a.x.len() != b.x.len() { return false }
+    // The name of a cast, a constant or a column is only how it was written, and so is the column a cast says it reads.
+    let cast = a.k == .Cast || a.k == .TryCast
+    if !cast && a.path.len() != b.path.len() { return false }
+    if !cast && a.k != .Const && a.k != .Ref && !eq_ci(a.name, b.name) { return false }
+    if !cast { for i in 0..a.path.len() { if !eq_ci(a.path[i], b.path[i]) { return false } } }
+    match a.k {
+        .Const => {
+            // A set a join passed on may have no values, only bits.
+            if a.lit[0].n > 1 && !a.lit[0].konst { return false }
+            if !a.lit[0].ty.same(b.lit[0].ty) || !same_look(a.lit[0], 0, b.lit[0], 0) { return false }
+        }
+        .Cast | .TryCast => { if !a.ty.same(b.ty) { return false } }
+        // Bound, `idx` says which subquery it is.
+        .Scalar | .Exists | .InSub => { if a.x.len() > 0 { return false } }
+        _ => {}
+    }
+    for i in 0..a.kids.len() { if !same_expr(a.kids[i], b.kids[i]) { return false } }
+    if a.x.len() > 0 {
+        let p = a.x[0]
+        let q = b.x[0]
+        if p.over != q.over || p.ignore_nulls != q.ignore_nulls || !same_exprs(p.filter, q.filter) || !same_exprs(p.part, q.part) { return false }
+        if !same_exprs(p.each, q.each) { return false }
+        if !same_sorts(p.order, q.order) || !same_sorts(p.worder, q.worder) { return false }
+        if p.rows != q.rows || p.groups != q.groups || p.leave != q.leave || p.lo != q.lo || p.hi != q.hi || !same_exprs(p.lo_e, q.lo_e) || !same_exprs(p.hi_e, q.hi_e) { return false }
+    }
+    true
+}
+pub fn same_exprs(a: Vec<Expr>, b: Vec<Expr>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_expr(a[i], b[i]) { return false } }
+    true
+}
+pub fn same_sorts(a: Vec<Sort>, b: Vec<Sort>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].desc != b[i].desc || a[i].nulls_first != b[i].nulls_first || !same_expr(a[i].e, b[i].e) { return false } }
+    true
+}

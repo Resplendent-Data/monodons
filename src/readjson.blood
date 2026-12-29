@@ -1,0 +1,1001 @@
+namespace monodons
+
+// `read_json` and its relatives: how a file is cut into values, what they have in common, and the plan that reads them.
+
+/// How the values stand in a file: found out, one in each line, in one list, or one after another.
+const J_AUTO: u8 = 0
+const J_LINES: u8 = 1
+const J_ARRAY: u8 = 2
+const J_LOOSE: u8 = 3
+/// What a value is: found out, a row by its keys, one column, or its own text.
+const J_ROWS: u8 = 1
+const J_VALUES: u8 = 2
+const J_RAW: u8 = 3
+
+fn reads_values(name: str) -> bool {
+    match name { "read_json" | "read_json_auto" | "read_ndjson" | "read_ndjson_auto" | "read_json_objects" | "read_json_objects_auto" | "read_ndjson_objects" => true, _ => false }
+}
+
+const JSON_OPTIONS: str = "maximum_object_size ignore_errors format compression"
+const JSON_MORE: str = " columns auto_detect geojson sample_size dateformat date_format timestampformat timestamp_format records array maximum_sample_files case_insensitive_keys maximum_depth field_appearance_threshold convert_strings_to_integers map_inference_threshold"
+const JSON_STAMPS: [str; 12] = [
+    "%Y-%m-%d %H:%M:%S.%f", "%m-%d-%Y %I:%M:%S %p", "%m-%d-%y %I:%M:%S %p", "%d-%m-%Y %H:%M:%S", "%d-%m-%y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ",
+    "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z",
+]
+/// How many bytes of a file to read at once, and how many of them say how it is written.
+const JSON_PIECE: u64 = 1000000
+const JSON_HEAD: u64 = 33554428
+/// The rows whose dates are written alike.
+const JSON_ROWS: u64 = 2048
+
+struct JsonAsk {
+    files: Asked
+    form: u8 = J_AUTO
+    formed: bool = false
+    kind: u8 = 0
+    ignore: bool = false
+    auto: bool = true
+    autoed: bool = false
+    names: Vec<str> = []
+    types: Vec<Type> = []
+    date: str = ""
+    stamp: str = ""
+    sample: u64 = 20480
+    looks: u64 = 32
+    packed: str = "auto"
+    a: ShapeAsk = ShapeAsk {}
+}
+
+fn JsonAsk.set_option(mut o: JsonAsk, cx: Cx, key: str, v0: Col) fails { Err } {
+    if !v0.is_ok(0) { fail bind_err("Cannot use NULL as argument to key $key") }
+    let ty = match key {
+        "maximum_object_size" => t_uint(32),
+        "ignore_errors" | "auto_detect" | "geojson" | "array" | "case_insensitive_keys" | "convert_strings_to_integers" => t_bool(),
+        "sample_size" | "maximum_sample_files" | "maximum_depth" | "map_inference_threshold" => t_big(),
+        "field_appearance_threshold" => t_f64(),
+        "columns" | "records" => v0.ty.clone(),
+        _ => t_str(),
+    }
+    let v = eval_const(cast_to(e_const(v0.clone()), ty)?)?
+    if !v.is_ok(0) { fail bind_err("Cannot use NULL as argument to key $key") }
+    match key {
+        "ignore_errors" => { o.ignore = v.b[0] != 0 }
+        "maximum_object_size" => {}
+        "format" => {
+            let s = low(v.text(0))
+            o.form = match s { "auto" => J_AUTO, "unstructured" => J_LOOSE, "newline_delimited" | "nd" => J_LINES, "array" => J_ARRAY, _ => fail bind_err("format must be one of ['array', 'auto', 'nd', 'newline_delimited', 'unstructured'], not '$s'") }
+            o.formed = true
+        }
+        "compression" => {
+            o.packed = low(v.text(0))
+            if o.packed == "" { o.packed = "auto" }
+            if !"auto auto_detect none uncompressed infer gzip zstd".split(" ").contains(o.packed) { fail unsupported("JSON files with the compression \"${o.packed}\"") }
+        }
+        "array" => {
+            o.form = if v.b[0] != 0 { J_ARRAY } else { J_LINES }
+            o.formed = true
+        }
+        "columns" => {
+            if v.ty.k != .Struct { fail bind_err("read_json \"columns\" parameter requires a struct as input.") }
+            for i in 0..v.kids.len() {
+                if !v.kids[i].is_ok(0) { fail bind_err("read_json \"columns\" parameter type specification cannot be NULL.") }
+                if v.kids[i].ty.k != .Str { fail bind_err("read_json \"columns\" parameter type specification must be VARCHAR.") }
+                o.names.push(v.ty.names[i].clone())
+                o.types.push(said_type_text(cx, v.kids[i].text(0))?)
+            }
+            if o.names.len() == 0 { fail bind_err("read_json \"columns\" parameter needs at least one column.") }
+        }
+        "auto_detect" => {
+            o.auto = v.b[0] != 0
+            o.autoed = true
+        }
+        "geojson" => { if v.b[0] != 0 { fail unsupported("the option geojson of read_json") } }
+        "sample_size" => {
+            if v.i[0] < 1 && v.i[0] != -1 { fail bind_err("read_json \"sample_size\" parameter must be positive, or -1 to sample all input files entirely, up to \"maximum_sample_files\" files.") }
+            o.sample = if v.i[0] < 0 { NO_MAPS } else { v.i[0].to_u64() }
+        }
+        "maximum_sample_files" => {
+            if v.i[0] < 1 && v.i[0] != -1 { fail bind_err("read_json \"maximum_sample_files\" parameter must be positive, or -1 to remove the limit on the number of files used to sample \"sample_size\" rows.") }
+            o.looks = if v.i[0] < 0 { NO_MAPS } else { v.i[0].to_u64() }
+        }
+        "maximum_depth" => { o.a.deepest = if v.i[0] < 0 { NO_MAPS } else { v.i[0].to_u64() } }
+        "field_appearance_threshold" => {
+            if !(v.f[0] >= 0.0 && v.f[0] <= 1.0) { fail bind_err("read_json_auto \"field_appearance_threshold\" parameter must be between 0 and 1") }
+            o.a.rare = v.f[0]
+        }
+        "map_inference_threshold" => {
+            if v.i[0] < -1 { fail bind_err("read_json_auto \"map_inference_threshold\" parameter must be 0 or positive, or -1 to disable map inference for consistent objects.") }
+            o.a.maps = if v.i[0] < 0 { NO_MAPS } else { v.i[0].to_u64() }
+        }
+        "dateformat" | "date_format" => {
+            o.date = v.text(0)
+            if low(o.date) == "iso" { o.date = "%Y-%m-%d" }
+            if o.date != "" && (try Form.read(std.bytes.of_str(o.date))) is .Err(e) { fail bind_err("read_json could not parse \"dateformat\": '${e.msg}'.") }
+        }
+        "timestampformat" | "timestamp_format" => {
+            o.stamp = v.text(0)
+            if low(o.stamp) == "iso" { o.stamp = "%Y-%m-%dT%H:%M:%S.%fZ" }
+            if o.stamp != "" && (try Form.read(std.bytes.of_str(o.stamp))) is .Err(e) { fail bind_err("read_json could not parse \"timestampformat\": '${e.msg}'.") }
+        }
+        "records" => {
+            if v.ty.k != .Bool && v.ty.k != .Str { fail bind_err("read_json \"records\" parameter must be a string ('auto', 'true' or 'false') or a boolean, not ${v.ty.show()}") }
+            let s = if v.ty.k == .Bool { if v.b[0] != 0 { "true" } else { "false" } } else { v.text(0) }
+            o.kind = match s { "auto" => 0u8, "true" => J_ROWS, "false" => J_VALUES, _ => fail bind_err("read_json requires \"records\" to be one of ['auto', 'true', 'false'].") }
+        }
+        "convert_strings_to_integers" => { o.a.whole = v.b[0] != 0 }
+        "case_insensitive_keys" => { o.a.ci = v.b[0] != 0 }
+        _ => fail bind_err("Unimplemented option $key"),
+    }
+}
+
+/// What a call to `read_json` says beside its files.
+fn json_asked(mut cx: Cx, name: str, kids: Vec<Expr>) -> JsonAsk needs { Store } fails { Err } {
+    let o = JsonAsk { files: Asked {} }
+    if name.contains("ndjson") { o.form = J_LINES }
+    let raw = name.contains("objects")
+    let files: Vec<Expr> = [kids[0].clone()]
+    let seen: Vec<str> = []
+    for i in 1..kids.len() {
+        let e = kids[i]
+        let key = if e.k == .Named { low(e.name) } else if e.k == .Func && e.name == "=" && e.kids[0].k == .Col { low(e.kids[0].path[0]) } else { fail no_match(name, [bind_over(mut cx, [], kids[0])?, bind_over(mut cx, [], e)?]) }
+        if FILES_OPTIONS.split(" ").contains(key) {
+            files.push(e.clone())
+            continue
+        }
+        let known = (if raw { JSON_OPTIONS } else { "$JSON_OPTIONS$JSON_MORE" }).split(" ")
+        if !known.contains(key) { fail bind_err("Invalid named parameter \"$key\" for function $name${suggest_near("\nDid you mean", known, key)}") }
+        if seen.contains(key) { fail bind_err("Duplicate named argument \"$key\" for function $name") }
+        seen.push(key.clone())
+        o.set_option(cx, key, eval_const(bind_over(mut cx, [], e.kids[e.kids.len() - 1])?)?)?
+    }
+    o.files = asked(mut cx, name, files)?
+    o.files.csv = true
+    if raw {
+        o.kind = J_RAW
+        o.names = ["json"]
+        o.types = [t_k(.Json)]
+    }
+    if o.autoed && !o.auto && !o.formed { o.form = J_LINES }
+    if o.names.len() > 0 { o.auto = false }
+    if o.kind == 0 && o.names.len() > 1 { o.kind = J_ROWS }
+    if !o.auto {
+        if o.names.len() == 0 { fail bind_err("When auto_detect=false, read_json requires columns to be specified through the \"columns\" parameter.") }
+        if o.kind == J_VALUES && o.names.len() != 1 { fail bind_err("read_json requires a single column to be specified through the \"columns\" parameter when \"records\" is set to 'false'.") }
+    }
+    let dates: Vec<str> = []
+    let stamps: Vec<str> = []
+    if o.date != "" { dates.push(o.date.clone()) } else if o.auto { for f in DATE_FORMS { dates.push(f.clone()) } }
+    if o.stamp != "" { stamps.push(o.stamp.clone()) } else if o.auto { for f in JSON_STAMPS { stamps.push(f.clone()) } }
+    o.a.stamped = o.stamp != ""
+    o.a.dates = forms_of(dates)?
+    o.a.stamps = forms_of(stamps)?
+    o
+}
+fn forms_of(xs: Vec<str>) -> Vec<Form> fails { Err } {
+    let out: Vec<Form> = []
+    for x in xs { out.push(Form.read(std.bytes.of_str(x))?) }
+    out
+}
+
+/// The bytes of a file as far as they are read: all of them at once when it is packed or far away.
+struct JsonFile { path: str, how: str = "", size: u64 = 0, held: bool = false, all: Vec<u8> = [] }
+fn json_file(path: str, how: str) -> JsonFile needs { Store } fails { Err } {
+    let f = JsonFile { path: path.clone(), how: how.clone() }
+    if how != "" || Store.far(path) {
+        f.all = unpacked(path, how)?
+        f.size = f.all.len()
+        f.held = true
+    } else { f.size = Store.tail(path, 0)?.size }
+    f
+}
+/// Reads on until `n` bytes are there, or all.
+fn JsonFile.want(mut f: JsonFile, n: u64) needs { Store } fails { Err } {
+    let to = n.min_with(f.size)
+    if f.held || to <= f.all.len() { return }
+    let from = f.all.len()
+    let more = Store.read(f.path, from, to - from)?
+    f.all.push_bytes(more)
+}
+fn JsonFile.bytes(f: JsonFile, from: u64, to: u64) -> Vec<u8> needs { Store } fails { Err } { if to <= from { [] } else if f.held { f.all.slice(from, to) } else { Store.read(f.path, from, to - from)? } }
+
+fn jblank(s: [u8], mut at: u64) { while at < s.len && space(s[at]) { at += 1 } }
+/// A mark of the byte order before everything else.
+fn json_start(s: [u8]) -> u64 { if s.len >= 3 && s[0] == 239 && s[1] == 187 && s[2] == 191 { 3 } else { 0 } }
+
+/// How the values of a file stand in it, and whether they are rows.
+fn JsonFile.look(mut f: JsonFile) -> (u8, u8) needs { Store } fails { Err } {
+    let size: u64 = 65536
+    loop {
+        f.want(size)?
+        let whole = f.all.len() == f.size
+        let last = whole || size >= JSON_HEAD
+        // A mark of the byte order hides what comes first, as it does from DuckDB.
+        let s: [u8] = f.all[0..if last { f.all.len().min_with(JSON_HEAD) } else { f.all.len() }]
+        size *= 16
+        if size > JSON_HEAD { size = JSON_HEAD }
+        // The first line alone tells it if it is a value.
+        if std.bytes.find_byte_opt(s, '\n') is .Some(end) {
+            let to = end
+            jblank(s, mut to)
+            if to == s.len && !last { continue }
+            if json_whole(s[0..to]) {
+                let at: u64 = 0
+                jspace(s, mut at)
+                if s[at] == '[' && to == s.len { return (J_ARRAY, list_kind(s, at)) }
+                return (J_LINES, if s[at] == '{' { J_ROWS } else { J_VALUES })
+            }
+        } else if !last { continue }
+        let at: u64 = 0
+        jblank(s, mut at)
+        if at == s.len && !last { continue }
+        if at == s.len || s[at] == '{' { return (J_LOOSE, J_ROWS) }
+        if s[at] != '[' { return (J_LOOSE, J_VALUES) }
+        if !last { continue }
+        let to = at
+        if json_skip(s, mut to, 0) && std.bytes.is_valid_utf8(s[at..to]) {
+            jblank(s, mut to)
+            return if to < s.len { (J_LOOSE, J_VALUES) } else { (J_ARRAY, list_kind(s, at)) }
+        }
+        return (J_ARRAY, list_kind(s, at))
+    }
+}
+/// Whether the first member of a list is an object, or there is none.
+fn list_kind(s: [u8], at0: u64) -> u8 {
+    let at = at0 + 1
+    jblank(s, mut at)
+    if at >= s.len || s[at] == '{' || s[at] == ']' { J_ROWS } else { J_VALUES }
+}
+fn json_whole(s: [u8]) -> bool { json_valid(s) && std.bytes.is_valid_utf8(s) }
+
+/// Where the value that starts at `at` ends when only brackets and quotes count, or nothing when that is not to be seen.
+fn json_past(s: [u8], at0: u64) -> Option<u64> {
+    let at = at0
+    let c = s[at]
+    if c != '{' && c != '[' && c != '"' {
+        while at < s.len {
+            if s[at] == ',' || s[at] == ']' { return .Some(at) }
+            at += 1
+        }
+        return .None
+    }
+    let open: i64 = 0
+    while at < s.len {
+        let c = s[at]
+        at += 1
+        if c == '{' || c == '[' {
+            open += 1
+            continue
+        }
+        if c == '"' {
+            while at < s.len && s[at] != '"' { at += if s[at] == '\\' { 2 } else { 1 } }
+            if at >= s.len { return .None }
+            at += 1
+        } else if c == '}' || c == ']' { open -= 1 } else { continue }
+        if open == 0 { return .Some(at) }
+    }
+    .None
+}
+
+/// Goes through the values of a text. With `more`, it is only the start of a file.
+struct JsonWalk { form: u8, at: u64 = 0, begun: bool = false, more: bool = false, from: u64 = 0, to: u64 = 0, hungry: bool = false, lone: bool = false }
+fn torn(path: str, why: str) -> Err { bad_input("Malformed JSON in file \"${bare(path)}\": $why") }
+/// Moves on to the next value, which is then `from..to`. `false` at the end, or when `hungry` says that more of the file is needed.
+fn JsonWalk.next(mut w: JsonWalk, s: [u8], path: str) -> bool fails { Err } {
+    let at = w.at
+    w.hungry = false
+    if !w.begun && at == 0 { at = json_start(s) }
+    jblank(s, mut at)
+    if w.form == J_ARRAY && !w.begun {
+        if at < s.len {
+            if s[at] != '[' { fail bad_input("Expected top-level JSON array with format='array', but first character is '${std.text.from_utf8_lossy(s[at..at + 1])}' in file \"${bare(path)}\".\n Try setting format='auto' or format='newline_delimited'.") }
+            at += 1
+            jblank(s, mut at)
+            if at >= s.len && !w.more { fail bad_input("Missing closing brace ']' in JSON array with format='array' in file \"${bare(path)}\"") }
+            if at < s.len && s[at] == ']' {
+                at += 1
+                jblank(s, mut at)
+                if at < s.len { fail bad_input("Empty array with trailing data when parsing JSON array with format='array' in file \"${bare(path)}\"") }
+            }
+        }
+        if at >= s.len {
+            w.hungry = w.more
+            return false
+        }
+    }
+    if at >= s.len {
+        w.hungry = w.more
+        return false
+    }
+    w.begun = true
+    // From here on this is where to go on when more of the file is there.
+    w.at = at
+    let end: Option<u64> = if w.form == J_LINES { std.bytes.find_byte_opt(s[at..s.len], '\n').map({ move i => i + at }) } else { json_past(s, at) }
+    if end is .None && w.more {
+        w.hungry = true
+        return false
+    }
+    let to = end ?? s.len
+    if w.form == J_ARRAY {
+        let after = to
+        jblank(s, mut after)
+        if after >= s.len {
+            if !w.more { fail torn(path, "unexpected character") }
+            w.hungry = true
+            return false
+        }
+        if s[after] != ',' && s[after] != ']' { fail torn(path, "unexpected character") }
+        w.from = at
+        w.to = to
+        w.at = after + 1
+        return true
+    }
+    w.from = at
+    w.to = to
+    w.at = to
+    // DuckDB reads a value that ends with the text by itself.
+    w.lone = end is .None || w.form == J_LOOSE && to == s.len
+    true
+}
+
+/// Whether the text of one value is one: 0 if so, 1 if it is none, 2 if something follows it. `clean` says that all of it is UTF-8.
+fn json_fault(s: [u8], clean: bool) -> u8 {
+    let at: u64 = 0
+    if !json_skip(s, mut at, 0) { return 1 }
+    json_rest(s, at, clean)
+}
+fn json_rest(s: [u8], at0: u64, clean: bool) -> u8 {
+    let at = at0
+    if !clean && !std.bytes.is_valid_utf8(s[0..at]) { return 1 }
+    jblank(s, mut at)
+    if at < s.len { 2 } else { 0 }
+}
+
+/// What the first `n` values of a file have in common.
+fn JsonFile.shape(mut f: JsonFile, o: JsonAsk, form: u8, env: Env) -> Seen needs { Store } fails { Err } {
+    let n = Seen {}
+    let w = JsonWalk { form }
+    let left = o.sample
+    let size = JSON_PIECE
+    f.want(size)?
+    w.more = f.all.len() < f.size
+    let rows: u64 = 0
+    while left > 0 {
+        let got = w.next(f.all, f.path)?
+        if w.hungry {
+            size *= 2
+            f.want(size)?
+            w.more = f.all.len() < f.size
+            heard()?
+            continue
+        }
+        if got && w.lone && rows > 0 {
+            n.narrow(o.a, 0, true, env)?
+            rows = 0
+        }
+        if got {
+            let s: [u8] = f.all[w.from..w.to]
+            let fault = json_fault(s, false)
+            if fault != 0 && !(o.ignore && (fault == 2 || form == J_LINES)) { fail torn(f.path, if fault == 2 { "unexpected content after document" } else { "no value at byte ${w.from + 1}" }) }
+            if fault == 0 {
+                let at: u64 = 0
+                n.see(s, mut at, 0, o.a.ci)?
+            }
+            rows += 1
+            left -= 1
+        }
+        if rows == JSON_ROWS || !got || left == 0 {
+            n.narrow(o.a, 0, true, env)?
+            rows = 0
+        }
+        if !got { break }
+    }
+    n
+}
+
+/// The rows of all files a call to `read_json` names.
+fn bind_read_json(mut cx: Cx, c: Expr) -> Plan needs { Store } fails { Err } {
+    if c.kids.len() == 0 || c.kids[0].k == .Named { fail no_match(c.name, []) }
+    let o = json_asked(mut cx, c.name, c.kids)?
+    let parts: Vec<FilePart> = []
+    for p in given_paths(mut cx, c.name, c.kids[0])? { for f in files_at(p, ".json")? { parts.push(FilePart { path: f.clone(), at: 0, says: if o.files.hive is .Some(on) && !on { [] } else { partitions(f) } }) } }
+    let said = said_fields(o.files, parts)?
+    if o.files.hive is .None && said.len() > 0 { o.files.hive = .Some(true) }
+    if o.kind != J_RAW { for p in parts { if low(p.path).ends_with(".geojson") || low(p.path).ends_with(".geojsonl") { fail unsupported("GeoJSON files, as \"${bare(p.path)}\" is one by its name,") } } }
+    let forms: Vec<u8> = Vec.filled(parts.len(), o.form)
+    let kinds: Vec<u8> = Vec.filled(parts.len(), o.kind)
+    let keys = o.names.clone()
+    let types = o.types.clone()
+    if types.any({ t => has_bit(t) }) { fail no_json_bits() }
+    // How many bytes a value has.
+    let width: u64 = 100
+    if o.auto || o.kind == 0 {
+        let some = if !o.auto || o.files.by_name { parts.len() } else { parts.len().min_with(o.looks) }
+        let all = Seen {}
+        let env = Env.of_files()
+        for i in 0..some {
+            let f = json_file(parts[i].path, json_packing(o, parts[i].path))?
+            if o.form == J_AUTO { forms[i] = f.look()?.0 }
+            let one = Seen {}
+            let x = f.shape(o, forms[i], env)?
+            if x.count > 0 && i == 0 { width = (f.all.len().min_with(f.size) / x.count).max_with(1) }
+            one.merge(x, o.a.ci)
+            if !o.auto { kinds[i] = if one.ty(o.a, 0).k == .Struct { J_ROWS } else { J_VALUES } }
+            if parts.len() == 1 { all = move one } else { all.merge(one, o.a.ci) }
+        }
+        if o.auto {
+            let ty = all.ty(o.a, 0)
+            let kind = if o.kind != 0 { o.kind } else if ty.k == .Struct { J_ROWS } else { J_VALUES }
+            if kind == J_ROWS {
+                if ty.k != .Struct { fail bind_err("json_read expected records, but got non-record JSON instead.\n Try setting records='auto' or records='false'.") }
+                for i in 0..ty.kids.len() {
+                    keys.push(ty.names[i].clone())
+                    types.push(once_named(ty.kids[i], o.ignore)?)
+                }
+            } else {
+                keys.push("json")
+                types.push(once_named(ty, o.ignore)?)
+            }
+            for i in 0..parts.len() { kinds[i] = kind }
+        }
+    }
+    let row = t_k(.Struct)
+    let all: Vec<Field> = []
+    let used: Vec<(str, u64)> = []
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
+        while used.find_index({ x => eq_ci(x.0, name) }) is .Some(k) {
+            used[k].1 += 1
+            name = "${name}_${used[k].1}"
+        }
+        used.push((name.clone(), 0))
+        all.push(Field { name, ty: types[i].clone() })
+        row.names.push("c$i")
+        row.kids.push(types[i].clone())
+    }
+    let plans: Vec<Plan> = []
+    for i in 0..parts.len() {
+        // About how many rows there are, for the order of joins.
+        let rows = if Store.far(parts[i].path) { 1000 } else { Store.tail(parts[i].path, 0)?.size / width + 1 }
+        let set = Col.new(t_list(t_big()))
+        for x in [forms[i].to_i64(), kinds[i].to_i64(), bit(o.ignore).to_i64(), bit(o.auto && !o.ignore && !o.files.by_name && parts.len() == 1 && types.find_index({ t => t.k == .Null }) is .None).to_i64(), bit(o.a.ci).to_i64(), bit(o.form == J_AUTO && (parts.len() > 1 || !o.auto && o.kind != 0)).to_i64(), rows.to_i64()] { set.kids[0].push_i(x) }
+        set.end_list()
+        let texts: Vec<Expr> = []
+        for xs in [keys.clone(), form_texts(o.a.dates), form_texts(o.a.stamps)] {
+            let l = Col.new(t_list(t_str()))
+            for x in xs { l.kids[0].push_s(x) }
+            l.end_list()
+            texts.push(e_const(move l))
+        }
+        let asks = Col.new(t_list(t_bool()))
+        for _ in 0..keys.len() { asks.kids[0].push_b(true) }
+        asks.end_list()
+        let u = plan_1(.Unnest, Plan { k: .Single })
+        u.fields.push(anon(row))
+        u.exprs.push(call("json_file_rows", [e_str(parts[i].path), e_str(json_packing(o, parts[i].path)), e_const(move set), texts[0].clone(), texts[1].clone(), texts[2].clone(), e_const(move asks)], t_list(row.clone())))
+        let q = plan_1(.Project, move u)
+        q.fields = all.clone()
+        let one = e_ref(0, t_k(.Struct))
+        for k in 0..keys.len() {
+            q.exprs.push(call("field", [one.clone()], types[k].clone()))
+            q.exprs[k].idx = k
+        }
+        plans.push(file_columns(move q, keys.len(), parts, i, o.files, all, said)?)
+    }
+    union_of(move plans)
+}
+fn form_texts(fs: Vec<Form>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in fs { out.push(f.text.clone()) }
+    out
+}
+fn json_packing(o: JsonAsk, path: str) -> str { (CsvAsk { packed: o.packed.clone() }).packing(path) }
+
+/// Whether a plan makes the rows of a JSON file.
+fn reads_json(p: Plan) -> bool { p.k == .Unnest && p.exprs.len() == 1 && p.exprs[0].k == .Func && p.exprs[0].name == "json_file_rows" && p.kids[0].k == .Single && !p.outer }
+/// Leaves out the columns nobody asks for in `es`.
+fn json_only(mut e: Expr, es: Vec<Expr>) {
+    let used: Vec<bool> = Vec.filled(e.ty.kids[0].kids.len(), false)
+    for x in es { if !csv_uses(x, mut used) { return } }
+    let c = Col.new(t_list(t_bool()))
+    for b in used { c.kids[0].push_b(b) }
+    c.end_list()
+    e.kids[6] = e_const(move c)
+}
+
+/// What to do with the values of a file: `kids` as in `json_rows(path, how it is packed, settings, keys, formats of dates, of timestamps, columns asked for)`.
+struct JsonGive { strict: bool, unknown: bool, ci: bool, dates: Vec<Form>, stamps: Vec<Form> }
+/// What is known about a column while its values are read: where the fields of the row are, and which format its dates have.
+struct JsonMem { hit: u64 = 0, timed: bool = false, keys: Vec<str> = [], at: Map<str, u64> = Map.new(), pos: Vec<u64> = [], idle: Vec<bool> = [], lax: bool = false, kids: Vec<JsonMem> = [], bad: str = "" }
+const JSON_GONE: u64 = 18446744073709551615
+/// `listed` says that the values stand in lists or maps.
+fn JsonMem.of(ty: Type, g: JsonGive, listed: bool = false) -> JsonMem {
+    let m = JsonMem {}
+    m.timed = ty.k == .Date && g.dates.len() > 0 || ty.same(t_k(.Ts)) && g.stamps.len() > 0
+    if ty.k == .Struct {
+        m.name(ty.names, g.ci)
+        // DuckDB leaves out fields of which nothing is known, and then does not mind unknown ones beside them, but not in lists.
+        if !listed && ty.kids.find_index({ t => t.k != .Null }) is .Some(_) { for i in 0..ty.kids.len() { if ty.kids[i].k == .Null {
+            m.idle[i] = true
+            m.lax = true
+        } } }
+    }
+    for k in ty.kids {
+        let x = JsonMem.of(k, g, listed || ty.k != .Struct || unnamed(ty))
+        if x.timed { m.timed = true }
+        m.kids.push(move x)
+    }
+    m
+}
+fn JsonMem.name(mut m: JsonMem, names: Vec<str>, ci: bool) {
+    // Compared with what stands in the file, where a backslash is written in another way and a lone quote is nowhere.
+    m.keys = names.map({ x => if x.contains("\\") { "\"" } else { x.clone() } })
+    m.at = Map.new()
+    for i in 0..names.len() {
+        let k = if ci { low(names[i]) } else { names[i].clone() }
+        if (try m.at.get(k)) is .Err(_) { m.at.insert(k, i) }
+    }
+    m.pos = Vec.filled(names.len(), JSON_GONE)
+    m.idle = Vec.filled(names.len(), false)
+}
+/// Forgets the formats, for the next rows.
+fn JsonMem.reset(mut m: JsonMem) {
+    if !m.timed { return }
+    m.hit = 0
+    for i in 0..m.kids.len() { JsonMem.reset(mut m.kids[i]) }
+}
+/// Finds the fields of the object at `at` and moves past it. `false` when it is none.
+fn JsonMem.find(mut m: JsonMem, s: [u8], mut at: u64, g: JsonGive, all: bool) -> bool {
+    let from = at
+    m.bad = ""
+    for i in 0..m.pos.len() { m.pos[i] = JSON_GONE }
+    at += 1
+    jspace(s, mut at)
+    if at < s.len && s[at] == '}' {
+        at += 1
+        return true
+    }
+    let nth: u64 = 0
+    loop {
+        jspace(s, mut at)
+        if at >= s.len || s[at] != '"' { return false }
+        let k0 = at + 1
+        at = past_text(s, at)
+        if at == NO_PLACE { return false }
+        let key = s[k0..at - 1]
+        let i = JSON_GONE
+        if nth < m.keys.len() && std.slice.eq(key, m.keys[nth]) { i = nth } else {
+            let t: Vec<u8> = []
+            let p = k0 - 1
+            json_text(s, mut p, mut t)
+            let name = std.text.from_utf8_lossy(t)
+            if (try m.at.get(if g.ci { low(name) } else { move name })) is .Ok(x) { i = x }
+        }
+        jspace(s, mut at)
+        if at >= s.len || s[at] != ':' { return false }
+        at += 1
+        jspace(s, mut at)
+        let v = at
+        if !json_skip(s, mut at, 1) { return false }
+        if i == JSON_GONE {
+            if all && g.unknown && !m.lax && m.bad == "" { m.bad = "has unknown key \"${std.text.from_utf8_lossy(key)}\"" }
+        } else {
+            nth = i + 1
+            if m.idle[i] { } else if m.pos[i] != JSON_GONE { if g.strict && m.bad == "" { m.bad = "has duplicate key \"${std.text.from_utf8_lossy(key)}\"" } } else { m.pos[i] = v }
+        }
+        jspace(s, mut at)
+        if at >= s.len { return false }
+        if s[at] == ',' {
+            at += 1
+            jspace(s, mut at)
+            if at >= s.len || s[at] != '}' { continue }
+        }
+        if s[at] != '}' { return false }
+        at += 1
+        break
+    }
+    if m.bad != "" { m.bad = "Object ${json_brief(s, from)} ${m.bad}" }
+    true
+}
+fn json_brief(s: [u8], at0: u64) -> str {
+    let at = at0
+    let t: Vec<u8> = []
+    json_copy(s, mut at, mut t)
+    let r = std.text.from_utf8_lossy(t)
+    if r.len() <= 50 { r } else { "${std.text.from_utf8_lossy(t.slice(0, 47))}..." }
+}
+
+/// Appends the value at `at0`, which was validated, or null where it does not fit. When strict, that is an error.
+fn json_put(mut c: Col, s: [u8], at0: u64, g: JsonGive, mut m: JsonMem, env: Env) fails { Err } {
+    let at = at0
+    jspace(s, mut at)
+    if at >= s.len || s[at] == 'n' && word_at(s, at, "null") || c.ty.k == .Null {
+        c.push_null()
+        return
+    }
+    let b = s[at]
+    match c.ty.k {
+        .Str if b == '"' => {
+            json_text(s, mut at, mut c.b)
+            c.end_s()
+            return
+        }
+        .Json => {
+            json_copy(s, mut at, mut c.b)
+            c.end_s()
+            return
+        }
+        .Int if dig(b) || b == '-' => {
+            // Few digits are read at once.
+            let i = if b == '-' { at + 1 } else { at }
+            let v: i64 = 0
+            let n: u64 = 0
+            while i < s.len && dig(s[i]) && n < 18 {
+                v = v * 10 + (s[i] - '0').to_i64()
+                i += 1
+                n += 1
+            }
+            if n > 0 && (i == s.len || !dig(s[i]) && s[i] != '.' && s[i] | 32 != 'e') {
+                if b == '-' { v = 0 - v }
+                let bits: i64 = c.ty.p.to_i64() - c.ty.s.to_i64()
+                if bits >= 63 && (v >= 0 || c.ty.s != 0) || bits < 63 && v < 1i64 << bits && v >= (if c.ty.s == 0 { 0 } else { 0 - (1i64 << bits) }) {
+                    c.push_i(v)
+                    return
+                }
+            }
+        }
+        .Float if c.ty.p == 64 && (dig(b) || b == '-') => {
+            let i = at
+            while i < s.len && (dig(s[i]) || s[i] == '-' || s[i] == '+' || s[i] == '.' || s[i] | 32 == 'e') { i += 1 }
+            let x = std.num.parse_f64_bytes(s[at..i]) ?? std.f64.INFINITY
+            if !x.is_infinite() {
+                c.push_f(x)
+                return
+            }
+        }
+        .Struct if !unnamed(c.ty) => {
+            if b == '{' {
+                let _ = m.find(s, mut at, g, true)
+                if m.bad != "" { fail bad_input(m.bad) }
+                for i in 0..c.kids.len() { if m.pos[i] == JSON_GONE { Col.push_null(mut c.kids[i]) } else { json_put(mut c.kids[i], s, m.pos[i], g, mut m.kids[i], env)? } }
+            } else {
+                if g.strict { fail bad_input("Expected OBJECT, but got ${json_kind(s, at)}: ${json_brief(s, at)}") }
+                for i in 0..c.kids.len() { Col.push_null(mut c.kids[i]) }
+            }
+            c.end_struct()
+            return
+        }
+        .Struct => {
+            if b != '[' {
+                if g.strict { fail bad_input("Expected ARRAY, but got ${json_kind(s, at)}: ${json_brief(s, at)}") }
+                c.push_null()
+                return
+            }
+            let es = json_elems(s, at)
+            for i in 0..c.kids.len() { if i < es.len() { json_put(mut c.kids[i], s, es[i], g, mut m.kids[i], env)? } else { Col.push_null(mut c.kids[i]) } }
+            c.end_struct()
+            return
+        }
+        .List => {
+            let es = if b == '[' { json_elems(s, at) } else { [] }
+            let short = c.ty.fix > 0 && es.len() != c.ty.fix.to_u64()
+            if b != '[' || short {
+                if g.strict { fail bad_input(if b != '[' { "Expected ARRAY, but got ${json_kind(s, at)}: ${json_brief(s, at)}" } else { "Expected array of size ${c.ty.fix.to_u64()}, but got '${json_brief(s, at)}' with size ${es.len()}" }) }
+                c.push_null()
+                return
+            }
+            for e in es { json_put(mut c.kids[0], s, e, g, mut m.kids[0], env)? }
+            c.end_list()
+            return
+        }
+        .Map => {
+            if b != '{' {
+                if g.strict { fail bad_input("Expected OBJECT, but got ${json_kind(s, at)}: ${json_brief(s, at)}") }
+                c.push_null()
+                return
+            }
+            let fields = json_fields(s, at)
+            let keys = Col.new(c.kids[0].kids[0].ty)
+            for f in fields {
+                let t: Vec<u8> = []
+                json_quote(mut t, f.0)
+                json_put(mut keys, t, 0, g, mut m.kids[0], env)?
+            }
+            let fault = key_fault(keys, 0, fields.len())
+            if fault != "" {
+                if g.strict { fail bad_input(fault) }
+                c.push_null()
+                return
+            }
+            for i in 0..fields.len() {
+                Col.push_from(mut c.kids[0].kids[0], keys, i)
+                json_put(mut c.kids[0].kids[1], s, fields[i].1, g, mut m.kids[1], env)?
+                Col.end_struct(mut c.kids[0])
+            }
+            c.end_list()
+            return
+        }
+        .Date | .Ts if m.timed => {
+            if b == '"' {
+                let t: Vec<u8> = []
+                json_text(s, mut at, mut t)
+                let day = c.ty.k == .Date
+                let n = if day { g.dates.len() } else { g.stamps.len() }
+                // The first value says which formats come into question: its own and those before it.
+                let f = if m.hit > 0 { m.hit } else { n }
+                while f > 0 {
+                    f -= 1
+                    let miss = Miss {}
+                    let form: view Form = if day { g.dates[f] } else { g.stamps[f] }
+                    if form.parse(t, env, mut miss)? is .Some(x) {
+                        if m.hit == 0 { m.hit = f + 1 }
+                        c.push_i(if !day { x.us } else if x.us == INF_US { INF_DAY } else if x.us == 0 - INF_US { 0 - INF_DAY } else { day_of(x.us) })
+                        return
+                    }
+                }
+                if g.strict { fail bad_input("Could not parse string \"${std.text.from_utf8_lossy(t)}\" according to the ${if day { "date" } else { "timestamp" }} formats") }
+            } else if g.strict { fail bad_input("Unable to cast '${json_brief(s, at)}' to ${c.ty.show()}") }
+            c.push_null()
+            return
+        }
+        _ => {}
+    }
+    let n = c.n
+    json_push_as(mut c, s, at, !g.strict, env)
+    if g.strict && !c.is_ok(n) { fail bad_input(if only_words(c.ty) && b != '"' { "Unable to cast '${json_brief(s, at)}' to ${c.ty.show()}" } else { "Failed to cast value to ${c.ty.show()}: ${json_brief(s, at)}" }) }
+}
+
+fn JsonGive.of(e: Expr) -> JsonGive fails { Err } {
+    let set = e.kids[2].lit[0].kids[0]
+    let asks = e.kids[6].lit[0].kids[0]
+    let all = true
+    for i in 0..asks.n { if asks.b[i] == 0 { all = false } }
+    let r = JsonGive { strict: set.i[2] == 0, unknown: set.i[3] != 0 && all, ci: set.i[4] != 0, dates: [], stamps: [] }
+    for (k, day) in [(4u64, true), (5u64, false)] {
+        let xs = e.kids[k].lit[0].kids[0]
+        for i in 0..xs.n {
+            let f = Form.read(xs.str_at(i))?
+            if day { r.dates.push(move f) } else { r.stamps.push(move f) }
+        }
+    }
+    r
+}
+/// The call with how the file is written, and where the pieces end that are read by themselves, if that is not known yet.
+fn json_ready(e0: Expr) -> (Expr, Vec<u8>) needs { Store } fails { Err } {
+    let e = e0.clone()
+    let f = json_file(e.kids[0].lit[0].text(0), e.kids[1].lit[0].text(0))?
+    let set = e.kids[2].lit[0].kids[0].clone()
+    if set.i[0] == 0 { set.i[0] = f.look()?.0.to_i64() }
+    // Dates that can be written in several ways are read as the first of so many rows is.
+    let timed = false
+    let row = e.ty.kids[0]
+    let asks = e.kids[6].lit[0].kids[0]
+    let g = JsonGive.of(e)?
+    for i in 0..row.kids.len() { if asks.b[i] != 0 && JsonMem.of(row.kids[i], g).timed { timed = true } }
+    if g.dates.len() < 2 && g.stamps.len() < 2 { timed = false }
+    let cuts = Col.new(t_list(t_big()))
+    for x in f.cuts(set.i[0].to_u8(), timed)? { cuts.kids[0].push_i(x.to_i64()) }
+    cuts.end_list()
+    let l = Col.new(t_list(t_big()))
+    l.kids[0] = move set
+    l.end_list()
+    e.kids[2] = e_const(move l)
+    e.kids.push(e_const(move cuts))
+    let text: Vec<u8> = []
+    if f.held { text = std.mem.take(mut f.all) }
+    (e, text)
+}
+fn json_pieces(e: Expr) -> u64 { e.kids[7].lit[0].kids[0].n }
+/// Where the pieces of a file end, each with whole values, and with a whole number of times `JSON_ROWS` of them if `counted`.
+fn JsonFile.cuts(f: JsonFile, form: u8, counted: bool) -> Vec<u64> needs { Store } fails { Err } {
+    let out: Vec<u64> = []
+    if f.size <= JSON_PIECE { return [f.size] }
+    if form == J_LINES && !counted {
+        let at = JSON_PIECE
+        while at < f.size {
+            // The first line that starts after the place.
+            let from = at
+            let end: Option<u64> = .None
+            while end is .None && from < f.size {
+                let s = f.bytes(from, (from + 65536).min_with(f.size))?
+                if std.bytes.find_byte_opt(s, '\n') is .Some(i) { end = .Some(from + i + 1) }
+                from += s.len()
+            }
+            let to = end ?? f.size
+            if to >= f.size { break }
+            out.push(to)
+            at = to + JSON_PIECE
+        }
+        out.push(f.size)
+        return out
+    }
+    let last: u64 = 0
+    let rows: u64 = 0
+    // What the bytes stand in: 0 is before a value, 1 in one with brackets or quotes, 2 in another, 3 behind one.
+    let place: u8 = 0
+    let begun = form != J_ARRAY
+    let open: i64 = 0
+    let quoted = false
+    let skip = false
+    let full = false
+    let base: u64 = 0
+    while base < f.size {
+        heard()?
+        let own = f.bytes(base, (base + JSON_PIECE * 4).min_with(f.size))?
+        let s: [u8] = own
+        let at: u64 = if base == 0 { json_start(s) } else { 0 }
+        if form == J_LINES {
+            while at < s.len {
+                let end = std.bytes.find_byte_opt(s[at..s.len], '\n')
+                let to = if end is .Some(i) { at + i } else { s.len }
+                while at < to && !full {
+                    if !space(s[at]) { full = true }
+                    at += 1
+                }
+                if end is .None { break }
+                at = to + 1
+                if full { rows += 1 }
+                full = false
+                if rows == JSON_ROWS {
+                    rows = 0
+                    if base + at - last >= JSON_PIECE {
+                        last = base + at
+                        out.push(last)
+                    }
+                }
+            }
+            base += s.len
+            continue
+        }
+        while at < s.len {
+            let c = s[at]
+            if skip {
+                skip = false
+                at += 1
+                continue
+            }
+            if quoted {
+                while at < s.len && s[at] != '"' && s[at] != '\\' { at += 1 }
+                if at == s.len { break }
+                if s[at] == '\\' { skip = true } else {
+                    quoted = false
+                    if open == 0 { place = 3 }
+                }
+                at += 1
+                if place != 3 { continue }
+            } else if place == 1 {
+                if c == '"' { quoted = true } else if c == '{' || c == '[' { open += 1 } else if c == '}' || c == ']' {
+                    open -= 1
+                    if open == 0 { place = 3 }
+                }
+                at += 1
+                if place != 3 { continue }
+            } else if place == 2 {
+                if c != ',' && c != ']' {
+                    at += 1
+                    continue
+                }
+                place = 3
+            } else if place == 0 {
+                if space(c) {
+                    at += 1
+                    continue
+                }
+                if !begun {
+                    if c != '[' { fail torn(f.path, "expected a list") }
+                    begun = true
+                    at += 1
+                    continue
+                }
+                if c == '{' || c == '[' || c == '"' {
+                    place = 1
+                    quoted = c == '"'
+                    open = if quoted { 0 } else { 1 }
+                    at += 1
+                } else { place = 2 }
+                continue
+            }
+            // Behind a value, there is a comma or the end in a list.
+            if form == J_ARRAY {
+                if at >= s.len { break }
+                let c = s[at]
+                at += 1
+                if space(c) { continue }
+                if c != ',' && c != ']' { fail torn(f.path, "unexpected character at byte ${base + at}") }
+            }
+            place = 0
+            rows += 1
+            if rows == JSON_ROWS {
+                rows = 0
+                if base + at - last >= JSON_PIECE {
+                    last = base + at
+                    out.push(last)
+                }
+            }
+            if place == 0 && form != J_ARRAY && at < s.len && s[at] == ',' { fail torn(f.path, "unexpected character at byte ${base + at + 1}") }
+        }
+        base += s.len
+    }
+    if last < f.size || out.len() == 0 { out.push(f.size) }
+    out
+}
+
+/// The rows of piece `k`. `text` is the whole of a file that was packed.
+fn json_piece(e: Expr, text: Vec<u8>, k: u64, env: Env) -> Chunk needs { Store } fails { Err } {
+    let path = e.kids[0].lit[0].text(0)
+    let cuts = e.kids[7].lit[0].kids[0]
+    let to = cuts.i[k].to_u64()
+    let from = if k == 0 { 0 } else { cuts.i[k - 1].to_u64() }
+    let own: Vec<u8> = if text.len() > 0 || to == from { [] } else { Store.read(path, from, to - from)? }
+    let r = Col.new(e.ty.kids[0])
+    let last = to == cuts.i[cuts.n - 1].to_u64()
+    if text.len() > 0 { json_rows_in(text[from..to], e, path, from, last, mut r, env)? } else { json_rows_in(own, e, path, from, last, mut r, env)? }
+    Chunk { n: r.n, cols: [move r] }
+}
+fn json_rows_in(s: [u8], e: Expr, path: str, from: u64, last_piece: bool, mut r: Col, env: Env) fails { Err } {
+    let set = e.kids[2].lit[0].kids[0]
+    let asks = e.kids[6].lit[0].kids[0]
+    let keys = e.kids[3].lit[0].kids[0]
+    let form = set.i[0].to_u8()
+    let kind = set.i[1].to_u8()
+    let g = JsonGive.of(e)?
+    let m = JsonMem.of(e.ty.kids[0], g)
+    let names: Vec<str> = []
+    for i in 0..keys.n { names.push(keys.text(i)) }
+    m.name(names, g.ci)
+    let width = r.kids.len()
+    let none = true
+    for i in 0..width { if asks.b[i] != 0 { if r.kids[i].ty.k != .Null { none = false } } else {
+        m.idle[i] = true
+        r.kids[i] = Col.new(t_null())
+    } }
+    for i in 0..width { if r.kids[i].ty.k == .Null { m.idle[i] = true } }
+    let clean = std.bytes.is_valid_utf8(s)
+    let w = JsonWalk { form, begun: from > 0 }
+    let last: u64 = 0
+    let n: u64 = 0
+    while w.next(s, path)? {
+        if n % JSON_ROWS == 0 || w.lone && last_piece && (form != J_LINES || set.i[5] != 0) { m.reset() }
+        if n % 256 == 0 { env.hear(mut last)? }
+        n += 1
+        let one = s[w.from..w.to]
+        // An object is looked through while its fields are found.
+        let object = kind == J_ROWS && one.len > 0 && one[0] == '{'
+        let fault: u8 = if object {
+            let at: u64 = 0
+            if m.find(one, mut at, g, true) { json_rest(one, at, clean) } else { 1 }
+        } else { json_fault(one, clean) }
+        if fault != 0 {
+            if !(!g.strict && (fault == 2 || form == J_LINES)) { fail torn(path, "${if fault == 2 { "unexpected content after document" } else { "no value" }} at byte ${from + w.from + 1}${if !g.strict { ". Parse errors cannot be ignored for JSON formats other than 'newline_delimited'" } else { "" }}") }
+            for i in 0..width { Col.push_null(mut r.kids[i]) }
+            r.end_struct()
+            continue
+        }
+        if none {
+            // Rows are only counted.
+            for i in 0..width { Col.push_null(mut r.kids[i]) }
+            r.end_struct()
+            continue
+        }
+        let done = try {
+            if kind == J_RAW {
+                if asks.b[0] != 0 { Col.push_s(mut r.kids[0], one[0..json_trimmed(one)]) } else { Col.push_null(mut r.kids[0]) }
+            } else if kind == J_VALUES { if asks.b[0] != 0 { json_put(mut r.kids[0], one, 0, g, mut m.kids[0], env)? } else { Col.push_null(mut r.kids[0]) } } else if object {
+                if m.bad != "" { fail bad_input(m.bad) }
+                for i in 0..width { if m.pos[i] == JSON_GONE { Col.push_null(mut r.kids[i]) } else { json_put(mut r.kids[i], one, m.pos[i], g, mut m.kids[i], env)? } }
+            } else {
+                if g.strict && !word_at(one, 0, "null") { fail bad_input("Expected OBJECT, but got ${json_kind(one, 0)}: ${json_brief(one, 0)}") }
+                for i in 0..width { Col.push_null(mut r.kids[i]) }
+            }
+        }
+        if done is .Err(x) {
+            if x.kind != "Invalid Input" { fail x.clone() }
+            fail bad_input("JSON transform error in file \"${bare(path)}\", in ${if form == J_LINES { "the line" } else { "the record/value" }} at byte ${from + w.from + 1}: ${x.msg}\nTry increasing 'sample_size', reducing 'maximum_depth', specifying 'columns', 'format' or 'records' manually, setting 'ignore_errors' to true, or setting 'union_by_name' to true when reading multiple files with a different structure.")
+        }
+        r.end_struct()
+    }
+}
+fn json_trimmed(s: [u8]) -> u64 {
+    let n = s.len
+    while n > 0 && space(s[n - 1]) { n -= 1 }
+    n
+}

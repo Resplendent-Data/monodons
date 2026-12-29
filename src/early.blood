@@ -1,0 +1,458 @@
+namespace monodons
+
+// Grouping before joining. `SELECT c.id, count(o.id) FROM c LEFT JOIN o ON o.c = c.id GROUP BY c.id` stores all of `o` only to count
+// it: counting it by `o.c` first leaves one row for each key, and what is joined are the counts. That holds whichever rows match,
+// since every row of a key meets the same rows on the other side. Sums of sums are only the same to the last digit for whole
+// numbers and decimals, so those of floats stay as they are.
+
+/// From how many rows on the side that is summed up this is thought about. DuckDB's order can be told from fewer.
+const EARLY: f64 = 200000.0
+
+fn sum_early(g: Program, mut p: Plan) {
+    for i in 0..p.kids.len() { sum_early(g, mut p.kids[i]) }
+    if (p.k != .Agg && p.k != .Distinct) || p.kids.len() != 1 || p.sets.len() > 0 || p.cond.len() > 0 || p.sorts.len() > 0 { return }
+    if p.k == .Distinct && p.exprs.len() == 0 { return }
+    for e in p.exprs { if !steady(e) { return } }
+    let once = takes_once(p)
+    if once {
+        let need: Vec<bool> = Vec.filled(p.kids[0].width(), false)
+        mark_refs(p.exprs, mut need)
+        for a in p.aggs { mark_refs(a.kids, mut need) }
+        // What a DISTINCT gives are the columns of its input.
+        if p.k == .Distinct { need = Vec.filled(need.len(), true) }
+        if some_needless(p.kids[0], need) {
+            let (c, m) = no_needless(kid(mut p), need)
+            remap_all(mut p.exprs, m)
+            for a in mut p.aggs { remap(mut a, m) }
+            p.kids = [move c]
+        }
+    }
+    merge_project(mut p)
+    if once { if without(g, p) is .Some(q) {
+        p = move q
+        return
+    } }
+    let j = p.kids[0]
+    if j.k != .Join || (j.jk != .Inner && j.jk != .Left) || j.mark || j.single || j.asof || j.null_aware || j.exprs.len() == 0 { return }
+    if p.k != .Agg || p.aggs.len() == 0 || j.cond.len() > 0 { return }
+    for e in p.exprs { if !quiet(e) { return } }
+    if summed(g, p, 1) is .Some(q) { p = move q } else if summed(g, p, 0) is .Some(q) { p = move q }
+}
+/// Whether an expression may be worked out for other rows, or fewer, without anybody noticing.
+fn quiet(e: Expr) -> bool {
+    steady(e) && !can_fail(e)
+}
+/// Removing a join must also preserve conversion errors inside its keys, even for dates outside TIMESTAMP's range.
+fn safe_casts(e: Expr) -> bool {
+    if e.k == .Func && e.name == "try" { return true }
+    if e.k == .Cast && e.kids[0].ty.k != .Null && (e.ty.k == .Ts || !sure_itself(e)) { return false }
+    e.kids.all({ k => safe_casts(k) })
+}
+fn discardable(e: Expr) -> bool { quiet(e) && safe_casts(e) }
+fn can_skip_keys(p: Plan) -> bool {
+    p.exprs.all({ e => discardable(e) }) && p.rkeys.all({ e => discardable(e) }) && p.cond.all({ e => discardable(e) })
+}
+/// Whether an expression reads columns from `from` up to `to` only, and at least one.
+fn only_of(e: Expr, from: u64, to: u64) -> bool {
+    let refs = facts(e).refs
+    refs.len() > 0 && refs.find_index({ x => x < from || x >= to }) is .None
+}
+/// An aggregate over plain values, all of them.
+fn whole_agg(a: Expr) -> bool { !a.over() && (a.x.len() == 0 || a.x[0].filter.len() + a.x[0].order.len() == 0) }
+
+/// Whether the answer of a grouping or DISTINCT stays the same when rows come more often or less often, but at least once. What
+/// fails for a row does so either way.
+fn takes_once(p: Plan) -> bool {
+    for a in p.aggs {
+        if !whole_agg(a) || a.kids.len() != 1 || !steady(a.kids[0]) || facts(a.kids[0]).refs.len() == 0 { return false }
+        if !(a.name == "min" || a.name == "max" || a.distinct && a.name == "count") { return false }
+    }
+    true
+}
+/// A join below such a grouping of which only columns of the left side are read: the right side matters only for whether there
+/// is a match.
+fn without(g: Program, p: Plan) -> Option<Plan> {
+    let j = p.kids[0]
+    if j.k != .Join || j.jk != .Inner || j.mark || j.single || j.asof || j.null_aware || j.exprs.len() == 0 { return .None }
+    let lw = j.kids[0].width()
+    for e in p.exprs { if !only_of(e, 0, lw) { return .None } }
+    for a in p.aggs { if !only_of(a.kids[0], 0, lw) { return .None } }
+    let a = est(g, j.kids[0])
+    let b = est(g, j.kids[1])
+    if a.max(b) < EARLY || b > a * 4.0 || est(g, j) < a * 2.0 { return .None }
+    let q = p.clone()
+    q.kids[0].jk = .Semi
+    q.kids[0].fields = j.kids[0].fields.clone()
+    .Some(move q)
+}
+fn crosses(k: JK) -> bool { k == .Inner || k == .Cross }
+/// Whether rows may come more or less often below this step too.
+fn lets_through(p: Plan) -> bool {
+    if p.fail != "" { return false }
+    if p.k != .Project && p.k != .Filter && !(p.k == .Join && !p.single && !p.asof && (crosses(p.jk) || p.jk == .Left || p.jk == .Semi || p.jk == .Anti)) { return false }
+    for e in p.exprs { if !steady(e) { return false } }
+    for e in p.rkeys { if !steady(e) { return false } }
+    for e in p.cond { if !steady(e) { return false } }
+    true
+}
+/// Whether an expression gives the same for the same row each time.
+fn steady(e: Expr) -> bool {
+    if e.x.len() > 0 { return false }
+    match e.k {
+        .Outer | .Scalar | .Exists | .InSub | .Lambda => { return false }
+        .Func => { if e.name == "unnest" || ever_new(e.name) || is_agg(e.name) { return false } }
+        _ => {}
+    }
+    e.kids.find_index({ k => !steady(k) }) is .None
+}
+/// What a join reads of its left and of its right side when `need` is read of it.
+fn sides_needed(p: Plan, need: Vec<bool>) -> (Vec<bool>, Vec<bool>) {
+    let lw = p.kids[0].width()
+    let l = need[0..lw].to_vec()
+    let r: Vec<bool> = Vec.filled(p.kids[1].width(), false)
+    if !p.mark && (crosses(p.jk) || p.jk == .Left) { for i in 0..r.len() { r[i] = need[lw + i] } }
+    mark_refs(p.exprs, mut l)
+    mark_refs(p.rkeys, mut r)
+    for e in p.cond { for x in facts(e).refs { if x < lw { l[x] = true } else { r[x - lw] = true } } }
+    (l, r)
+}
+/// Whether nobody reads what a left join finds, and nobody could tell that it was not made.
+fn needless(p: Plan, need: Vec<bool>) -> bool {
+    if p.k != .Join || p.jk != .Left || p.mark || p.single || p.asof || p.null_aware { return false }
+    for i in p.kids[0].width()..p.width() { if need[i] { return false } }
+    can_skip_keys(p) && !noisy(p.kids[1])
+}
+fn needed_of(p: Plan, need: Vec<bool>) -> Vec<bool> { needed_below(p, need, p.kids[0].width()) }
+fn some_needless(p: Plan, need: Vec<bool>) -> bool {
+    if needless(p, need) { return true }
+    if !lets_through(p) { return false }
+    if p.k != .Join { return some_needless(p.kids[0], needed_of(p, need)) }
+    let (l, r) = sides_needed(p, need)
+    some_needless(p.kids[0], l) || some_needless(p.kids[1], r)
+}
+/// The plan without its needless left joins, and where each of its columns that somebody needs is then.
+fn no_needless(move p: Plan, need: Vec<bool>) -> (Plan, Vec<u64>) {
+    let w = p.width()
+    if needless(p, need) {
+        let at = no_needless_at(p, need)
+        return at
+    }
+    if !lets_through(p) { return (p, identity(w)) }
+    if p.k != .Join {
+        let own = needed_of(p, need)
+        let (c, m) = no_needless(kid(mut p), own)
+        if p.k == .Project { for i in 0..w { if !need[i] { p.exprs[i] = typed_null(p.fields[i].ty) } } }
+        remap_all(mut p.exprs, m)
+        if p.k == .Filter { p.fields = c.fields.clone() } else { m = identity(w) }
+        p.kids = [move c]
+        return (p, m)
+    }
+    let (ln, rn) = sides_needed(p, need)
+    let ks = std.mem.take(mut p.kids)
+    let lw = ks[0].width()
+    let r = ks.pop() ?? Plan { k: .Single }
+    let l = ks.pop() ?? Plan { k: .Single }
+    let (l2, m) = no_needless(move l, ln)
+    let (r2, rm) = no_needless(move r, rn)
+    let nl = l2.width()
+    remap_all(mut p.exprs, m)
+    remap_all(mut p.rkeys, rm)
+    for x in rm { m.push(nl + x) }
+    remap_all(mut p.cond, m)
+    let fields = l2.fields.clone()
+    if p.mark {
+        fields.push(p.fields[lw].clone())
+        m = m[0..lw].to_vec()
+        m.push(nl)
+    } else if w > lw { for f in r2.fields { fields.push(f.clone()) } } else { m = m[0..lw].to_vec() }
+    p.fields = move fields
+    p.kids.push(move l2)
+    p.kids.push(move r2)
+    (p, m)
+}
+fn no_needless_at(p: Plan, need: Vec<bool>) -> (Plan, Vec<u64>) {
+    let lw = p.kids[0].width()
+    let (c, m) = no_needless(p.kids[0].clone(), need[0..lw].to_vec())
+    for _ in lw..p.width() { m.push(0) }
+    (c, m)
+}
+/// Whether a join finds exactly one row for each on its left, or none but keeps that, and nobody reads what it finds.
+fn unread_join(p: Plan, r: Plan, need: [bool]) -> bool {
+    if p.mark || p.null_aware || p.jk != .Left && !(crosses(p.jk) && p.exprs.len() + p.cond.len() == 0 && !p.asof) { return false }
+    for x in need { if x { return false } }
+    // The value of a subquery that reads nothing around it: that it has several rows matters only to who reads it.
+    if p.jk == .Left && p.single && p.exprs.len() + p.cond.len() == 0 { return true }
+    if !(if p.jk == .Left { p.asof || finds_one(r, p.rkeys) } else { just_one(r) }) { return false }
+    can_skip_keys(p) && !noisy(r)
+}
+/// Whether at most one row of `p` can have the same keys.
+fn finds_one(p: Plan, keys: Vec<Expr>) -> bool {
+    let sets = one_per(p)
+    if sets.len() == 0 { return false }
+    let on: Vec<bool> = Vec.filled(p.width(), false)
+    for e in keys { if e.k == .Ref { on[e.idx] = true } }
+    for s in sets { if s.find_index({ x => !on[x] }) is .None { return true } }
+    false
+}
+/// Sets of columns in each of which no two rows of `p` are alike. An empty one says that there is one row at most.
+fn one_per(p: Plan) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    match p.k {
+        .CteScan => { out = p.sets.clone() }
+        .Filter | .Sort | .Window => { out = one_per(p.kids[0]) }
+        .Limit => {
+            out = one_per(p.kids[0])
+            if p.limit == 1 { out.push([]) }
+        }
+        .Project => { for s in one_per(p.kids[0]) {
+            let to: Vec<u64> = []
+            for x in s { if p.exprs.find_index({ e => e.k == .Ref && e.idx == x }) is .Some(i) { to.push(i) } }
+            if to.len() == s.len() { out.push(move to) }
+        } }
+        .Distinct => {
+            out = one_per(p.kids[0])
+            let own: Vec<u64> = []
+            for e in p.exprs { if e.k == .Ref { own.push(e.idx) } }
+            if own.len() > 0 && own.len() == p.exprs.len() { out.push(move own) }
+        }
+        .Agg => { if p.sets.len() == 0 { out.push(identity(p.exprs.len())) } }
+        .Values => {
+            if p.rows.len() < 2 { return [[]] }
+            if p.rows.len() > 4096 { return [] }
+            for i in 0..p.width() {
+                let c = Col.new(p.fields[i].ty)
+                for r in p.rows { if r[i].k == .Const && r[i].ty.same(c.ty) { c.push_from(r[i].lit[0], 0) } }
+                if c.n < p.rows.len() { continue }
+                let g = Groups.new([c.ty.clone()], [])
+                let ids: Vec<u32> = []
+                g.assign([Val { at: 0 }], Chunk { n: c.n, cols: [c.clone()] }, 0, mut ids)
+                if g.n == c.n { out.push([i]) }
+            }
+        }
+        .Join => { if p.mark || p.jk == .Semi || p.jk == .Anti || (p.jk == .Left || crosses(p.jk)) && (p.asof || p.single || finds_one(p.kids[1], p.rkeys) || just_one(p.kids[1])) { out = one_per(p.kids[0]) } }
+        _ => {}
+    }
+    out
+}
+/// Tells those who read shared parts what is known of them.
+fn tell_alike(mut p: Plan, known: Vec<Vec<Vec<u64>>>, quiet: Vec<bool>) {
+    if p.k == .CteScan && p.id < known.len() {
+        p.sets = known[p.id].clone()
+        p.single = quiet[p.id]
+    }
+    for k in mut p.kids { tell_alike(mut k, known, quiet) }
+}
+/// Whether a plan always gives one row.
+fn just_one(p: Plan) -> bool {
+    match p.k {
+        .Agg => p.exprs.len() == 0 && p.sets.len() == 0,
+        .Project => just_one(p.kids[0]),
+        .Values => p.rows.len() == 1,
+        .Single => true,
+        _ => false,
+    }
+}
+/// Leaves joins out whose rows nobody reads, now that filters are where they belong: those that find one row at most, and in a
+/// shared part all left joins when none of its readers cares how often a row comes.
+fn Program.drop_joins(mut g: Program, flat: Vec<bool>) {
+    let known: Vec<Vec<Vec<u64>>> = []
+    let still: Vec<bool> = []
+    for i in 0..g.shared.len() {
+        tell_alike(mut g.shared[i], known, still)
+        let gone = flat[i] || g.shared[i].k == .Single || g.shared[i].k == .RecCte
+        known.push(if gone { [] } else { one_per(g.shared[i]) })
+        still.push(!gone && !noisy(g.shared[i]))
+    }
+    tell_alike(mut g.plan, known, still)
+    for p in mut g.subs { tell_alike(mut p, known, still) }
+    let lax: Vec<bool> = Vec.filled(g.shared.len(), true)
+    let some = may_go(g.plan, false)
+    for p in g.subs { some = some || may_go(p, false) }
+    note_lax(g.plan, false, mut lax)
+    for p in g.subs { note_lax(p, false, mut lax) }
+    for k in 0..g.shared.len() {
+        let i = g.shared.len() - 1 - k
+        if flat[i] || g.shared[i].k == .Single { continue }
+        some = some || may_go(g.shared[i], lax[i])
+        note_lax(g.shared[i], lax[i], mut lax)
+    }
+    if some { drop_unread(mut g, flat, lax) }
+}
+/// Whether there is a join that could go if nobody reads what it finds.
+fn may_go(p: Plan, lax: bool) -> bool {
+    if p.k == .Join && !p.mark {
+        if p.jk == .Left && (lax || p.asof || finds_one(p.kids[1], p.rkeys)) { return true }
+        if crosses(p.jk) && p.exprs.len() + p.cond.len() == 0 && just_one(p.kids[1]) { return true }
+    }
+    for k in p.kids { if may_go(k, lax) { return true } }
+    false
+}
+/// Notes which shared parts have a reader who cares how often their rows come. `once` says that nobody above `p` does.
+fn note_lax(p: Plan, once: bool, mut lax: Vec<bool>) {
+    if p.k == .CteScan && !once { lax[p.id] = false }
+    let through = (once || p.mark || p.jk == .Semi || p.jk == .Anti) && lets_through(p)
+    for i in 0..p.kids.len() {
+        let own = if p.k == .Agg || p.k == .Distinct { once_below(p) } else { through && (once || i == 1 && (p.mark || p.jk == .Semi || p.jk == .Anti)) }
+        note_lax(p.kids[i], own, mut lax)
+    }
+}
+/// Whether a grouping or DISTINCT gives the same however often the rows of its input come.
+fn once_below(p: Plan) -> bool {
+    if (p.k != .Agg && p.k != .Distinct) || p.kids.len() != 1 || p.sets.len() > 0 || p.cond.len() > 0 || p.sorts.len() > 0 { return false }
+    if p.k == .Distinct && p.exprs.len() == 0 { return false }
+    for e in p.exprs { if !steady(e) { return false } }
+    takes_once(p)
+}
+/// Whether leaving a plan out could be noticed.
+fn noisy(p: Plan) -> bool {
+    if p.k == .CteScan { return !p.single }
+    if p.k != .Scan && p.k != .Filter && p.k != .Project && p.k != .Join && p.k != .Agg && p.k != .Distinct && p.k != .Values && p.k != .Single { return true }
+    if p.single || p.cond.len() > 0 && p.k == .Agg { return true }
+    if !can_skip_keys(p) { return true }
+    for e in p.aggs { if !whole_agg(e) || !e.kids.all({ k => discardable(k) }) { return true } }
+    for r in p.rows { for e in r { if !discardable(e) { return true } } }
+    for k in p.kids { if noisy(k) { return true } }
+    false
+}
+
+/// Grouping `p` with the rows of one side of the join below it, 1 for the right one, summed up by the join's keys first. Nothing
+/// where that is not possible, or would not leave far fewer rows to join.
+fn summed(g: Program, p: Plan, side: u64) -> Option<Plan> {
+    let j = p.kids[0]
+    let lw = j.kids[0].width()
+    let w = lw + j.kids[1].width()
+    let (from, to) = if side == 1 { (lw, w) } else { (0u64, lw) }
+    let own = if side == 1 { j.rkeys.clone() } else { j.exprs.clone() }
+    for k in own { if !quiet(k) || loose(k.ty) { return .None } }
+    // Rows of the left side without a match get a row of nulls, of which an expression may still make a value: coalesce(o.x, 0).
+    let outer = side == 1 && j.jk == .Left
+    if outer { for e in p.exprs { if own.find_index({ k => same_expr(moved_up(k, from), e) }) is .Some(_) && !strict_on(e, from, to) { return .None } } }
+    for a in p.aggs {
+        if !whole_agg(a) || a.distinct { return .None }
+        if a.name == "count_star" { continue }
+        if a.kids.len() != 1 || !quiet(a.kids[0]) || !only_of(a.kids[0], from, to) { return .None }
+        // It is worked out for rows without a match too, whom nobody would have asked.
+        if !sure(a.kids[0]) && most_of(g, j.kids[side], moved_down(a.kids[0], from)) >= INF { return .None }
+        let ty = a.kids[0].ty
+        let fine = match a.name { "count" => true, "sum" => ty.phys() == .I && (ty.k == .Int || ty.k == .Dec), "min" | "max" => !loose(ty), _ => false }
+        if !fine { return .None }
+    }
+    // Where each column is afterwards; those of the side that is summed up are gone but for its keys.
+    let nk = own.len()
+    let now = nk + p.aggs.len()
+    let map: Vec<u64> = Vec.filled(w, NOWHERE)
+    for i in 0..w { if i < from { map[i] = i } else if i >= to { map[i] = i - to + now } }
+    let base = if side == 1 { lw } else { 0 }
+    let keys: Vec<Expr> = []
+    for e in p.exprs {
+        let same = own.find_index({ k => same_expr(moved_up(k, from), e) })
+        if same is .Some(i) { keys.push(e_ref(base + i, e.ty)) } else {
+            if facts(e).refs.find_index({ x => x >= from && x < to }) is .Some(_) { return .None }
+            let x = e.clone()
+            remap(mut x, map)
+            keys.push(move x)
+        }
+    }
+    let n = est(g, j.kids[side])
+    if n < EARLY || groups_of(g, j.kids[side], own, n) * 4.0 > n { return .None }
+    // To keep the rows of a side from being stored is worth it by itself, not to look them up is only so if they become more.
+    if est(g, j) < n * (if side == 1 && j.jk == .Left { 0.7 } else { 2.0 }) { return .None }
+
+    let part = Plan { k: .Agg, exprs: own.clone() }
+    for k in own { part.fields.push(Field { name: "", ty: k.ty.clone() }) }
+    let top = Plan { k: .Agg, exprs: move keys, pid: p.pid }
+    let out = Plan { k: .Project, fields: p.fields.clone() }
+    for i in 0..p.exprs.len() {
+        top.fields.push(p.fields[i].clone())
+        out.exprs.push(e_ref(i, p.fields[i].ty))
+    }
+    let matched = false
+    for i in 0..p.aggs.len() {
+        let a = p.aggs[i]
+        let ty = p.fields[p.exprs.len() + i].ty
+        let odd = outer && a.kids.len() > 0 && !strict_on(a.kids[0], from, to)
+        let q = a.clone()
+        if a.kids.len() > 0 { q.kids[0] = moved_down(a.kids[0], from) }
+        part.aggs.push(move q)
+        part.fields.push(Field { name: "", ty: ty.clone() })
+        let got = e_ref(base + nk + i, ty)
+        let at = e_ref(p.exprs.len() + i, ty)
+        if a.name == "count" || a.name == "count_star" {
+            // A row without a match is still one row.
+            let none: i64 = if a.name == "count_star" { 1 } else { 0 }
+            let each = if odd {
+                matched = true
+                let one = typed(e_1("isnotnull", of_nulls(a.kids[0])), t_bool())
+                let other = if_else(move one, typed(e_const_big(1), ty), typed(e_const_big(0), ty))
+                if_else(found(base + nk + p.aggs.len()), move got, move other)
+            } else if outer { typed(e_2("coalesce", move got, typed(e_const_big(none), ty)), ty) } else { move got }
+            let many = Type { k: .Huge, s: 1 }
+            top.aggs.push(typed(e_1("sum", move each), many))
+            top.fields.push(Field { name: "", ty: many.clone() })
+            at.ty = many
+            out.exprs.push(typed(e_2("coalesce", widened(move at, ty), typed(e_const_big(0), ty)), ty))
+        } else {
+            let each = if odd {
+                matched = true
+                if_else(found(base + nk + p.aggs.len()), move got, widened(of_nulls(a.kids[0]), ty))
+            } else { move got }
+            top.aggs.push(typed(e_1(a.name, move each), ty))
+            top.fields.push(Field { name: "", ty: ty.clone() })
+            out.exprs.push(move at)
+        }
+    }
+    if matched {
+        part.aggs.push(count_star())
+        part.fields.push(Field { name: "", ty: t_big() })
+    }
+    part.kids.push(j.kids[side].clone())
+    let q = Plan { k: .Join, jk: j.jk, pid: j.pid }
+    let refs: Vec<Expr> = []
+    for i in 0..nk { refs.push(e_ref(i, own[i].ty)) }
+    if side == 1 {
+        q.exprs = j.exprs.clone()
+        q.rkeys = move refs
+        q.kids.push(j.kids[0].clone())
+        q.kids.push(move part)
+    } else {
+        q.exprs = move refs
+        q.rkeys = j.rkeys.clone()
+        q.kids.push(move part)
+        q.kids.push(j.kids[1].clone())
+    }
+    for k in q.kids { for f in k.fields { q.fields.push(f.clone()) } }
+    top.kids.push(move q)
+    out.kids.push(move top)
+    .Some(move out)
+}
+/// Whether there was a match, told by a count at `at` that every group of the other side has.
+fn found(at: u64) -> Expr { typed(e_1("isnotnull", e_ref(at, t_big())), t_bool()) }
+/// An expression over a row of nulls.
+fn of_nulls(e: Expr) -> Expr {
+    if e.k == .Ref { return typed_null(e.ty) }
+    let x = e.clone()
+    for i in 0..x.kids.len() { x.kids[i] = of_nulls(e.kids[i]) }
+    x
+}
+fn moved_up(e: Expr, by: u64) -> Expr {
+    let x = e.clone()
+    let f = facts(e).refs
+    let most: u64 = 0
+    for r in f { most = most.max_with(r + 1) }
+    remap(mut x, shifted(most, by))
+    x
+}
+fn moved_down(e: Expr, by: u64) -> Expr {
+    let x = e.clone()
+    let most: u64 = by
+    for r in facts(e).refs { most = most.max_with(r + 1) }
+    let m: Vec<u64> = []
+    for i in 0..most { m.push(if i < by { 0 } else { i - by }) }
+    remap(mut x, m)
+    x
+}
+fn e_const_big(x: i64) -> Expr {
+    let c = Col.new(t_big())
+    c.push_i(x)
+    e_const(move c)
+}

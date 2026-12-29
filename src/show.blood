@@ -1,0 +1,85 @@
+namespace monodons
+
+// Plans as text, for finding out why a query is slow. Constants appear only as their types, since they can be private.
+
+pub fn explain(g: Program) -> str {
+    let out = ""
+    show_plan(g, g.plan, 0, mut out)
+    for i in 0..g.shared.len() {
+        if g.shared[i].k == .Single { continue }
+        out = "${out}shared $i\n"
+        show_plan(g, g.shared[i], 1, mut out)
+    }
+    for i in 0..g.subs.len() {
+        out = "${out}subplan $i\n"
+        show_plan(g, g.subs[i], 1, mut out)
+    }
+    out
+}
+
+fn show_plan(g: Program, p: Plan, depth: u64, mut out: str) {
+    let pad = "  ".repeat(depth)
+    let what = match p.k {
+        .Scan => "Scan ${if mem_id(p.path) is .Some(_) { "table ${p.path.split(":")[2]}" } else { "Parquet file" }}, ${p.cols.len()} columns",
+        .Filter => "Filter",
+        .Project => "Project ${p.exprs.len()}",
+        .Agg => "Agg by ${show_all(p.exprs)}: ${show_all(p.aggs)}",
+        .Join => "${if p.asof { "Asof join" } else { "Join" }} ${show_jk(p.jk)}${if p.mark { " mark" } else { "" }} on ${show_all(p.exprs)} = ${show_all(p.rkeys)} if ${show_all(p.cond)}",
+        .Sort => "Sort",
+        .Limit => "Limit ${p.limit} ${p.offset}",
+        .Distinct => if p.sorts.len() > 0 { "Latest by ${show_all(p.exprs)}" } else { "Distinct ${p.exprs.len()}" },
+        .Window => "Window ${p.exprs.len()}",
+        .SetOp => "SetOp",
+        .Unnest => "Unnest",
+        .CteScan => "Shared ${p.id}",
+        .RecCte => "Recursive ${p.id}",
+        .Apply => if p.each >= 0 { "Subquery ${p.id} at once" } else { "Apply ${p.id}" },
+        .Star => "Star from ${p.id}",
+        .Values => "Values ${p.rows.len()}",
+        .Single => "Single",
+    }
+    out = "$out$pad$what"
+    if (p.k == .Filter || p.k == .Scan || p.k == .Star || p.k == .Project) && p.exprs.len() > 0 { out = "$out [${show_all(p.exprs)}]" }
+    if p.often { out = "$out, however often" }
+    out = "$out -> ${p.width()} ~${est(g, p).to_i64()} rows, costs ${work(g, p).to_i64()}\n"
+    for i in 0..p.kids.len() {
+        if p.k == .Star && i > 0 {
+            let s = p.steps[i - 1]
+            out = "$out$pad  + ${show_jk(s.jk)}${if s.mark { " mark" } else { "" }}${if s.single { " single" } else { "" }} at ${s.at} on ${show_all(s.keys)} = ${show_all(s.rkeys)} if ${show_all(s.cond)}\n"
+        }
+        show_plan(g, p.kids[i], depth + (if p.k == .Star && i > 0 { 2 } else { 1 }), mut out)
+    }
+}
+fn show_jk(j: JK) -> str {
+    match j {
+        .Inner => "inner",
+        .Left => "left",
+        .Right => "right",
+        .Full => "full",
+        .Cross => "cross",
+        .Semi => "semi",
+        .Anti => "anti",
+        .Positional => "positional",
+    }
+}
+fn show_all(es: Vec<Expr>) -> str {
+    let parts: Vec<str> = []
+    for e in es { parts.push(show_expr(e, 0)) }
+    std.text.join(parts, ", ")
+}
+fn show_expr(e: Expr, depth: u64) -> str {
+    match e.k {
+        .Const => e.ty.show(),
+        .Ref => "#${e.idx}",
+        .Outer => "outer#${e.idx}",
+        .Var => "var${e.idx}",
+        .Func | .Cast | .TryCast | .Case => {
+            if depth > 6 { return "…" }
+            let parts: Vec<str> = []
+            for k in e.kids { parts.push(show_expr(k, depth + 1)) }
+            let n = if e.k == .Func { e.name.clone() } else if e.k == .Case { "case" } else { "cast" }
+            "$n(${std.text.join(parts, ", ")})"
+        }
+        _ => "?",
+    }
+}

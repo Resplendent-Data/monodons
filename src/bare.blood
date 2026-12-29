@@ -1,0 +1,297 @@
+namespace monodons
+
+// Aggregates without counts of their own. As long as an aggregate has met no NULL and leaves out no row, it has seen as many
+// values as its group has rows. The table counts those once for all aggregates, and only if one asks for more than whether
+// there are any. The first NULL gives an aggregate its own counts back.
+
+/// Whether an aggregate can begin that way.
+fn Agg.may_be_bare(st: Agg) -> bool {
+    if st.keeps_rows() || (st.a.x.len() > 0 && st.a.x[0].filter.len() > 0) { return false }
+    match st.k {
+        .CountStar | .Count | .Sum | .SumF | .Avg | .AvgF => true,
+        .Min | .Max => st.fixed(),
+        _ => false,
+    }
+}
+/// Whether it needs to know how many rows a group has.
+fn Agg.asks_rows(st: Agg) -> bool { st.bare && (st.k == .CountStar || st.k == .Count || st.k == .Avg || st.k == .AvgF) }
+fn Groups.count_once(mut g: Groups) {
+    if g.keys.len() == 0 || g.n > 0 { return }
+    for a in mut g.aggs { a.bare = a.may_be_bare() }
+}
+fn Groups.asks_rows(g: Groups) -> bool { g.aggs.find_index({ a => a.asks_rows() }) is .Some(_) }
+
+/// What a best value has to beat first.
+fn Agg.least(st: Agg) -> i64 { if st.k == .Max { std.i64.MIN } else { std.i64.MAX } }
+fn Agg.least_f(st: Agg) -> f64 { if st.k == .Max { 0.0 - std.f64.INFINITY } else { std.f64.NAN } }
+
+/// Gives an aggregate its own counts, `rows` being those of the groups it knows.
+fn Agg.own_counts(mut st: Agg, rows: [i64]) {
+    if !st.bare { return }
+    st.bare = false
+    st.cnt = Vec.with_capacity(st.n)
+    // The others only ask whether there were any.
+    if st.k == .CountStar || st.k == .Count || st.k == .Avg || st.k == .AvgF { for i in 0..st.n { st.cnt.push(rows[i]) } } else { for _ in 0..st.n { st.cnt.push(1) } }
+}
+
+/// Takes back what finding the groups of a chunk counted, so that only the rows before it are.
+fn Groups.uncount(mut g: Groups, ids: [u32]) {
+    g.settle_rows()
+    if !g.tallied { return }
+    for k in ids { g.rows[k.to_u64()] -= 1 }
+    g.tallied = false
+}
+/// Counts the rows of each group once.
+fn Groups.count_rows(mut g: Groups, ids: [u32]) {
+    let n = g.n
+    fill_i(mut g.rows, n, 0)
+    if n > 1024 || ids.len < 8 * n {
+        let to = g.rows.slice_mut(0, g.rows.len())
+        for k in ids { to[k.to_u64()] += 1 }
+        return
+    }
+    // Rows of one group often follow each other, and adding to the same place twice in a row is slow.
+    let c: Vec<i64> = Vec.filled(n * 4, 0)
+    for i in 0..ids.len { c[ids[i].to_u64() * 4 + (i & 3)] += 1 }
+    for k in 0..n { g.rows[k] += c[4 * k] + c[4 * k + 1] + c[4 * k + 2] + c[4 * k + 3] }
+}
+
+/// Takes in rows none of which is NULL.
+fn Agg.update_bare(mut st: Agg, x: Col, g: [u32]) {
+    let n = g.len
+    if x.ty.phys() == .B && st.fixed() {
+        st.update_bare(x.as_numbers(), g)
+        return
+    }
+    if st.alone_bare(x, g) { return }
+    match st.k {
+        .Sum | .Avg => {
+            if !st.wide {
+                let (lo, hi) = mm(x.i)
+                st.bound += lo.to_f64().abs().max(hi.to_f64()) * n.to_f64()
+                if st.bound > 9.0e18 { st.widen() }
+            }
+            if st.wide {
+                let uns = x.ty.k == .Int && x.ty.s == 0
+                for i in 0..n { st.add_wide(g[i].to_u64(), if uns { I128.of_u(x.i[x.at(i)].to_u64()) } else { x.big(i) }) }
+                return
+            }
+            if x.konst {
+                let v = x.i[0]
+                for k in g { st.i[k.to_u64()] = st.i[k.to_u64()].wrapping_add(v) }
+                return
+            }
+            let xs = x.i[0..n]
+            if st.n > 1024 || n < 8 * st.n {
+                let to = st.i.slice_mut(0, st.i.len())
+                for i in 0..n {
+                    let k = g[i].to_u64()
+                    to[k] = to[k].wrapping_add(xs[i])
+                }
+                return
+            }
+            let c: Vec<i64> = Vec.filled(st.n * 4, 0)
+            for i in 0..n {
+                let k = g[i].to_u64() * 4 + (i & 3)
+                c[k] = c[k].wrapping_add(xs[i])
+            }
+            for k in 0..st.n { st.i[k] += c[4 * k] + c[4 * k + 1] + c[4 * k + 2] + c[4 * k + 3] }
+        }
+        .SumF | .AvgF => {
+            // Row after row: adding up in another order can change the last digits.
+            if x.konst { for k in g { st.f[k.to_u64()] += x.f[0] } } else {
+                let xs = x.f[0..n]
+                let to = st.f.slice_mut(0, st.f.len())
+                for i in 0..n { to[g[i].to_u64()] += xs[i] }
+            }
+        }
+        .Min | .Max => {
+            let max = st.k == .Max
+            if x.ty.phys() == .I {
+                let to = st.i.slice_mut(0, st.i.len())
+                for i in 0..n {
+                    let k = g[i].to_u64()
+                    let v = x.i[x.at(i)]
+                    let o = to[k]
+                    to[k] = if (v > o) == max { v } else { o }
+                }
+                return
+            }
+            let want: Ordering = if max { .Greater } else { .Less }
+            for i in 0..n {
+                let k = g[i].to_u64()
+                let v = x.f[x.at(i)]
+                if cmp_f(v, st.f[k]) == want { st.f[k] = v }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The same for the rows `rows` of `x`, which is not a constant.
+fn Agg.update_some(mut st: Agg, x: Col, rows: [u32], g: [u32]) {
+    let n = rows.len
+    match st.k {
+        .Sum | .Avg => {
+            if !st.wide {
+                let most: f64 = 4294967296.0
+                if x.ty.k != .Int || x.ty.p > 32 {
+                    let (lo, hi) = (0i64, 0i64)
+                    for r in rows {
+                        let v = x.i[r.to_u64()]
+                        lo = if v < lo { v } else { lo }
+                        hi = if v > hi { v } else { hi }
+                    }
+                    most = lo.to_f64().abs().max(hi.to_f64())
+                }
+                st.bound += most * n.to_f64()
+                if st.bound > 9.0e18 { st.widen() }
+            }
+            if st.wide {
+                let uns = x.ty.k == .Int && x.ty.s == 0
+                for i in 0..n {
+                    let r = rows[i].to_u64()
+                    st.add_wide(g[i].to_u64(), if uns { I128.of_u(x.i[r].to_u64()) } else { x.big(r) })
+                }
+                return
+            }
+            let xs: [i64] = x.i
+            let to = st.i.slice_mut(0, st.i.len())
+            for i in 0..n {
+                let k = g[i].to_u64()
+                to[k] = to[k].wrapping_add(xs[rows[i].to_u64()])
+            }
+        }
+        .SumF | .AvgF => {
+            let xs: [f64] = x.f
+            let to = st.f.slice_mut(0, st.f.len())
+            for i in 0..n { to[g[i].to_u64()] += xs[rows[i].to_u64()] }
+        }
+        .Min | .Max => {
+            let max = st.k == .Max
+            if x.ty.phys() == .I {
+                let xs: [i64] = x.i
+                let to = st.i.slice_mut(0, st.i.len())
+                for i in 0..n {
+                    let k = g[i].to_u64()
+                    let v = xs[rows[i].to_u64()]
+                    let o = to[k]
+                    to[k] = if (v > o) == max { v } else { o }
+                }
+                return
+            }
+            if x.ty.phys() == .B {
+                for i in 0..n {
+                    let k = g[i].to_u64()
+                    let v = x.b[rows[i].to_u64()].to_i64()
+                    if (v > st.i[k]) == max { st.i[k] = v }
+                }
+                return
+            }
+            let want: Ordering = if max { .Greater } else { .Less }
+            for i in 0..n {
+                let k = g[i].to_u64()
+                let v = x.f[rows[i].to_u64()]
+                if cmp_f(v, st.f[k]) == want { st.f[k] = v }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `Agg.alone` for an aggregate without counts.
+fn Agg.alone_bare(mut st: Agg, x: Col, g: [u32]) -> bool {
+    let n = g.len
+    if n < 64 || x.konst || st.wide || !one_group(g) { return false }
+    let k = g[0].to_u64()
+    match st.k {
+        .Sum | .Avg => {
+            let (lo, hi) = mm(x.i[0..n])
+            let most = lo.to_f64().abs().max(hi.to_f64()) * n.to_f64()
+            if st.bound + most > 9.0e18 { return false }
+            st.bound += most
+            st.i[k] += sum_all(x.i[0..n])
+        }
+        .SumF | .AvgF => {
+            let s = st.f[k]
+            for v in x.f[0..n] { s += v }
+            st.f[k] = s
+        }
+        .Min | .Max => {
+            if x.ty.phys() != .I { return false }
+            let b = least_or_most(x.i[0..n], x.ok[0..0], st.k == .Max)
+            if (if st.k == .Max { b > st.i[k] } else { b < st.i[k] }) { st.i[k] = b }
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// Adds what the groups `js` of `o` have to the groups `m`, both without counts.
+fn Agg.merge_bare(mut st: Agg, o: Agg, js: [u32], m: [u32]) {
+    match st.k {
+        .Sum | .Avg => {
+            st.over = st.over | o.over
+            st.bound += o.bound
+            if o.wide || st.bound > 9.0e18 { st.widen() }
+            for z in 0..js.len {
+                let j = js[z].to_u64()
+                let k = m[z].to_u64()
+                if st.wide { st.add_wide(k, if o.wide { I128 { lo: o.i[j].to_u64(), hi: o.hi[j] } } else { I128.of(o.i[j]) }) } else { st.i[k] += o.i[j] }
+            }
+        }
+        .SumF | .AvgF => { for z in 0..js.len { st.f[m[z].to_u64()] += o.f[js[z].to_u64()] } }
+        .Min | .Max => {
+            let max = st.k == .Max
+            let want: Ordering = if max { .Greater } else { .Less }
+            for z in 0..js.len {
+                let j = js[z].to_u64()
+                let k = m[z].to_u64()
+                if o.i.len() > 0 { if (if max { o.i[j] > st.i[k] } else { o.i[j] < st.i[k] }) { st.i[k] = o.i[j] } } else if cmp_f(o.f[j], st.f[k]) == want { st.f[k] = o.f[j] }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The results of an aggregate without counts, when nothing about them can go wrong. `.None` leaves them to `finish`.
+fn Agg.finish_bare(mut st: Agg, rows: [i64], n: u64, env: Env) -> Option<Col> {
+    let ty = st.a.ty
+    let r = Col.new(ty)
+    r.n = n
+    match st.k {
+        .CountStar | .Count => {
+            r.i = rows[0..n].to_vec()
+            return .Some(r)
+        }
+        .Sum => {
+            if st.wide || ty.phys() != .H || ty.k == .Dec && ty.p < 19 { return .None }
+            r.hi = Vec.with_capacity(n)
+            for v in st.i { r.hi.push(v >> 63) }
+            r.i = std.mem.take(mut st.i)
+            return .Some(r)
+        }
+        .Avg => {
+            let t = st.a.kids[0].ty
+            if st.wide || t.k == .Dec { return .None }
+            r.f = Vec.with_capacity(n)
+            let long = mean_bits(t, env.long)
+            if long == 53 { for k in 0..n { r.f.push(st.i[k].to_f64() / rows[k].to_f64()) } } else { for k in 0..n { r.f.push(mean_of(I128.of(st.i[k]), rows[k], 0, long)) } }
+            return .Some(r)
+        }
+        .SumF => {
+            r.f = std.mem.take(mut st.f)
+            return .Some(r)
+        }
+        .AvgF => {
+            for k in 0..n { st.f[k] = st.f[k] / rows[k].to_f64() }
+            r.f = std.mem.take(mut st.f)
+            return .Some(r)
+        }
+        .Min | .Max => {
+            match ty.phys() { .F => { r.f = std.mem.take(mut st.f) }, .B => { for v in st.i { r.b.push(v.to_u8()) } }, _ => { r.i = std.mem.take(mut st.i) } }
+            return .Some(r)
+        }
+        _ => return .None,
+    }
+}

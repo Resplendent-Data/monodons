@@ -1,0 +1,262 @@
+namespace monodons
+
+// Working out before the last joins what does not need them. Where each row finds many, `trim(a.name) || b.code` over `a JOIN b JOIN c`
+// comes to the same for all rows of `c` that a row of the first two finds, and `upper(c.text)` for all that find the same row of
+// `c`. So the last joins that multiply rows become a star of their own: what the projections above make of the columns that
+// are there before is made of its stream, and what they make of one stored input alone is stored beside that. How many rows a
+// join makes is only known once its inputs are there, so this is done to the pipes and not to the plan.
+
+/// From how many rows for each, and how many in all, that is worth it.
+const OF_EACH: f64 = 4.0
+const IN_ALL: f64 = 100000.0
+
+/// What was taken out of the projections `tops`, the lowest last: its expressions over slots, whose columns come after those of
+/// the inputs. `side` says of each slot what fills it: 0 for all that is there before the last joins, or one of those plus one.
+struct Ahead { tops: Vec<Vec<Expr>>, made: Vec<Expr>, side: Vec<u64>, rows: f64 }
+
+fn Run.work_ahead(mut r: Run, mut ps: Vec<Pipe>, mut s: Star, p: Plan, mut tops: Vec<Vec<Expr>>, few: u64) needs { Store, std.tasks.Tasks } fails { Err } {
+    if p.adds || tops.find_index({ es => es.find_index({ e => toil(e) > 0 }) is .Some(_) }) is .None || s.steps.find_index({ t => t.out is .Some(_) }) is .Some(_) { return }
+    let k = s.fixed.len()
+    let each: f64 = 1.0
+    while k > 0 && each < OF_EACH {
+        k -= 1
+        each = each * s.steps[s.fixed[k]].fan
+    }
+    let rows = est(r.g, p.kids[0]) * each
+    if few > 0 { rows = rows.min(few.to_f64()) }
+    if each < OF_EACH || rows < IN_ALL { return }
+    if s.grows < 0.0 { s.grows = r.growth(mut s, ps) }
+    if s.grows < OF_EACH { return }
+    // The last joins, and those that wait for them.
+    let last: Vec<bool> = []
+    for i in 0..s.steps.len() {
+        let on: Vec<u64> = []
+        s.closure(i + 1, mut on)
+        last.push(s.fixed[k..s.fixed.len()].find_index({ x => on.contains(x) }) is .Some(_))
+    }
+    let a = Ahead { tops: std.mem.take(mut tops), made: [], side: s.from.clone(), rows }
+    for x in mut a.side { if x > 0 && !last[x - 1] { x = 0 } }
+    let own = s.types.len()
+    for q in 0..a.tops.len() {
+        let i = a.tops.len() - 1 - q
+        let es = std.mem.take(mut a.tops[i])
+        for e in mut es { r.take_out(mut a, mut s, i, mut e)? }
+        a.tops[i] = move es
+    }
+    tops = move a.tops
+    if a.made.len() == 0 { return }
+    s.outs = Vec.filled(s.types.len(), false)
+    mark_refs(tops[tops.len() - 1], mut s.outs)
+    let some = false
+    let es: Vec<Expr> = []
+    for i in 0..a.made.len() {
+        if a.side[own + i] == 0 { some = true }
+        es.push(if a.side[own + i] == 0 { a.made[i].clone() } else { typed_null(t_null()) })
+    }
+    if !some { return }
+    if last.contains(false) {
+        let before = s.split(last, es)
+        r.add_op(mut ps, p.pid, Op.Star(move before))
+    } else { for e in mut es { remap(mut e, back_by(s.types.len(), s.at)) } }
+    r.add_op(mut ps, 0, Op.More { w: own - s.at, es })
+}
+/// Slots counted from slot `at`.
+fn back_by(n: u64, at: u64) -> Vec<u64> {
+    let m: Vec<u64> = Vec.with_capacity(n)
+    for k in 0..n { m.push(k.max_with(at) - at) }
+    m
+}
+
+/// Puts a column for the largest parts of `e`, which reads what projection `i` gets, that one side decides alone.
+fn Run.take_out(mut r: Run, mut a: Ahead, mut s: Star, i: u64, mut e: Expr) needs { Store } fails { Err } {
+    if trivial(e) || e.k == .Lambda { return }
+    if a.over_slots(i, e) is .Some((x, z)) { if r.slot_for(mut a, mut s, x, z)? is .Some(slot) {
+        let now = e_ref(pass_on(mut a.tops, i, slot, e.ty), e.ty)
+        now.alias = e.alias.clone()
+        e = move now
+        return
+    } }
+    for k in mut e.kids { if k.k == .Named { for x in mut k.kids { r.take_out(mut a, mut s, i, mut x)? } } else { r.take_out(mut a, mut s, i, mut k)? } }
+}
+/// The slot that column `k` of what projection `i` gets is, if it is one.
+fn slot_behind(tops: Vec<Vec<Expr>>, i: u64, k: u64) -> Option<u64> {
+    if i + 1 == tops.len() { return .Some(k) }
+    if tops[i + 1][k].k == .Ref { slot_behind(tops, i + 1, tops[i + 1][k].idx) } else { .None }
+}
+/// Has the projections below projection `i` pass a slot on, and says which column that is.
+fn pass_on(mut tops: Vec<Vec<Expr>>, i: u64, slot: u64, ty: Type) -> u64 {
+    if i + 1 == tops.len() { return slot }
+    let k = pass_on(mut tops, i + 1, slot, ty)
+    if tops[i + 1].find_index({ e => e.k == .Ref && e.idx == k }) is .Some(q) { return q }
+    tops[i + 1].push(e_ref(k, ty))
+    tops[i + 1].len() - 1
+}
+/// An expression over slots, and which side fills them, when that is one alone and it is work enough. Text is worth it always:
+/// joined rows share theirs.
+fn Ahead.over_slots(a: Ahead, i: u64, e: Expr) -> Option<(Expr, u64)> {
+    let ph = e.ty.phys()
+    if ph == .L || ph == .T || toil(e) <= (if ph == .S { 0 } else { 3 }) || !steady(e) { return .None }
+    let refs = facts(e).refs
+    let side: Option<u64> = .None
+    let m: Vec<u64> = []
+    for k in refs {
+        let .Some(slot) = slot_behind(a.tops, i, k) else { return .None }
+        if side is .Some(z) && z != a.side[slot] { return .None }
+        side = .Some(a.side[slot])
+        while m.len() <= k { m.push(0) }
+        m[k] = slot
+    }
+    let .Some(z) = side else { return .None }
+    let x = e.clone()
+    x.alias = ""
+    remap(mut x, m)
+    .Some((x, z))
+}
+/// The slot of an expression that is worked out ahead, or nothing when it cannot be.
+fn Run.slot_for(mut r: Run, mut a: Ahead, mut s: Star, x: Expr, z: u64) -> Option<u64> needs { Store } fails { Err } {
+    let own = s.types.len() - s.made.len()
+    for q in 0..a.made.len() { if a.side[own + q] == z && same_expr(a.made[q], x) { return .Some(own + q) } }
+    if z == 0 {
+        // Rows that find nothing, or that a CASE keeps from it, must not fail.
+        if !sure(x) || multiplies(x) { return .None }
+        s.made.push(Col { ty: t_null() })
+    } else {
+        let t = s.steps[z - 1]
+        let n = t.j.rows.n
+        // One thread does this, while the others wait.
+        if t.j.p.mark || a.rows < n.to_f64() * OF_EACH * r.threads.to_f64() || multiplies(x) { return .None }
+        if r.lim.memory > 0 && t.j.rows.bytes() > r.room() / 16 { return .None }
+        let (es, slots) = compact([x.clone()], s.types.len())
+        let all = Chunk { n, cols: [] }
+        let none = Chunk { n: 1, cols: [] }
+        for k in slots {
+            all.cols.push(if k < own { t.j.rows.cols[k - t.at].together() } else { s.made[k - own].slice(0, n) })
+            none.cols.push(if k < own { Col.nulls(s.types[k], 1) } else { s.made[k - own].slice(n, n + 1) })
+        }
+        let .Ok(c) = (try eval_col(es[0], all, r.g.env)) else { return .None }
+        let .Ok(l) = (try eval_col(es[0], none, r.g.env)) else { return .None }
+        // The last one is for rows that find nothing.
+        let c = in_words(c, l)
+        if r.lim.memory > 0 && c.bytes() > r.room() / 4 { return .None }
+        r.kept += r.grown(0, c.bytes())?
+        s.made.push(move c)
+    }
+    s.types.push(x.ty.clone())
+    s.from.push(z)
+    s.outs.push(true)
+    a.side.push(z)
+    a.made.push(x.clone())
+    .Some(s.types.len() - 1)
+}
+
+/// A column with one more value at its end. Text goes into a dictionary if it has few different words, since rows that are
+/// joined to it then share those.
+fn in_words(move c: Col, last: Col) -> Col {
+    let n = c.n
+    if c.ty.phys() == .S && n > 0 {
+        let most = n / 4 + 16
+        let size: u64 = 64
+        while size < most * 2 { size *= 2 }
+        let slots: Vec<u32> = Vec.filled(size, 0)
+        let d = Col { ty: c.ty.clone(), dict: true, off: [0], codes: Vec.with_capacity(n + 1) }
+        let i: u64 = 0
+        while i < n && d.off.len() <= most {
+            put_word(mut d, mut slots, c, i)
+            i += 1
+        }
+        if i == n {
+            put_word(mut d, mut slots, last, 0)
+            if d.off.len() == 1 { d.off.push(0) }
+            return d
+        }
+    }
+    let r = c.flat()
+    r.push_from(last, 0)
+    r
+}
+fn put_word(mut d: Col, mut slots: Vec<u32>, x: Col, i: u64) {
+    if !x.is_ok(i) {
+        d.push_null()
+        return
+    }
+    let t = x.str_at(i)
+    let at = hash_bytes(t) & (slots.len() - 1)
+    while slots[at] != 0 && !std.slice.eq(dict_word(d, slots[at].to_u64() - 1), t) { at = (at + 1) & (slots.len() - 1) }
+    if slots[at] == 0 {
+        d.b.push_bytes(t)
+        d.off.push(place(d.b.len()))
+        slots[at] = (d.off.len() - 1).to_u32()
+    }
+    d.codes.push(slots[at] - 1)
+    d.mark(true)
+}
+
+/// The filters `met` by their new numbers, without those that are in the other star, which asks them itself.
+fn moved_to(met: Vec<u64>, now: Vec<(bool, u64)>, last: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in met { if now[k].0 == last { out.push(now[k].1) } }
+    out
+}
+/// Splits off the steps before the `last` ones and leaves those, whose stream are the rows of the others with all their slots
+/// and columns made of these by `es`.
+fn Star.split(mut s: Star, last: Vec<bool>, es: Vec<Expr>) -> Star {
+    let own = s.types.len() - s.made.len()
+    let to: Vec<u64> = [0]
+    let (a, b) = (0u64, 0u64)
+    for x in last { if x {
+        b += 1
+        to.push(b)
+    } else {
+        a += 1
+        to.push(a)
+    } }
+    let first = Star { steps: [], filters: [], at: s.at, w: s.w, types: s.types[0..own].to_vec(), outs: Vec.filled(own, false), from: [], waits: [], fixed: [], part: true, grows: s.grows, comes: s.comes }
+    let need: Vec<bool> = Vec.filled(s.types.len(), false)
+    mark_refs(es, mut need)
+    for k in 0..s.types.len() { if s.outs[k] { need[k] = true } }
+    for k in 0..s.types.len() {
+        let x = s.from[k]
+        if k < own { first.from.push(if x > 0 && !last[x - 1] { to[x] } else { 0 }) }
+        s.from[k] = if x > 0 && last[x - 1] { to[x] } else { 0 }
+    }
+    let i: u64 = 0
+    for t in move std.mem.take(mut s.steps) {
+        let needs: Vec<u64> = []
+        for x in t.needs {
+            let y = if x > 0 && last[x - 1] == last[i] { to[x] } else { 0 }
+            if !needs.contains(y) { needs.push(y) }
+        }
+        t.needs = move needs
+        if last[i] {
+            for x in t.kslots { need[x] = true }
+            for x in t.cslots { need[x] = true }
+            for x in t.wslots { need[x] = true }
+            s.steps.push(move t)
+        } else { first.steps.push(move t) }
+        i += 1
+    }
+    // Which star each filter goes to, and as which of its own.
+    let now: Vec<(bool, u64)> = []
+    for f in move std.mem.take(mut s.filters) {
+        let late = f.late || f.es.any({ e => !sure(e) }) || f.needs.find_index({ x => x > 0 && last[x - 1] }) is .Some(_)
+        let needs: Vec<u64> = []
+        for x in f.needs {
+            let y = if x > 0 && last[x - 1] == late { to[x] } else { 0 }
+            if !needs.contains(y) { needs.push(y) }
+        }
+        f.needs = move needs
+        now.push((late, if late { s.filters.len() } else { first.filters.len() }))
+        if late {
+            for x in f.slots { need[x] = true }
+            s.filters.push(move f)
+        } else { first.filters.push(move f) }
+    }
+    for t in mut s.steps { t.met = moved_to(t.met, now, true) }
+    for t in mut first.steps { t.met = moved_to(t.met, now, false) }
+    for k in 0..own { first.outs[k] = need[k] && s.from[k] == 0 }
+    s.at = 0
+    s.w = s.types.len()
+    first.settle()
+    s.settle()
+    first
+}

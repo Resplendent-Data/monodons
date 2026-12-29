@@ -1,0 +1,2113 @@
+namespace monodons
+
+// Function resolution: DuckDB's names, argument casts and result types.
+
+/// Decimal digits and scale a numeric type needs to hold every value.
+pub fn dec_props(t: Type) -> (u64, u64) {
+    match t.k {
+        .Dec => (t.p.to_u64(), t.s.to_u64()),
+        .Huge => (38, 0),
+        .Bool => (1, 0),
+        .Int => (if t.p == 8 { 3 } else if t.p == 16 { 5 } else if t.p == 32 { 10 } else if t.s == 1 { 19 } else { 20 }, 0),
+        _ => (38, 0),
+    }
+}
+
+fn dec_of(w: u64, s: u64) -> Type { t_dec((if w > 38 { 38 } else { w }).to_u8(), (if s > 38 { 38 } else { s }).to_u8()) }
+
+fn int_fits(v: i64, t: Type) -> bool {
+    if t.k != .Int { return t.k == .Huge }
+    if t.s == 0 {
+        if v < 0 { return false }
+        return t.p == 64 || v < (1i64 << t.p.to_i64())
+    }
+    if t.p == 64 { return true }
+    let lim: i64 = 1i64 << (t.p.to_i64() - 1)
+    v >= 0 - lim && v < lim
+}
+
+fn is_str_literal(e: Expr) -> bool { e.k == .Const && e.literal && e.ty.k == .Str }
+fn is_int_literal(e: Expr) -> bool { e.k == .Const && e.literal && e.ty.k == .Int }
+/// Whether a number written in the text is past BIGINT, and one that `t` takes only when it is a UBIGINT.
+fn is_large_literal(e: Expr) -> bool { e.k == .Const && e.literal && e.ty.k == .Huge }
+/// Whether this is a whole number written in the text, and not one below zero.
+fn above_zero(e: Expr) -> bool { e.k == .Const && e.literal && e.ty.is_integral() && Col.is_ok(e.lit[0], 0) && !Col.big(e.lit[0], 0).is_neg() }
+fn large_fits(e: Expr, t: Type) -> bool { is_large_literal(e) && t.k == .Int && t.s == 0 && t.p == 64 && e.lit[0].big(0).hi == 0 }
+
+/// What a common type is for: to be `Mixed` in one column, to see whether values are `Equal`, or which comes first (`Order`).
+/// Beside `=` a column of text becomes the other type. Beside `<` and in a mix only text written there does.
+@derive(Copy, Eq)
+pub enum Why { Mixed, Equal, Order }
+
+/// Folds one more operand into a common type.
+fn widen(acc: Type, acc_lit: Expr, e: Expr, why: Why) -> Type fails { Err } {
+    let comparing = why != .Mixed
+    // Next to anything but itself an ENUM is its text.
+    if (acc.k == .Enum || e.ty.k == .Enum) && !acc.same(e.ty) && acc.k != .Null && e.ty.k != .Null {
+        let x = if acc.k == .Enum { e_ref(0, t_str()) } else { acc_lit.clone() }
+        return widen(if acc.k == .Enum { t_str() } else { acc.clone() }, x, if e.ty.k == .Enum { e_ref(0, t_str()) } else { e.clone() }, why)?
+    }
+    if is_str_literal(e) && acc.k != .Null { return acc.clone() }
+    if is_str_literal(acc_lit) { return if e.ty.k == .Null { t_str() } else { e.ty.clone() } }
+    if is_int_literal(e) && acc.k == .Int && !is_int_literal(acc_lit) && int_fits(e.lit[0].i[0], acc) { return acc.clone() }
+    if is_int_literal(acc_lit) && e.ty.k == .Int && !is_int_literal(e) && int_fits(acc_lit.lit[0].i[0], e.ty) { return e.ty.clone() }
+    if acc.k == .UHuge && above_zero(e) || e.ty.k == .UHuge && above_zero(acc_lit) { return t_uhuge() }
+    if large_fits(e, acc) { return acc.clone() }
+    if large_fits(acc_lit, e.ty) { return e.ty.clone() }
+    if comparing && acc.k == .Dec && e.ty.k == .Dec {
+        // Compared as they are, to the last digit; a number too large for that is refused.
+        let scale = u_max(acc.s.to_u64(), e.ty.s.to_u64())
+        return dec_of(u_max(acc.p.to_u64() - acc.s.to_u64(), e.ty.p.to_u64() - e.ty.s.to_u64()) + scale, scale)
+    }
+    if why == .Equal && (acc.k == .Dec && e.ty.k == .Bool || acc.k == .Bool && e.ty.k == .Dec) {
+        // TRUE is 1, for which a decimal below 1 has no place.
+        let d = if acc.k == .Dec { acc.clone() } else { e.ty.clone() }
+        return dec_of(u_max(d.p.to_u64() - d.s.to_u64(), 1) + d.s.to_u64(), d.s.to_u64())
+    }
+    let Some(t) = together(acc, e.ty, why == .Equal) else { fail unlike(acc, acc_lit, e, why) }
+    // Beside a text, which JSON is as well, a number or a time is what it is.
+    if comparing && t.is_text() { return if acc.beats_text() { acc.clone() } else if e.ty.beats_text() { e.ty.clone() } else { t.clone() } }
+    t.clone()
+}
+fn Type.beats_text(t: Type) -> bool { t.is_number() || t.k == .Bool || t.is_temporal() || t.is_clock() || t.k == .TsNs || t.k == .TzNs || t.k == .Interval }
+fn unlike(a: Type, a_lit: Expr, b: Expr, why: Why) -> Err {
+    let x = if is_int_literal(a_lit) && a.same(a_lit.ty) { "INTEGER_LITERAL" } else { a.show() }
+    let y = if is_int_literal(b) { "INTEGER_LITERAL" } else { b.ty.show() }
+    if why == .Order { return bind_err("Cannot compare values of type $x and type $y - an explicit cast is required") }
+    bind_err("Cannot mix values of type $x and $y - an explicit cast is required")
+}
+/// `unify_as`, whose error says where the values were to be mixed.
+fn unify_in(es: Vec<Expr>, why: Why, place: str) -> Type fails { Err } {
+    match (try unify_as(es, why)) {
+        .Ok(t) => move t,
+        .Err(e) => {
+            let r = e.clone()
+            if place == "" { r.msg = r.msg.replace("Cannot mix values of type", "Cannot combine types of") } else {
+                r.msg = r.msg.replace(" - an explicit cast", " in $place - an explicit cast").replace("Cannot compare values", "Cannot mix values").replace(" and type ", " and ")
+            }
+            fail r
+        }
+    }
+}
+/// A call, but with another answer where argument `k` alone is null.
+fn unless_null(kids: Vec<Expr>, k: u64, other: Expr, e: Expr) -> Expr fails { Err } {
+    if kids[k].k == .Const && kids[k].ty.k != .Null && Col.is_ok(kids[k].lit[0], 0) { return e.clone() }
+    let when = bind_fn("isnull", [kids[k].clone()])?
+    for i in 0..kids.len() { if i != k { when = bind_fn("and", [when, bind_fn("isnotnull", [kids[i].clone()])?])? } }
+    let r = e_of(.Case)
+    r.kids.push(move when)
+    r.kids.push(other.clone())
+    r.kids.push(e.clone())
+    typed(move r, e.ty)
+}
+
+/// The type of all these together. What is written in the text takes the type of the first other one it meets, and is of its own
+/// type from then on: 1, 2, a TINYINT are INTEGER, and so are NULL, 1, a TINYINT.
+fn unify_as(es: Vec<Expr>, why: Why) -> Type fails { Err } {
+    let t = es[0].ty.clone()
+    for i in 1..es.len() { t = if i == 1 { widen(t, es[0], es[1], why)? } else { widen(t, e_ref(0, t), es[i], why)? } }
+    t
+}
+/// The type of the elements of a list. Here what is written stays so beside a NULL after it, and beside the same once more.
+fn unify_listed(es: Vec<Expr>) -> Type fails { Err } {
+    let t = es[0].ty.clone()
+    let written: Option<u64> = .Some(0)
+    for i in 1..es.len() {
+        if es[i].ty.k == .Null { continue }
+        if written is .Some(k) { if is_str_literal(es[k]) && is_str_literal(es[i]) || is_int_literal(es[k]) && is_int_literal(es[i]) && es[k].ty.same(es[i].ty) && es[k].lit[0].i[0] == es[i].lit[0].i[0] { continue } }
+        t = if written is .Some(k) { widen(t, es[k], es[i], .Mixed)? } else { widen(t, e_ref(0, t), es[i], .Mixed)? }
+        written = .None
+    }
+    t
+}
+pub fn unify(es: Vec<Expr>) -> Type fails { Err } { unify_as(es, .Mixed)? }
+
+pub fn compare_type(a: Expr, b: Expr, why: Why) -> Type fails { Err } { unify_as([a.clone(), b.clone()], why)? }
+
+/// Whether this is a row put together here, of one value at least.
+fn Expr.is_row(e: Expr) -> bool { e.k == .Func && e.name == "struct_pack" && e.ty.k == .Struct && e.kids.len() > 0 && e.kids.len() == e.ty.kids.len() }
+fn Expr.unnamed(e: Expr) -> Expr { if e.k == .Named { e.kids[0].clone() } else { e.clone() } }
+/// Lets numbers that are parameters take the type of what they are compared with, as those in the text do: the answer is
+/// the same, and columns stay as they are.
+fn beside(mut kids: Vec<Expr>) { for k in mut kids { if k.k == .Const && k.ty.k == .Int && k.name.starts_with("$") { k.literal = true } } }
+
+/// Whether a call to `error` is in an expression, so that it cannot stand for just a null.
+fn raises(e: Expr) -> bool { (e.k == .Func && e.name == "error") || e.kids.find_index({ x => raises(x) }) is .Some(_) }
+/// Converts an expression to a type the engine chose for it.
+pub fn cast_to(move e: Expr, ty: Type) -> Expr fails { Err } {
+    if e.ty.same(ty) { return e }
+    if e.ty.k == .Null && e.k != .Ref && !raises(e) && !counts_rows(e) {
+        let c = Col.new(ty)
+        c.push_null()
+        let r = e_const(move c)
+        r.alias = e.alias.clone()
+        return r
+    }
+    // Nobody wrote this cast, so it stands where the constant does.
+    let (at, to) = if e.k == .Const { (e.at, e.to) } else { (-1i64, -1i64) }
+    let r = e_cast(move e, ty)
+    r.at = at
+    r.to = to
+    r
+}
+
+/// Refuses casts between structs that have nothing in common. Other casts that make no sense fail on the first value that is not null.
+fn check_cast(a: Type, b: Type) fails { Err } {
+    if a.k != b.k { return }
+    if a.k == .Struct {
+        if unnamed(a) || unnamed(b) || a.kids.len() + b.kids.len() == 0 {
+            if a.kids.len() != b.kids.len() { fail Err { kind: "Mismatch Type", msg: "Type ${a.show()} does not match with ${b.show()}. Cannot cast STRUCTs of different size" } }
+            for i in 0..a.kids.len() { check_cast(a.kids[i], b.kids[i])? }
+            return
+        }
+        let hits: u64 = 0
+        for i in 0..b.kids.len() {
+            let at = field_at(a, b.names[i])
+            if at < a.kids.len() {
+                hits += 1
+                check_cast(a.kids[at], b.kids[i])?
+            }
+        }
+        if hits == 0 { fail bind_err("STRUCT to STRUCT cast must have at least one matching member, inputs are (${a.show()}) and (${b.show()})") }
+        return
+    }
+    for i in 0..a.kids.len() { check_cast(a.kids[i], b.kids[i])? }
+}
+
+/// `CAST(e AS ty)` as the query wrote it.
+pub fn cast_explicit(move e: Expr, ty: Type) -> Expr fails { Err } {
+    check_cast(e.ty, ty)?
+    if e.ty.same(ty) && !e.literal { return e }
+    if e.ty.k == .Null { return cast_to(move e, ty)? }
+    if e.ty.fix > 0 && e.k == .Const && !e.lit[0].is_ok(0) { return cast_to(typed(e_null(), t_null()), ty)? }
+    e_cast(move e, ty)
+}
+
+fn call(name: str, move kids: Vec<Expr>, ty: Type) -> Expr { typed(e_func(name, move kids), ty) }
+
+fn cast_all(move kids: Vec<Expr>, ty: Type) -> Vec<Expr> fails { Err } {
+    let out: Vec<Expr> = []
+    for k in move kids { out.push(cast_to(move k, ty)?) }
+    out
+}
+
+/// A whole number that an INTEGER may have no room for. What a literal is goes by its value.
+fn past_i32(e: Expr) -> bool {
+    if !e.ty.is_integral() { return false }
+    if is_int_literal(e) && e.k == .Const { return !big_fits(e.lit[0].big(0), t_i32()) }
+    e.ty.k != .Int || e.ty.p.to_u64() + 1 - e.ty.s.to_u64() > 32
+}
+fn has_list(es: Vec<Expr>) -> bool { es.find_index({ x => x.ty.k == .List }) is .Some(_) }
+fn must_be_constant(what: str, name: str) -> Err { bind_err("The \"$what\" argument in function \"$name\" must be a constant expression") }
+fn arg_types(kids: Vec<Expr>) -> str {
+    let ts: Vec<str> = []
+    for k in kids { ts.push(if is_int_literal(k) { "INTEGER_LITERAL" } else if is_str_literal(k) { "STRING_LITERAL" } else { k.ty.show() }) }
+    std.text.join(ts, ", ")
+}
+/// A text that could become any of several types.
+fn unclear(name: str, kids: Vec<Expr>) -> Err { bind_err("Could not choose a best candidate function for the function call \"$name(${arg_types(kids)})\". In order to select one, please add explicit type casts.") }
+fn no_match(name: str, kids: Vec<Expr>) -> Err {
+    let name = if name == "->" { "json_extract" } else if name == "->>" { "json_extract_string" } else { name }
+    bind_err("No function matches the given name and argument types '$name(${arg_types(kids)})'. You might need to add explicit type casts.")
+}
+
+/// One name per function, whichever DuckDB alias the query used.
+fn canon(name: str) -> str {
+    match name {
+        "datediff" => "date_diff",
+        "datesub" => "date_sub",
+        "datepart" => "date_part",
+        "datetrunc" => "date_trunc",
+        "strpos" | "instr" => "position",
+        "substring" => "substr",
+        "ceiling" => "ceil",
+        "pow" | "**" | "^" => "power",
+        "lcase" => "lower",
+        "ucase" => "upper",
+        "string_to_array" | "str_split" | "split" => "string_split",
+        "str_split_regex" | "string_split_regex" => "regexp_split_to_array",
+        "array_contains" | "array_has" | "list_has" => "list_contains",
+        "prefix" => "starts_with",
+        "suffix" => "ends_with",
+        "array_extract" | "list_element" => "list_extract",
+        "array_sort" => "list_sort",
+        "array_reverse_sort" => "list_reverse_sort",
+        "array_distinct" => "list_distinct",
+        "array_cat" | "array_concat" | "list_cat" => "list_concat",
+        "array_append" | "array_push_back" => "list_append",
+        "array_slice" => "list_slice",
+        "array_position" | "list_indexof" | "array_indexof" => "list_position",
+        "array_has_any" => "list_has_any",
+        "array_zip" => "list_zip",
+        "array_reverse" => "list_reverse",
+        "array_intersect" => "list_intersect",
+        "array_pop_back" => "list_pop_back",
+        "array_pop_front" => "list_pop_front",
+        "array_prepend" => "list_prepend",
+        "array_push_front" => "list_push_front",
+        "array_resize" => "list_resize",
+        "array_select" => "list_select",
+        "array_where" => "list_where",
+        "greatest_common_divisor" => "gcd",
+        "least_common_multiple" => "lcm",
+        "uuidv4" => "uuid",
+        "current_localtime" => "localtime",
+        "get_current_time" => "current_time",
+        "array_has_all" => "list_has_all",
+        "array_unique" => "list_unique",
+        "array_aggregate" | "list_aggr" | "array_aggr" | "aggregate" => "list_aggregate",
+        "current_date" => "today",
+        "current_timestamp" | "transaction_timestamp" | "get_current_timestamp" => "now",
+        "current_localtimestamp" => "localtimestamp",
+        "char_length" | "character_length" => "length",
+        "weekofyear" => "week",
+        "weekday" => "dayofweek",
+        "gen_random_uuid" => "uuid",
+        "json_extract_path" => "json_extract",
+        "json_extract_path_text" => "json_extract_string",
+        "from_json" => "json_transform",
+        "from_json_strict" => "json_transform_strict",
+        "array_to_string_comma_default" => "array_to_string",
+        "editdist3" => "levenshtein",
+        "struct_extract_at" => "struct_extract",
+        "ord" => "unicode",
+        "list_pack" => "list_value",
+        "array_agg" => "list",
+        "ifnull" => "coalesce",
+        "subtract" => "-",
+        "add" => "+",
+        "multiply" => "*",
+        "divide" => "//",
+        "mod" => "%",
+        "is_nan" => "isnan",
+        "bool_not" => "not",
+        _ => name.clone(),
+    }
+}
+
+const PARTS: [str; 8] = ["year", "month", "day", "quarter", "hour", "minute", "second", "dayofweek"]
+
+fn t_k(k: K) -> Type { Type { k } }
+
+/// The unit a date function names, in one spelling.
+pub fn unit_of(u: str) -> str {
+    let l = low(u)
+    match l {
+        "years" | "y" | "yr" | "yrs" | "year" => "year",
+        "months" | "mon" | "mons" | "month" => "month",
+        "days" | "d" | "day" | "dayofmonth" => "day",
+        "weeks" | "w" | "week" | "weekofyear" => "week",
+        "quarters" | "quarter" => "quarter",
+        "hours" | "h" | "hr" | "hrs" | "hour" => "hour",
+        "minutes" | "m" | "min" | "mins" | "minute" => "minute",
+        "seconds" | "s" | "sec" | "secs" | "second" => "second",
+        "milliseconds" | "ms" | "msec" | "msecs" | "mseconds" | "msecond" | "millisecond" => "millisecond",
+        "microseconds" | "us" | "usec" | "usecs" | "useconds" | "usecond" | "microsecond" => "microsecond",
+        "decades" | "decade" | "dec" | "decs" => "decade",
+        "centuries" | "century" | "cent" | "c" => "century",
+        "millennium" | "millenniums" | "millennia" | "millenium" | "mil" | "mils" => "millennium",
+        "dayofweek" | "weekday" | "dow" => "dow",
+        "dayofyear" | "doy" => "doy",
+        _ => l,
+    }
+}
+
+/// Whether an expression has the same value for every row and every run.
+fn plain_value(e: Expr) -> bool {
+    if e.k == .Const { return true }
+    if e.k != .Func && e.k != .Cast && e.k != .Case || e.kids.len() == 0 || facts(e).volatile || e.x.len() > 0 || is_agg(e.name) || e.name == "unnest" { return false }
+    e.kids.find_index({ k => !plain_value(k) }) is .None
+}
+fn arith(op: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    if kids.len() == 0 { fail no_match(op, kids) }
+    if kids.len() == 1 {
+        let ty = kids[0].ty.clone()
+        if ty.k == .Null { return all_null(t_big(), kids) }
+        if op == "+" { return kids[0].clone() }
+        // The lowest number of a type has no other half in it, so a constant takes the next one.
+        if ty.k == .Int && ty.s == 1 && plain_value(kids[0]) { if (try eval_const(kids[0])) is .Ok(c) {
+            if c.n > 0 && c.is_ok(0) && c.clone().flat().i[0] == (if ty.p == 64 { std.i64.MIN } else { -(1u64 << (ty.p - 1).to_u64()).to_i64() }) {
+                let wide = if ty.p == 64 { Type { k: .Huge, s: 1 } } else { t_int(ty.p * 2) }
+                return call("neg", only(e_cast(kids[0].clone(), wide)), wide)
+            }
+        } }
+        if ty.k == .UHuge { return call("uneg", move kids, ty) }
+        if ty.k == .Interval || ty.is_num() { return call("neg", move kids, ty) }
+        fail no_match(op, kids)
+    }
+    if op == "+" && kids[0].ty.is_clock() && kids[1].ty.k == .Date { kids.swap(0, 1) }
+    let a = kids[0].ty.clone()
+    let b = kids[1].ty.clone()
+    if op == "+" && a.k == .Date && is_str_literal(kids[1]) { fail bind_err("Could not choose a best candidate function for the function call \"+(DATE, STRING_LITERAL)\". In order to select one, please add explicit type casts.") }
+    if a.k == .Null || b.k == .Null { if null_sum(op, a, b, is_str_literal(kids[0]) || is_str_literal(kids[1])) is .Some(ty) { return all_null(ty, kids) } }
+    if op == "*" {
+        if a.k == .Interval || b.k == .Interval {
+            if a.k != .Interval { kids.swap(0, 1) }
+            if !kids[1].ty.is_number() && kids[1].ty.k != .Null && !is_str_literal(kids[1]) { fail no_match(op, kids) }
+            // DuckDB sees the widest numbers as DOUBLE here.
+            if kids[1].ty.is_integral() && kids[1].ty.k == .Int && (kids[1].ty.p < 64 || kids[1].ty.s == 1) { return call("iv_times", [kids[0].clone(), cast_to(kids[1].clone(), t_big())?], t_k(.Interval)) }
+            kids[1] = cast_to(kids[1].clone(), t_f64())?
+            return call("iv_mul", move kids, t_k(.Interval))
+        }
+    } else if op == "/" && a.k == .Interval {
+        kids[1] = cast_to(kids[1].clone(), t_f64())?
+        return call("iv_div", move kids, t_k(.Interval))
+    } else if op == "+" || op == "-" {
+        if b.k == .Null && (a.is_temporal() || stamp_ns(a) || op == "-" && (a.is_clock() || a.k == .Interval)) { return cast_to(e_null(), if a.coarse() { t_k(.Ts) } else { a.clone() })? }
+        if a.k == .Null && (b.is_temporal() || stamp_ns(b)) { return cast_to(e_null(), if op == "-" { if b.k == .Date { t_big() } else { t_k(.Interval) } } else if b.coarse() { t_k(.Ts) } else { b.clone() })? }
+        // A string literal takes the type that makes the arithmetic meaningful.
+        if is_str_literal(kids[0]) && (b.is_temporal() || stamp_ns(b)) {
+            a = if op == "+" && b.k != .Date { t_k(.Interval) } else { b.clone() }
+            kids[0] = cast_to(kids[0].clone(), a)?
+        }
+        if is_str_literal(kids[1]) && (a.is_temporal() || stamp_ns(a) || a.k == .Interval || a.is_clock() && op == "-") {
+            let to = if op == "-" && a.is_temporal() && !a.coarse() { a.clone() } else { t_k(.Interval) }
+            kids[1] = cast_to(kids[1].clone(), to)?
+            b = to
+        }
+        // Days are counted in 32 bits, and like DuckDB this takes no type that may hold more.
+        if a.k == .Date && past_i32(kids[1]) || op == "+" && b.k == .Date && past_i32(kids[0]) { fail no_match(op, kids) }
+        if op == "+" && (b.is_temporal() || b.is_clock() || stamp_ns(b)) && (a.k == .Interval || a.is_integral()) {
+            kids.swap(0, 1)
+            let t = a.clone()
+            a = b.clone()
+            b = t
+        }
+        if a.k == .Interval && b.k == .Interval { return call(if op == "+" { "iv_add" } else { "iv_sub" }, move kids, t_k(.Interval)) }
+        if b.k == .Interval && (a.is_temporal() || a.is_clock() || stamp_ns(a)) {
+            let to = if a.k == .Date { t_k(.Ts) } else if a.coarse() { a.in_us() } else { a.clone() }
+            kids[0] = cast_to(kids[0].clone(), to)?
+            return call(if op == "+" { "ts_add" } else { "ts_sub" }, move kids, to)
+        }
+        if a.k == .Date && b.is_integral() { return call(if op == "+" { "date_plus" } else { "date_minus" }, move kids, t_k(.Date)) }
+        if op == "+" && a.k == .Date && b.k == .Time {
+            kids[0] = cast_to(kids[0].clone(), t_k(.Ts))?
+            return call("ts_time", move kids, t_k(.Ts))
+        }
+        if op == "+" && a.k == .Date && b.k == .TimeTz { return call("ts_time", [cast_to(kids[0].clone(), t_k(.Ts))?, call("time_in_utc", [kids[1].clone()], t_k(.Time))], t_k(.TsTz)) }
+        if op == "-" && a.is_temporal() && b.is_temporal() {
+            if a.k == .Date && b.k == .Date { return call("date_minus", move kids, t_big()) }
+            let to = common(a, b) ?? t_k(.Ts)
+            return call("ts_diff", cast_all(move kids, to)?, t_k(.Interval))
+        }
+    }
+    if op == "+" && has_list(kids) && (kids[0].ty.k == .List || kids[0].ty.k == .Null) && (kids[1].ty.k == .List || kids[1].ty.k == .Null) { return bind_fn("list_concat", move kids)? }
+    if has_uhuge(kids) && !(kids.any({ k => k.ty.k == .Float || k.ty.k == .Dec })) && op != "/" && kids.find_index({ k => !k.ty.is_number() && k.ty.k != .Null && !is_str_literal(k) }) is .None { return arith_uhuge(op, kids)? }
+    // Strings next to a number are read as that number.
+    for i in 0..2u64 {
+        if kids[i].ty.k == .Null { kids[i] = cast_to(kids[i].clone(), if kids[1 - i].ty.is_number() { kids[1 - i].ty.clone() } else { t_i32() })? }
+        if is_str_literal(kids[i]) && kids[1 - i].ty.is_number() { kids[i] = cast_to(kids[i].clone(), if op == "/" && kids[1 - i].ty.k != .Float || kids[1 - i].ty.k == .Dec { t_f64() } else { kids[1 - i].ty.clone() })? }
+        if kids[i].ty.k == .Bool && kids[1 - i].ty.is_num() { kids[i] = cast_to(kids[i].clone(), t_i32())? }
+    }
+    if !kids[0].ty.is_number() || !kids[1].ty.is_number() { fail no_match(op, kids) }
+    let x = kids[0].ty.clone()
+    let y = kids[1].ty.clone()
+    let floaty = x.k == .Float || y.k == .Float
+    let dec = !floaty && (x.k == .Dec || y.k == .Dec)
+    if op == "/" {
+        let ty = quotient(x, y)
+        return call("/", cast_all(move kids, ty)?, ty)
+    }
+    if op == "//" && (floaty || dec) {
+        let ty = quotient(x, y)
+        return call("fdiv", cast_all(move kids, ty)?, ty)
+    }
+    if dec {
+        let (w, s) = dec_props(x)
+        let (v, r) = dec_props(y)
+        if op == "*" {
+            let cap = w + v > 18 && w.max_with(v) <= 18 && s + r < 18
+            let ty = if cap { dec_of(18, s + r) } else { dec_of(w + v, s + r) }
+            if s + r > 38 { fail out_of_range("DECIMAL multiplication") }
+            // The factors keep their own scales; only the physical width has to agree.
+            kids[0] = cast_to(kids[0].clone(), dec_of(if ty.p > 18 { 38 } else { 18 }, s))?
+            kids[1] = cast_to(kids[1].clone(), dec_of(if ty.p > 18 { 38 } else { 18 }, r))?
+            return call("*", move kids, ty)
+        }
+        let scale = s.max_with(r)
+        let width = (scale + (w - s).max_with(v - r)).max_with(w.max_with(v))
+        if op == "%" {
+            if (w - s).max_with(v - r) + scale > 38 {
+                // Too wide for a decimal, but zero still gives no NaN here.
+                return call("dmod", cast_all(move kids, t_f64())?, t_f64())
+            }
+            let ty = dec_of((w - s).max_with(v - r) + scale, scale)
+            return call(op, cast_all(move kids, ty)?, ty)
+        }
+        let ty = dec_of(width + 1, scale)
+        return call(op, cast_all(move kids, ty)?, ty)
+    }
+    let wider = if kids[0].literal || kids[1].literal { Option<Type>.None } else { sum_type(x, y) }
+    let ty = wider ?? unify(kids)?
+    call(op, cast_all(move kids, ty)?, ty)
+}
+
+/// FLOAT stays FLOAT unless a DOUBLE is involved; everything else divides as DOUBLE.
+fn quotient(x: Type, y: Type) -> Type {
+    let one = x.k == .Float && x.p == 32 || y.k == .Float && y.p == 32
+    let two = x.k == .Float && x.p == 64 || y.k == .Float && y.p == 64
+    if one && !two { Type { k: .Float, p: 32 } } else { t_f64() }
+}
+
+fn text_args(move kids: Vec<Expr>) -> Vec<Expr> fails { Err } {
+    let out: Vec<Expr> = []
+    for k in kids { out.push(if k.ty.k == .Json { k.clone() } else { cast_to(k.clone(), t_str())? }) }
+    out
+}
+
+/// Whether text names a time and not a time zone.
+fn is_time_text(e: Expr) -> bool {
+    let s = e.str_const() ?? ""
+    s.len() > 0 && (dig(s.byte(0)) || s.byte(0) == '-')
+}
+fn const_text(e: Expr) -> str fails { Err } {
+    let c = eval_const(e)?
+    if c.ty.phys() == .S && c.is_ok(0) { c.text(0) } else { "" }
+}
+fn const_i64(e: Expr) -> i64 fails { Err } {
+    let c = eval_const(cast_to(e.clone(), t_big())?)?
+    if c.is_ok(0) { c.i[0] } else { 0 }
+}
+
+/// Casts arguments `from..` of a function to BIGINT, for positions and counts.
+fn ints_from(move kids: Vec<Expr>, from: u64) -> Vec<Expr> fails { Err } {
+    for i in 0..kids.len() { kids[i] = if i >= from { cast_to(kids[i].clone(), t_big())? } else { cast_to(kids[i].clone(), t_str())? } }
+    kids
+}
+
+/// Whether how many rows there are depends on this: an aggregate makes one row of a group, and UNNEST several of one.
+fn counts_rows(e: Expr) -> bool {
+    let f = facts(e)
+    f.agg || f.win || f.unnest
+}
+/// `v` for every row, whatever `kids` say. Those that rows depend on stay.
+fn whatever(move v: Expr, kids: Vec<Expr>) -> Expr {
+    let out: Vec<Expr> = [v.clone()]
+    for k in kids { if !settled(k) || counts_rows(k) { out.push(k.clone()) } }
+    if out.len() == 1 { v } else { call("whatever", move out, v.ty) }
+}
+fn all_null(ty: Type, kids: Vec<Expr>) -> Expr { whatever(typed_null(ty), kids) }
+/// The type of an operator or function on numbers where one side is NULL and nothing more is known of it.
+fn null_sum(op: str, a: Type, b: Type, lit: bool) -> Option<Type> {
+    let t = if a.k == .Null { b.clone() } else { a.clone() }
+    if t.k == .Null || lit { return .Some(if op == "/" { t_f64() } else { t_big() }) }
+    if t.k == .Dec && op != "/" && op != "//" { return .Some(t_null()) }
+    if op != "+" && op != "-" { return .None }
+    if op == "-" && a.k == .Null { return if t.k == .Date { .Some(t_big()) } else if t.is_temporal() { .Some(t_k(.Interval)) } else { .None } }
+    if t.is_temporal() || op == "-" && (t.is_clock() || t.k == .Interval) { .Some(t) } else { .None }
+}
+/// Operators on text, which take nothing else for it.
+fn of_text(name: str) -> bool {
+    match name { "~~" | "!~~" | "~~*" | "!~~*" | "like_escape" | "ilike_escape" | "glob" => true, _ => false }
+}
+/// Whether a function looks at the time itself, which the engine does in microseconds.
+fn reads_time(name: str) -> bool {
+    match name {
+        "+" | "-" | "date_part" | "date_trunc" | "date_diff" | "date_sub" | "date_add" | "strftime" | "age" | "time_bucket" | "last_day" | "dayname" | "monthname" | "range" | "generate_series" | "isfinite" | "isinf" | "isnan" | "year" | "month" | "day" | "quarter" | "hour" | "minute" | "second" | "week" | "dayofweek" | "isodow" | "dayofyear" | "dayofmonth" | "decade" | "century" | "millisecond" | "microsecond" | "isoyear" | "yearweek" | "epoch" | "epoch_us" | "epoch_ms" => true,
+        _ => false,
+    }
+}
+
+/// Parts of a time in nanoseconds, which is cut off to microseconds and not rounded.
+fn bind_ns_part(name: str, x: Expr) -> Option<Expr> fails { Err } {
+    match name {
+        "nanosecond" => .Some(call("ns_part", [x.clone()], t_big())),
+        // Parts of the day are asked of the nearest microsecond towards 1970, unlike with date_part or for instants.
+        "year" | "month" | "day" | "quarter" | "week" | "dayofweek" | "isodow" | "dayofyear" | "dayofmonth" | "decade" | "century" | "isoyear" | "yearweek" if x.ty.k == .TsNs => .Some(bind_fn(name, [cast_to(x.clone(), t_k(.Ts))?])?),
+        "year" | "month" | "day" | "quarter" | "hour" | "minute" | "second" | "week" | "dayofweek" | "isodow" | "dayofyear" | "dayofmonth" | "decade" | "century" | "millisecond" | "microsecond" | "isoyear" | "yearweek" | "epoch" | "epoch_us" | "epoch_ms" | "era" | "millennium" | "julian" => .Some(bind_fn(name, [call("ns_floor", [x.clone()], x.ty.in_us())])?),
+        _ => .None,
+    }
+}
+
+/// A date with a time in nanoseconds.
+fn stamp_ns(t: Type) -> bool { t.is_ns() && t.in_us().k != .Time }
+/// An array as a list, which is what functions of lists take and make.
+fn as_list(t: Type) -> Type { if t.fix > 0 { t_list(t.kids[0].clone()) } else { t.clone() } }
+fn loosened(name: str, mut kids: Vec<Expr>) fails { Err } {
+    if kids.find_index({ x => x.ty.fix > 0 || x.ty.k == .List && x.ty.kids[0].fix > 0 }) is .None { return }
+    // Beside a list, these take one of its elements, which may be an array itself.
+    let (from, to) = match name {
+        "list_append" | "list_push_front" | "list_contains" | "list_any" | "list_position" | "list_resize" | "contains" => (0u64, 1u64),
+        "list_prepend" => (1u64, 2u64),
+        "||" | "+" | "concat" | "flatten" | "length" | "len" | "cardinality" | "@>" | "<@" | "&&" | "map" | "map_from_entries" | "repeat" | "unnest" | "switch" => (0u64, kids.len()),
+        _ => if (name.starts_with("list_") || name.starts_with("array_")) && name != "list_value" && name != "array_value" && name != "array_to_json" { (0u64, kids.len()) } else { return },
+    }
+    for i in from..to { if i < kids.len() && kids[i].ty.fix > 0 { kids[i] = cast_to(kids[i].clone(), as_list(kids[i].ty))? } }
+    if name == "flatten" && kids.len() == 1 && kids[0].ty.k == .List && kids[0].ty.kids[0].fix > 0 { kids[0] = cast_to(kids[0].clone(), t_list(as_list(kids[0].ty.kids[0])))? }
+}
+
+/// Whether NULL on one side of an operator makes it NULL before anything looks at the other.
+fn nulls_out(name: str) -> bool {
+    match name {
+        "&" | "|" | "xor" | "<<" | ">>" | "power" | "pow" | "list_has_any" | "list_has_all" | "->" | "->>" | "json_extract" | "json_extract_string" => true,
+        _ => false,
+    }
+}
+/// Beside a NULL the other side may be any text: 'abc' & NULL.
+fn beside_null(name: str, mut kids: Vec<Expr>) {
+    if kids.len() != 2 || !nulls_out(name) || !is_null(kids[0]) && !is_null(kids[1]) { return }
+    for k in 0..2u64 { if is_str_literal(kids[k]) {
+        kids[k] = typed_null(t_str())
+        kids[k].literal = true
+    } }
+}
+fn is_null(e: Expr) -> bool { e.ty.k == .Null || e.k == .Const && !e.lit[0].is_ok(0) }
+/// The type DuckDB gives a function of a bare NULL where that is not what the function has otherwise.
+fn of_null(said: str, name: str, kids: Vec<Expr>) -> Option<Type> {
+    let n = kids.len()
+    if n > 1 && kids[1].ty.k == .Null { match name { "list_select" | "list_where" | "list_sort" | "list_reverse_sort" | "repeat" if kids[0].ty.k == .List => return .Some(t_null()), _ => {} } }
+    if n == 0 || kids[0].ty.k != .Null { return .None }
+    match name {
+        _ if said == "list_string_agg" => .Some(t_null()),
+        _ if said == "element_at" && n == 2 => .Some(t_list(t_null())),
+        "list_extract" if n == 2 => .Some(if said == "array_extract" && kids[1].ty.k != .Null && !kids[1].ty.is_num() { t_null() } else { t_str() }),
+        "repeat" if n == 2 => .Some(t_k(.Blob)),
+        "struct_contains" | "struct_has" if n == 2 => .Some(t_bool()),
+        "map_contains" if n == 2 => .Some(t_bool()),
+        "cardinality" if n == 1 => .Some(t_uint(64)),
+        "epoch_ms" if n == 1 => .Some(t_k(.Ts)),
+        "map_from_entries" if n == 1 => .Some(t_null()),
+        "map_entries" if n == 1 => .Some(t_list(Type { k: .Struct, kids: [t_null(), t_null()], names: ["key", "value"] })),
+        "list_intersect" if n == 2 && kids[1].ty.k == .Null => .Some(t_list(t_null())),
+        _ => .None,
+    }
+}
+
+pub fn bind_fn(name0: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    for k in kids { if k.ty.picky() { return bind_picky(name0, move kids)? } }
+    bind_own_fn(name0, move kids)?
+}
+fn bind_own_fn(name0: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    let name = canon(name0)
+    if n_metric(name) { return bind_metric(name, move kids)? }
+    if name == "array_cross_product" { return bind_cross(name, move kids)? }
+    beside_null(name, mut kids)
+    loosened(name, mut kids)?
+    let n = kids.len()
+    let first0 = if n > 0 { kids[0].ty.clone() } else { t_null() }
+    if n == 1 && kids[0].ty.is_ns() && bind_ns_part(name, kids[0])? is .Some(e) { return e.clone() }
+    if of_null(low(name0), name, kids) is .Some(ty) {
+        let none = all_null(ty, kids)
+        // To DuckDB this one is a text nobody gave a type yet.
+        if ty.k == .Str && none.k == .Const { none.literal = true }
+        return none
+    }
+    if n == 2 && (name == "+" || name == "-" || name == "date_add") {
+        // Text next to these types is an interval, also behind a minus.
+        for k in 0..2u64 { if is_str_literal(kids[k]) && (stamp_ns(kids[1 - k].ty) || kids[1 - k].ty.coarse()) && (k == 1 || name != "-") { kids[k] = cast_to(kids[k].clone(), t_k(.Interval))? } }
+    }
+    if n == 2 && (name == "+" || name == "-" || name == "date_add") && (stamp_ns(kids[0].ty) && kids[1].ty.k == .Interval || kids[0].ty.k == .Interval && stamp_ns(kids[1].ty) && name != "-") { return arith(if name == "date_add" { "+" } else { name }, move kids)? }
+    if first0.k == .TimeTz && n == 1 { match name {
+        // What the clock shows has these parts, wherever that clock is.
+        "hour" | "minute" | "second" | "millisecond" | "microsecond" | "nanosecond" | "epoch" | "epoch_ms" | "epoch_us" | "epoch_ns" => return bind_fn(name, [cast_to(kids[0].clone(), t_k(.Time))?])?,
+        _ => {}
+    } }
+    if name == "strftime" && n == 2 {
+        if stamp_ns(first0) { return call(name, [kids[0].clone(), cast_to(kids[1].clone(), t_str())?], t_str()) }
+        // Written the other way around, a moment is shown in UTC.
+        if stamp_ns(kids[1].ty) { return bind_fn(name, [if kids[1].ty.k == .TzNs { bind_fn("timezone", [e_str("UTC"), kids[1].clone()])? } else { kids[1].clone() }, kids[0].clone()])? }
+    }
+    if name == "date_part" && n == 2 && kids[1].ty.is_ns() {
+        kids[1] = call("ns_floor", [kids[1].clone()], kids[1].ty.in_us())
+    }
+    if n == 2 && name == "date_add" && (kids[0].ty.k == .Null && stamp_ns(kids[1].ty) || kids[1].ty.k == .Null && stamp_ns(kids[0].ty)) { return all_null(if stamp_ns(first0) { first0 } else { kids[1].ty.clone() }, kids) }
+    if n == 2 && (name == "+" || name == "-") && (kids[0].ty.k == .Null || kids[1].ty.k == .Null) {
+        let t = if kids[0].ty.k == .Null { kids[1].ty.clone() } else { kids[0].ty.clone() }
+        if t.k == .TimeNs || t.k == .TzNs && name == "-" && kids[0].ty.k == .Null { fail no_match(name, kids) }
+        if stamp_ns(t) && (name == "+" || kids[1].ty.k == .Null) { return all_null(t, kids) }
+    }
+    if n == 2 && (name == "+" || name == "-") && (first0.k == .TimeNs && kids[1].ty.k == .Interval || first0.k == .Interval && kids[1].ty.k == .TimeNs) { fail no_match(name, kids) }
+    if reads_time(name) { for i in 0..n { if kids[i].ty.is_ns() || kids[i].ty.coarse() { kids[i] = if kids[i].ty.k == .TzNs { call("ns_floor", [kids[i].clone()], t_k(.TsTz)) } else { cast_to(kids[i].clone(), kids[i].ty.in_us())? } } } }
+    let first = if n > 0 { kids[0].ty.clone() } else { t_null() }
+    if has_uhuge(kids) { if bind_uhuge(name, kids)? is .Some(e) { return e.clone() } }
+    if kids.any({ k => has_bit(k.ty) }) { if bind_bits(name, kids)? is .Some(e) { return e.clone() } }
+    if of_text(name) { for k in kids { if k.ty.k != .Str && k.ty.k != .Json && k.ty.k != .Enum && k.ty.k != .Null { fail no_match(name, kids) } } }
+    match name {
+        "element_at" if first.k == .Map => return bind_map("map_extract", move kids)?,
+        "element_at" if first.k == .Null => return all_null(t_list(t_null()), kids),
+        "element_at" => return bind_fn("list_extract", move kids)?,
+        "repeat" if first.k == .List => {
+            kids[1] = cast_to(kids[1].clone(), t_big())?
+            return call("list_repeat", move kids, first)
+        }
+        "repeat" if first.k == .Blob => {
+            kids[1] = cast_to(kids[1].clone(), t_big())?
+            return call(name, move kids, first)
+        }
+        "repeat" if !(first.phys() == .S || first.k == .Null) => fail no_match(name, kids),
+        "typeof" if n == 1 && has_agg(kids[0]) => return call("typeof", move kids, t_str()),
+        "timezone" if n == 1 && first.k == .Date => fail unsupported("\"date\" units \"timezone\" not recognized"),
+        "timezone" if n == 1 => return bind_fn("date_part", [e_str("timezone"), kids[0].clone()])?,
+        "make_date" if first.k == .Struct => {
+            let parts: Vec<Expr> = []
+            for f in ["year", "month", "day"] { parts.push(bind_field([kids[0].clone(), e_str(f)])?) }
+            return bind_fn("make_date", move parts)?
+        }
+        "epoch_ns" if first.is_ns() => return call("ns_whole", move kids, t_big()),
+        "make_timestamp_ns" => return call(name, cast_all(move kids, t_big())?, t_k(.TsNs)),
+        "list_has_any" | "list_has_all" | "list_intersect" if n > 1 && (first.k != .List && first.k != .Null && !is_str_literal(kids[0]) || kids[1].ty.k != .List && kids[1].ty.k != .Null && !is_str_literal(kids[1])) => fail no_match(name, kids),
+        "list_has_any" | "list_has_all" if n == 2 && (is_null(kids[0]) || is_null(kids[1])) => return all_null(t_bool(), kids),
+        "abs" | "array_extract" | "list_extract" if n > 0 && first.k != .Null && (if name == "abs" { !first.is_num() } else { first.is_num() || first.k == .Bool || first.is_temporal() || first.k == .Interval || first.is_clock() || first.is_ns() }) => fail no_match(name, kids),
+        "array_slice" | "list_slice" if first.k == .Json => {
+            kids[0] = cast_to(kids[0].clone(), t_str())?
+            return bind_fn(name, move kids)?
+        }
+        "array_extract" | "list_extract" if first.k == .Null => {
+            if n == 2 && is_str_literal(kids[1]) { return e_null() }
+            // DuckDB calls it a text that has not chosen its type yet.
+            let v = typed_null(t_str())
+            v.literal = true
+            return whatever(move v, kids)
+        }
+        "array_extract" | "list_extract" if first.k == .List && n == 2 && kids[1].ty.k == .Null => return e_null(),
+        "array_extract" | "list_extract" if first.k == .Str && n == 2 && kids[1].ty.k != .Int && kids[1].ty.k != .Str && kids[1].ty.k != .Null && kids[1].ty.k != .Huge => fail no_match(name, kids),
+        "array_extract" | "list_extract" if first.k == .Blob => fail no_match(name, kids),
+        "array_slice" | "list_slice" if first.k != .Str && first.k != .Blob && first.k != .List && first.k != .Null => fail bind_err("ARRAY_SLICE can only operate on LISTs and VARCHARs"),
+        "error" => return call("error", cast_all(move kids, t_str())?, t_null()),
+        "+" | "-" | "*" | "/" | "//" | "%" => {
+            for k in kids { if k.ty.k == .Bool { fail no_match(name, kids) } }
+            if name == "+" && n == 1 {
+                if first.k == .Null { return typed_null(t_big()) }
+                if !first.is_number() && first.k != .List { fail no_match(name, kids) }
+                return kids[0].clone()
+            }
+            return arith(name, move kids)?
+        }
+        "=" | "<>" | "<" | "<=" | ">" | ">=" | "is_same" | "is_distinct" => {
+            beside(mut kids)
+            let ty = compare_type(kids[0], kids[1], if name.starts_with("<") && name != "<>" || name.starts_with(">") { .Order } else { .Equal })?
+            // Beside NULL nothing has to become its type.
+            if name.starts_with("is_") { for k in 0..2u64 { if no_value(kids[k]) && !facts(kids[1 - k]).volatile { return bind_fn(if name == "is_same" { "isnull" } else { "isnotnull" }, [kids[1 - k].clone()])? } } }
+            if name == "=" && kids[0].is_row() && kids[1].is_row() && ty.k == .Struct && ty.kids.len() == kids[0].kids.len() && ty.kids.len() == kids[1].kids.len() && kids[0].ty.names == kids[1].ty.names {
+                // Rows are the same when each value is, and nulls are the same: that way each value helps to find partners.
+                let all: Vec<Expr> = []
+                for i in 0..ty.kids.len() { all.push(call("is_same", cast_all([kids[0].kids[i].unnamed(), kids[1].kids[i].unnamed()], ty.kids[i])?, t_bool())) }
+                return if all.len() == 1 { all[0].clone() } else { call("and", move all, t_bool()) }
+            }
+            return call(name, cast_all(move kids, ty)?, t_bool())
+        }
+        "between" => {
+            beside(mut kids)
+            let ty = unify_in(kids, .Order, "BETWEEN clause")?
+            return call(name, cast_all(move kids, ty)?, t_bool())
+        }
+        "in" => {
+            beside(mut kids)
+            let ty = unify_as(kids, .Equal)?
+            return call(name, cast_all(move kids, ty)?, t_bool())
+        }
+        "and" | "or" | "not" => return call(name, cast_all(move kids, t_bool())?, t_bool()),
+        "isnull" | "isnotnull" => return call(name, move kids, t_bool()),
+        "coalesce" | "greatest" | "least" => {
+            let ty = unify_in(kids, .Mixed, if name == "coalesce" { "COALESCE operator" } else { "" })?
+            if n == 1 { return cast_to(kids[0].clone(), ty)? }
+            let e = call(name, cast_all(move kids, ty)?, ty)
+            if name != "coalesce" && has_iv(ty) { e.idx = BY_PARTS }
+            return e
+        }
+        "nullif" => {
+            if first.k == .Null && !raises(kids[0]) { return all_null(first, kids) }
+            let ty = compare_type(kids[0], kids[1], .Equal)?
+            if no_value(kids[0]) || no_value(kids[1]) { return kids[0].clone() }
+            let out: Vec<Expr> = []
+            out.push(kids[0].clone())
+            out.push(cast_to(kids[1].clone(), ty)?)
+            if !ty.same(first) { out.push(cast_to(kids[0].clone(), ty)?) }
+            return call(name, move out, first)
+        }
+        "if" => {
+            let two: Vec<Expr> = []
+            two.push(kids[2].clone())
+            two.push(kids[1].clone())
+            let ty = unify_in(two, .Mixed, "CASE expression")?
+            let e = e_of(.Case)
+            e.kids.push(cast_to(kids[0].clone(), t_bool())?)
+            e.kids.push(cast_to(kids[1].clone(), ty)?)
+            e.kids.push(cast_to(kids[2].clone(), ty)?)
+            return typed(move e, ty)
+        }
+        "||" => {
+            for k in kids { if k.ty.k == .Null { return all_null(t_null(), kids) } }
+            if has_list(kids) {
+                let r = joined_lists(move kids)?
+                r.idx = STRICT
+                return r
+            }
+            if first.k == .Blob && kids[1].ty.k == .Blob { return call("||", move kids, first) }
+            return call("||", cast_all(move kids, t_str())?, t_str())
+        }
+        "concat" => {
+            if has_list(kids) { return joined_lists(move kids)? }
+            return call(name, cast_all(move kids, t_str())?, t_str())
+        }
+        "concat_ws" if has_list(kids) => {
+            // The elements of a list count as arguments of their own, but those of an array do not.
+            for i in 0..n {
+                let many = kids[i].ty.k == .List && kids[i].ty.fix == 0
+                if many && elem(kids[i].ty).k == .List && elem(kids[i].ty).fix == 0 { fail bind_err("concat_ws() does not support nested lists") }
+                kids[i] = cast_to(kids[i].clone(), if many { t_list(t_str()) } else { t_str() })?
+            }
+            return call(name, move kids, t_str())
+        }
+        "octet_length" if first.k == .Null => fail bind_err("Could not choose a best candidate function for the function call \"octet_length(\"NULL\")\". In order to select one, please add explicit type casts."),
+        "md5" | "sha256" | "sha1" | "strlen" | "octet_length" if first.k == .Blob => return call(if name == "octet_length" { "strlen" } else { name }, move kids, if name.ends_with("len") || name.ends_with("length") { t_big() } else { t_str() }),
+        "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "reverse" | "md5" | "sha256" | "sha1" | "replace" | "translate" | "concat_ws" | "strip_accents" | "url_encode" | "url_decode" | "capitalize" | "initcap" | "nfc_normalize" => return call(name, cast_all(move kids, t_str())?, t_str()),
+        "regexp_split_to_table" => return bind_fn("unnest", [bind_fn("regexp_split_to_array", move kids)?])?,
+        "contains" => {
+            if first.k == .List { return bind_fn("list_contains", move kids)? }
+            if first.k == .Str && kids[1].ty.k != .Str && kids[1].ty.k != .Json && kids[1].ty.k != .Null { fail no_match(name, kids) }
+            if first.k == .Map { return bind_fn("map_contains", move kids)? }
+            if first.k == .Struct { return bind_fn("struct_contains", move kids)? }
+            return call(name, cast_all(move kids, t_str())?, t_bool())
+        }
+        "starts_with" | "ends_with" | "~~" | "!~~" | "~~*" | "!~~*" | "like_escape" | "ilike_escape" | "glob" => return call(name, cast_all(move kids, t_str())?, t_bool()),
+        "regexp_matches" | "regexp_full_match" => {
+            if bad_regex(name, kids, 2, t_bool())? is .Some(x) { return x.clone() }
+            // Plain text needs no pattern.
+            let plain = name == "regexp_matches" && n == 2 && (if kids[1].str_const() is .Some(p) { is_plain(p) } else { false })
+            return call(if plain { "contains" } else { name }, cast_all(move kids, t_str())?, t_bool())
+        }
+        "regexp_replace" | "split_part" | "lpad" | "rpad" | "left" | "right" | "substr" | "repeat" => {
+            if name == "regexp_replace" {
+                if bad_regex(name, kids, 3, t_str())? is .Some(x) { return x.clone() }
+                return call(name, cast_all(move kids, t_str())?, t_str())
+            }
+            if name == "split_part" {
+                // Which part it is, is no question of rounding.
+                if kids[2].ty.k == .Dec || kids[2].ty.k == .Float || kids[2].ty.k == .Bool { fail no_match("array_extract", [typed(kids[0].clone(), t_list(t_str())), kids[2].clone()]) }
+                kids[0] = cast_to(kids[0].clone(), t_str())?
+                kids[1] = cast_to(kids[1].clone(), t_str())?
+                kids[2] = cast_to(kids[2].clone(), t_big())?
+                return call(name, move kids, t_str())
+            }
+            if name == "lpad" || name == "rpad" {
+                kids[0] = cast_to(kids[0].clone(), t_str())?
+                kids[1] = cast_to(kids[1].clone(), t_big())?
+                if n == 3 { kids[2] = cast_to(kids[2].clone(), t_str())? } else { kids.push(e_str(" ")) }
+                return call(name, move kids, t_str())
+            }
+            return call(name, ints_from(move kids, 1)?, t_str())
+        }
+        "regexp_extract" => {
+            if n == 3 && kids[2].ty.k == .Str && kids[2].ty.names.len() == 0 {
+                // `regexp_extract(text, pattern, 'i')`: options without a group.
+                if !settled(kids[2]) { fail must_be_constant("options", name) }
+                let all: Vec<Expr> = []
+                all.push(kids[0].clone())
+                all.push(kids[1].clone())
+                all.push(e_int(0))
+                all.push(kids[2].clone())
+                return bind_fn(name, move all)?
+            }
+            let bad = bad_regex(name, kids, 3, t_str())?
+            kids[0] = cast_to(kids[0].clone(), t_str())?
+            if n > 2 && kids[2].ty.k == .List { return by_group(name, move kids)? }
+            if n > 2 && kids[2].k != .Param {
+                if !settled(kids[2]) { fail must_be_constant("group", name) }
+                let g = eval_const(cast_to(kids[2].clone(), t_big())?)?
+                if g.is_ok(0) && (g.i[0] < 0 || g.i[0] > 9) { fail rx_err("Group index must be between 0 and 9!") }
+                // NULL is a group that no pattern has.
+                kids[2] = e_int(if g.is_ok(0) { g.i[0] } else { 1 << 40 })
+            }
+            if bad is .Some(x) { return x.clone() }
+            return call(name, move kids, t_str())
+        }
+        "regexp_extract_all" => {
+            if n == 3 && kids[2].ty.k == .Str { fail no_match(name, kids) }
+            let bad = bad_regex(name, kids, 3, t_list(t_str()))?
+            if n > 2 && kids[2].ty.k == .List { return by_group(name, move kids)? }
+            if bad is .Some(x) { return x.clone() }
+            if n > 2 { kids[2] = cast_to(kids[2].clone(), t_big())? }
+            return call(name, move kids, t_list(t_str()))
+        }
+        "regexp_split_to_array" | "string_split" if (n == 2 || n == 3) && (kids[1].k != .Const || kids[1].ty.k == .Null || !Col.is_ok(kids[1].lit[0], 0)) && !raises(kids[1]) => {
+            // Without a separator the text stays whole.
+            if n == 3 { if bad_regex(name, kids, 2, t_list(t_str()))? is .Some(x) { return x.clone() } }
+            let whole = e_of(.Case)
+            whole.kids.push(bind_fn("and", [bind_fn("isnull", [kids[1].clone()])?, bind_fn("isnotnull", [kids[0].clone()])?])?)
+            whole.kids.push(bind_fn("list_value", [cast_to(kids[0].clone(), t_str())?])?)
+            whole.kids.push(call(name, cast_all(move kids, t_str())?, t_list(t_str())))
+            return typed(move whole, t_list(t_str()))
+        }
+        "regexp_split_to_array" | "string_split" => {
+            if n == 3 { if bad_regex(name, kids, 2, t_list(t_str()))? is .Some(x) { return x.clone() } }
+            return call(name, cast_all(move kids, t_str())?, t_list(t_str()))
+        }
+        "length" | "len" | "array_length" => {
+            if name == "array_length" && n == 2 {
+                // Only of the outermost list.
+                let one = bind_fn("=", [kids[1].clone(), e_int(1)])?
+                let far = cast_to(call("error", [e_str("array_length for lists with dimensions other than 1 not implemented")], t_null()), t_big())?
+                let len = call("list_len", [kids[0].clone()], t_big())
+                if settled(kids[1]) && !facts(kids[1]).volatile {
+                    let v = eval_const(one)?
+                    if !v.is_ok(0) { return typed_null(t_big()) }
+                    if v.b[0] != 1 { fail unsupported("array_length for lists with dimensions other than 1 not implemented") }
+                    return len
+                }
+                return bind_fn("if", [bind_fn("isnull", [one.clone()])?, typed_null(t_big()), bind_fn("if", [move one, move len, move far])?])?
+            }
+            if first.k == .List || first.k == .Map { return call("list_len", move kids, t_big()) }
+            return call("length", cast_all(move kids, t_str())?, t_big())
+        }
+        "encode" => return call("bytes", cast_all(move kids, t_str())?, Type { k: .Blob }),
+        "unhex" | "from_hex" | "from_base64" => return call(if name == "from_base64" { name } else { "unhex" }, cast_all(move kids, t_str())?, Type { k: .Blob }),
+        "decode" => {
+            kids[0] = cast_to(kids[0].clone(), Type { k: .Blob })?
+            if n > 1 { kids[1] = cast_to(kids[1].clone(), t_str())? }
+            return call(name, move kids, t_str())
+        }
+        "not_like_escape" | "not_ilike_escape" => return bind_fn("not", [bind_fn(name[4..name.len()].clone(), move kids)?])?,
+        "cardinality" if n != 1 => fail bind_err("Cardinality must have exactly one arguments"),
+        "cardinality" if first.k == .List => return call("list_len", move kids, t_uint(64)),
+        "base64" | "to_base64" if first.k == .Str => return call("base64", [cast_to(kids[0].clone(), Type { k: .Blob })?], t_str()),
+        "html_escape" => {
+            kids[0] = cast_to(kids[0].clone(), t_str())?
+            if n > 1 { kids[1] = cast_to(kids[1].clone(), t_bool())? }
+            return call(name, move kids, t_str())
+        }
+        "hex" | "to_hex" | "base64" | "to_base64" if first.k == .Str || first.k == .Blob || first.k == .Null => return call(if name.ends_with("hex") { "hex" } else { "base64" }, move kids, t_str()),
+        "strlen" | "octet_length" => return call("strlen", cast_all(move kids, t_str())?, t_big()),
+        "position" => return call(name, cast_all(move kids, t_str())?, t_big()),
+        "ascii" | "unicode" => return call(name, cast_all(move kids, t_str())?, t_i32()),
+        "jaro_winkler_similarity" | "jaro_similarity" if n > 2 => {
+            kids[2] = cast_to(kids[2].clone(), t_f64())?
+            return call(name, move kids, t_f64())
+        }
+        "levenshtein" | "damerau_levenshtein" | "hamming" => return call(name, cast_all(move kids, t_str())?, t_big()),
+        "jaro_winkler_similarity" | "jaro_similarity" | "jaccard" => return call(name, cast_all(move kids, t_str())?, t_f64()),
+        "chr" => return call(name, cast_all(move kids, t_big())?, t_str()),
+        "json_serialize_sql" => {
+            if first.k != .Str && first.k != .Enum && first.k != .Json && first.k != .Null { fail no_match(name, kids[0..1].to_vec()) }
+            // By names the rest is there in full.
+            for i in 1..n {
+                if n < 5 || kids[i].ty.k != .Bool && kids[i].ty.k != .Null { fail bind_err("json_serialize_sql: Unknown argument \"\"") }
+                if !settled(kids[i]) { fail must_be_constant(["skip_null", "skip_empty", "skip_default", "format"][i - 1], name) }
+            }
+            return call(name, cast_all(move kids, t_str())?, t_k(.Json))
+        }
+        "hash" => return call(name, move kids, t_uint(64)),
+        "printf" | "format" => {
+            for i in 1..kids.len() {
+                let t = kids[i].ty.clone()
+                if !t.is_integral() && t.k != .Bool && t.k != .UHuge { kids[i] = cast_to(kids[i].clone(), if t.is_num() { t_f64() } else { t_str() })? }
+            }
+            return call(name, move kids, t_str())
+        }
+        "typeof" => return e_str(first.show()),
+        "abs" => return if first.k == .Null { all_null(t_big(), kids) } else { call(name, move kids, first) },
+        "sign" => {
+            if is_str_literal(kids[0]) { fail bind_err("Could not choose a best candidate function for the function call \"sign(STRING_LITERAL)\". In order to select one, please add explicit type casts.") }
+            return call(name, move kids, t_int(8))
+        }
+        "round" | "round_even" | "trunc" | "floor" | "ceil" => return bind_round(name, move kids)?,
+        "sqrt" | "cbrt" | "exp" | "ln" | "log10" | "log2" | "power" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "radians" | "degrees" | "pi" | "random" => {
+            for k in kids { if k.ty.k == .Bool { fail no_match(name, kids) } }
+            return call(name, cast_all(move kids, t_f64())?, t_f64())
+        }
+        "log" => {
+            let k = cast_all(move kids, t_f64())?
+            return call(if n == 1 { "log10" } else { "log" }, move k, t_f64())
+        }
+        "isfinite" | "isnan" | "isinf" => {
+            if first.is_temporal() && name != "isnan" { return call("${name}_t", move kids, t_bool()) }
+            return call(name, cast_all(move kids, t_f64())?, t_bool())
+        }
+        "&" | "|" | "xor" | "<<" | ">>" => {
+            let texts: u64 = 0
+            for k in kids {
+                if is_str_literal(k) { texts += 1 } else if !k.ty.is_integral() && k.ty.k != .Null { fail no_match(name, kids) }
+            }
+            if texts == kids.len() || (name == "<<" || name == ">>") && is_str_literal(kids[0]) && is_int_literal(kids[1]) && kids[1].lit[0].i[0].abs() < 1 << 31 { fail bind_err("Could not choose a best candidate function for the function call \"$name(STRING_LITERAL, ${if texts == 2 { "STRING" } else { "INTEGER" }}_LITERAL)\". In order to select one, please add explicit type casts.") }
+            let ty = unify(kids)?
+            if n == 2 && !is_int_literal(kids[0]) && !is_int_literal(kids[1]) { if sum_type(first, kids[1].ty) is .Some(t) { ty = t.clone() } }
+            if ty.k != .Int && ty.k != .Huge { ty = t_big() }
+            return call(name, cast_all(move kids, ty)?, ty)
+        }
+        "uuid" | "uuidv7" => return call(name, move kids, t_k(.Uuid)),
+        "setseed" => return if first.k == .Null { e_null() } else { call(name, cast_all(move kids, t_f64())?, t_null()) },
+        "enum_range" | "enum_first" | "enum_last" | "enum_code" | "enum_range_boundary" => return bind_enum_fn(name, kids)?,
+        "now" => return call(name, move kids, t_k(.TsTz)),
+        "today" => return call(name, move kids, t_k(.Date)),
+        "localtimestamp" => return call(name, move kids, t_k(.Ts)),
+        "current_time" => return call(name, move kids, t_k(.TimeTz)),
+        "timetz_byte_comparable" => return call(name, cast_all(move kids, t_k(.TimeTz))?, t_uint(64)),
+        "localtime" => return call("current_time", move kids, t_k(.Time)),
+        "year" | "month" | "day" | "quarter" | "hour" | "minute" | "second" | "week" | "dayofweek" | "isodow" | "dayofyear" | "dayofmonth" | "decade" | "century" | "millisecond" | "microsecond" | "isoyear" | "yearweek" | "epoch" | "epoch_us" | "epoch_ns" => {
+            // A time of day has no date to take apart.
+            if first.is_clock() && match name { "hour" | "minute" | "second" | "millisecond" | "microsecond" | "epoch" | "epoch_us" | "epoch_ns" => false, _ => true } { fail no_match(name, kids) }
+            if is_str_literal(kids[0]) { kids[0] = cast_to(kids[0].clone(), t_k(.Ts))? }
+            kids.push(e_str(if name == "dayofyear" { "doy" } else { unit_of(name) }))
+            kids.swap(0, 1)
+            return call("date_part", move kids, if name == "epoch" { t_f64() } else { t_big() })
+        }
+        "epoch_ms" if is_str_literal(kids[0]) => return bind_fn(name, [cast_to(kids[0].clone(), t_k(.Ts))?])?,
+        "epoch_ms" => {
+            if first.is_num() {
+                return call("ms_to_ts", cast_all(move kids, t_big())?, t_k(.Ts))
+            }
+            kids.push(e_str("epoch_ms"))
+            kids.swap(0, 1)
+            return call("date_part", move kids, t_big())
+        }
+        "date_part" => {
+            if is_str_literal(kids[1]) { kids[1] = cast_to(kids[1].clone(), t_k(.Ts))? }
+            if first.k == .List {
+                if !settled(kids[0]) { fail must_be_constant("part_list", name) }
+                let parts = eval_const(kids[0])?
+                let e = e_func("struct_pack", [])
+                let ty = t_k(.Struct)
+                if parts.is_ok(0) && parts.kids[0].n == 0 { fail bind_err("\"date_part\" requires non-empty lists of part names") }
+                for j in 0..parts.kids[0].n {
+                    if !parts.kids[0].is_ok(j) { fail bind_err("NULL struct entry name in \"date_part\"") }
+                    let u = parts.kids[0].text(j)
+                    if ty.names.find_index({ x => eq_ci(x, u) }) is .Some(_) { fail bind_err("Duplicate struct entry name \"$u\" in \"date_part\"") }
+                    let v = bind_fn("date_part", [e_str(u), if kids[1].ty.k == .Date && (try only_parts(u, kids[1].ty)) is .Err(_) { cast_to(kids[1].clone(), t_k(.Ts))? } else { kids[1].clone() }])?
+                    ty.kids.push(v.ty.clone())
+                    ty.names.push(u.clone())
+                    let nm = e_1(u, move v)
+                    nm.k = .Named
+                    e.kids.push(move nm)
+                }
+                // Without a time there are no parts either.
+                if !parts.is_ok(0) { return typed_null(ty) }
+                return one_of(bind_fn("isnull", [kids[1].clone()])?, typed_null(ty), typed(move e, ty))?
+            }
+            // Of nothing it is what DuckDB declares it to be, whatever part is asked for.
+            if always_null(kids[0]) || always_null(kids[1]) { return all_null(t_f64(), kids) }
+            if !settled(kids[0]) { return part_by_name(kids)? }
+            let u = unit_of(const_text(kids[0])?)
+            if u == "nanosecond" || u == "epoch_ms" || u == "epoch_us" || u == "epoch_ns" { fail conv_err("extract specifier \"$u\" not recognized") }
+            only_parts(const_text(kids[0])?, kids[1].ty)?
+            if kids[1].ty.k == .TimeTz && !u.starts_with("timezone") { kids[1] = cast_to(kids[1].clone(), t_k(.Time))? }
+            return call(name, move kids, if u == "epoch" || u == "julian" { t_f64() } else { t_big() })
+        }
+        "date_trunc" => {
+            let to = if kids[1].ty.k == .TsTz || kids[1].ty.k == .Interval { kids[1].ty.clone() } else { t_k(.Ts) }
+            kids[1] = cast_to(kids[1].clone(), to)?
+            return call(name, move kids, to)
+        }
+        "date_diff" | "date_sub" => {
+            if n != 3 { fail no_match(name, kids) }
+            let two: Vec<Expr> = []
+            two.push(kids[1].clone())
+            two.push(kids[2].clone())
+            let ty = unify(two)?
+            if ty.k == .Str { ty = t_k(.Ts) }
+            if settled(kids[0]) && kids[0].ty.k != .Null { only_parts(const_text(kids[0])?, if ty.k == .Date { t_k(.Ts) } else { ty.clone() })? }
+            kids[1] = cast_to(kids[1].clone(), ty)?
+            kids[2] = cast_to(kids[2].clone(), ty)?
+            return call(name, move kids, t_big())
+        }
+        "date_add" => return arith("+", move kids)?,
+        "date" => return cast_to(kids[0].clone(), t_k(.Date))?,
+        "last_day" => return call(name, cast_all(move kids, t_k(.Date))?, t_k(.Date)),
+        "dayname" | "monthname" => return call(name, cast_all(move kids, t_k(.Date))?, t_str()),
+        "strftime" => {
+            if (first.k == .Str || first.k == .Json) && kids[1].ty.k != .Str || first.k == .Null && (kids[1].ty.is_temporal() || kids[1].ty.is_ns()) {
+                kids.swap(0, 1)
+                // Written this way around, a moment is shown in UTC.
+                if kids[0].ty.k == .TsTz { kids[0] = bind_fn("timezone", [e_str("UTC"), kids[0].clone()])? }
+            }
+            if kids[1].ty.k == .Null { kids[1] = cast_to(kids[1].clone(), t_str())? }
+            if kids[0].ty.k == .Null { kids[0] = cast_to(kids[0].clone(), t_k(.Ts))? }
+            if kids[0].ty.k == .Str { kids[0] = cast_to(kids[0].clone(), t_k(.Ts))? }
+            if !kids[0].ty.is_temporal() && !kids[0].ty.is_ns() { fail no_match(name, kids) }
+            return call(name, move kids, t_str())
+        }
+        "strptime" | "try_strptime" => {
+            if !settled(kids[1]) { fail must_be_constant("format", name) }
+            // The formats decide the type: a zone in any makes it an instant, nanoseconds in any keep them.
+            let forms: Vec<str> = []
+            let c = eval_const(kids[1])?
+            if kids[1].ty.k == .List && c.is_ok(0) && c.kids[0].n == 0 { fail Err { kind: "Invalid Input", msg: "strptime format list must not be empty" } }
+            if kids[1].ty.k == .List { for j in 0..c.kids[0].n { if c.kids[0].is_ok(j) { forms.push(c.kids[0].text(j)) } } } else if c.is_ok(0) { forms.push(c.text(0)) }
+            let tz = false
+            let ns = false
+            for f in forms { for k in Form.read(f)?.fields {
+                if k == 'z' || k == 'Z' { tz = true }
+                if k == 'n' { ns = true }
+            } }
+            kids[0] = cast_to(kids[0].clone(), t_str())?
+            return call(name, move kids, t_k(if tz { if ns { .TzNs } else { .TsTz } } else if ns { .TsNs } else { .Ts }))
+        }
+        "to_timestamp" => return call(name, cast_all(move kids, t_f64())?, t_k(.TsTz)),
+        // The days since 1970 are an INTEGER.
+        "make_date" if kids.len() == 1 && (first.k == .Huge || first.k == .Str || first.k == .Int && first.p.to_u64() + 1 - first.s.to_u64() > 32 && !(kids[0].literal && first.p <= 32)) => fail no_match(name, kids),
+        "make_date" => return call(name, cast_all(move kids, t_big())?, t_k(.Date)),
+        "make_time" => {
+            kids[2] = cast_to(kids[2].clone(), t_f64())?
+            kids[0] = cast_to(kids[0].clone(), t_big())?
+            kids[1] = cast_to(kids[1].clone(), t_big())?
+            return call(name, move kids, t_k(.Time))
+        }
+        "make_timestamp" => {
+            if n == 1 { return call("us_to_ts", cast_all(move kids, t_big())?, t_k(.Ts)) }
+            for i in 0..5u64 { kids[i] = cast_to(kids[i].clone(), t_big())? }
+            kids[5] = cast_to(kids[5].clone(), t_f64())?
+            return call(name, move kids, t_k(.Ts))
+        }
+        "timezone" => {
+            if n == 1 { fail no_match(name, kids) }
+            if kids[1].ty.k == .TsTz { return call(name, move kids, t_k(.Ts)) }
+            if kids[1].ty.k == .TimeTz { return call(name, move kids, t_k(.TimeTz)) }
+            if kids[0].ty.k == .Interval && kids[1].ty.is_ns() { fail no_match(name, kids) }
+            if kids[1].ty.k == .TzNs { return call(name, move kids, t_k(.TsNs)) }
+            if kids[1].ty.k == .TsNs || kids[1].ty.coarse() {
+                kids[1] = cast_to(kids[1].clone(), t_k(.TsNs))?
+                return call(name, move kids, t_k(.TzNs))
+            }
+            // Only a time with an offset can be moved by an interval, and beside NULL DuckDB takes the first of its forms.
+            if (first.k == .Interval || first.k == .Null) && (kids[1].ty.k == .Null || is_str_literal(kids[1])) {
+                kids[1] = cast_to(kids[1].clone(), t_k(.TimeTz))?
+                return call(name, move kids, t_k(.TimeTz))
+            }
+            kids[1] = cast_to(kids[1].clone(), t_k(.Ts))?
+            return call(name, move kids, t_k(.TsTz))
+        }
+        "age" => {
+            if n == 1 {
+                // Without a zone the day is the one in UTC, whatever the session's zone.
+                let day = typed(e_func(if first.k == .TsTz || first.k == .TzNs { "today" } else { "utc_today" }, []), t_k(.Date))
+                kids = [move day, kids[0].clone()]
+            }
+            let to = if kids[0].ty.k == .TsTz || kids[1].ty.k == .TsTz { t_k(.TsTz) } else { t_k(.Ts) }
+            return call(name, cast_all(move kids, to)?, t_k(.Interval))
+        }
+        "time_bucket" => {
+            if is_str_literal(kids[0]) { kids[0] = cast_to(kids[0].clone(), t_k(.Interval))? }
+            // The time and what its buckets are counted from become one type, and with the name of a zone an instant.
+            let to = kids[1].ty.clone()
+            let text = is_str_literal(kids[1])
+            if text { to = t_k(.Ts) }
+            if n > 2 {
+                let from = kids[2].ty.clone()
+                if from.k == .Str { if to.k == .Null || !is_str_literal(kids[2]) && (to.k == .Date || to.k == .Ts) { to = t_k(.TsTz) } } else if from.k == .Date || from.k == .Ts || from.k == .TsTz || from.k == .Time {
+                    if text || to.k == .Null || from.k == .TsTz || to.k == .Date && from.k == .Ts { to = t_k(from.k) }
+                }
+            }
+            kids[1] = cast_to(kids[1].clone(), to)?
+            let ty = kids[1].ty.clone()
+            if n > 2 && kids[2].ty.k != .Interval && !(ty.k == .TsTz && kids[2].ty.k == .Str && !is_time_text(kids[2])) { kids[2] = cast_to(kids[2].clone(), ty)? }
+            return call(name, move kids, ty)
+        }
+        "to_years" | "to_months" | "to_weeks" | "to_days" | "to_hours" | "to_minutes" | "to_seconds" | "to_milliseconds" | "to_microseconds" | "to_quarters" | "to_decades" => {
+            let ty = if name == "to_seconds" || name == "to_milliseconds" { t_f64() } else { t_big() }
+            return call(name, cast_all(move kids, ty)?, t_k(.Interval))
+        }
+        "list_value" => {
+            if n == 0 { return call(name, move kids, t_list(t_null())) }
+            let ty = unify_listed(kids)?
+            return call(name, cast_all(move kids, ty)?, t_list(ty.clone()))
+        }
+        // A list that Python gives, of values of any types. They become one as in DuckDB where no session is around: in UTC.
+        "given_list" => {
+            let ty = first.clone()
+            for k in kids { ty = forced(ty, k.ty) }
+            for i in 0..n { if !kids[i].ty.same(ty) { kids[i] = if kids[i].ty.k == .Null { cast_to(kids[i].clone(), ty)? } else { call("cast_in_utc", [kids[i].clone()], ty) } } }
+            return call("list_value", move kids, t_list(ty))
+        }
+        "array_value" => {
+            if n == 0 { fail bad_input("array_value requires at least one argument") }
+            // Unlike in a list, a number written in the query counts as the INTEGER it is.
+            let ty = first.clone()
+            for k in kids { ty = forced(ty, k.ty) }
+            let all = t_list(ty.clone())
+            all.fix = n.to_u32()
+            return call("list_value", cast_all(move kids, ty)?, all)
+        }
+        "row" => {
+            let ty = t_k(.Struct)
+            for i in 0..n {
+                ty.kids.push(kids[i].ty.clone())
+                ty.names.push("")
+            }
+            return call("struct_pack", move kids, ty)
+        }
+        "struct_pack" => {
+            let ty = t_k(.Struct)
+            if n == 0 { ty.s = 1 }
+            for k in kids {
+                ty.kids.push(k.ty.clone())
+                ty.names.push(if k.k == .Named { k.name.clone() } else if k.k == .Ref || k.k == .Col { k.alias.clone() } else { "" })
+            }
+            return call(name, move kids, ty)
+        }
+        "struct_extract" => {
+            if low(name0) == "struct_extract_at" && first.k == .Struct && kids[1].ty.is_integral() {
+                if !settled(kids[1]) { fail must_be_constant("entry", name0) }
+                // This one counts the fields of any struct.
+                let at = const_i64(kids[1])?
+                if at < 1 || at.to_u64() > first.kids.len() { fail bind_err("Key index $at for struct_extract out of range - expected an index between 1 and ${first.kids.len()}") }
+                let r = call("field", [kids[0].clone()], first.kids[at.to_u64() - 1])
+                r.idx = at.to_u64() - 1
+                return r
+            }
+            return bind_field(move kids)?
+        }
+        "range" | "generate_series" => {
+            if n == 3 && (first.is_temporal() || first.k == .Null && (kids[1].ty.is_temporal() || kids[2].ty.k == .Interval) || is_str_literal(kids[0]) && kids[2].ty.k != .Int) {
+                let two: Vec<Expr> = []
+                two.push(kids[0].clone())
+                two.push(kids[1].clone())
+                let ty = unify(two)?
+                if ty.k != .TsTz { ty = t_k(.Ts) }
+                kids[0] = cast_to(kids[0].clone(), ty)?
+                kids[1] = cast_to(kids[1].clone(), ty)?
+                kids[2] = cast_to(kids[2].clone(), t_k(.Interval))?
+                return call(name, move kids, t_list(ty.clone()))
+            }
+            if n == 1 {
+                kids.push(e_int(0))
+                kids.swap(0, 1)
+            }
+            return call(name, cast_all(move kids, t_big())?, t_list(t_big()))
+        }
+        _ => {}
+    }
+    if bind_extra(low(name), kids.clone())? is .Some(e) { return e.clone() }
+    if name.starts_with("json") || name == "->" || name == "->>" || name == "to_json" || name == "row_to_json" || name == "array_to_json" { return bind_json(name, move kids)? }
+    if name.starts_with("map") || name == "cardinality" { return bind_map(name, move kids)? }
+    if name.starts_with("list_") || name == "flatten" || name == "array_to_string" || name == "unnest" { return bind_list(name, move kids)? }
+    if sig_of(name0) is .Some(_) { fail Err { kind: "Not implemented", msg: "The function $name0 is not in Monodons" } }
+    fail Err { kind: "Catalog", msg: "Scalar Function with name $name0 does not exist!${did_you_mean(function_names(), name0)}" }
+}
+
+/// What an unsigned number becomes in arithmetic with signed ones.
+fn signed_of(t: Type) -> Type { if t.k != .Int || t.s == 1 { t.clone() } else if t.p == 64 { Type { k: .Huge, s: 1 } } else { t_big() } }
+
+/// The type integers of two kinds are added in. It is wider than what `common` finds for a list of them.
+fn sum_type(a: Type, b: Type) -> Option<Type> {
+    if a.k != .Int || b.k != .Int || a.s == b.s { return .None }
+    let (sg, un) = if a.s == 1 { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+    .Some(if sg.p > un.p { sg.clone() } else { signed_of(un) })
+}
+
+fn bind_round(name: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    if name.starts_with("round") { kids[0] = cast_to(kids[0].clone(), signed_of(kids[0].ty))? }
+    let t = kids[0].ty.clone()
+    if t.k == .Null { return all_null(if name == "floor" || name == "ceil" { t_f64() } else { t_big() }, kids) }
+    if t.k == .Str { t = t_f64(); kids[0] = cast_to(kids[0].clone(), t)? }
+    if name == "floor" || name == "ceil" {
+        if t.k == .Dec { return call(name, move kids, t_dec(t.p, 0)) }
+        if t.k == .Float { return call(name, move kids, t) }
+        return call(name, cast_all(move kids, t_f64())?, t_f64())
+    }
+    if kids.len() == 1 {
+        if t.k == .Dec { return call(name, move kids, t_dec(t.p, 0)) }
+        if t.is_integral() { return kids[0].clone() }
+        return call(name, move kids, t)
+    }
+    if t.k == .Dec && kids[1].ty.k == .Null { return whatever(e_null(), kids) }
+    kids[1] = cast_to(kids[1].clone(), t_big())?
+    if t.k == .Dec {
+        if !settled(kids[1]) { fail must_be_constant("precision", name) }
+        if !eval_const(kids[1])?.is_ok(0) { fail bind_err("The \"precision\" argument in function \"$name\" must not be NULL").placed(kids[1].at, kids[1].to) }
+        let d = const_i64(kids[1])?
+        if d >= t.s.to_i64() { return kids[0].clone() }
+        // 99 rounds to 100, which is a digit longer.
+        let more = name.starts_with("round") && t.s == 0 && d < 0 && t.p < 38 && t.p.to_i64() + d >= 0
+        return call(name, move kids, t_dec(if more { t.p + 1 } else { t.p }, if d < 0 { 0 } else { d.to_u8() }))
+    }
+    call(name, move kids, t)
+}
+
+/// `j[1]` and `j['key']`. Text that SQL casts to a number counts elements too, unless that is negative.
+fn json_at(move kids: Vec<Expr>) -> Expr fails { Err } {
+    let at = kids[1].clone()
+    if at.ty.k == .Null { return e_cast(e_null(), t_k(.Json)) }
+    if is_str_literal(at) {
+        let key = const_text(at)?
+        let soft = e_cast(at.clone(), t_big())
+        soft.k = .TryCast
+        let whole = eval_const(soft)?
+        at = if whole.is_ok(0) && whole.i[0] >= 0 { e_int(whole.i[0]) } else { e_str("$.\"$key\"") }
+    } else if at.ty.k == .Json { at = e_cast(move at, t_str()) } else if at.ty.k != .Str {
+        if !(at.ty.is_integral() || at.ty.k == .Bool || at.ty.k == .Dec || at.ty.k == .Float) { fail no_match("json_extract", kids) }
+        at = cast_to(move at, t_big())?
+    }
+    bind_fn("json_extract", [kids[0].clone(), move at])?
+}
+fn bind_field(move kids: Vec<Expr>) -> Expr fails { Err } {
+    let t = kids[0].ty.clone()
+    if t.k == .Null { return e_null() }
+    if !settled(kids[1]) { fail must_be_constant("entry", "array_extract") }
+    if t.k == .Struct && (kids[1].ty.k == .Null || kids[1].ty.k == .Str && (try eval_const(kids[1])) is .Ok(c) && !c.is_ok(0)) { return e_null() }
+    if t.k == .Json {
+        let key = const_text(kids[1])?
+        return bind_fn("json_extract", [kids[0].clone(), e_str("$.\"$key\"")])?
+    }
+    if t.k == .Map { return bind_fn("map_extract_value", move kids)? }
+    if t.k == .Null { return all_null(t, kids) }
+    if t.k != .Struct { fail bind_err("Cannot extract field ${show(kids[1])} from expression \"${show(kids[0])}\" because it is not a struct, union, map, json or geometry") }
+    let idx = t.kids.len()
+    if kids[1].ty.k == .Str {
+        let key = const_text(kids[1])?
+        for i in 0..t.names.len() { if eq_ci(t.names[i], key) { idx = i } }
+        if idx == t.kids.len() { fail Err { kind: "Binder", msg: "Could not find key \"${key.replace("\"", "\"\"")}\" in struct${suggest("\nCandidate Entries", t.names, key)}", to: NO_SPOT } }
+    } else {
+        if !unnamed(t) { fail bind_err("struct_extract with an integer key can only be used on unnamed structs, use a string key instead") }
+        let at = const_i64(kids[1])?
+        if at < 1 || at.to_u64() > t.kids.len() { fail bind_err("Struct index out of range") }
+        idx = at.to_u64() - 1
+    }
+    kids.truncate(1)
+    let r = call("field", move kids, t.kids[idx])
+    r.idx = idx
+    r
+}
+
+/// Refuses the parts that a time of day, a date or a span of time does not have.
+fn only_parts(said: str, t: Type) fails { Err } {
+    let u = unit_of(said)
+    let clock = match u { "hour" | "minute" | "second" | "millisecond" | "microsecond" | "epoch" => true, _ => u.starts_with("timezone") }
+    let lacks = match t.k {
+        .Time | .TimeNs | .TimeTz => !clock,
+        .Date => u.starts_with("timezone"),
+        .Interval => match u { "julian" | "dow" | "isodow" | "doy" | "week" | "isoyear" | "yearweek" | "era" => true, _ => u.starts_with("timezone") },
+        _ => false,
+    }
+    if lacks { fail unsupported("\"${kind_of_time(t)}\" units \"${if t.k == .Date { u } else { said }}\" not recognized") }
+}
+fn kind_of_time(t: Type) -> str { if t.k == .Date { "date" } else if t.k == .Interval { "interval" } else if t.k == .TimeTz { "time with time zone" } else { "time" } }
+/// What is wrong with a unit from the data that this kind of value does not have.
+fn no_such_part(said: str, t: Type) -> Err {
+    if u_named(said) is .None { return conv_err("extract specifier \"$said\" not recognized") }
+    let u = unit_of(said)
+    unsupported(if t.k == .Interval && u != "julian" && !u.starts_with("timezone") { "interval units \"${if u == "yearweek" { "week" } else { u }}\" not recognized" } else { "\"${kind_of_time(t)}\" units \"$u\" not recognized" })
+}
+/// `date_part` whose unit comes from the data: one branch for each unit that this kind of value has.
+fn part_by_name(kids: Vec<Expr>) -> Expr fails { Err } {
+    let r = e_of(.Case)
+    r.kids.push(bind_fn("or", [bind_fn("isnull", [kids[0].clone()])?, bind_fn("isnull", [kids[1].clone()])?])?)
+    r.kids.push(cast_to(e_null(), t_f64())?)
+    let name = bind_fn("lower", [kids[0].clone()])?
+    for (unit, names) in PART_NAMES {
+        let .Ok(v) = (try bind_fn("date_part", [e_str(unit), kids[1].clone()])) else { continue }
+        let any: Vec<Expr> = []
+        any.push(name.clone())
+        for x in std.text.split(names, " ") { any.push(e_str(x)) }
+        r.kids.push(bind_fn("in", move any)?)
+        r.kids.push(cast_to(v.clone(), t_f64())?)
+    }
+    r.kids.push(call("no_part", kids.clone(), t_f64()))
+    typed(move r, t_f64())
+}
+const PART_NAMES: [(str, str); 24] = [
+    ("year", "year years y yr yrs"), ("month", "month months mon mons"), ("day", "day days d dayofmonth"), ("week", "week weeks w weekofyear"), ("quarter", "quarter quarters"),
+    ("hour", "hour hours h hr hrs"), ("minute", "minute minutes m min mins"), ("second", "second seconds s sec secs"), ("millisecond", "millisecond milliseconds ms msec msecs msecond mseconds"),
+    ("microsecond", "microsecond microseconds us usec usecs usecond useconds"), ("decade", "decade decades dec decs"), ("century", "century centuries cent c"), ("millennium", "millennium millenniums millennia millenium mil mils"), ("dow", "dow dayofweek weekday"),
+    ("isodow", "isodow"), ("doy", "doy dayofyear"), ("isoyear", "isoyear"), ("yearweek", "yearweek"), ("epoch", "epoch"), ("era", "era"), ("julian", "julian"),
+    ("timezone", "timezone"), ("timezone_hour", "timezone_hour"), ("timezone_minute", "timezone_minute"),
+]
+/// The types of some values, in words.
+fn all_types(kids: Vec<Expr>) -> str {
+    let names: Vec<str> = []
+    for k in kids { names.push(k.ty.show()) }
+    let last = names.pop() ?? ""
+    "${std.text.join(names, ", ")} and $last"
+}
+/// Marks lists joined by `||`, where one that is null makes all of it null. The functions skip those.
+const STRICT: u64 = 9
+/// Lists end to end.
+fn joined_lists(move kids: Vec<Expr>) -> Expr fails { Err } {
+    for x in kids { if x.ty.k != .List && x.ty.k != .Null { fail bind_err("Cannot concatenate types ${all_types(kids)} - an explicit cast is required") } }
+    let ty = unify(kids)?
+    call("list_concat", cast_all(move kids, ty)?, ty)
+}
+
+/// Marks a slice written with brackets.
+const SLICED: u64 = 7
+/// Marks a `greatest` or `least` that compares intervals by months first, then days.
+const BY_PARTS: u64 = 13
+/// Whether an expression has one value that is known before the query runs.
+/// `regexp_extract` and `regexp_extract_all` with a name for each group.
+fn by_group(name: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    let ty = t_k(.Struct)
+    if !settled(kids[2]) { fail must_be_constant("name_list", name) }
+    let names = eval_const(kids[2])?
+    if kids[1].k != .Param && !settled(kids[1]) { fail bind_err("\"$name\" with LIST${if name == "regexp_extract" { " of group names" } else { "" }} requires a constant pattern") }
+    if !names.is_ok(0) || names.kids[0].n == 0 { fail bind_err("Group name list must be non-empty") }
+    for j in 0..names.kids[0].n {
+        if !names.kids[0].is_ok(j) { fail bind_err("NULL group name in $name") }
+        let one = names.kids[0].text(j)
+        if one == "" { fail bind_err("Empty group name in $name") }
+        if ty.names.find_index({ x => eq_ci(x, one) }) is .Some(_) { fail bind_err("Duplicate group name '$one' in $name") }
+        ty.names.push(one)
+        ty.kids.push(t_str())
+    }
+    if settled(kids[1]) {
+        let p = eval_const(cast_to(kids[1].clone(), t_str())?)?
+        if p.is_ok(0) {
+            let groups = rx_read(p.text(0), "", false)?.x.groups
+            if groups < ty.names.len() { fail bind_err("Not enough capturing groups ($groups) for provided names (${ty.names.len()})") }
+        }
+    }
+    let to: Vec<Expr> = []
+    to.push(cast_to(kids[0].clone(), t_str())?)
+    to.push(cast_to(kids[1].clone(), t_str())?)
+    if kids.len() > 3 { to.push(cast_to(kids[3].clone(), t_str())?) }
+    if name == "regexp_extract" { call("regexp_extract_struct", move to, ty) } else { call("regexp_extract_rows", move to, t_list(ty)) }
+}
+/// Whether a pattern has nothing in it but text.
+fn is_plain(p: [u8]) -> bool {
+    let odd: [u8] = "\\^$$.|?*+()[]{}"
+    for c in p { for x in odd { if c == x { return false } } }
+    true
+}
+/// The options of a regular expression, argument `opts`, must be right. A pattern that is wrong matters where there are rows:
+/// what is given back then is the complaint, in the place of an answer of type `ty`.
+fn bad_regex(name: str, kids: Vec<Expr>, opts: u64, ty: Type) -> Option<Expr> fails { Err } {
+    if kids.len() < 2 { return .None }
+    let how = ""
+    if kids.len() > opts {
+        if kids[opts].k == .Param { return .None }
+        if !settled(kids[opts]) { fail must_be_constant("options", name) }
+        let o = eval_const(cast_to(kids[opts].clone(), t_str())?)?
+        if !o.is_ok(0) { fail bad_input("Regex options field must not be NULL") }
+        how = o.text(0)
+        check_opts(name, how)?
+    }
+    if !settled(kids[1]) || kids[1].ty.k != .Str { return .None }
+    let .Ok(p) = (try eval_const(kids[1])) else { return .None }
+    if !p.is_ok(0) { return .None }
+    // Only what is asked of the library has to please it as well.
+    let why = try {
+        let x = rx_read(p.text(0), how, false)?
+        if name == "regexp_matches" || name == "regexp_full_match" || x.own() is .None { let _ = x.matcher(false)? }
+    }
+    if why is .Err(e) {
+        // With names for the groups the pattern has to be looked into right away.
+        if kids.len() > 2 && kids[2].ty.k == .List { fail bind_err("Pattern failed to parse: ${e.msg}") }
+        return .Some(cast_to(call("error", [e_str(e.msg)], t_null()), ty)?)
+    }
+    .None
+}
+fn settled(e: Expr) -> bool { e.k == .Const || same_for_all(e) && !facts(e).sub }
+/// The same where a subquery may work it out, once for all rows.
+fn same_for_all(e: Expr) -> bool {
+    let f = facts(e)
+    f.refs.len() == 0 && f.outers.len() == 0 && !f.volatile && !f.agg && !f.win && !of_lambda(e)
+}
+/// Whether an expression reads a lambda's variable. An outermost lambda within it reads its own.
+fn of_lambda(e: Expr) -> bool { if e.k == .Lambda { e.idx != 0 } else { e.k == .Var || e.kids.find_index({ x => of_lambda(x) }) is .Some(_) } }
+
+fn elem(t: Type) -> Type { if t.k == .List { t.kids[0].clone() } else { t_null() } }
+
+fn bind_list(name: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    if kids.len() == 0 { fail if name == "list_zip" { bind_err("Provide at least one argument to list_zip") } else { no_match(name, kids) } }
+    let t = kids[0].ty.clone()
+    let e = elem(t)
+    match name {
+        "unnest" => return call(name, move kids, e),
+        "list_extract" => {
+            if t.k == .Str || t.k == .Json {
+                kids[0] = cast_to(kids[0].clone(), t_str())?
+                kids[1] = cast_to(kids[1].clone(), t_big())?
+                kids.push(e_int(1))
+                return call("substr", ints_from(move kids, 1)?, t_str())
+            }
+            if t.k == .Struct { return bind_field(move kids)? }
+            if t.k == .Map { return bind_map("map_extract_value", move kids)? }
+            kids[1] = cast_to(kids[1].clone(), t_big())?
+            return call(name, move kids, e)
+        }
+        "list_slice" => {
+            let ends: u64 = 0
+            if kids[1].k == .Const && kids[1].name == "open" {
+                kids[1] = e_int(std.i64.MIN)
+                ends += 1
+            }
+            if kids[2].k == .Const && kids[2].name == "open" {
+                kids[2] = e_int(std.i64.MAX)
+                ends += 2
+            }
+            for i in 1..kids.len() { kids[i] = cast_to(kids[i].clone(), t_big())? }
+            if (t.k == .Str || t.k == .Blob) && kids.len() > 3 { fail unsupported("Slice with steps has not been implemented for string types, you can consider rewriting your query as follows:\n SELECT array_to_string((str_split(string, '')[begin:end:step], '');") }
+            if t.k == .Str || t.k == .Blob { return call("str_slice", move kids, t) }
+            let cut = call(name, move kids, t)
+            // Which ends are open, the first and the last: backwards they mean something else than the furthest numbers.
+            cut.idx = ends
+            return cut
+        }
+        "list_contains" | "list_position" | "list_any" => {
+            // Beside JSON, other values become JSON and are compared by how they are written.
+            let ty = if e.k == .Null || kids[1].ty.k == .Json && e.k != .Str { kids[1].ty.clone() } else if e.k == .Json { e.clone() } else if e.k == .Dec && kids[1].ty.k == .Dec { common(e, kids[1].ty) ?? e.clone() } else { compare_type(e_ref(0, e), kids[1], .Order)? }
+            kids[0] = cast_to(kids[0].clone(), t_list(ty.clone()))?
+            kids[1] = cast_to(kids[1].clone(), ty)?
+            return call(name, move kids, if name == "list_position" { t_i32() } else { t_bool() })
+        }
+        "list_has_any" | "list_has_all" | "list_intersect" => {
+            let ty = unify(kids)?
+            kids = cast_all(move kids, ty)?
+            if name != "list_intersect" { return call(name, move kids, t_bool()) }
+            return unless_null(kids, 1, cast_to(bind_fn("list_value", [])?, ty)?, call(name, kids.clone(), ty))?
+        }
+        "list_concat" => {
+            let ty = unify(kids)?
+            if ty.k == .Null { return all_null(ty, kids) }
+            return call(name, cast_all(move kids, ty)?, ty)
+        }
+        "list_push_front" => return bind_fn("list_prepend", [kids[1].clone(), kids[0].clone()])?,
+        "list_append" | "list_prepend" => {
+            if name == "list_prepend" { kids.swap(0, 1); e = elem(kids[0].ty) }
+            let ty = if common(e, kids[1].ty) is .Some(c) { c.clone() } else { fail no_match(name, kids) }
+            kids[0] = cast_to(kids[0].clone(), t_list(ty.clone()))?
+            kids[1] = cast_to(kids[1].clone(), ty)?
+            return call(name, move kids, t_list(ty.clone()))
+        }
+        "list_pop_back" => return bind_fn("list_slice", [kids[0].clone(), e_int(1), arith("-", [bind_fn("len", [kids[0].clone()])?, e_int(1)])?])?,
+        "list_pop_front" => return bind_fn("list_slice", [kids[0].clone(), e_int(2), cast_to(e_int(std.i64.MAX), t_big())?])?,
+        "list_select" | "list_where" if t.k != .List && t.k != .Null => fail no_match(name, kids),
+        "list_select" => {
+            kids[1] = cast_to(kids[1].clone(), t_list(t_big()))?
+            return call(name, move kids, t)
+        }
+        "list_where" => {
+            kids[1] = cast_to(kids[1].clone(), t_list(t_bool()))?
+            return call(name, move kids, t)
+        }
+        "list_resize" => {
+            kids[1] = cast_to(kids[1].clone(), t_big())?
+            if t.k == .Null { return all_null(t, kids) }
+            if e.k == .Null && kids.len() > 2 && kids[2].ty.k != .Null { fail conv_err("Unimplemented type for cast (${kids[2].ty.show()} -> \"NULL\")") }
+            if kids.len() > 2 { kids[2] = cast_to(kids[2].clone(), e)? }
+            return call(name, move kids, t)
+        }
+        "list_distinct" | "list_sort" | "list_reverse_sort" | "list_reverse" => return call(name, move kids, t),
+        "list_unique" => return call(name, move kids, t_uint(64)),
+        "flatten" => return call(name, move kids, if e.k == .Null { t.clone() } else { e.clone() }),
+        "array_to_string" => {
+            kids[0] = cast_to(kids[0].clone(), t_list(t_str()))?
+            if kids.len() == 1 { kids.push(e_str(",")) } else if kids[1].ty.k == .Null || settled(kids[1]) && (try eval_const(kids[1])) is .Ok(c) && !c.is_ok(0) { kids[1] = e_str(",") }
+            kids[1] = cast_to(kids[1].clone(), t_str())?
+            return call(name, move kids, t_str())
+        }
+        "list_string_agg" => return bind_fn("list_aggregate", [cast_to(kids[0].clone(), t_list(t_str()))?, e_str("string_agg"), e_str(",")])?,
+        "list_zip" => {
+            let n = kids.len()
+            let row = t_k(.Struct)
+            for i in 0..n {
+                if i > 0 && i + 1 == n && kids[i].ty.k == .Bool { continue }
+                if kids[i].ty.k != .List && kids[i].ty.k != .Null { fail bind_err("Parameter type needs to be List") }
+                row.kids.push(if kids[i].ty.k == .List { kids[i].ty.kids[0].clone() } else { t_null() })
+                row.names.push("")
+            }
+            return call(name, move kids, t_list(row))
+        }
+        _ => {}
+    }
+    // The rest are aggregates over a list's elements.
+    let tail: str = name[5..name.len()]
+    if t.k == .Null { return all_null(t, kids) }
+    if name == "list_aggregate" && kids.len() > 1 && !settled(kids[1]) { fail must_be_constant("function_name", "list_aggregate") }
+    let agg = if name == "list_aggregate" { low(const_text(kids[1])?) } else { tail.clone() }
+    if !is_agg(agg) { fail Err { kind: "Catalog", msg: "Scalar Function with name $name does not exist!" } }
+    let args: Vec<Expr> = []
+    args.push(e_ref(0, e))
+    if name == "list_aggregate" { for i in 2..kids.len() { args.push(kids[i].clone()) } } else { for i in 1..kids.len() { args.push(kids[i].clone()) } }
+    if (agg == "string_agg" || agg == "group_concat" || agg == "listagg") && args.len() == 2 && settled(args[1]) && !Col.is_ok(eval_const(args[1])?, 0) { args[1] = e_str(",") }
+    let .Ok(fit) = (try check_call(agg, move args)) else { fail bind_err("No matching aggregate function") }
+    let a = bind_agg(agg, move fit)?
+    for i in 1..a.kids.len() {
+        if !settled(a.kids[i]) { fail bad_input("Aggregate function ${show(a)} is not supported for list_aggr: extra arguments must be constant") }
+    }
+    let ty = a.ty.clone()
+    let out: Vec<Expr> = []
+    out.push(kids[0].clone())
+    let r = call("list_agg", move out, ty)
+    let x = Ext {}
+    x.each.push(move a)
+    r.x.push(move x)
+    r
+}
+
+fn bind_map(name: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    let n = kids.len()
+    if name == "map" {
+        let ty = t_k(.Map)
+        if n == 0 { ty.kids.push(t_null()); ty.kids.push(t_null()) } else {
+            for k in kids { if k.ty.k != .List && k.ty.k != .Null { fail no_match(name, kids) } }
+            ty.kids.push(elem(kids[0].ty))
+            ty.kids.push(elem(kids[1].ty))
+        }
+        return call(name, move kids, ty)
+    }
+    if name == "map_concat" && n < 2 { fail Err { kind: "Invalid Input", msg: "The provided amount of arguments is incorrect, please provide 2 or more maps" } }
+    if name == "map_concat" {
+        let some: Vec<Expr> = []
+        for k in kids { if k.ty.k != .Null { some.push(k.clone()) } }
+        if some.len() == 0 { return all_null(t_null(), kids) }
+        let ty = some[0].ty.clone()
+        for k in some { if k.ty.k == .Map && ty.k == .Map && ty.kids[0].k == .Null { ty = k.ty.clone() } }
+        let maps: Vec<Expr> = []
+        for k in some {
+            if k.ty.k != .Map { fail no_match(name, some) }
+            if !k.ty.same(ty) && k.ty.kids[0].k != .Null { fail Err { kind: "Invalid Input", msg: "'value' type of map differs between arguments, expected '${ty.show()}', found '${k.ty.show()}' instead" } }
+            maps.push(cast_to(k.clone(), ty)?)
+        }
+        return call(name, move maps, ty)
+    }
+    if n == 0 { fail Err { kind: "Catalog", msg: "Scalar Function with name $name does not exist!" } }
+    let t = kids[0].ty.clone()
+    if name == "map_from_entries" && elem(t).k != .Struct {
+        let ty = t_k(.Map)
+        ty.kids.push(t_null())
+        ty.kids.push(t_null())
+        if elem(t).k != .Null { fail no_match(name, kids) }
+        return bind_fn("if", [bind_fn("isnull", [kids[0].clone()])?, e_null(), call("map", [], ty)])?
+    }
+    if name == "map_from_entries" {
+        let ty = t_k(.Map)
+        ty.kids.push(t.kids[0].kids[0].clone())
+        ty.kids.push(t.kids[0].kids[1].clone())
+        return call(name, move kids, ty)
+    }
+    if t.k == .Null { return all_null(if name == "map_keys" || name == "map_values" || name == "map_extract" { t_list(t) } else { t }, kids) }
+    if t.k != .Map { fail no_match(name, kids) }
+    match name {
+        "map_keys" => call(name, move kids, t_list(t.kids[0].clone())),
+        "map_values" => call(name, move kids, t_list(t.kids[1].clone())),
+        "map_entries" => call(name, move kids, t_list(child_type(t))),
+        "cardinality" => call("list_len", move kids, t_uint(64)),
+        "map_contains" | "map_extract_value" | "map_extract" => {
+            // Nothing can be told to be in a map of nothing.
+            if t.kids[0].k == .Null && kids[1].ty.k != .Null { kids[0] = cast_to(kids[0].clone(), Type { k: .Map, kids: [if is_str_literal(kids[1]) { t_str() } else { kids[1].ty.clone() }, t.kids[1].clone()] })? } else if is_str_literal(kids[1]) || kids[1].ty.k == .Null || is_int_literal(kids[1]) && t.kids[0].k == .Int && int_fits(kids[1].lit[0].i[0], t.kids[0]) { kids[1] = cast_to(kids[1].clone(), t.kids[0])? } else {
+                // The keys are compared as what both sides have in common.
+                let as = common(t.kids[0], kids[1].ty)
+                let .Some(key) = as else { fail bind_err("Cannot deduce template type 'K' in function: '$name(MAP(K, V), K) -> ${if name == "map_contains" { "BOOLEAN" } else if name == "map_extract" { "V[]" } else { "V" }}'") }
+                if t.kids[0].k == .Blob && kids[1].ty.k == .Str || t.kids[0].k == .Str && kids[1].ty.k == .Blob { fail no_match(name, kids) }
+                if !key.same(t.kids[0]) {
+                    t.kids[0] = key.clone()
+                    kids[0] = cast_to(kids[0].clone(), t)?
+                }
+                kids[1] = cast_to(kids[1].clone(), key)?
+            }
+            if name == "map_extract" {
+                let ty = t_list(t.kids[1].clone())
+                return unless_null(kids, 1, cast_to(bind_fn("list_value", [])?, ty)?, call(name, kids.clone(), ty))?
+            }
+            call(name, move kids, if name == "map_contains" { t_bool() } else { t.kids[1].clone() })
+        }
+        _ => fail Err { kind: "Catalog", msg: "Scalar Function with name $name does not exist!" },
+    }
+}
+
+fn bind_json(name: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    let j = t_k(.Json)
+    match name {
+        "->" | "->>" | "json_extract" | "json_extract_string" => {
+            let text = name == "->>" || name == "json_extract_string"
+            let ty = if text { t_str() } else { j }
+            if kids[0].literal && kids[0].ty.is_integral() { fail no_match(name, kids) }
+            if kids[1].ty.k == .Enum { kids[1] = cast_to(kids[1].clone(), t_str())? }
+            let list = kids[1].ty.k == .List && (kids[1].ty.kids[0].k == .Str || kids[1].ty.kids[0].k == .Null)
+            if kids[1].ty.phys() != .S && !kids[1].ty.is_integral() && !list && kids[1].ty.k != .Null { fail no_match(name, kids) }
+            // The operators see a BLOB as JSON sees one, which is as a text.
+            if kids[0].ty.k == .Blob && !name.starts_with("json") || kids[0].ty.k == .Uuid || kids[0].ty.k == .Bit { kids[0] = call("to_json", [kids[0].clone()], j) }
+            if kids[0].ty.phys() != .S && kids[0].ty.k != .Null { kids[0] = cast_to(kids[0].clone(), j)? }
+            let none = is_null(kids[1])
+            if kids[1].ty.is_integral() { kids[1] = cast_to(kids[1].clone(), t_big())? }
+            ty = path_type(name, kids[1], ty)?
+            if none { return all_null(ty, kids) }
+            call(if text { "json_extract_string" } else { "json_extract" }, move kids, ty)
+        }
+        "to_json" | "row_to_json" | "array_to_json" if kids.len() != 1 => fail bind_err("$name() takes exactly one argument"),
+        "row_to_json" if kids[0].ty.k == .Struct && unnamed(kids[0].ty) => fail bind_err("row_to_json() argument type must be STRUCT"),
+        "row_to_json" if kids[0].ty.k != .Struct && kids[0].ty.k != .Null => fail bind_err("row_to_json() argument type must be STRUCT"),
+        "array_to_json" if kids[0].ty.k != .List && kids[0].ty.k != .Null => fail bind_err("array_to_json() argument type must be LIST or ARRAY"),
+        "to_json" | "row_to_json" | "array_to_json" => call("to_json", move kids, j),
+        "json_object" if kids.len() % 2 == 1 => fail bind_err("json_object() requires an even number of arguments"),
+        "json_object" | "json_array" => {
+            if name == "json_object" { for i in 0..kids.len() / 2 {
+                let k = kids[2 * i]
+                if k.ty.k != .Str { fail bind_err("json_object() keys must be VARCHAR, add an explicit cast to argument \"${show(k)}\"") }
+            } }
+            call(name, move kids, j)
+        }
+        "json_transform" | "json_transform_strict" => {
+            if !settled(kids[1]) { fail must_be_constant("structure", if name == "json_transform" { "from_json" } else { "from_json_strict" }) }
+            if no_value(kids[0]) || settled(kids[0]) && (try eval_const(kids[0])) is .Ok(x) && !x.is_ok(0) { return typed_null(t_null()) }
+            if kids[1].ty.k == .Null { return e_null() }
+            let spec = const_text(kids[1])?
+            let ty = json_spec_type(spec)?
+            if has_bit(ty) { fail no_json_bits() }
+            kids.truncate(1)
+            call(name, move kids, ty)
+        }
+        "json_valid" => call(name, move kids, t_bool()),
+        "json" => {
+            // Read again as JSON, a decimal is a double.
+            if kids[0].ty.k == .Dec && kids[0].ty.s > 0 { kids[0] = cast_to(kids[0].clone(), t_f64())? }
+            if kids[0].ty.k == .Null { return cast_to(kids[0].clone(), j)? }
+            if kids[0].ty.k != .Str && kids[0].ty.k != .Json { return cast_to(kids[0].clone(), j)? }
+            call(name, move kids, j)
+        }
+        _ => fail Err { kind: "Catalog", msg: "Scalar Function with name $name does not exist!" },
+    }
+}
+
+const WITHIN: u64 = 9
+/// Written with a sign that stands for a function: `@x`, `x ^ y`.
+const SIGN: u64 = 12
+/// The same with its sides the other way round.
+const TURNED: u64 = 13
+/// An `isnotnull` that need not be tested, see `hint_on`.
+const HINT: u64 = 14
+/// In front of a name that is an operator's here and was called: `"and"(a, b)`, which only a macro can have.
+const CALLED: str = "\x01"
+fn called_name(name: str) -> str { if name.starts_with(CALLED) { name[1..].clone() } else { name.clone() } }
+fn is_operator(name: str) -> bool {
+    match name { "and" | "or" | "not" | "in" | "between" | "isnull" | "isnotnull" | "collate" | "coalesce" | "try" | "is_same" | "is_distinct" | "bit_not" | "#" | "grouping" | "grouping_id" => true, _ => false }
+}
+/// Whether `name(…)` is the operator all the same, unless the name stands in quotes.
+fn is_said(name: str) -> bool { name == "coalesce" || name == "grouping" || name == "grouping_id" }
+/// The same shares, counted from the largest value.
+fn from_top(move share: Expr) -> Expr fails { Err } {
+    if !settled(share) || share.ty.k == .Null { return share }
+    let many = share.ty.k == .List
+    let c = eval_const(cast_to(share.clone(), if many { t_list(t_f64()) } else { t_f64() })?)?
+    if !c.is_ok(0) { return share }
+    let all: Vec<Expr> = []
+    for f in if many { c.kids[0].f.clone() } else { c.f.clone() } { all.push(e_const_f(if f == 0.0 { -1e-300 } else { 0.0 - f })) }
+    if many { bind_fn("list_value", move all)? } else { all[0].clone() }
+}
+fn check_percentile(share: Expr) fails { Err } {
+    if !settled(share) || share.ty.k == .Null { return }
+    let many = share.ty.k == .List
+    let c = eval_const(cast_to(share.clone(), if many { t_list(t_f64()) } else { t_f64() })?)?
+    for f in if many { c.kids[0].f.clone() } else { c.f.clone() } { if !(f >= 0.0 && f <= 1.0) { fail bind_err("PERCENTILEs can only take parameters in the range [0, 1]") } }
+}
+/// The share, or shares, that a quantile is asked for: known beforehand and within bounds, below zero counting from the top.
+fn check_share(name: str, mut kids: Vec<Expr>) fails { Err } {
+    if kids.len() < 2 { fail bind_err("QUANTILE requires a range argument between [0, 1]") }
+    if !settled(kids[1]) { fail must_be_constant("quantile", name) }
+    if kids[1].ty.k == .Null { fail bind_err("The \"quantile\" argument in function \"$name\" must not be NULL") }
+    let c = eval_const(cast_to(kids[1].clone(), if kids[1].ty.k == .List { t_list(t_f64()) } else { t_f64() })?)?
+    if !c.is_ok(0) { fail bind_err("The \"quantile\" argument in function \"$name\" must not be NULL") }
+    let many = c.ty.k == .List
+    if many { for i in 0..c.kids[0].n { if !c.kids[0].is_ok(i) { fail bind_err("${if name == "approx_quantile" { "APPROXIMATE QUANTILE" } else { "QUANTILE" }} parameter cannot be NULL") } } }
+    let fs = if many { c.kids[0].f.clone() } else { c.f.clone() }
+    let up = false
+    let down = false
+    for f in fs {
+        if !(f >= -1.0 && f <= 1.0) { fail bind_err("QUANTILE can only take parameters in the range [-1, 1]") }
+        // A zero with a sign counts from the top as well.
+        if f < 0.0 || f == 0.0 && 1.0 / f < 0.0 { down = true } else if f > 0.0 { up = true }
+    }
+    if up && down { fail bind_err("QUANTILE parameters must have consistent signs") }
+    // Next to ones from the top, zero is the very top.
+    if !down || !fs.contains(0.0) { return }
+    if !many {
+        kids[1] = e_const_f(-1e-300)
+        return
+    }
+    let all: Vec<Expr> = []
+    for f in fs { all.push(e_const_f(if f == 0.0 { -1e-300 } else { f })) }
+    kids[1] = bind_fn("list_value", move all)?
+}
+
+/// Resolves an aggregate, or a window function, over bound arguments.
+pub fn bind_agg(name0: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    if kids.find_index({ k => k.ty.picky() }) is .Some(_) { if bind_picky_agg(name0, kids)? is .Some(e) { return e.clone() } }
+    let name = match name0 {
+        "mean" => "avg",
+        "group_concat" | "listagg" => "string_agg",
+        "array_agg" => "list",
+        "countif" => "count_if",
+        "max_by" | "argmax" => "arg_max",
+        "min_by" | "argmin" => "arg_min",
+        "arbitrary" => "first",
+        "stddev" => "stddev_samp",
+        "variance" => "var_samp",
+        "quantile" => "quantile_disc",
+        "kahan_sum" | "sumkahan" => "fsum",
+        "sum_no_overflow" => "sum",
+        "regr_avgx" | "regr_avgy" | "regr_sxx" | "regr_syy" | "regr_sxy" => name0.clone(),
+        "favg" => name0.clone(),
+        "grouping_id" => "grouping",
+        _ => name0.clone(),
+    }
+    // Between two times of these types lies one of the same type, but for a timestamp's `quantile_cont`.
+    if name == "quantile_cont" && kids.len() > 0 && kids[0].ty.k == .TsNs { kids[0] = cast_to(kids[0].clone(), t_k(.Ts))? }
+    let n = kids.len()
+    let t = if n > 0 { kids[0].ty.clone() } else { t_null() }
+    let huge = Type { k: .Huge, s: 1 }
+    match name {
+        "regr_count" => call(name, cast_all(move kids, t_f64())?, t_uint(32)),
+        "fsum" | "favg" | "kurtosis" | "kurtosis_pop" | "skewness" | "sem" | "regr_avgx" | "regr_avgy" | "regr_sxx" | "regr_syy" | "regr_sxy" => call(name, cast_all(move kids, t_f64())?, t_f64()),
+        "entropy" => call(name, move kids, t_f64()),
+        "decimal_average" => {
+            if !is_exact(t) && t.k != .Null { fail no_match(name, kids) }
+            if t.k != .Dec { fail bad_input("decimal_average requires a DECIMAL argument, got ${if t.k == .Null { "\"NULL\"" } else { t.show() }} — cast the input explicitly, e.g. col::DECIMAL(18,2)") }
+            call(name, move kids, t)
+        }
+        "lttb" => {
+            if is_str_literal(kids[0]) || is_str_literal(kids[1]) { fail unclear(name, kids) }
+            if !settled(kids[2]) { fail bind_err("lttb: the number of points (third argument) must be a constant") }
+            let v = eval_const(cast_to(kids[2].clone(), t_big())?)?
+            if !v.is_ok(0) { fail bind_err("lttb: the number of points must not be NULL") }
+            if v.i[0] < 2 { fail bind_err("lttb: the number of points must be at least 2") }
+            let to = t_k(.Struct)
+            for i in 0..2u64 {
+                let k = kids[i].ty.clone()
+                // Any other number becomes a DOUBLE, and a day a moment in nanoseconds.
+                let own = k.k == .Float || i == 0 && (k.k == .Ts || k.k == .TsTz || k.k == .TsNs || k.k == .TzNs)
+                let ty = if own { k } else if k.k == .Date { t_k(.TsNs) } else { t_f64() }
+                kids[i] = cast_to(kids[i].clone(), ty)?
+                to.kids.push(ty.clone())
+                to.names.push(if i == 0 { "x" } else { "y" })
+            }
+            kids[2] = e_const(move v)
+            call(name, move kids, t_list(move to))
+        }
+        "mad" => {
+            let ty = if t.k == .Dec || t.k == .Float { t.clone() } else if t.is_temporal() || t.k == .Time || t.k == .TsNs { t_k(.Interval) } else { t_f64() }
+            if t.k == .Str { fail no_match(name, kids) }
+            // DuckDB takes the numbers these are kept as for times, and answers with centuries.
+            if t.k == .TimeTz { fail unsupported("mad of TIME WITH TIME ZONE") }
+            if ty.k == .Interval {
+                // The middle one is worked out to the microsecond, whatever the unit.
+                if t.k == .Date || t.k == .TsNs || t.coarse() { kids[0] = cast_to(kids[0].clone(), t_k(.Ts))? }
+            } else { kids[0] = cast_to(kids[0].clone(), ty)? }
+            call(name, move kids, ty)
+        }
+        "approx_top_k" => {
+            if !settled(kids[1]) { fail must_be_constant("k", name) }
+            kids[1] = cast_to(kids[1].clone(), t_big())?
+            let k = eval_const(kids[1])?
+            if !k.is_ok(0) || k.i[0] <= 0 { fail Err { kind: "Invalid Input", msg: "Invalid input for approx_top_k: k value must be > 0" } }
+            if k.i[0] >= 1000000 { fail Err { kind: "Invalid Input", msg: "Invalid input for approx_top_k: k value must be < 1000000" } }
+            call(name, move kids, t_list(t.clone()))
+        }
+        "arg_max_null" | "arg_min_null" => call(name, move kids, t),
+        "count" | "count_star" | "approx_count_distinct" | "grouping" | "row_number" | "rank" | "dense_rank" => call(name, move kids, t_big()),
+        "ntile" if !counts(kids[0]) => fail no_match(name, kids),
+        "ntile" => call(name, cast_all(move kids, t_big())?, t_big()),
+        "percent_rank" | "cume_dist" => call(name, move kids, t_f64()),
+        // The number of rows that hold, or null when none says either way.
+        "count_if" => bind_agg("sum", cast_all(move kids, t_bool())?)?,
+        "sum" => {
+            if t.k == .Interval { return call(name, move kids, t) }
+            if t.k == .Str { fail no_match(name, kids) }
+            if t.k == .Bool || t.k == .Null { return call(name, cast_all(move kids, t_i32())?, huge) }
+            let ty = if t.k == .Float { t_f64() } else if t.k == .Dec { t_dec(38, t.s) } else { huge }
+            if t.k == .Float { return call(name, cast_all(move kids, t_f64())?, ty) }
+            call(name, move kids, ty)
+        }
+        "avg" => {
+            if t.is_ns() { return call(name, move kids, t) }
+            // Dates and coarser timestamps have a mean in nanoseconds.
+            if t.coarse() || t.k == .Date { return call(name, cast_all(move kids, t_k(.TsNs))?, t_k(.TsNs)) }
+            if t.is_temporal() { return call(name, cast_all(move kids, if t.k == .TsTz { t } else { t_k(.Ts) })?, if t.k == .TsTz { t } else { t_k(.Ts) }) }
+            if t.k == .TimeTz { return call(name, [call("day_in_utc", move kids, t_k(.Time))], t) }
+            if t.k == .Interval || t.k == .Time { return call(name, move kids, t) }
+            if t.k == .Str { fail no_match(name, kids) }
+            if t.k == .Bool || t.k == .Null { return call(name, cast_all(move kids, t_i32())?, t_f64()) }
+            call(name, move kids, t_f64())
+        }
+        "min" | "max" => {
+            if n == 2 { return call(name, move kids, t_list(t.clone())) }
+            call(name, move kids, t)
+        }
+        "first" | "last" | "any_value" | "mode" | "first_value" | "last_value" => call(name, move kids, t),
+        "nth_value" => {
+            if !counts(kids[1]) { fail no_match(name, kids) }
+            kids[1] = cast_to(kids[1].clone(), t_big())?
+            call(name, move kids, t)
+        }
+        "arg_max" | "arg_min" | "arg_max_nulls_last" | "arg_min_nulls_last" => {
+            if n == 2 && !name.ends_with("last") { return call(name, move kids, t) }
+            if n == 3 { kids[2] = cast_to(kids[2].clone(), t_big())? }
+            call(if name.ends_with("last") { name } else { "${name}_n" }, move kids, if n == 3 { t_list(t.clone()) } else { t })
+        }
+        "lag" | "lead" => {
+            if n > 3 || n > 1 && !counts(kids[1]) { fail no_match(name, kids) }
+            if n > 1 { kids[1] = cast_to(kids[1].clone(), t_big())? }
+            if n > 2 { kids[2] = cast_to(kids[2].clone(), t)? }
+            call(name, move kids, t)
+        }
+        // DuckDB compares the bytes here, and the bits everywhere else.
+        "median" | "quantile_disc" if has_bit(t) => {
+            if name == "median" { kids.push(e_const_f(0.5)) } else { check_share(name0, mut kids)? }
+            let many = kids[1].ty.k == .List
+            call("quantile_disc", [raw_expr(kids[0]), cast_to(kids[1].clone(), if many { t_list(t_f64()) } else { t_f64() })?], if many { t_list(t.clone()) } else { t })
+        }
+        "bitstring_agg" => bind_bit_agg(kids)?,
+        "median" if t.k == .UHuge => bind_agg(name, cast_all(move kids, t_f64())?)?,
+        "median" if !t.is_num() && !t.is_temporal() && !t.is_ns() && t.k != .Interval && t.k != .Null && !t.is_clock() => {
+            kids.push(e_const_f(0.5))
+            call("quantile_disc", move kids, t)
+        }
+        "median" | "quantile_cont" | "quantile_disc" => {
+            if name == "median" { kids.push(e_const_f(0.5)) } else { check_share(name0, mut kids)? }
+            if t.k == .TimeNs && name == "quantile_cont" { fail no_match(name, kids) }
+            let one = if name == "quantile_disc" || t.k == .Dec || t.k == .Float || t.is_clock() || t.is_ns() || t.coarse() && name == "median" { t.clone() } else if t.is_temporal() { if t.k == .TsTz { t.clone() } else { t_k(.Ts) } } else if t.k == .Interval { t.clone() } else { t_f64() }
+            if t.k == .Str && name != "quantile_disc" { fail no_match(name, kids) }
+            kids[0] = cast_to(kids[0].clone(), one)?
+            let many = kids[1].ty.k == .List
+            kids[1] = cast_to(kids[1].clone(), if many { t_list(t_f64()) } else { t_f64() })?
+            call(if name == "median" && t.k != .TimeNs { "quantile_cont" } else if name == "median" { "quantile_disc" } else { name }, move kids, if many { t_list(one.clone()) } else { one })
+        }
+        "reservoir_quantile" => {
+            // DuckDB takes it from a sample of 8,192 values, or of as many as asked for; here it always comes from all of them.
+            if n > 2 {
+                if !settled(kids[2]) { fail must_be_constant("sample_size", name) }
+                let size = eval_const(cast_to(kids[2].clone(), t_i32())?)?
+                if !size.is_ok(0) || size.i[size.at(0)] <= 0 { fail bind_err("Size of the RESERVOIR_QUANTILE sample must be bigger than 0") }
+            }
+            if n == 1 { kids.push(e_const_f(0.5)) }
+            check_share(name, mut kids)?
+            let many = kids[1].ty.k == .List
+            let one = if t.k == .Null { t_big() } else if t.k == .Int && t.s == 0 { if t.p == 64 { huge } else { t_big() } } else { t.clone() }
+            let share = cast_to(kids[1].clone(), if many { t_list(t_f64()) } else { t_f64() })?
+            let c = eval_const(share.clone())?
+            for f in if many { c.kids[0].f.clone() } else { c.f.clone() } { if f < 0.0 { fail bind_err("RESERVOIR_QUANTILE can only take parameters in the range [0, 1]") } }
+            call(name, [cast_to(kids[0].clone(), one)?, share], if many { t_list(one.clone()) } else { one })
+        }
+        "approx_quantile" => {
+            check_share(name, mut kids)?
+            let many = kids[1].ty.k == .List
+            kids[1] = cast_to(kids[1].clone(), if many { t_list(t_f64()) } else { t_f64() })?
+            let c = eval_const(kids[1].clone())?
+            for f in if many { c.kids[0].f.clone() } else { c.f.clone() } { if f < 0.0 { fail bind_err("APPROXIMATE QUANTILE can only take parameters in range [0, 1]") } }
+            let one = match t.k {
+                .Null => t_big(),
+                .Int if t.s == 0 || t.p == 8 => if t.p == 64 { huge } else if t.s != 0 && many { t } else { t_big() },
+                .Int | .Huge | .Dec | .Date | .Time | .Ts | .TsTz => t.clone(),
+                .Float => if many { t.clone() } else { t_f64() },
+                .TimeTz => t.clone(),
+                .TimeNs | .TzNs if !many => t.clone(),
+                .TsNs => if many { t_k(.Ts) } else { t.clone() },
+                _ => fail no_match(name, kids),
+            }
+            if t.coarse() { one = if many { t_k(.Ts) } else { t_k(.TsNs) } }
+            // DuckDB reckons with the digits of a decimal, whatever the point is.
+            if one.is_num() && t.k != .Dec {
+                kids[0] = cast_to(kids[0].clone(), t_f64())?
+                // Values that are no numbers do not count.
+                if t.k == .Float { kids[0] = bind_fn("if", [bind_fn("isfinite", [kids[0].clone()])?, kids[0].clone(), typed_null(t_f64())])? }
+            } else if t.k == .TimeTz { kids[0] = call("time_far_east", [kids[0].clone()], t_k(.Time)) } else { kids[0] = cast_to(kids[0].clone(), one)? }
+            call(name, move kids, if many { t_list(one.clone()) } else { one })
+        }
+        "stddev_samp" | "stddev_pop" | "var_samp" | "var_pop" | "regr_slope" | "regr_intercept" | "regr_r2" | "corr" | "covar_pop" | "covar_samp" | "product" => call(name, cast_all(move kids, t_f64())?, t_f64()),
+        "string_agg" => {
+            if n > 1 && kids[1].k != .Param && !settled(kids[1]) { fail must_be_constant("arg", name0) }
+            if kids.len() > 1 && (kids[1].ty.k == .Null || kids[1].k != .Param && (try eval_const(kids[1])) is .Ok(c) && !c.is_ok(0)) { kids[0] = cast_to(e_null(), t_str())? }
+            if n == 1 { kids.push(e_str(",")) }
+            call(name, cast_all(move kids, t_str())?, t_str())
+        }
+        "list" => call(name, move kids, t_list(t.clone())),
+        "bool_or" | "bool_and" => call(name, cast_all(move kids, t_bool())?, t_bool()),
+        "bit_or" | "bit_and" | "bit_xor" if is_str_literal(kids[0]) => fail bind_err("Could not choose a best candidate function for the function call \"$name(STRING_LITERAL)\". In order to select one, please add explicit type casts."),
+        "bit_or" | "bit_and" | "bit_xor" if t.k == .Null => call(name, cast_all(move kids, t_big())?, t_big()),
+        "bit_or" | "bit_and" | "bit_xor" => call(name, move kids, t),
+        "histogram" | "histogram_exact" => {
+            let ty = t_k(.Map)
+            if n > 1 {
+                let own = t.clone()
+                if t.k == .Dec { t = t_f64() }
+                let bin = if kids[1].ty.k == .List { kids[1].ty.kids[0].clone() } else { t.clone() }
+                if t.is_num() && bin.is_num() && !t.same(bin) {
+                    t = forced(own, bin)
+                    if t.k == .Dec { t = t_f64() }
+                } else if t.is_num() && bin.k == .Str { fail no_match(name, kids) } else if t.k == .Null { t = bin } else if (t.is_temporal() || t.is_ns()) && bin.k != .Null && !t.same(bin) || !t.is_num() && !bin.is_num() && bin.k != .Null && !t.same(bin) || t.is_num() != bin.is_num() && bin.k != .Null {
+                    let .Some(both) = common(t, bin) else { fail no_match(name, kids) }
+                    t = both
+                }
+                kids[0] = cast_to(kids[0].clone(), t)?
+                kids[1] = cast_to(kids[1].clone(), t_list(t.clone()))?
+            }
+            ty.kids.push(t.clone())
+            ty.kids.push(t_uint(64))
+            let alike = n > 1 && same_for_all(kids[1])
+            let a = call(name, move kids, ty)
+            if alike { a.idx = SAME_BINS }
+            a
+        }
+        "json_group_object" | "json_group_array" => call(name, move kids, t_k(.Json)),
+        _ => fail Err { kind: "Catalog", msg: "Aggregate Function with name $name0 does not exist!" },
+    }
+}
+
+pub fn e_const_f(x: f64) -> Expr {
+    let c = Col.new(t_f64())
+    c.push_f(x)
+    e_const(move c)
+}
+
+// ---------------------------------------------------------------- column names
+
+fn show_text(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+/// The name DuckDB gives an output column that has no alias.
+pub fn expr_name(e: Expr) -> str {
+    match e.k {
+        .Col => e.path[e.path.len() - 1].clone(),
+        .Star => if e.name == "columns" { "COLUMNS(*)" } else { "*" },
+        .Arg => expr_name(e.kids[0]),
+        _ => show(e),
+    }
+}
+
+fn shows(es: Vec<Expr>, from: u64) -> str {
+    let out: Vec<str> = []
+    for i in from..es.len() { out.push(show(es[i])) }
+    std.text.join(out, ", ")
+}
+fn show_sorts(ss: Vec<Sort>) -> str {
+    let out: Vec<str> = []
+    for s in ss { out.push("${show(s.e)}${if s.desc { " DESC" } else if s.asc { " ASC" } else { "" }}${if s.plain { "" } else if s.nulls_first { " NULLS FIRST" } else { " NULLS LAST" }}") }
+    std.text.join(out, ", ")
+}
+
+fn show(e: Expr) -> str {
+    match e.k {
+        .Const => {
+            if e.name != "" { return e.name.clone() }
+            let c = e.lit[0]
+            if !c.is_ok(0) { return "NULL" }
+            if c.ty.k == .Str { return show_text(c.text(0)) }
+            if c.ty.k == .Bool { return if c.b[0] != 0 { "true" } else { "false" } }
+            val_text(c, 0)
+        }
+        .Col => {
+            let parts: Vec<str> = []
+            for p in e.path { parts.push(quote_ident(p)) }
+            std.text.join(parts, ".")
+        }
+        .Star => show_star(e),
+        .Ref | .Outer | .Var if e.name != "" => e.name.clone(),
+        .Func if e.name == "field" && e.kids[0].ty.names.len() > e.idx => "struct_extract(${show(e.kids[0])}, ${show_text(e.kids[0].ty.names[e.idx])})",
+        .Param => "$$${e.name}",
+        .Cast if e.path.len() == 1 && e.path[0].starts_with("$") => e.path[0].clone(),
+        .Cast => "CAST(${show(e.kids[0])} AS ${if e.name != "" { e.name } else { e.ty.show() }})",
+        .TryCast => "TRY_CAST(${show(e.kids[0])} AS ${if e.name != "" { e.name } else { e.ty.show() }})",
+        .Case => {
+            if e.name != "" { return e.name.clone() }
+            let s = "CASE "
+            for i in 0..e.kids.len() / 2 { s.push(" WHEN (${show(e.kids[2 * i])}) THEN (${show(e.kids[2 * i + 1])})") }
+            s.push(" ELSE ${show(e.kids[e.kids.len() - 1])} END")
+            s
+        }
+        .Lambda => if e.name == "lambda" { "(lambda ${show_names(e.path)}: ${show(e.kids[0])})" } else if e.path.len() == 1 { "(${e.path[0]} -> ${show(e.kids[0])})" } else { "((${std.text.join(e.path, ", ")}) -> ${show(e.kids[0])})" },
+        .Named => if e.idx == SIGN { show(e.kids[0]) } else { "${quote_ident(e.name)} := ${show(e.kids[0])}" },
+        .Arg => show(e.kids[0]),
+        .Exists => "EXISTS(${show_sub(e)})",
+        .Scalar => if e.name == "array" { "(SELECT CASE  WHEN ((array_agg(#1) IS NULL)) THEN (list_value()) ELSE array_agg(#1) END FROM (${show_sub(e)}))" } else { "(${show_sub(e)})" },
+        .InSub => "(${show(e.kids[0])} = ANY(${show_sub(e)}))",
+        .Func => if e.path.len() == 1 && e.path[0].starts_with("$") { e.path[0].clone() } else { show_call(e) },
+        _ => "?",
+    }
+}
+
+/// The parts of `a AND b AND c`, however they were put in parentheses.
+fn show_chain(e: Expr, mut out: Vec<str>) {
+    for x in e.kids { if x.k == .Func && x.name == e.name && x.path.len() == 0 { show_chain(x, mut out) } else { out.push(show(x)) } }
+}
+
+fn show_call(e: Expr) -> str {
+    let k = e.kids
+    let name = e.name.clone()
+    if k.len() == 2 && !e.over() {
+        match name {
+            "list_contains" if e.idx == SIGN => return "(${show(k[1])} = ANY(SELECT unnest(${show(k[0])})))",
+            "**" if e.idx == SIGN => return "(${show(k[0])} ^ ${show(k[1])})",
+            "starts_with" if e.idx == SIGN => return "(${show(k[0])} ^@ ${show(k[1])})",
+            "list_has_any" if e.idx == SIGN => return "(${show(k[0])} && ${show(k[1])})",
+            "list_has_all" if e.idx == SIGN => return "(${show(k[0])} @> ${show(k[1])})",
+            "list_has_all" if e.idx == TURNED => return "(${show(k[1])} <@ ${show(k[0])})",
+            "list_distance" if e.idx == SIGN => return "(${show(k[0])} <-> ${show(k[1])})",
+            "list_cosine_distance" if e.idx == SIGN => return "(${show(k[0])} <=> ${show(k[1])})",
+            "+" | "-" | "*" | "/" | "//" | "%" | "=" | "<" | "<=" | ">" | ">=" | "~~" | "!~~" | "~~*" | "!~~*" | "||" | "->" | "->>" | "**" | "&&" | "&" | "|" | "<<" | ">>" => return "(${show(k[0])} $name ${show(k[1])})",
+            "fdiv" => return "(${show(k[0])} // ${show(k[1])})",
+            "u+" | "u-" | "u*" | "u//" | "u%" | "u&" | "u|" | "u<<" | "u>>" => return "(${show(k[0])} ${name[1..name.len()]} ${show(k[1])})",
+            "dmod" => return "(${show(k[0])} % ${show(k[1])})",
+            "iv_div" => return "(${show(k[0])} / ${show(k[1])})",
+            "<>" => return "(${show(k[0])} != ${show(k[1])})",
+            "glob" => return "(${show(k[0])} ~~~ ${show(k[1])})",
+            "is_same" => return "(${show(k[0])} IS NOT DISTINCT FROM ${show(k[1])})",
+            "is_distinct" => return "(${show(k[0])} IS DISTINCT FROM ${show(k[1])})",
+            _ => {}
+        }
+    }
+    match name {
+        "and" | "or" => {
+            let parts: Vec<str> = []
+            show_chain(e, mut parts)
+            return "(${std.text.join(parts, if name == "and" { " AND " } else { " OR " })})"
+        }
+        "not" => return "(NOT ${show(k[0])})",
+        "date" if k.len() == 1 => return "CAST(${show(k[0])} AS DATE)",
+        "abs" if e.idx == SIGN => return "(@(${show(k[0])}))",
+        "count" if k.len() == 0 && !e.over() => name = "count_star",
+        "grouping" | "grouping_id" => return "GROUPING(${shows(k, 0)})",
+        "#" => return "#${e.idx}",
+        "unnest" if e.path.len() == 2 && e.path[0] == "" => return e.path[1].clone(),
+        "collate" => return "${show(k[0])} COLLATE ${quote_ident(std.text.join(e.path, "."))}",
+        "-" => return "(-(${show(k[0])}))",
+        "bit_not" => return "(~(${show(k[0])}))",
+        "+" if k.len() == 1 => return "(+(${show(k[0])}))",
+        "isnull" => return "(${show(k[0])} IS NULL)",
+        "isnotnull" => return "(${show(k[0])} IS NOT NULL)",
+        "between" => return "(${show(k[0])} BETWEEN ${show(k[1])} AND ${show(k[2])})",
+        "in" => return "(${show(k[0])} IN (${shows(k, 1)}))",
+        "try" => return "TRY(${shows(k, 0)})",
+        "coalesce" | "ifnull" => return "COALESCE(${shows(k, 0)})",
+        "array_extract" if e.idx == SLICED => return "${show(k[0])}[${show(k[1])}]",
+        "array_slice" if k.len() > 2 && e.path.len() == 0 && e.idx == SLICED => {
+            let hi = if k[2].name != "open" || k[2].k != .Const { show(k[2]) } else if k.len() > 3 { "-" } else { "" }
+            return "${show(k[0])}[${if k[1].k == .Const && k[1].name == "open" { "" } else { show(k[1]) }}:$hi${if k.len() > 3 { ":${show(k[3])}" } else { "" }}]"
+        }
+        "struct_extract" => {
+            // With a dot, or as a call.
+            if e.idx == 1 && k[1].k == .Const { return "(${show(k[0])}).${quote_ident(const_text(k[1]) ?? "")}" }
+            return "struct_extract(${shows(k, 0)})"
+        }
+        "list_value" => return if e.idx == SIGN { "(ARRAY[${shows(k, 0)}])" } else { "list_value(${shows(k, 0)})" },
+        _ => {}
+    }
+    let within = e.idx == WITHIN && e.x.len() > 0 && e.x[0].order.len() > 0
+    let inner = shows(k, if within || e.dotted { 1 } else { 0 })
+    if e.distinct { inner = "DISTINCT $inner" }
+    let x: Ext = if e.x.len() > 0 { e.x[0].clone() } else { Ext {} }
+    if x.order.len() > 0 { inner = "$inner ORDER BY ${show_sorts(x.order)}" }
+    if x.ignore_nulls { inner = "$inner IGNORE NULLS" }
+    if x.over { name = match name { "first" => "first_value", "last" => "last_value", "count_star" => "count", _ => name } }
+    if x.over && e.path.len() > 0 { name = "${show(Expr { k: .Col, path: e.path.clone() })}.$name" }
+    let s = if within && name == "mode" { "\"mode\"() WITHIN GROUP ($inner)" } else { "${if e.dotted { "${show(k[0])}." } else { "" }}${if x.over { called_name(name) } else { quote_ident(called_name(name)) }}($inner)" }
+    if x.filter.len() > 0 { s = "$s FILTER (WHERE ${show(x.filter[0])})" }
+    if x.over {
+        let w = ""
+        if x.part.len() > 0 { w = "PARTITION BY ${shows(x.part, 0)}" }
+        if x.worder.len() > 0 { w = "$w${if w == "" { "" } else { " " }}ORDER BY ${show_sorts(x.worder)}" }
+        let f = show_frame(x)
+        if f != "" { w = "$w${if w == "" { "" } else { " " }}$f" }
+        s = "$s OVER ($w)"
+    }
+    s
+}
+/// A window's frame as DuckDB writes it in a title: nothing for the usual one.
+fn show_frame(x: Ext) -> str {
+    let whole = x.lo == .Unbounded && x.hi == .Unbounded
+    if !x.framed || !x.rows && !x.groups && x.lo == .Unbounded && x.hi == .Current && x.leave == .Nothing { return "" }
+    let s = "${if x.rows || whole { "ROWS" } else if x.groups { "GROUPS" } else { "RANGE" }} BETWEEN ${show_bound(x.lo, x.lo_e, "PRECEDING")} AND ${show_bound(x.hi, x.hi_e, "FOLLOWING")}"
+    match x.leave {
+        .Nothing => s,
+        .Current => "$s EXCLUDE CURRENT ROW",
+        .Group => "$s EXCLUDE GROUP",
+        .Ties => "$s EXCLUDE TIES",
+    }
+}
+fn show_bound(b: FrameB, e: Vec<Expr>, end: str) -> str {
+    match b {
+        .Unbounded => "UNBOUNDED $end",
+        .Current => "CURRENT ROW",
+        .Pre => "${show(e[0])} PRECEDING",
+        .Fol => "${show(e[0])} FOLLOWING",
+    }
+}
+
+
+/// Whether a value can say how many: a whole number, a text that is one, or null.
+fn counts(e: Expr) -> bool { e.ty.k == .Int || e.ty.k == .Str && e.literal || e.ty.k == .Null }

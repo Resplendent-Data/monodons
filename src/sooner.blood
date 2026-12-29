@@ -1,0 +1,126 @@
+namespace monodons
+
+// Where a subquery is asked that reads the row around it and could not become a join. It is bound on top of all that is in FROM, so that joins
+// had made their rows by then, each of which had to be kept until the subquery had seen them all: `FROM l, calendar c WHERE l.price > (SELECT
+// avg(p.price) FROM l p WHERE p.kind <> l.kind)` kept every line once for each day. It reads `l` only, and can as well be asked before.
+
+/// Joins that make fewer rows than this are not worth a look.
+const SOONER: f64 = 10000.0
+
+/// Whether a plan gives one row at most.
+fn one_at_most(p: Plan) -> bool {
+    match p.k {
+        .Project | .Filter | .Sort => !facts_in(p.exprs).unnest && one_at_most(p.kids[0]),
+        .Limit => p.limit == 0 || p.limit == 1,
+        _ => always_one(p),
+    }
+}
+/// Whether a plan that reads nothing from outside gives an answer whatever its rows hold.
+fn never_fails(g: Program, p: Plan) -> bool {
+    if p.fail != "" || p.single && !one_at_most(p.kids[1]) { return false }
+    if !p.exprs.all({ e => sure(e) }) || !p.rkeys.all({ e => sure(e) }) || !p.cond.all({ e => sure(e) }) || !p.aggs.all({ e => fails_never(e) }) { return false }
+    for s in p.sorts { if !sure(s.e) { return false } }
+    for r in p.rows { if !r.all({ e => sure(e) }) { return false } }
+    match p.k {
+        .Scan | .Values | .Single | .Filter | .Project | .Agg | .Distinct | .Sort | .Limit | .Join | .SetOp => p.kids.find_index({ k => !never_fails(g, k) }) is .None,
+        .CteScan => p.id < g.shared.len() && g.shared[p.id].k != .RecCte && never_fails(g, g.shared[p.id]),
+        _ => false,
+    }
+}
+/// Whether a subquery may be asked for rows that a join drops later: it must not fail for them, nor find two rows where one is wanted.
+fn harmless(g: Program, p: Plan, types: Vec<Type>) -> bool needs { Store } {
+    if !one_at_most(p) { return false }
+    let q = p.clone()
+    fold_plan(mut q, g.env)
+    let args: Vec<Expr> = []
+    for i in 0..types.len() { args.push(e_ref(i, types[i])) }
+    bind_plan_outer(mut q, args)
+    never_fails(g, q)
+}
+
+/// Which input of a step has all that `args` read, if rows of it that the step drops or repeats may be asked just as well.
+fn input_of(p: Plan, args: Vec<Expr>) -> Option<u64> {
+    if p.k != .Join && p.k != .Apply { return .None }
+    let lw = p.kids[0].width()
+    let refs = facts_in(args).refs
+    let left = refs.find_index({ r => r >= lw }) is .None
+    if p.k == .Apply { return if left && !p.all { .Some(0) } else { .None } }
+    if p.asof || p.jk == .Positional || p.jk == .Full || !args.all({ e => sure(e) }) { return .None }
+    if left && p.jk != .Right { return .Some(0) }
+    let plain = !p.mark && !p.single && (p.jk == .Inner || p.jk == .Cross || p.jk == .Right)
+    if plain && refs.find_index({ r => r < lw }) is .None { .Some(1) } else { .None }
+}
+/// What a subquery is asked for one step further down, where that can be said.
+fn args_below(p: Plan, args: Vec<Expr>) -> Option<(u64, Vec<Expr>)> {
+    let to = args.clone()
+    if p.k == .Filter { return .Some((0, move to)) }
+    if p.k == .Project {
+        if !args.all({ e => reads_steady(e, p.exprs) && !swells(e, p.exprs) }) { return .None }
+        for e in mut to { inline_refs(mut e, p.exprs) }
+        return .Some((0, move to))
+    }
+    let .Some(side) = input_of(p, args) else { return .None }
+    if side == 1 {
+        let lw = p.kids[0].width()
+        let back: Vec<u64> = Vec.filled(lw, 0)
+        for i in 0..p.kids[1].width() { back.push(i) }
+        remap_all(mut to, back)
+    }
+    .Some((side, move to))
+}
+/// How many steps further down the subquery is asked with the least work, and how much that is: a row that has to be kept is 1, and each different
+/// set of values from outside `per`.
+fn place_of(g: Program, p: Plan, args: Vec<Expr>, per: f64) -> (f64, u64) {
+    let n = est(g, p)
+    let sets = groups_of(g, p, args, n)
+    let .Some((side, to)) = args_below(p, args) else { return (n + sets * per, 0) }
+    // What another input's own conditions drop is not asked for any more.
+    if p.k == .Join && (p.jk == .Semi || p.jk == .Inner && p.exprs.len() > 0) { sets = sets * kept(g, p.kids[1 - side]) }
+    let here = n + sets * per
+    let (below, deep) = place_of(g, p.kids[side], to, per)
+    if below < here { (below, deep + 1) } else { (here, 0) }
+}
+/// Moves a subquery `deep` steps down.
+fn move_down(mut p: Plan, deep: u64) {
+    if deep == 0 { return }
+    let .Some((side, to)) = args_below(p.kids[0], p.exprs) else { return }
+    let c = kid(mut p)
+    let fields = std.mem.take(mut p.fields)
+    let w = c.width()
+    let answer = fields[w].clone()
+    let sw = c.kids[side].width()
+    p.exprs = move to
+    p.fields = c.kids[side].fields.clone()
+    p.fields.push(answer.clone())
+    p.kids.push(std.mem.replace(mut c.kids[side], Plan { k: .Single }))
+    move_down(mut p, deep - 1)
+    c.kids[side] = lifted(mut p)
+    if c.k == .Project { c.exprs.push(e_ref(sw, answer.ty)) }
+    if c.k == .Project || c.k == .Filter || side == 1 {
+        c.fields = move fields
+        p = move c
+        return
+    }
+    // The answer is now in the middle, and goes back to the end.
+    let m = identity(sw)
+    for i in sw..sw + c.kids[c.kids.len() - 1].width().max_with(w) { m.push(i + 1) }
+    remap_all(mut c.cond, m)
+    let _ = try c.fields.insert(sw, answer.clone())
+    let q = Plan { k: .Project }
+    for i in 0..w { q.exprs.push(e_ref(m[i], fields[i].ty)) }
+    q.exprs.push(e_ref(sw, answer.ty))
+    q.fields = move fields
+    q.kids.push(move c)
+    p = move q
+}
+/// Puts the subqueries of a plan where they are asked with the least work. Says whether one moved, since conditions on what it gives may then go down as well.
+fn ask_sooner(g: Program, mut p: Plan) -> bool {
+    let moved = false
+    for i in 0..p.kids.len() { if ask_sooner(g, mut p.kids[i]) { moved = true } }
+    if p.k != .Apply || !p.harmless || est(g, p.kids[0]) < SOONER { return moved }
+    // A table of sets that nobody has made yet is guessed to have 1,000.
+    let per = work(g, g.subs[p.id]) / (if p.each >= 0 { 1000.0 } else { 1.0 })
+    let (_, deep) = place_of(g, p.kids[0], p.exprs, per)
+    move_down(mut p, deep)
+    moved || deep > 0
+}

@@ -1,0 +1,890 @@
+namespace monodons
+
+// The table of groups. Each group has a number, in the order of their first rows, and its keys in columns.
+
+pub struct Groups {
+    keys: Vec<Col>
+    /// Open addressing: the upper bits of a group's hash, those in `tag`, and below them its number plus one. Where a hash looks
+    /// first is in its bits from `by` on. While the table is small those are among the ones it keeps, so it can grow without
+    /// the hashes; later on the keys give them again. The first `entered` groups are in it; while `near` is on, that may be
+    /// fewer than there are.
+    slots: Vec<u64> = []
+    tag: u64 = 0xFFFFFFFFFF000000
+    by: u64 = 56
+    entered: u64 = 0
+    near: Direct = Direct {}
+    /// The group of every combination of keys met so far, when words are among them and they did not turn out to be `many`.
+    combos: Vec<Combos> = []
+    many: bool = false
+    sure: Sure = Sure {}
+    n: u64 = 0
+    aggs: Vec<Agg> = []
+    /// Where each group was first seen, unless nobody asks. None is past `last`.
+    first: Vec<u64> = []
+    last: u64 = 0
+    placed: bool = true
+    /// Where numbers began that were given out at a time, and a place that none of the groups up to there is past.
+    steps: Vec<(u64, u64)> = []
+    /// How many rows each group has, if an aggregate without counts of its own asks.
+    rows: Vec<i64> = []
+    /// Whether finding their groups has counted the rows of the last chunk already.
+    tallied: bool = false
+    /// How many rows it took in, whatever became of their groups. Those of other tables' groups are counted there.
+    taken: u64 = 0
+    /// How many groups of other tables were folded in.
+    folded: u64 = 0
+    /// The flag that goes up when the query is told to stop, for large tables: slots stay empty then, and whoever has one asks afterwards.
+    flag: u64 = 0
+}
+/// Combinations of keys that all have few values: a word's number among `words`, or how far a number is above `low`, of `wide`
+/// such each, with the last one for null.
+struct Combos {
+    words: Vec<Groups> = []
+    low: Vec<i64> = []
+    wide: Vec<u64> = []
+    /// Group number plus one of each.
+    seen: Vec<u32> = []
+    /// The rows gone by.
+    rows: u64 = 0
+}
+/// Combinations to keep at most.
+const MOST_COMBOS: u64 = 65536
+/// How many slots a small table has at most, and what is kept of a hash in a larger one.
+const SMALL: u64 = 262144
+const UPPER: u64 = 0xFFFFFFFF00000000
+/// How far to the right the bits go that pick one of `cap` slots of a small table.
+fn top_bits(cap: u64) -> u64 {
+    let by: u64 = 64
+    let c = cap
+    while c > 1 {
+        c = c >> 1
+        by -= 1
+    }
+    by
+}
+
+pub fn Groups.new(types: Vec<Type>, aggs: Vec<Expr>) -> Groups {
+    let g = Groups { keys: [] }
+    for t in types { g.keys.push(Col.new(t)) }
+    for a in aggs { g.aggs.push(Agg.new(a)) }
+    g
+}
+/// Makes room for about `n` groups at once, so that the table and its columns need not grow by and by.
+fn Groups.expect(mut g: Groups, n: u64) {
+    if n < 256 || g.n > 0 { return }
+    if g.may_be_sure() { g.begin_sure(n) } else {
+        let cap: u64 = 256
+        while cap * 2 <= (n + 1) * 3 { cap *= 2 }
+        g.slots = Vec.filled(cap, 0)
+        g.by = if cap <= SMALL { top_bits(cap) } else { 0 }
+        g.tag = if cap <= SMALL { 0xFFFFFFFFFF000000 } else { UPPER }
+    }
+    g.reserve(n)
+}
+/// Makes room for `n` groups in all, now that some are there.
+fn Groups.widen_to(mut g: Groups, n: u64) {
+    if g.near.on || n <= g.n { return }
+    if g.sure.on {
+        if sure_size(n) * 2 > g.sure.slots.len() { Sure.resize(mut g.sure, sure_size(n)) }
+    } else {
+        let cap = g.slots.len().max_with(256)
+        while cap * 2 <= (n + 1) * 3 { cap *= 2 }
+        if cap > g.slots.len() { g.resize(cap, g.n, []) }
+    }
+    g.reserve(n - g.n)
+}
+/// Makes room for `n` more groups in the columns.
+fn Groups.reserve(mut g: Groups, n: u64) {
+    if g.placed { g.first.reserve(n) }
+    for k in mut g.keys { match k.ty.phys() {
+        .I => { k.i.reserve(n) }
+        .F => { k.f.reserve(n) }
+        .S => { k.off.reserve(n) }
+        _ => {}
+    } }
+    for a in mut g.aggs { if a.bare { match a.k {
+        .Sum | .Avg => { a.i.reserve(n) }
+        .SumF | .AvgF => { a.f.reserve(n) }
+        .Min | .Max => { if a.a.kids[0].ty.phys() == .F { a.f.reserve(n) } else { a.i.reserve(n) } }
+        _ => {}
+    } } }
+    if g.asks_rows() { g.rows.reserve(n) }
+}
+/// No more of `n` groups in each table of the nest than there is memory for before the first of them comes. They have `cols`
+/// columns, and at most three slots.
+fn Run.modest(r: Run, n: u64, cols: u64) -> u64 { if r.lim.memory == 0 { n } else { n.min_with(r.wide_room() / (8 * SPLIT * (24 + cols * 8))) } }
+
+/// Has the table end its long loops early once the query with this flag is told to stop, as the ones its aggregates keep. Whoever finishes the groups asks again.
+fn Groups.heed(mut g: Groups, flag: u64) {
+    g.flag = flag
+    for a in mut g.aggs { if a.set.len() > 0 { a.set[0].flag = flag } }
+}
+/// The hash of every group.
+fn Groups.hashes(g: Groups) -> Vec<u64> {
+    let hs: Vec<u64> = Vec.filled(if g.keys.len() == 0 { g.n } else { g.keys[0].n }, 0)
+    for k in g.keys { hash_heard(k, mut hs, g.flag) }
+    hs
+}
+
+/// Slots for `n` groups and more. The hashes of the last groups are in `more` if their keys are not there yet.
+fn Groups.refill(mut g: Groups, n: u64, more: [u64]) {
+    let cap = g.slots.len().max_with(256)
+    while cap * 2 <= (n + 1) * 3 { cap = cap * (if cap < 4096 { 4 } else { 2 }) }
+    g.resize(cap, n, more)
+}
+/// The same with `cap` slots.
+fn Groups.resize(mut g: Groups, cap: u64, n: u64, more: [u64]) {
+    let t: Vec<u64> = Vec.filled(cap, 0)
+    if cap <= SMALL && g.entered == n && n > 0 {
+        // In the order of their numbers, which `back_to` counts on.
+        let of: Vec<u64> = Vec.filled(n, 0)
+        for s in g.slots { if s != 0 { of[(s & 0xFFFFFF) - 1] = s } }
+        g.by = top_bits(cap)
+        fill_slots(mut t, of, g.by, g.tag, 0)
+    } else {
+        let hs = g.hashes()
+        for h in more { hs.push(h) }
+        g.slots = []
+        g.by = if cap <= SMALL { top_bits(cap) } else { 0 }
+        g.tag = if cap <= SMALL { 0xFFFFFFFFFF000000 } else { UPPER }
+        fill_slots(mut t, hs, g.by, g.tag, g.flag)
+    }
+    g.slots = move t
+    g.entered = n
+}
+/// With so many slots each that is looked at may wait for a page of the disk, for a millisecond and more.
+const FAR_SLOTS: u64 = 1048576
+fn fill_slots(mut t: Vec<u64>, hs: [u64], by: u64, tag: u64, flag: u64) {
+    let to = t.slice_mut(0, t.len())
+    let mask = to.len - 1
+    let from: u64 = 0
+    while from < hs.len {
+        let end = if to.len < FAR_SLOTS { hs.len } else { (from + 128).min_with(hs.len) }
+        for i in from..end {
+            let p = (hs[i] >> by) & mask
+            while to[p] != 0 { p = (p + 1) & mask }
+            to[p] = (hs[i] & tag) | (i + 1)
+        }
+        from = end
+        if flag != 0 && from < hs.len && flag_up(flag, false) { return }
+    }
+}
+/// Makes sure that all groups are in the slots, and that there is room for one more.
+fn Groups.enter(mut g: Groups) {
+    if g.near.on { g.near = Direct { off: true } }
+    g.end_sure()
+    if g.entered != g.n || (g.n + 1) * 3 > g.slots.len() * 2 { g.refill(g.n, []) }
+}
+
+/// Row `i` of `cols` turns out to come before every row known of group `k`. Both zeros are one key, as are a month and 30
+/// days, so what stands for the group has to be taken from there.
+fn respell(mut c: Col, k: u64, o: Col, i: u64) {
+    if !c.is_ok(k) { return }
+    match c.ty.phys() {
+        .F => { c.f[k] = o.f[o.at(i)] }
+        .V => {
+            c.i[k] = o.i[o.at(i)]
+            c.hi[k] = o.hi[o.at(i)]
+        }
+        .L => {
+            let from = o.off[o.at(i)].to_u64()
+            let to = c.off[k].to_u64()
+            if loose(c.kids[0].ty) { for z in 0..c.off[k + 1].to_u64() - to { respell(mut c.kids[0], to + z, o.kids[0], from + z) } }
+        }
+        .T => { for z in 0..c.kids.len() { respell(mut c.kids[z], k, o.kids[z], o.at(i)) } }
+        _ => {}
+    }
+}
+/// Row `i` of `c`, at place `seq`, is one of group `k`.
+fn Groups.before(mut g: Groups, k: u64, seq: u64, vals: Vec<Val>, c: Chunk, i: u64) {
+    if !g.placed || seq >= g.first[k] { return }
+    g.first[k] = seq
+    for j in 0..vals.len() { if loose(g.keys[j].ty) { respell(mut g.keys[j], k, vals[j].col(c), i) } }
+}
+/// Whether two values that are equal can differ to look at.
+fn loose(t: Type) -> bool {
+    if t.k == .Float || t.k == .Interval { return true }
+    for k in t.kids { if loose(k) { return true } }
+    false
+}
+
+/// Row `i`'s group by full comparison.
+fn Groups.lookup(mut g: Groups, vals: Vec<Val>, c: Chunk, i: u64, h: u64, seq: u64) -> u32 {
+    g.enter()
+    let mask = g.slots.len() - 1
+    let p = (h >> g.by) & mask
+    while g.slots[p] != 0 {
+        if (g.slots[p] ^ h) & g.tag == 0 {
+            let k = (g.slots[p] & ~g.tag) - 1
+            let same = true
+            for j in 0..vals.len() { if !same_val(g.keys[j], k, vals[j].col(c), i) { same = false } }
+            if same {
+                g.before(k, seq, vals, c, i)
+                return k.to_u32()
+            }
+        }
+        p = (p + 1) & mask
+    }
+    for k in 0..vals.len() { Col.push_from(mut g.keys[k], vals[k].col(c), i) }
+    if g.placed {
+        g.first.push(seq)
+        g.last = g.last.max_with(seq)
+    }
+    g.n += 1
+    g.step(g.n - 1, seq + 1)
+    g.entered = g.n
+    g.slots[p] = (h & g.tag) | g.n
+    g.n.to_u32() - 1
+}
+
+/// The group of each of the hashes, going by those alone. `fresh` gets the numbers of the ones that made a new group.
+fn Groups.probe(mut g: Groups, hs: [u64], mut ids: Vec<u32>, mut fresh: Vec<u32>) {
+    let n = hs.len
+    ids.truncate(n)
+    ids.reserve(n - ids.len())
+    while ids.len() < n { ids.push(0) }
+    let to = ids.slice_mut(0, n)
+    let had = g.n
+    let k = g.n
+    let j: u64 = 0
+    while j < n {
+        let cap = g.slots.len()
+        let room = cap * 2 / 3
+        let mask = cap - 1
+        let (by, tag) = (g.by, g.tag)
+        let end = if g.flag == 0 || cap < FAR_SLOTS { n } else { (j + 128).min_with(n) }
+        {
+            let slots = g.slots.slice_mut(0, cap)
+            while j < end && k < room {
+                let h = hs[j]
+                let p = (h >> by) & mask
+                loop {
+                    let s = slots[p]
+                    if s == 0 {
+                        k += 1
+                        slots[p] = (h & tag) | k
+                        fresh.push(j.to_u32())
+                        to[j] = k.to_u32() - 1
+                        break
+                    }
+                    if (s ^ h) & tag == 0 {
+                        to[j] = (s & ~tag).to_u32() - 1
+                        break
+                    }
+                    p = (p + 1) & mask
+                }
+                j += 1
+            }
+        }
+        if j < n && k < room {
+            if !flag_up(g.flag, false) { continue }
+            // Any group will do for the rest.
+            while j < n {
+                to[j] = 0
+                j += 1
+            }
+        } else if j < n {
+            let more: Vec<u64> = Vec.with_capacity(k - had)
+            for f in fresh { more.push(hs[f.to_u64()]) }
+            g.entered = k
+            g.refill(k, more)
+        }
+    }
+    g.n = k
+    g.entered = k
+}
+
+/// Finds or makes the group of each of `rows`, or of all rows if `whole`, whose hashes are `hs`. Rows of one table may come in
+/// any order; if each has a place of its own, `seqs` has them. With `count`, `feed` comes next, and need not count the rows if that is easier to do here.
+fn Groups.assign_rows(mut g: Groups, vals: Vec<Val>, c: Chunk, rows: [u32], whole: bool, count: bool, hs: [u64], seq0: u64, seqs: [i64], mut ids: Vec<u32>) {
+    let n = hs.len
+    if n == 0 {
+        ids.clear()
+        return
+    }
+    let before = g.n
+    let fresh: Vec<u32> = []
+    let sure = g.may_be_sure()
+    if sure {
+        if !g.sure.on { g.begin_sure(0) }
+        g.tallied = count && g.asks_rows()
+        g.find_sure(hs, vals[0].col(c), rows, whole, g.tallied, mut ids, mut fresh)
+    } else {
+        g.enter()
+        // First match on the hash alone, then check the keys column by column.
+        g.probe(hs, mut ids, mut fresh)
+    }
+    let all = whole && fresh.len() == n
+    if fresh.len() > 0 {
+        if g.placed {
+            if seqs.len > 0 { for j in fresh { g.first.push(seqs[j.to_u64()].to_u64()) } } else { for j in fresh { g.first.push(seq0 + (if whole { j } else { rows[j.to_u64()] }).to_u64()) } }
+        }
+        if all { for k in 0..vals.len() { Col.append(mut g.keys[k], vals[k].col(c)) } } else {
+            let sel: Vec<u32> = if whole { fresh.clone() } else { take_from(rows, fresh, 0) }
+            for k in 0..vals.len() { Col.append_sel(mut g.keys[k], vals[k].col(c), sel) }
+        }
+    }
+    let (low, high) = (seq0, seq0 + c.n)
+    // Rows that come in another order than theirs: a new group's first row here need not be its first.
+    let mixed = false
+    if g.placed && seqs.len > 0 {
+        let (a, b) = (seqs[0], seqs[seqs.len - 1])
+        // Loops that do one thing each take several rows at a time.
+        let after = seqs[1..seqs.len]
+        let down: u64 = 0
+        for i in 0..after.len { down |= if after[i] < seqs[i] { 1 } else { 0 } }
+        mixed = down > 0
+        if mixed {
+            for x in seqs { a = if x < a { x } else { a } }
+            for x in seqs { b = if x > b { x } else { b } }
+        }
+        low = a.to_u64()
+        high = b.to_u64() + 1
+    }
+    let late = if g.placed && fresh.len() < n { g.late_from(low) } else { before }
+    g.last = g.last.max_with(high)
+    if fresh.len() == n {
+        g.step(before, high)
+        return
+    }
+    if !sure { for k in 0..vals.len() {
+        if !pairs_same(vals[k].col(c), rows, whole, g.keys[k], ids) {
+            // Not all groups need be in the slots then.
+            if g.flag != 0 && flag_up(g.flag, true) { break }
+            // Two keys share a hash: settle every row the slow way.
+            let more: Vec<u64> = Vec.with_capacity(fresh.len())
+            for f in fresh { more.push(hs[f.to_u64()]) }
+            g.back_to(before, more)
+            for j in 0..n {
+                let i = if whole { j } else { rows[j].to_u64() }
+                ids[j] = g.lookup(vals, c, i, hs[j], if seqs.len > 0 { seqs[j].to_u64() } else { seq0 + i })
+            }
+            return
+        }
+    } }
+    g.step(before, high)
+    if late >= before && !mixed { return }
+    let (from, to) = (late.min_with(before).to_u32(), (if mixed { g.n } else { before }).to_u32())
+    for j in 0..n {
+        if ids[j] < from || ids[j] >= to { continue }
+        let k = ids[j].to_u64()
+        let i = if whole { j } else { rows[j].to_u64() }
+        let seq = if seqs.len > 0 { seqs[j].to_u64() } else { seq0 + i }
+        if seq < g.first[k] { g.before(k, seq, vals, c, i) }
+    }
+}
+
+/// Forgets all groups but the first `n`, so that they are always numbered in the order of their first rows. Slots were taken
+/// in the order of the numbers, so giving them back from the last one leaves no holes. `hs` are the hashes of those that go.
+fn Groups.back_to(mut g: Groups, n: u64, hs: [u64]) {
+    let mask = g.slots.len() - 1
+    while g.n > n {
+        let p = (hs[g.n - 1 - n] >> g.by) & mask
+        while g.slots[p] & ~g.tag != g.n { p = (p + 1) & mask }
+        g.slots[p] = 0
+        g.n -= 1
+    }
+    g.entered = n
+    for k in mut g.keys { k.cut(n) }
+    if g.placed { g.first.truncate(n) }
+    while g.steps.len() > 0 && g.steps[g.steps.len() - 1].0 >= n { let _ = g.steps.try_pop() }
+}
+
+/// Packs keys with few distinct values in this chunk into one small number per row.
+@overflow(wrap)
+fn small_codes(vals: Vec<Val>, c: Chunk, limit: u64) -> Option<(Vec<u32>, u64)> {
+    let size: u64 = 1
+    let low: Vec<i64> = []
+    let wide: Vec<u64> = []
+    for v in vals {
+        let x = v.col(c)
+        let w: u64 = 0
+        let lo: i64 = 0
+        if x.konst { w = 1 } else if x.dict { w = x.off.len() } else if x.ty.phys() == .B { w = 3 } else if x.ty.phys() == .I {
+            lo = x.i[0]
+            let hi = lo
+            for y in x.i {
+                if y < lo { lo = y }
+                if y > hi { hi = y }
+            }
+            let d = hi.to_u64() - lo.to_u64()
+            if d >= limit { return .None }
+            w = d + 2
+        } else { return .None }
+        low.push(lo)
+        wide.push(w)
+        size = size * w
+        if size > limit { return .None }
+    }
+    let out: Vec<u32> = Vec.filled(c.n, 0)
+    for k in 0..vals.len() {
+        let x = vals[k].col(c)
+        if x.konst { continue }
+        let w = wide[k].to_u32()
+        let none = w - 1
+        let ok: [u8] = x.ok
+        if x.dict {
+            let cs: [u32] = x.codes
+            if ok.len == 0 { for i in 0..c.n { out[i] = out[i] * w + cs[i] } } else { for i in 0..c.n { out[i] = out[i] * w + (if ok[i] == 0 { none } else { cs[i] }) } }
+        } else if x.ty.phys() == .B {
+            for i in 0..c.n { out[i] = out[i] * w + (if ok.len != 0 && ok[i] == 0 { none } else { x.b[i].to_u32() }) }
+        } else {
+            let lo = low[k]
+            let xs: [i64] = x.i
+            if ok.len == 0 { for i in 0..c.n { out[i] = out[i] * w + (xs[i] - lo).to_u32() } } else { for i in 0..c.n { out[i] = out[i] * w + (if ok[i] == 0 { none } else { (xs[i] - lo).to_u32() }) } }
+        }
+    }
+    .Some((out, size))
+}
+
+/// Groups by whole numbers that lie close together: a group's number stands at the place its keys give, so there is nothing to
+/// hash or to compare. It goes off for good when the keys turn out to be spread too far.
+struct Direct {
+    on: bool = false
+    off: bool = false
+    /// The least value of each key, and how many there is room for. Place 0 is for NULL.
+    lo: Vec<i64> = []
+    w: Vec<u64> = []
+    map: Vec<u32> = []
+    /// How many rows came so far.
+    rows: u64 = 0
+    /// How many places may be made in any case.
+    most: u64 = 0
+}
+/// The least and the most of a column's values; the other way round if there are none.
+fn least_most(x: Col) -> (i64, i64) {
+    if x.ty.phys() == .B { return (0, 1) }
+    if x.konst { return if x.is_ok(0) { (x.i[0], x.i[0]) } else { (0, -1) } }
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    let xs: [i64] = x.i
+    if x.ok.len() == 0 { for v in xs {
+        lo = if v < lo { v } else { lo }
+        hi = if v > hi { v } else { hi }
+    } } else { for i in 0..x.n { if x.ok[i] != 0 {
+        lo = if xs[i] < lo { xs[i] } else { lo }
+        hi = if xs[i] > hi { xs[i] } else { hi }
+    } } }
+    (lo, hi)
+}
+/// Adds what one key says to where each row's group stands.
+@overflow(wrap)
+fn Direct.places(t: Direct, k: u64, x: Col, mut at: Vec<u32>) {
+    let w = (t.w[k] + 1).to_u32()
+    let lo = t.lo[k] - 1
+    let ok: [u8] = x.ok
+    let n = at.len()
+    if x.konst {
+        let v: u32 = if !x.is_ok(0) { 0 } else if x.ty.phys() == .B { x.b[0].to_u32() + 1 } else { (x.i[0] - lo).to_u32() }
+        for i in 0..n { at[i] = at[i] * w + v }
+    } else if x.ty.phys() == .B {
+        for i in 0..n { at[i] = at[i] * w + (if ok.len > 0 && ok[i] == 0 { 0 } else { x.b[i].to_u32() + 1 }) }
+    } else {
+        let xs: [i64] = x.i
+        if ok.len == 0 { for i in 0..n { at[i] = at[i] * w + (xs[i] - lo).to_u32() } } else { for i in 0..n { at[i] = at[i] * w + (if ok[i] == 0 { 0 } else { (xs[i] - lo).to_u32() }) } }
+    }
+}
+/// Whether the keys of a chunk have a place, for which there may have to be more room.
+@overflow(wrap)
+fn Groups.make_near(mut g: Groups, vals: Vec<Val>, c: Chunk) -> bool {
+    if g.near.off { return false }
+    g.near.rows += c.n
+    let fits = g.near.on
+    let ends: Vec<(i64, i64)> = Vec.with_capacity(vals.len())
+    for k in 0..vals.len() {
+        let x = vals[k].col(c)
+        if x.dict || (x.ty.phys() != .I && x.ty.phys() != .B) || (x.ty.k == .Int && x.ty.s == 0 && x.ty.p == 64) {
+            g.near = Direct { off: true }
+            return false
+        }
+        let (lo, hi) = least_most(x)
+        ends.push((lo, hi))
+        if fits && lo <= hi && (lo < g.near.lo[k] || (hi - g.near.lo[k]).to_u64() >= g.near.w[k]) { fits = false }
+    }
+    if fits { return true }
+    let most = (g.near.rows * 2).min_with(1048576).max_with(65536).max_with(g.near.most)
+    // With some room to spare if there may be, so that this does not happen for every chunk.
+    for (spare, most) in [(2u64, g.near.most), (16, g.near.most), (0, g.near.most), (2, most), (0, most)] {
+        let lo: Vec<i64> = []
+        let w: Vec<u64> = []
+        let size: u64 = 1
+        for k in 0..vals.len() {
+            let (a, b) = ends[k]
+            if !g.near.on && g.n > 0 {
+                // Groups that were found by their hash until now need a place too.
+                let (c, d) = least_most(g.keys[k])
+                if c <= d {
+                    b = if a > b || d > b { d } else { b }
+                    a = if a > ends[k].1 || c < a { c } else { a }
+                }
+            }
+            if g.near.on && g.near.w[k] > 0 {
+                let was = g.near.lo[k]
+                let top = was + g.near.w[k].to_i64() - 1
+                let more = if spare > 0 { (g.near.w[k] / spare).to_i64() } else { 0 }
+                if a > b {
+                    a = was
+                    b = top
+                } else {
+                    a = if a >= was { was } else if a > std.i64.MIN + more { a - more } else { a }
+                    b = if b <= top { top } else if b < std.i64.MAX - more { b + more } else { b }
+                }
+            }
+            if !g.near.on && most == g.near.most && spare > 0 && a <= b {
+                // A table that is to stay is made with it from the start.
+                let more = ((b - a).to_u64() / spare).to_i64()
+                a = if a > std.i64.MIN + more { a - more } else { a }
+                b = if b < std.i64.MAX - more { b + more } else { b }
+            }
+            let wide = if a > b { 0 } else { (b - a).to_u64() }
+            // A key that has only been NULL so far has no width.
+            let room = if a > b { 0 } else if wide >= 1048576 { 1048576 } else { wide + 1 }
+            lo.push(if a > b { 0 } else { a })
+            w.push(room)
+            size = (size * (room + 1)).min_with(4194304)
+        }
+        if size > most { continue }
+        g.end_sure()
+        g.near.on = true
+        g.near.lo = move lo
+        g.near.w = move w
+        g.near.map = Vec.filled(size, 0)
+        let at: Vec<u32> = Vec.filled(g.n, 0)
+        for k in 0..g.keys.len() { g.near.places(k, g.keys[k], mut at) }
+        for i in 0..at.len() { g.near.map[at[i].to_u64()] = i.to_u32() + 1 }
+        if size <= g.near.most { g.reserve(size - g.n.min_with(size)) }
+        return true
+    }
+    g.near = Direct { off: true }
+    false
+}
+fn Groups.assign_near(mut g: Groups, vals: Vec<Val>, c: Chunk, seq0: u64, mut ids: Vec<u32>) {
+    let n = c.n
+    ids.clear()
+    ids.reserve(n)
+    for _ in 0..n { ids.push(0) }
+    for k in 0..vals.len() { g.near.places(k, vals[k].col(c), mut ids) }
+    let fresh: Vec<u32> = []
+    let k = g.n.to_u32()
+    {
+        let map = g.near.map.slice_mut(0, g.near.map.len())
+        let to = ids.slice_mut(0, n)
+        for i in 0..n {
+            let p = to[i].to_u64()
+            let s = map[p]
+            if s == 0 {
+                k += 1
+                s = k
+                map[p] = s
+                fresh.push(i.to_u32())
+            }
+            to[i] = s - 1
+        }
+    }
+    g.n = k.to_u64()
+    if fresh.len() == 0 { return }
+    if fresh.len() == n { for k in 0..vals.len() { Col.append(mut g.keys[k], vals[k].col(c)) } } else { for k in 0..vals.len() { Col.append(mut g.keys[k], vals[k].col(c).take(fresh)) } }
+    if g.placed {
+        let before = g.first.len()
+        for i in fresh { g.first.push(seq0 + i.to_u64()) }
+        g.last = g.last.max_with(seq0 + n)
+        g.step(before, seq0 + n)
+    }
+}
+
+/// The groups of rows whose only key goes up, so that one begins wherever it changes. If it does not, or if it is less than that
+/// of the last group, nothing is done. None of these groups are in the slots.
+@overflow(wrap)
+fn Groups.assign_up(mut g: Groups, x: Col, seq0: u64, mut ids: Vec<u32>) -> bool {
+    let n = x.n
+    if n == 0 || x.konst || x.ok.len() > 0 { return false }
+    let xs = x.i[0..n]
+    if g.n > 0 && xs[0] < g.keys[0].i[g.n - 1] { return false }
+    let falls: u8 = 0
+    for i in 1..n { falls = falls | bit(xs[i] < xs[i - 1]) }
+    if falls != 0 { return false }
+    if ids.len() < n { ids = Vec.filled(n, 0) } else { ids.truncate(n) }
+    let new: Vec<u32> = Vec.filled(n + 1, 0)
+    let before = g.n
+    let old = before > 0 && g.keys[0].i[before - 1] == xs[0]
+    let k: u64 = if old { 0 } else { 1 }
+    {
+        let to = ids.slice_mut(0, n)
+        let at = new.slice_mut(0, n + 1)
+        let less = (if old { before } else { before + 1 }).to_u32() - 1
+        let from = if old { 0u64 } else { 1 }
+        // `k` counts the groups that begin here; row `i` begins the next one where its key is new.
+        to[0] = less
+        for i in 1..n {
+            at[k] = i.to_u32()
+            k += bit(xs[i] != xs[i - 1]).to_u64()
+            to[i] = less + (k - from).to_u32()
+        }
+    }
+    g.n += k
+    if g.asks_rows() {
+        // A group has the rows up to where the next one begins.
+        g.tallied = true
+        fill_i(mut g.rows, g.n, 0)
+        if old { g.rows[before - 1] += (if k > 0 { new[0].to_u64() } else { n }).to_i64() }
+        for z in 0..k { g.rows[before + z] += ((if z + 1 < k { new[z + 1].to_u64() } else { n }) - new[z].to_u64()).to_i64() }
+    }
+    if k == 0 { return true }
+    g.keys[0].i.reserve(k)
+    for i in new[0..k] { g.keys[0].i.push(xs[i.to_u64()]) }
+    g.keys[0].n += k
+    if g.placed {
+        g.first.reserve(k)
+        for i in new[0..k] { g.first.push(seq0 + i.to_u64()) }
+        g.last = g.last.max_with(seq0 + n)
+        g.step(before, seq0 + n)
+    }
+    true
+}
+
+/// Makes room for the keys of a chunk and says what number each of its words has. Returns whether there are few enough.
+@overflow(wrap)
+fn Combos.fit(mut m: Combos, vals: Vec<Val>, c: Chunk, mut to: Vec<Vec<u32>>) -> bool {
+    if m.wide.len() == 0 { for v in vals {
+        let g = Groups.new([v.col(c).ty.clone()], [])
+        g.placed = false
+        g.many = true
+        m.words.push(move g)
+        m.low.push(0)
+        m.wide.push(0)
+    } }
+    let size: u64 = 1
+    let grown = false
+    for k in 0..vals.len() {
+        let x = vals[k].col(c)
+        let low = m.low[k]
+        let wide = m.wide[k]
+        let map: Vec<u32> = []
+        if x.konst { return false } else if x.dict {
+            if x.off.len() > 4096 { return false }
+            let each = Chunk { n: x.off.len() - 1, cols: [Col { ty: x.ty.clone(), n: x.off.len() - 1, off: x.off.clone(), b: x.b.clone() }] }
+            Groups.assign(mut m.words[k], [Val { at: 0 }], each, 0, mut map)
+            let most = m.words[k].n + 1
+            if wide == 0 { wide = 4 }
+            while wide < most { wide *= 2 }
+        } else if x.ty.phys() == .B { wide = 3 } else if x.ty.phys() == .I {
+            let lo = x.i[0]
+            let hi = lo
+            for y in x.i {
+                if y < lo { lo = y }
+                if y > hi { hi = y }
+            }
+            if wide > 0 {
+                if low < lo { lo = low }
+                let high = low + wide.to_i64() - 2
+                if high > hi { hi = high }
+            }
+            let far = hi.to_u64() - lo.to_u64()
+            if far >= MOST_COMBOS { return false }
+            low = lo
+            wide = far + 2
+        } else { return false }
+        to.push(move map)
+        if low != m.low[k] || wide != m.wide[k] { grown = true }
+        m.low[k] = low
+        m.wide[k] = wide
+        size = size * wide
+        if size > MOST_COMBOS { return false }
+    }
+    if grown || m.seen.len() == 0 { m.seen = if size > m.rows { [] } else { Vec.filled(size, 0) } }
+    true
+}
+/// Finds or makes the group of every row by what its combination of keys was before, if all keys have few values.
+@overflow(wrap)
+fn Groups.assign_combos(mut g: Groups, vals: Vec<Val>, c: Chunk, seq0: u64, mut ids: Vec<u32>) -> bool {
+    let m = g.combos.try_pop() ?? Combos {}
+    let n = c.n
+    m.rows += n
+    let to: Vec<Vec<u32>> = []
+    if !m.fit(vals, c, mut to) {
+        g.many = true
+        return false
+    }
+    if m.seen.len() == 0 {
+        g.combos.push(move m)
+        return false
+    }
+    let at: Vec<u32> = Vec.filled(n, 0)
+    for k in 0..vals.len() {
+        let x = vals[k].col(c)
+        let w = m.wide[k].to_u32()
+        let none = w - 1
+        let ok: [u8] = x.ok
+        let out = at.slice_mut(0, n)
+        if x.dict {
+            let cs = x.codes[0..n]
+            let map: [u32] = to[k]
+            if ok.len == 0 { for i in 0..n { out[i] = out[i] * w + map[cs[i].to_u64()] } } else { for i in 0..n { out[i] = out[i] * w + (if ok[i] == 0 { none } else { map[cs[i].to_u64()] }) } }
+        } else if x.ty.phys() == .B {
+            for i in 0..n { out[i] = out[i] * w + (if ok.len != 0 && ok[i] == 0 { none } else { x.b[i].to_u32() }) }
+        } else {
+            let low = m.low[k]
+            let xs = x.i[0..n]
+            if ok.len == 0 { for i in 0..n { out[i] = out[i] * w + (xs[i] - low).to_u32() } } else { for i in 0..n { out[i] = out[i] * w + (if ok[i] == 0 { none } else { (xs[i] - low).to_u32() }) } }
+        }
+    }
+    let codes: [u32] = at
+    // One row for each new combination is enough.
+    let rows: Vec<u32> = []
+    for i in 0..n {
+        let k = codes[i].to_u64()
+        if m.seen[k] == 0 {
+            rows.push(i.to_u32())
+            m.seen[k] = std.u32.MAX
+        }
+    }
+    if rows.len() > 0 {
+        let of: Vec<u32> = []
+        g.assign_some(vals, c, rows, seq0, mut of)
+        for z in 0..rows.len() { m.seen[codes[rows[z].to_u64()].to_u64()] = of[z] + 1 }
+    }
+    looked_up(codes, m.seen, mut ids)
+    g.combos.push(move m)
+    true
+}
+/// What `seen` has at each of the `codes`, less one. Pushing them one by one would make each wait for the length the one before
+/// left, which takes longer than all the rest.
+@overflow(wrap)
+fn looked_up(codes: [u32], seen: [u32], mut ids: Vec<u32>) {
+    let n = codes.len
+    if ids.len() < n { ids = Vec.filled(n, 0) } else { ids.truncate(n) }
+    let to = ids.slice_mut(0, n)
+    for i in 0..n { to[i] = seen[codes[i].to_u64()] - 1 }
+}
+fn Groups.assign_some(mut g: Groups, vals: Vec<Val>, c: Chunk, rows: [u32], seq0: u64, mut of: Vec<u32>) {
+    let hs: Vec<u64> = Vec.filled(rows.len, 0)
+    for v in vals { hash_col(v.col(c).take(rows), mut hs) }
+    g.assign_rows(vals, c, rows, false, false, hs, seq0, [], mut of)
+}
+
+/// Finds or makes the group of every row. Its rows come after all that came before.
+pub fn Groups.assign(mut g: Groups, vals: Vec<Val>, c: Chunk, seq0: u64, mut ids: Vec<u32>) { g.assign_all(vals, c, true, seq0, mut ids) }
+fn Groups.assign_all(mut g: Groups, vals: Vec<Val>, c: Chunk, count: bool, seq0: u64, mut ids: Vec<u32>) {
+    let n = c.n
+    if n == 0 {
+        ids.clear()
+        return
+    }
+    if (n >= 64 || g.near.on) && g.make_near(vals, c) {
+        g.assign_near(vals, c, seq0, mut ids)
+        return
+    }
+    // A few combinations are cheap to look up in every chunk, many are better kept.
+    let few: Option<(Vec<u32>, u64)> = if n >= 1024 { small_codes(vals, c, n / 32) } else { .None }
+    if few is .None && n >= 64 {
+        if !g.many && vals.find_index({ v => v.col(c).dict }) is .Some(_) && g.assign_combos(vals, c, seq0, mut ids) { return }
+        few = small_codes(vals, c, if n < 65536 { n } else { 65536 })
+    }
+    if few is .Some(sc) {
+        // One row for each code is enough.
+        let seen: Vec<u32> = Vec.filled(sc.1, 0)
+        let rows: Vec<u32> = []
+        let codes: [u32] = sc.0
+        for i in 0..n {
+            let k = codes[i].to_u64()
+            if seen[k] == 0 {
+                rows.push(i.to_u32())
+                seen[k] = rows.len().to_u32()
+            }
+        }
+        let of: Vec<u32> = []
+        g.assign_some(vals, c, rows, seq0, mut of)
+        for z in 0..rows.len() { seen[codes[rows[z].to_u64()].to_u64()] = of[z] + 1 }
+        looked_up(codes, seen, mut ids)
+        return
+    }
+    g.assign_rows(vals, c, [], true, count, hashes(vals, c), seq0, [], mut ids)
+}
+/// The same for rows whose places are `seqs`, in whatever order.
+fn Groups.assign_at(mut g: Groups, vals: Vec<Val>, c: Chunk, seqs: [i64], mut ids: Vec<u32>) {
+    let (placed, before) = (g.placed, g.n)
+    g.placed = false
+    g.assign(vals, c, 0, mut ids)
+    g.placed = placed
+    if placed { for i in 0..c.n { g.put_place(ids[i].to_u64(), seqs[i].to_u64(), vals, c, i) } }
+    g.step(before, g.last + 1)
+}
+/// Row `i` at place `seq` is one of group `k`. New groups come in the order of their numbers.
+fn Groups.put_place(mut g: Groups, k: u64, seq: u64, vals: Vec<Val>, c: Chunk, i: u64) {
+    g.last = g.last.max_with(seq)
+    if k == g.first.len() { g.first.push(seq) } else if seq < g.first[k] { g.before(k, seq, vals, c, i) }
+}
+
+/// The rows of `c` not seen before.
+pub fn Groups.fresh(mut g: Groups, c: Chunk) -> Chunk {
+    let vals: Vec<Val> = []
+    for i in 0..c.cols.len() { vals.push(Val { at: i }) }
+    let ids: Vec<u32> = []
+    let before = g.n
+    g.assign(vals, c, 0, mut ids)
+    c.take(firsts(ids, before, g.n))
+}
+
+/// Finds or makes the groups of another table's groups `js`, or of all if there are as many.
+fn Groups.join_keys(mut g: Groups, o: Groups, js: [u32], hs: [u64]) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let c = Chunk { n: js.len, cols: [] }
+    let vals: Vec<Val> = []
+    for k in 0..o.keys.len() {
+        c.cols.push(o.keys[k].take(js))
+        vals.push(Val { at: k })
+    }
+    let (placed, before) = (g.placed, g.n)
+    g.placed = false
+    if o.near.on && (g.near.on || g.n == 0) || hs.len == 0 { g.assign_all(vals, c, false, 0, mut ids) } else {
+        let some: Vec<u64> = Vec.with_capacity(js.len)
+        for j in js { some.push(hs[j.to_u64()]) }
+        g.assign_rows(vals, c, [], true, false, some, 0, [], mut ids)
+    }
+    g.placed = placed
+    if placed { for z in 0..js.len { g.put_place(ids[z].to_u64(), o.first[js[z].to_u64()], vals, c, z) } }
+    g.step(before, g.last + 1)
+    ids
+}
+/// Folds in another table's groups `js`, `s` being what its aggregates keep by partition, or nothing for all of them. `to` says
+/// where each of its groups went if there is room, which is made where an aggregate asks: one that keeps rows and the group of each.
+/// Several may go to the same group unless an aggregate keeps rows.
+fn Groups.absorb(mut g: Groups, o: Groups, js: [u32], s: Scatter, env: Env, mut to: Vec<u32>) {
+    if js.len == 0 { return }
+    // Rows that are still counted in its slots would be missing: whoever gives it away calls `settle_rows` first.
+    assert o.sure.seen == 0
+    g.folded += js.len
+    let at: Vec<u32> = if o.keys.len() == 0 {
+        if g.n == 0 {
+            g.n = 1
+            if g.placed { g.first.push(0) }
+        }
+        Vec.filled(js.len, 0)
+    } else { g.join_keys(o, js, s.hs) }
+    if to.len() == 0 && g.aggs.find_index({ a => a.keeps_rows() && a.piles.len() == 0 }) is .Some(_) { to = Vec.filled(o.n, SKIP) }
+    if to.len() > 0 { for z in 0..js.len { to[js[z].to_u64()] = at[z] } }
+    let m = if s.rows.len() > 0 { part_of(s.hs[js[0].to_u64()]) } else { 0 }
+    for k in 0..g.aggs.len() {
+        let mixed = g.aggs[k].bare != o.aggs[k].bare
+        if mixed {
+            g.settle_rows()
+            Agg.own_counts(mut g.aggs[k], g.rows)
+        }
+        Agg.grow(mut g.aggs[k], g.n)
+        if g.aggs[k].bare {
+            Agg.merge_bare(mut g.aggs[k], o.aggs[k], js, at)
+            continue
+        }
+        if mixed && o.aggs[k].bare {
+            let one = o.aggs[k].clone()
+            one.own_counts(o.rows)
+            Agg.merge(mut g.aggs[k], one, js, at, [], true, to, env)
+            continue
+        }
+        if s.rows.len() == 0 { Agg.merge(mut g.aggs[k], o.aggs[k], js, at, [], true, to, env) } else { Agg.merge(mut g.aggs[k], o.aggs[k], js, at, s.of(k, m), false, to, env) }
+    }
+    if g.asks_rows() {
+        fill_i(mut g.rows, g.n, 0)
+        for z in 0..js.len { g.rows[at[z].to_u64()] += o.rows[js[z].to_u64()] }
+    }
+}

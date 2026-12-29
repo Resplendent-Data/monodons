@@ -1,0 +1,3549 @@
+namespace monodons
+
+/// `args` are the values of the statement's parameters, by name, or by number for those written `?`.
+pub struct Parser {
+    toks: Vec<Tok>
+    p: u64 = 0
+    src: str
+    args: Vec<(str, Expr)> = []
+    kept: bool = false
+    /// A stored scalar call from before construct_array meant ARRAY[...].
+    old_arrays: bool = false
+    asks: bool = false
+    /// Within a column's DEFAULT, where NOT NULL is the next thing said of the column.
+    dflt: bool = false
+    writes: bool = false
+    /// How many expressions, queries and types are being read, one inside the other, and the levels of the tallest one read since
+    /// this was last set to 0.
+    deep: u64 = 0
+    high: u64 = 0
+    /// How many subqueries of expressions are being read, one inside the other.
+    subs: u64 = 0
+    /// How many calls with OVER there were.
+    overs: u64 = 0
+    /// The windows that calls name and nobody has found yet, with the token behind each.
+    named: Vec<(str, u64)> = []
+    /// Keeps a query as DuckDB's parser has it, for `serialize_sql`: nothing is written out as something else, places are DuckDB's,
+    /// and what has no expression of its own here is a `Node`. Such a tree is only told, never run.
+    tree: bool = false
+    /// Where the last parentheses around joined tables end, with their name.
+    wrapped: u64 = 0
+    /// The parameters met so far and their numbers, with `tree`.
+    params: Vec<(str, u64)> = []
+    /// The furthest token that DuckDB's grammar would have come to, where that is further than here, with `tree`.
+    tried: u64 = 0
+    /// The first thing that is wrong and no matter of syntax, with `tree`.
+    wrong: Vec<Err> = []
+    /// The token where it was seen.
+    wrong_at: u64 = 0
+}
+/// Whether every window named since there were `n` is there.
+fn Parser.all_found(mut s: Parser, n: u64) fails { Err } { if s.named.len() > n { s.late(no_window(s.named[n].0))? } }
+fn no_window(name: str) -> Err { parse_err("window \"$name\" does not exist") }
+/// How deep a statement may be nested. DuckDB stops at 1000, where a parenthesis with an operator before it is one level and not
+/// two. All that walks expressions and plans goes down one call for each level, for which `c/deep.c` makes room.
+pub const DEEPEST: u64 = 2500
+fn too_deep() -> Err { parse_err("Max expression depth limit of $DEEPEST exceeded") }
+/// Goes one level down.
+fn Parser.down(mut s: Parser) fails { Err } {
+    s.deep += 1
+    if s.deep > DEEPEST { fail too_deep() }
+}
+/// A subquery of an expression. Turning one that reads the queries around it into a join looks at all that is inside.
+fn parse_sub(mut s: Parser) -> Query fails { Err } {
+    s.subs += 1
+    if s.subs > 100 { fail parse_err("Subqueries can be nested 100 deep at most") }
+    let q = parse_query(mut s)?
+    s.subs -= 1
+    q
+}
+/// Another level on top of what was read, such as each `+ 1` of a long sum.
+fn Parser.taller(mut s: Parser) fails { Err } {
+    s.high += 1
+    if s.high > DEEPEST { fail too_deep() }
+}
+
+/// Notes the tokens from `p` on, all read by now, as the place of an expression that has none. What is kept for later
+/// statements, such as a view, has no place in them.
+fn Parser.mark(s: Parser, p: u64, move e: Expr) -> Expr {
+    if e.at < 0 && !s.kept && p < s.p {
+        e.at = s.toks[p].at.to_i64()
+        e.to = s.toks[s.p - 1].end.to_i64()
+    }
+    e
+}
+
+fn Parser.is_op(s: Parser, op: str) -> bool { s.toks[s.p].k == .Op && s.toks[s.p].low == op }
+fn Parser.is_kw(s: Parser, w: str) -> bool { s.toks[s.p].k == .Word && s.toks[s.p].low == w }
+fn Parser.kw_at(s: Parser, i: u64, w: str) -> bool { s.p + i < s.toks.len() && s.toks[s.p + i].k == .Word && s.toks[s.p + i].low == w }
+fn Parser.op_at(s: Parser, i: u64, w: str) -> bool { s.p + i < s.toks.len() && s.toks[s.p + i].k == .Op && s.toks[s.p + i].low == w }
+fn Parser.kind(s: Parser) -> TK { s.toks[s.p].k }
+fn Parser.kind_at(s: Parser, i: u64) -> TK { if s.p + i < s.toks.len() { s.toks[s.p + i].k } else { .End } }
+
+fn Parser.op(mut s: Parser, op: str) -> bool {
+    if s.is_op(op) {
+        s.p += 1
+        return true
+    }
+    false
+}
+/// Whether a list in parentheses ends here, where a comma may come last, or goes on after a comma.
+fn Parser.closed(mut s: Parser) -> bool fails { Err } {
+    if s.op(")") { return true }
+    s.want_op(",")?
+    s.op(")")
+}
+/// Reads a comma and says whether the list goes on: one may also follow its last item.
+fn Parser.more(mut s: Parser) -> bool {
+    if !s.op(",") { return false }
+    if s.kind() == .End || s.is_op(")") || s.is_op(";") { return false }
+    if s.kind() != .Word { return true }
+    match s.toks[s.p].low {
+        "from" | "where" | "group" | "having" | "window" | "qualify" | "order" | "limit" | "offset" | "union" | "except" | "intersect" | "fetch" | "using" | "into" | "on" | "for" | "in" => false,
+        "returning" | "when" => s.op_at(1, "="),
+        _ => true,
+    }
+}
+fn Parser.kw(mut s: Parser, w: str) -> bool {
+    if s.is_kw(w) {
+        s.p += 1
+        return true
+    }
+    false
+}
+fn Parser.kw2(mut s: Parser, a: str, b: str) -> bool {
+    if s.is_kw(a) {
+        if s.kw_at(1, b) {
+            s.p += 2
+            return true
+        }
+        s.tries(1)
+    }
+    false
+}
+/// DuckDB's grammar goes on with the token here and only fails at the `n`th behind it, where it then says the error is.
+fn Parser.tries(mut s: Parser, n: u64) { if s.tree { s.tried = s.tried.max_with(s.p + n) } }
+fn Parser.error(s: Parser) -> Err {
+    // Input that stops too early is reported at its last word.
+    s.error_at(s.p)
+}
+fn Parser.error_at(s: Parser, from: u64) -> Err {
+    let p = from.max_with(s.tried)
+    if p >= s.toks.len() { p = s.toks.len() - 1 }
+    if s.toks[p].k == .End && p > 0 { p -= 1 }
+    if s.toks[p].k == .End { return parse_err("syntax error at end of input") }
+    let (at, to) = (s.toks[p].at, s.toks[p].end)
+    // The sign of a parameter is a word of its own, and the letter before X'00' and B'01' is none.
+    if s.toks[p].k == .Param { to = at + 1 }
+    if s.toks[p].k == .Text && p > 0 && s.toks[p - 1].k == .Word && s.toks[p - 1].end == at { at = s.toks[p - 1].at }
+    parse_err("syntax error at or near \"${s.src[at..to]}\"").placed(at.to_i64(), to.to_i64())
+}
+fn Parser.want_op(mut s: Parser, op: str) fails { Err } { if !s.op(op) { fail s.error() } }
+fn Parser.want_kw(mut s: Parser, w: str) fails { Err } { if !s.kw(w) { fail s.error() } }
+
+/// What follows the dot of a table's name. Of a text there DuckDB keeps the quotes.
+fn Parser.last_name(mut s: Parser) -> str fails { Err } {
+    let text = s.kind() == .Text
+    if text { s.one_part()? }
+    let name = s.label()?
+    if text { s.src[s.toks[s.p - 1].at..s.toks[s.p - 1].end].clone() } else { name }
+}
+/// The text here, which names a table, is not told in several parts as others may be: `'a'` and in the next line `'b'`.
+fn Parser.one_part(s: Parser) fails { Err } {
+    let (at, to) = (s.toks[s.p].at, s.toks[s.p].end)
+    if s.src.byte(at) == '$' { return }
+    let first = closing_quote(s.src, at + 1, to)
+    if first >= to { return }
+    let next = next_part(s.src, first) ?? to
+    let end = closing_quote(s.src, next, to)
+    fail parse_err("syntax error at or near \"${s.src[next - 1..end]}\"").placed(next.to_i64() - 1, end.to_i64())
+}
+fn closing_quote(src: str, from: u64, to: u64) -> u64 {
+    let b: [u8] = src
+    let i = from
+    while i < to && (b[i] != '\'' || i + 1 < to && b[i + 1] == '\'') { i += if b[i] == '\'' { 2u64 } else { 1 } }
+    i + 1
+}
+/// Any name, reserved or not when quoted.
+fn Parser.ident(mut s: Parser) -> str fails { Err } {
+    let k = s.kind()
+    if k == .Quoted || (k == .Word && !not_a_name(class_of(s.toks[s.p].low))) {
+        s.p += 1
+        return s.toks[s.p - 1].text.clone()
+    }
+    fail s.error()
+}
+/// The error where a word starts something of DuckDB's grammar that does not go on like that.
+fn Parser.error_behind(s: Parser) -> Err {
+    s.error_at(if s.tree { s.p + 1 } else { s.p })
+}
+/// A name in a position where reserved words are allowed, such as after AS or a dot.
+fn Parser.label(mut s: Parser) -> str fails { Err } {
+    let k = s.kind()
+    if k == .Quoted || k == .Word || k == .Text {
+        s.p += 1
+        return s.toks[s.p - 1].text.clone()
+    }
+    fail s.error()
+}
+
+pub fn parser(sql: str, args: Vec<(str, Expr)>) -> Parser fails { Err } {
+    let toks = lex(sql)?
+    // Whoever looks one word further than there is finds the end again.
+    for _ in 0..3u64 { toks.push(toks[toks.len() - 1].clone()) }
+    Parser { toks: move toks, src: sql.clone(), args: args.clone() }
+}
+
+/// The statements of a text, and the names in it as `words_of` has them.
+pub fn parse_script(sql: str, args: Vec<(str, Expr)>) -> (Vec<Stmt>, Vec<str>) fails { Err } {
+    let s = parser(sql, args)?
+    let out: Vec<Stmt> = []
+    while s.op(";") {}
+    while s.kind() != .End {
+        out.push(parse_stmt(mut s)?)
+        s.all_found(0)?
+        if s.kind() != .End { s.want_op(";")? }
+        while s.op(";") {}
+    }
+    (out, words_in(s.toks))
+}
+
+/// The text of one statement of a script, with what is before it and the semicolon behind it.
+fn nth_statement(sql: str, n: u64) -> str {
+    let ts = (try lex(sql)).ok() ?? return sql.clone()
+    let from: u64 = 0
+    let k: u64 = 0
+    let any = false
+    for i in 0..ts.len() {
+        if ts[i].k == .End { break }
+        if !(ts[i].k == .Op && ts[i].text == ";") {
+            any = true
+            continue
+        }
+        // One without a statement before it is nobody's.
+        if !any { continue }
+        // The last has all that is left.
+        if ts[i + 1..].find_index({ t => t.k != .End && !(t.k == .Op && t.text == ";") }) is .None { break }
+        let to = ts[i].end
+        if k == n { return sql[from..to].clone() }
+        from = to
+        any = false
+        k += 1
+    }
+    sql[from..].clone()
+}
+fn parse_stmt(mut s: Parser) -> Stmt fails { Err } {
+    s.asks = false
+    s.writes = false
+    if parse_other(mut s)? is .Some(st) { return st.clone() }
+    if s.kw("set") {
+        if s.is_kw("variable") && !s.op_at(1, "=") && !s.kw_at(1, "to") {
+            s.p += 1
+            return parse_variable(mut s)?
+        }
+        if !s.kw("session") { let _ = s.kw("global") }
+        if s.kw2("time", "zone") {
+            if s.kw("local") || s.kw("default") { return .Reset { name: "timezone" } }
+            return .Set { name: "timezone", values: parse_setting(mut s)? }
+        }
+        let name = s.label()?
+        if !(eq_ci(name, "schema") && s.kind() == .Text) && !s.op("=") { s.want_kw("to")? }
+        return .Set { name, values: said_values(mut s, name)? }
+    }
+    if s.kw("create") {
+        let replace = s.kw2("or", "replace")
+        if replace {
+            // Which kind of thing follows takes one word, or two.
+            let at = if s.is_kw("temp") || s.is_kw("temporary") { 2 } else { 1 }
+            if s.kw_at(at, "if") && s.kw_at(at + 1, "not") { fail parse_err("Cannot specify both OR REPLACE and IF NOT EXISTS within single create statement") }
+        }
+        let temp = s.kw("temp") || s.kw("temporary")
+        if s.kw("macro") || s.kw("function") {
+            let quiet = s.kw2("if", "not")
+            if quiet { s.want_kw("exists")? }
+            let name = s.table_name()?
+            let at = s.p
+            let args = std.mem.take(mut s.args)
+            let m = parse_macro(mut s, low(name[name.len() - 1]))?
+            s.args = move args
+            let stable = s.keeps_tokens(at, m.text)
+            return .Macro { m, name, replace, quiet, temp, params: s.parameters(at), stable }
+        }
+        if s.kw("table") { return parse_table_def(mut s, replace, temp)? }
+        if s.kw("sequence") { return parse_sequence(mut s, replace, temp)? }
+        if s.kw("type") { return parse_type_def(mut s, replace, temp)? }
+        // OR REPLACE may stand before an INDEX, but one that is there is never replaced.
+        let unique = !temp && s.kw("unique")
+        if unique || !temp && s.is_kw("index") {
+            s.want_kw("index")?
+            return parse_index(mut s, unique)?
+        }
+        if s.kw("schema") {
+            if temp { fail bind_err("Temporary schemas are not supported") }
+            let quiet = s.kw2("if", "not")
+            if quiet { s.want_kw("exists")? }
+            return .Schema { path: s.table_name()?, quiet, replace }
+        }
+        let again = s.kw("recursive")
+        s.want_kw("view")?
+        let quiet = false
+        if s.kw("if") {
+            s.want_kw("not")?
+            s.want_kw("exists")?
+            quiet = true
+        }
+        let name = s.table_name()?
+        let cols: Vec<str> = []
+        if s.op("(") { cols = name_list(mut s)? }
+        s.want_kw("as")?
+        let at = s.p
+        // The view must bind the same way when its text is read back without this statement's arguments.
+        let args = std.mem.take(mut s.args)
+        s.kept = true
+        let q = parse_query(mut s)?
+        s.kept = false
+        s.args = move args
+        let text = s.text(at, s.p)
+        // Check the original body before the recursive wrapper gives it a different prefix.
+        let stable = s.keeps_tokens(at, text)
+        if again {
+            if cols.len() == 0 { fail parse_err("CREATE RECURSIVE VIEW requires a column list") }
+            // It reads itself by its own name, as a WITH RECURSIVE does.
+            let own = quote_ident(name[name.len() - 1])
+            let read = "SELECT ${show_names(cols)} FROM $own"
+            if stable {
+                text = "WITH RECURSIVE $own (${show_names(cols)}) AS ($text) $read"
+                q = parse_text(text, [])?
+            } else {
+                // IF NOT EXISTS can still bind the query. Give it the original body in its recursive scope.
+                no_ends(q, false, false)?
+                let outer = parse_text(read, [])?
+                outer.asks = q.asks
+                outer.writes = q.writes
+                outer.ctes.push(Cte { name: name[name.len() - 1].clone(), cols: cols.clone(), q, recursive: true })
+                q = move outer
+            }
+        }
+        let params = s.parameters(at)
+        // Look up rewritten words only if the view is made.
+        let words = if again || params.len() > 0 { [] } else { words_in(s.toks[at..s.p]) }
+        let v = View { name: name[name.len() - 1].clone(), cols, q, text, words }
+        return .View { name, v, replace, quiet, temp, params, stable }
+    }
+    if s.is_kw("copy") {
+        s.p += 1
+        let load: Option<(Vec<str>, Vec<str>)> = .None
+        let q = if s.op("(") {
+            let q = parse_query(mut s)?
+            s.want_op(")")?
+            q
+        } else {
+            let f = From {}
+            f.quals = s.table_name()?
+            let some = s.op("(")
+            let cols: Vec<str> = []
+            if some { cols = name_list(mut s)? }
+            if s.kw("from") { load = .Some((f.quals.clone(), cols.clone())) }
+            f.name = f.quals.pop() ?? ""
+            let sel = Select { items: [] }
+            if some { for c in cols { sel.items.push(Expr { k: .Col, path: [c.clone()] }) } } else { sel.items.push(e_of(.Star)) }
+            sel.from.push(move f)
+            wrap_select(move sel)
+        }
+        if load is .None { s.want_kw("to")? }
+        let path = ""
+        if s.kind() == .Word || s.kind() == .Quoted {
+            // A name without quotes, or where the process reads and writes.
+            path = s.ident()?
+            while s.op(".") { path = "$path.${s.ident()?}" }
+            if eq_ci(path, "stdin") || eq_ci(path, "stdout") { path = "/dev/${low(path)}" }
+        } else {
+            let wrapped = s.op("(")
+            if s.kind() != .Text && s.kind() != .Param { fail parse_err("COPY needs a quoted file name") }
+            let to = parse_primary(mut s)?
+            // A parameter without a value is fine as long as nobody runs this.
+            if to.str_const() is .Some(x) { path = x.clone() }
+            if wrapped { s.want_op(")")? }
+        }
+        let opts = parse_copy_opts(mut s)?
+        if load is .Some((table, cols)) { return .Load { table: table.clone(), cols: cols.clone(), path, opts } }
+        return .Copy { q, path, opts }
+    }
+    let ctes = parse_ctes(mut s)?
+    if ctes.len() > 0 && starts_change(s) && !s.is_kw("truncate") {
+        if s.asks { fail unsupported("a PIVOT without the values of its columns in a WITH clause before a change") }
+        let c = parse_change(mut s)?
+        c.ctes = move ctes
+        return .Change { c }
+    }
+    .Select { q: parse_after(mut s, move ctes)? }
+}
+
+/// What follows the file name of a COPY: `(name value, …)`, or as older PostgreSQL writes it.
+fn parse_copy_opts(mut s: Parser) -> Vec<(str, Expr)> fails { Err } {
+    let opts: Vec<(str, Expr)> = []
+    let old = s.kw("using")
+    if s.kw("delimiters") { opts.push(("delimiter", parse_primary(mut s)?)) } else if old { fail parse_err("DELIMITERS expected") }
+    let _ = s.kw("with")
+    if s.op("(") {
+        while !s.op(")") {
+            let name = low(s.label()?)
+            if (name == "partition" || name == "partitioned") && s.kw("by") { name = "partition_by" } else if name == "order" && s.kw("by") { name = "order_by" } else if name == "partitioned_by" { name = "partition_by" }
+            let bare = s.kind() == .Word && !s.is_kw("true") && !s.is_kw("false") && !s.is_kw("null") && (s.op_at(1, ",") || s.op_at(1, ")"))
+            let v = if s.is_op(",") || s.is_op(")") { e_bool(true) } else if s.op("*") { e_of(.Star) } else if bare { e_str(s.ident()?) } else { parse_expr(mut s)? }
+            add_copy_opt(mut opts, name, move v)?
+            if !s.is_op(")") { s.want_op(",")? }
+        }
+        return opts
+    }
+    loop {
+        if s.kw("csv") { add_copy_opt(mut opts, "format", e_str("csv"))? } else if s.kw("header") { add_copy_opt(mut opts, "header", e_bool(true))? } else if s.is_kw("null") || s.is_kw("delimiter") || s.is_kw("quote") || s.is_kw("escape") || s.is_kw("encoding") {
+            let name = low(s.label()?)
+            let _ = s.kw("as")
+            let v = if name == "quote" && s.op("*") { e_of(.Star) } else if name == "quote" && s.is_op("(") { parse_expr(mut s)? } else {
+                if s.kind() != .Text { fail parse_err("COPY needs a text for $name") }
+                parse_primary(mut s)?
+            }
+            add_copy_opt(mut opts, name, move v)?
+        } else if s.kw("force") {
+            let no = s.kw("not")
+            let name = if s.kw("quote") { "force_quote" } else {
+                s.want_kw("null")?
+                if no { "force_not_null" } else { "force_null" }
+            }
+            let v = if s.op("*") { e_of(.Star) } else {
+                let names: Vec<Expr> = []
+                loop {
+                    names.push(e_str(s.ident()?))
+                    if !s.op(",") { break }
+                }
+                e_func("list_value", move names)
+            }
+            add_copy_opt(mut opts, name, move v)?
+        } else { break }
+        let _ = s.op(",")
+    }
+    opts
+}
+fn add_copy_opt(mut opts: Vec<(str, Expr)>, name: str, move v: Expr) fails { Err } {
+    if opts.find_index({ x => x.0 == name }) is .Some(_) { fail parse_err("Unexpected duplicate option $name") }
+    opts.push((name.clone(), move v))
+}
+
+/// Names up to a closing parenthesis, whose opening one was read.
+/// A name, which here may also stand in single quotes.
+fn Parser.any_name(mut s: Parser) -> str fails { Err } {
+    if s.kind() != .Text { return s.ident()? }
+    s.p += 1
+    s.toks[s.p - 1].text.clone()
+}
+fn name_list(mut s: Parser) -> Vec<str> fails { Err } {
+    let out: Vec<str> = []
+    loop {
+        out.push(s.any_name()?)
+        if s.closed()? { break }
+    }
+    out
+}
+
+fn starts_query(s: Parser) -> bool {
+    s.is_kw("select") || s.is_kw("with") || s.is_kw("values") && s.op_at(1, "(") || (s.is_kw("from") && s.kind_at(1) != .End) || s.is_kw("table") && (s.kind_at(1) == .Word || s.kind_at(1) == .Quoted || s.kind_at(1) == .Text) || turns(s) != ""
+}
+/// `pivot` or `unpivot` when one of their words comes here.
+fn turns(s: Parser) -> str {
+    if s.is_kw("pivot") || s.is_kw("pivot_wider") { "pivot" } else if s.is_kw("unpivot") || s.is_kw("pivot_longer") { "unpivot" } else { "" }
+}
+
+/// `PIVOT t ON k IN (..) USING sum(v) GROUP BY id`, or `UNPIVOT t ON a, b INTO NAME n VALUE v`.
+fn parse_turn(mut s: Parser) -> Select fails { Err } {
+    let up = turns(s) == "unpivot"
+    s.p += 1
+    let p = Pivot { up }
+    let src = parse_joined(mut s)?
+    if up {
+        s.want_kw("on")?
+        let by = PivotBy { name: "name" }
+        loop {
+            by.entries.push(parse_item(mut s)?)
+            if !s.more() { break }
+        }
+        p.names.push("value")
+        if s.kw("into") {
+            s.want_kw("name")?
+            by.name = s.any_name()?
+            if !s.kw("values") { s.want_kw("value")? }
+            p.names = some_names(mut s)?
+        }
+        p.by.push(move by)
+    } else {
+        if s.kw("on") {
+            loop {
+                p.by.push(pivot_by(mut s, true)?)
+                if !s.more() { break }
+            }
+        }
+        if s.kw("using") {
+            loop {
+                p.aggs.push(parse_item(mut s)?)
+                if !s.more() { break }
+            }
+        }
+        if s.kw2("group", "by") { p.groups = some_names(mut s)? }
+    }
+    let q = Select {}
+    if !up && p.by.len() == 0 {
+        // Without columns to turn it only groups.
+        if p.aggs.len() == 0 && p.groups.len() == 0 { s.late(parse_err("PIVOT requires an ON, USING or GROUP BY clause"))? }
+        let all: Vec<u64> = []
+        for g in p.groups {
+            let c = e_of(.Col)
+            c.path = [g.clone()]
+            all.push(q.group.len())
+            q.group.push(c.clone())
+            q.items.push(move c)
+        }
+        if all.len() > 0 { q.sets.push(move all) }
+        for a in p.aggs { q.items.push(a.clone()) }
+        q.from.push(move src)
+        return q
+    }
+    q.items.push(e_of(.Star))
+    q.from.push(turned(move src, move p))
+    q
+}
+/// `a, b` or `(a, b)`.
+fn some_names(mut s: Parser) -> Vec<str> fails { Err } {
+    if s.op("(") { return name_list(mut s)? }
+    let out: Vec<str> = []
+    loop {
+        out.push(s.any_name()?)
+        if !s.more() { break }
+    }
+    out
+}
+fn turned(move src: From, move p: Pivot) -> From {
+    let l: Vec<From> = []
+    l.push(move src)
+    let piv: Vec<Pivot> = []
+    piv.push(move p)
+    From { l, piv }
+}
+/// What stands before the IN of a pivot, which has no operators outside of parentheses.
+fn head_of(mut s: Parser) -> Expr fails { Err } {
+    // `NOT (SELECT …)` is one, which nothing binds tighter than.
+    if s.is_kw("not") { return parse_bin(mut s, 99)? }
+    let e = parse_primary(mut s)?
+    parse_postfix(mut s, move e)?
+}
+/// What a pivot goes by and the values that get columns: `k IN ('a', 'b' AS x)`. The statement takes others, whose columns
+/// come from the data.
+fn pivot_by(mut s: Parser, stmt: bool) -> PivotBy fails { Err } {
+    let by = PivotBy {}
+    let at = s.p
+    let sign = stmt && s.is_kw("not") || s.kind() == .Op && !s.is_op("*") && is_sign(s.toks[at].text.byte(0))
+    if sign && !stmt { fail s.error() }
+    if !sign {
+        let e = s.mark(at, head_of(mut s)?)
+        let next = s.p + 1
+        if s.is_kw("in") && s.op_at(1, "(") && !(stmt && s.op_at(2, ")")) {
+            s.p += 2
+            if stmt && opens_query(s) {
+                by.ask.push(parse_query(mut s)?)
+                s.want_op(")")?
+                by.open = true
+                s.asks = true
+            } else {
+                by.entries = pivot_entries(mut s)?
+                if s.tree { for x in by.entries { let _ = unqualified(mut s, x)? } }
+            }
+        } else if s.is_kw("in") && (s.toks[next].k == .Word || s.toks[next].k == .Quoted) {
+            // The values of an ENUM.
+            s.p += 1
+            if s.op_at(1, ".") {
+                s.p += 1
+                fail s.error()
+            }
+            if s.tree { by.name = s.ident()? } else { by.of.push(parse_type(mut s)?) }
+        } else if !stmt {
+            if s.is_kw("in") { s.tries(1) }
+            fail s.error()
+        }
+        if s.p >= next {
+            if stmt { turns_on(mut s, at, true, e)? }
+            if !s.tree && e.k == .Func && e.name == "row" { by.es = move e.kids } else { by.es.push(move e) }
+            return by
+        }
+        s.p = at
+    }
+    // Any other expression, whose values are the columns.
+    let all = parse_expr(mut s)?
+    turns_on(mut s, at, false, all)?
+    by.es.push(move all)
+    by.open = true
+    s.asks = true
+    by
+}
+/// Refuses what was read since the token `from`, all of an expression or its `head`, if no column of a table can come of it.
+fn turns_on(mut s: Parser, from: u64, head: bool, e: Expr) fails { Err } {
+    let sub = has_sub(e)
+    if !sub && reads_column(e) { return }
+    let text = if s.tree {
+        let plain = s.clone()
+        plain.tree = false
+        plain.p = from
+        let read = if head { try head_of(mut plain) } else { try parse_expr(mut plain) }
+        if read is .Ok(x) { show(x) } else { "" }
+    } else { show(e) }
+    s.late(parse_err("Cannot pivot on ${if sub { "subquery" } else { "constant value" }} \"$text\"").placed(e.at, e.to))?
+}
+fn pivot_entries(mut s: Parser) -> Vec<Expr> fails { Err } {
+    let out: Vec<Expr> = []
+    loop {
+        out.push(parse_item(mut s)?)
+        if s.closed()? { break }
+        if s.op(")") { break }
+    }
+    out
+}
+/// The values of a PIVOT are no columns of a table.
+fn unqualified(mut s: Parser, e: Expr) -> bool fails { Err } {
+    if e.k == .Col {
+        if e.path.len() > 1 { s.late(parse_err("PIVOT IN list cannot contain qualified column references").placed(e.at, e.to))? }
+        return true
+    }
+    // A row is looked at up to the first value that is no name.
+    if is_row(e) { for k in e.kids { if !unqualified(mut s, k)? { return false } } }
+    is_row(e)
+}
+/// PIVOT and UNPIVOT after a table: `(sum(v) FOR k IN (..) GROUP BY id) AS p(..)`.
+fn parse_turns(mut s: Parser, move f0: From) -> From fails { Err } {
+    let f = move f0
+    while s.is_kw("pivot") || s.is_kw("unpivot") {
+        let up = s.is_kw("unpivot")
+        let start = s.p
+        s.p += 1
+        let p = Pivot { up }
+        if up {
+            if s.kw2("include", "nulls") { p.nulls = true } else { let _ = s.kw2("exclude", "nulls") }
+            s.want_op("(")?
+            if s.op("(") { p.names = name_list(mut s)? } else { p.names.push(s.any_name()?) }
+            s.want_kw("for")?
+            loop {
+                let one = s.op("(")
+                let by = PivotBy { name: s.any_name()? }
+                if one {
+                    let many = false
+                    while !s.closed()? {
+                        let _ = s.any_name()?
+                        many = true
+                    }
+                    if many { s.late(parse_err("UNPIVOT requires a single column name for the PIVOT IN clause"))? }
+                }
+                s.want_kw("in")?
+                s.want_op("(")?
+                by.entries = pivot_entries(mut s)?
+                p.by.push(move by)
+                if s.is_op(")") || s.kind() == .End { break }
+            }
+            if p.by.len() > 1 { s.late(parse_err("UNPIVOT requires a single pivot element"))? }
+        } else {
+            s.want_op("(")?
+            loop {
+                p.aggs.push(parse_item(mut s)?)
+                if !s.more() { break }
+            }
+            s.want_kw("for")?
+            loop {
+                p.by.push(pivot_by(mut s, false)?)
+                if s.is_op(")") || s.is_kw("group") { break }
+            }
+            if s.kw2("group", "by") { p.groups = some_names(mut s)? }
+        }
+        s.want_op(")")?
+        f = turned(move f, move p)
+        if !s.kept {
+            f.at = s.toks[start + 1].at.to_i64()
+            f.to = s.toks[s.p - 1].end.to_i64()
+        }
+        if s.tree {
+            let open = start + 1
+            while s.toks[open].k != .Op { open += 1 }
+            f.at = s.toks[open + 1].at.to_i64()
+            f.to = s.toks[s.p - 2].end.to_i64()
+        }
+        named_as(mut s, mut f)?
+    }
+    f
+}
+fn named_as(mut s: Parser, mut f: From) fails { Err } {
+    if s.kw("as") {
+        f.alias = s.any_name()?
+        if s.op("(") { f.cols = name_list(mut s)? }
+    } else if s.kind() == .Quoted || (s.kind() == .Word && !not_a_name(class_of(s.toks[s.p].low))) {
+        f.alias = s.label()?
+        if s.op("(") { f.cols = name_list(mut s)? }
+    }
+}
+
+/// Whether `%` at the cursor plus `j` has nothing after it to divide by, and makes what is before it a share.
+fn Parser.share_at(s: Parser, j: u64) -> bool { s.op_at(j, "%") && (s.kind_at(j + 1) == .End || s.op_at(j + 1, ")") || s.op_at(j + 1, ";") || s.kw_at(j + 1, "offset")) }
+/// Whether a number or something in parentheses comes here and then a sign that it is a share: `50%` or `50 PERCENT`.
+fn percent_ahead(s: Parser) -> bool {
+    let j: u64 = 1
+    if s.is_op("(") {
+        let open: u64 = 1
+        while open > 0 && s.kind_at(j) != .End {
+            if s.op_at(j, "(") { open += 1 } else if s.op_at(j, ")") { open -= 1 }
+            j += 1
+        }
+    } else if s.kind() != .Num { return false } else if s.kw_at(j, "percent") { return true }
+    s.share_at(j)
+}
+fn elem_part(name: str) -> Expr { e_2("struct_extract", Expr { k: .Col, path: ["elem"] }, e_str(name)) }
+/// What follows TABLESAMPLE or USING SAMPLE.
+fn parse_sample(mut s: Parser) -> Sample fails { Err } {
+    let r = Sample { size: 0.0 }
+    let named = s.kind() == .Word || s.kind() == .Quoted
+    if named {
+        r.how = s.ident()?
+        if !s.is_op("(") { fail s.error() }
+    }
+    let paren = s.op("(")
+    if s.kind() == .Param {
+        s.late(parse_err("Only constants are supported in sample clause currently").placed(s.toks[s.p].at.to_i64(), s.toks[s.p].end.to_i64()))?
+    } else if s.kind() != .Num { fail s.error() }
+    r.size = parse_double(s.toks[s.p].text) ?? 0.0
+    s.p += 1
+    if s.op("%") || s.kw("percent") { r.percent = true } else { let _ = s.kw("rows") }
+    if paren {
+        s.want_op(")")?
+        if s.kw("repeatable") {
+            s.want_op("(")?
+            r.seed = sample_seed(mut s)?
+            s.want_op(")")?
+        }
+    } else if s.op("(") {
+        r.how = s.ident()?
+        if s.op(",") { r.seed = sample_seed(mut s)? }
+        s.want_op(")")?
+    }
+    let name = r.how.clone()
+    r.how = low(name)
+    if name != "" && r.how != "system" && r.how != "bernoulli" && r.how != "reservoir" {
+        s.late(Err { kind: "Not implemented", msg: "Enum value: unrecognized value \"$name\" for enum \"SampleMethod\"\n${suggest("Candidates", ["System", "Bernoulli", "Reservoir", "INVALID"], name)}" })?
+    }
+    // Which DuckDB says only when the query is bound.
+    if !s.tree && !r.percent && (r.how == "system" || r.how == "bernoulli") { s.late(parse_err("Sample method ${if r.how == "system" { "System" } else { "Bernoulli" }} cannot be used with a discrete sample count, either switch to reservoir sampling or use a sample_size"))? }
+    if !r.percent {
+        let size = Col.new(t_f64())
+        size.push_f(r.size)
+        if r.size >= 9223372036854775808.0 { s.late(Err { kind: "Invalid Input", msg: "Type DOUBLE with value ${val_text(size, 0)} can't be cast because the value is out of range for the destination type INT64" })? }
+        r.size = r.size.round_ties_even()
+        if r.size > 1000000000.0 { s.late(parse_err("Sample rows ${r.size.to_i64()} out of range, must be between 0 and 1000000000"))? }
+    }
+    if r.percent && r.size > 100.0 { s.late(parse_err("Sample sample_size ${std.text.fmt_f64_fixed(r.size, 6)} out of range, must be between 0 and 100"))? }
+    r
+}
+fn sample_seed(mut s: Parser) -> i64 fails { Err } {
+    if s.kind() != .Num { fail s.error_at(s.p) }
+    let t = s.toks[s.p].text.replace("_", "")
+    let whole: Option<u64> = try std.num.parse_u64(t)
+    if whole is .None && !t.contains(".") && !t.contains("e") && !t.contains("E") { s.late(Err { kind: "Invalid Input", msg: "Type INT128 with value $t can't be cast because the value is out of range for the destination type UINT64" })? }
+    let v = whole ?? (parse_double(t) ?? 0.0).round_ties_even().to_u64()
+    if v > std.i64.MAX.to_u64() { s.late(parse_err("REPEATABLE seed $v is out of range, the maximum is ${std.i64.MAX}"))? }
+    s.p += 1
+    v.to_i64()
+}
+
+pub fn parse_query(mut s: Parser) -> Query fails { Err } {
+    s.down()?
+    let named = s.named.len()
+    let ctes = parse_ctes(mut s)?
+    let q = parse_after(mut s, move ctes)?
+    s.all_found(named)?
+    s.taller()?
+    s.deep -= 1
+    q
+}
+/// The WITH clause, if there is one.
+fn parse_ctes(mut s: Parser) -> Vec<Cte> fails { Err } {
+    let out: Vec<Cte> = []
+    if !s.kw("with") { return out }
+    let rec = s.kw("recursive")
+    loop {
+        let name = s.any_name()?
+        let c = Cte { name, cols: [], q: Query {}, recursive: rec }
+        if s.op("(") { c.cols = name_list(mut s)? }
+        if s.tree && s.kw("using") {
+            s.want_kw("key")?
+            s.want_op("(")?
+            c.keys = pivot_entries(mut s)?
+        }
+        s.want_kw("as")?
+        if s.kw("not") {
+            s.want_kw("materialized")?
+            c.how = "NOT MATERIALIZED "
+        } else if s.kw("materialized") { c.how = "MATERIALIZED " }
+        s.want_op("(")?
+        if starts_change(s) {
+            if s.is_kw("merge") { s.late(parse_err("A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement"))? }
+            if rec { fail parse_err("Recursive CTEs with DML statements are not supported") }
+            c.change.push(parse_change(mut s)?)
+            s.writes = true
+        } else { c.q = parse_query(mut s)? }
+        s.want_op(")")?
+        if rec { if (try no_ends(c.q, false, false)) is .Err(e) { s.late(e)? } }
+        if out.find_index({ x => eq_ci(x.name, c.name) }) is .Some(_) { s.late(parse_err("Duplicate CTE name \"${c.name}\""))? }
+        out.push(move c)
+        if !s.op(",") || s.is_op("(") || (starts_query(s) || starts_change(s)) && !s.kw_at(1, "as") { break }
+    }
+    out
+}
+/// Whether a query is only another one in parentheses, with what stands behind them.
+fn is_wrap(q: Query) -> bool { q.body.len() > 0 && q.body[0].l.len() == 0 && q.body[0].r.len() == 1 }
+/// Nothing stands behind the UNION of a recursive query, not even around it.
+fn no_ends(q: Query, sorts: bool, stops: bool) fails { Err } {
+    let b = q.body[0]
+    let (sorted, stopped) = (sorts || q.order.len() > 0, stops || q.limit.len() + q.offset.len() > 0)
+    if is_wrap(q) { return no_ends(b.r[0], sorted, stopped)? }
+    if b.l.len() == 0 || b.op != .Union || b.by_name { return }
+    if sorted { fail parse_err("ORDER BY in a recursive query is not allowed") }
+    if stopped { fail parse_err("LIMIT or OFFSET in a recursive query is not allowed") }
+}
+/// `*`, `t.*` or `COLUMNS(*)`, without a word about which columns.
+fn whole_star(e: Expr) -> bool { e.k == .Star && e.name != "unpack" && e.kids.len() == 0 && (e.x.len() == 0 || e.x[0].exclude.len() == 0 && e.x[0].rename.len() == 0 && e.x[0].replace.len() == 0) }
+/// A query whose WITH clause has been read.
+fn parse_after(mut s: Parser, move ctes: Vec<Cte>) -> Query fails { Err } {
+    let q = Query { ctes }
+    q.body.push(parse_set(mut s, 0)?)
+    if s.kw2("order", "by") {
+        if s.kw("all") {
+            q.order_all = true
+            let every = e_of(.Star)
+            every.name = "columns"
+            q.order.push(sort_of(mut s, move every)?)
+        } else {
+            q.order = parse_sorts(mut s)?
+            // One star and nothing else is ALL.
+            q.order_all = q.order.len() == 1 && whole_star(q.order[0].e)
+        }
+    }
+    for _ in 0..2u64 {
+        if s.kw("limit") { if s.kw("all") { if s.tree { q.limit.push(literal("NULL_LITERAL", "")) } } else {
+            q.percent = percent_ahead(s)
+            let plain = s.kind() == .Num && s.kw_at(1, "percent")
+            q.limit.push(if q.percent { parse_bin(mut s, 30)? } else { parse_expr(mut s)? })
+            if s.tree && plain { q.limit = [unplaced(q.limit[0].clone())] }
+            if s.share_at(0) { q.percent = true }
+            if q.percent { s.p += 1 }
+        } }
+        if s.kw("offset") {
+            q.offset.push(parse_expr(mut s)?)
+            if !s.kw("rows") { let _ = s.kw("row") }
+        }
+    }
+    if s.kw("fetch") {
+        if !s.kw("first") { s.want_kw("next")? }
+        // Without a number it is one row.
+        let one = (s.is_kw("row") || s.is_kw("rows")) && s.kw_at(1, "only")
+        q.limit.push(if !one { parse_expr(mut s)? } else if s.tree { literal("INTEGER", "1") } else { e_int(1) })
+        if !s.kw("rows") { s.want_kw("row")? }
+        s.want_kw("only")?
+        if q.offset.len() == 0 && s.kw("offset") {
+            q.offset.push(parse_expr(mut s)?)
+            if !s.kw("rows") { let _ = s.kw("row") }
+        }
+    }
+    if q.ctes.len() + q.order.len() + q.limit.len() + q.offset.len() > 0 && only_shows(q) is .Some(what) {
+        s.late(parse_err("$what with ${if q.ctes.len() > 0 { "CTE" } else { "ORDER BY" }} not allowed - wrap the statement in a subquery instead"))?
+    }
+    if is_wrap(q) {
+        // Parentheses with nothing around them say nothing. What stands behind them reads the WITH inside, as DuckDB has it.
+        if q.ctes.len() + q.order.len() + q.limit.len() + q.offset.len() == 0 { q = q.body[0].r[0].clone() } else { q.ctes.append_move(std.mem.take(mut q.body[0].r[0].ctes)) }
+    }
+    q.asks = s.asks
+    q.writes = s.writes
+    q
+}
+/// What a query does that is DESCRIBE, SHOW or SUMMARIZE and nothing else.
+fn only_shows(q: Query) -> Option<str> {
+    let b = q.body[0]
+    if b.l.len() == 0 && b.r.len() == 1 { return only_shows(b.r[0]) }
+    if b.select.len() == 0 || b.select[0].from.len() == 0 || !b.select[0].bare_show { return .None }
+    .Some(b.select[0].from[0].show.clone())
+}
+
+fn wrap_body(move b: Body) -> Query {
+    if b.l.len() == 0 && b.select.len() == 0 && b.r.len() == 1 {
+        // A parenthesized query keeps its own ORDER BY and LIMIT.
+        let q = (try b.r.pop()).ok() ?? Query {}
+        q.closed = true
+        return q
+    }
+    let body: Vec<Body> = []
+    body.push(move b)
+    Query { body }
+}
+
+/// Set operations: INTERSECT binds tighter than UNION and EXCEPT.
+fn parse_set(mut s: Parser, level: u64) -> Body fails { Err } {
+    let left = if level == 0 { parse_set(mut s, 1)? } else { parse_core(mut s)? }
+    loop {
+        let op: SetOp = .Union
+        if level == 0 && s.kw("union") { op = .Union } else if level == 0 && s.kw("except") { op = .Except } else if level == 1 && s.kw("intersect") { op = .Intersect } else { break }
+        let all = s.kw("all")
+        if !all { let _ = s.kw("distinct") }
+        let by_name = op != .Intersect && s.kw2("by", "name")
+        if by_name && op == .Except { s.late(parse_err("Invalid combination of EXCEPT and BY NAME"))? }
+        s.taller()?
+        let right = if level == 0 { parse_set(mut s, 1)? } else { parse_core(mut s)? }
+        let l: Vec<Query> = []
+        l.push(wrap_body(move left))
+        let r: Vec<Query> = []
+        r.push(wrap_body(move right))
+        left = Body { op, all, by_name, l, r }
+    }
+    left
+}
+
+fn parse_core(mut s: Parser) -> Body fails { Err } {
+    if s.op("(") {
+        let q = parse_query(mut s)?
+        s.want_op(")")?
+        let r: Vec<Query> = []
+        r.push(move q)
+        return Body { r }
+    }
+    let select: Vec<Select> = []
+    select.push(if turns(s) != "" { parse_turn(mut s)? } else { parse_select(mut s)? })
+    Body { select }
+}
+
+/// Fills in what the calls of `e` have from windows they name. Its queries have done that for themselves.
+fn resolve_windows(mut e: Expr, ws: Vec<NamedWin>) fails { Err } {
+    for k in mut e.kids { resolve_windows(mut k, ws)? }
+    for x in mut e.x {
+        for k in mut x.filter { resolve_windows(mut k, ws)? }
+        for s in mut x.order { resolve_windows(mut s.e, ws)? }
+        for k in mut x.replace { resolve_windows(mut k, ws)? }
+        if x.over && x.wname != "" { from_window(mut x, ws)? }
+    }
+}
+/// The same for the conditions and arguments of what a query reads from.
+fn resolve_from(mut f: From, ws: Vec<NamedWin>) fails { Err } {
+    for e in mut f.func { resolve_windows(mut e, ws)? }
+    for e in mut f.on { resolve_windows(mut e, ws)? }
+    for l in mut f.l { resolve_from(mut l, ws)? }
+    for r in mut f.r { resolve_from(mut r, ws)? }
+}
+/// Fills in what a window has from the one it names.
+fn from_window(mut x: Ext, ws: Vec<NamedWin>) fails { Err } {
+    let name = x.wname.clone()
+    let .Some(i) = ws.find_index({ w => eq_ci(w.name, name) }) else { fail no_window(name) }
+    let w = ws[i].w
+    if x.itself {
+        x.framed = w.framed
+        x.rows = w.rows
+        x.groups = w.groups
+        x.leave = w.leave
+        x.lo = w.lo
+        x.hi = w.hi
+        x.lo_e = w.lo_e.clone()
+        x.hi_e = w.hi_e.clone()
+    } else {
+        if w.framed { fail parse_err("cannot copy window \"$name\" because it has a frame clause") }
+        if x.worder.len() > 0 && w.worder.len() > 0 { fail parse_err("Cannot override ORDER BY clause of window \"$name\"") }
+        if x.part.len() > 0 && w.part.len() > 0 { fail parse_err("Cannot override PARTITION BY clause of window \"$name\"") }
+    }
+    if x.part.len() == 0 { x.part = w.part.clone() }
+    if x.worder.len() == 0 { x.worder = w.worder.clone() }
+    x.wname = ""
+    x.itself = false
+}
+/// The windows after WINDOW, each complete: one may start from any before it.
+fn parse_windows(mut s: Parser) -> Vec<NamedWin> fails { Err } {
+    let out: Vec<NamedWin> = []
+    loop {
+        let name = s.ident()?
+        s.want_kw("as")?
+        s.want_op("(")?
+        let w = parse_over(mut s)?
+        if out.find_index({ x => eq_ci(x.name, name) }) is .Some(_) { s.late(parse_err("window \"$name\" is already defined"))? }
+        if w.wname != "" { if (try from_window(mut w, out)) is .Err(e) { s.late(e)? } }
+        out.push(NamedWin { name, w })
+        if !s.more() { break }
+    }
+    out
+}
+
+/// Whether what follows the columns of a SELECT comes here, or its end.
+fn Parser.no_more_items(s: Parser) -> bool { s.ends_there(0) && !s.is_op(",") }
+fn Parser.ends_there(s: Parser, n: u64) -> bool {
+    match s.kind_at(n) {
+        .End => true,
+        .Op => s.op_at(n, ")") || s.op_at(n, ";") || s.op_at(n, ","),
+        .Word => match s.toks[s.p + n].low { "from" | "where" | "group" | "having" | "window" | "qualify" | "using" | "order" | "limit" | "offset" | "fetch" | "union" | "except" | "intersect" => true, _ => false },
+        _ => false,
+    }
+}
+fn resolve_all(mut q: Select, windows: Vec<NamedWin>) fails { Err } {
+    for f in mut q.from { resolve_from(mut f, windows)? }
+    for e in mut q.distinct_on { resolve_windows(mut e, windows)? }
+    for e in mut q.items { resolve_windows(mut e, windows)? }
+    for e in mut q.wher { resolve_windows(mut e, windows)? }
+    for e in mut q.group { resolve_windows(mut e, windows)? }
+    for e in mut q.having { resolve_windows(mut e, windows)? }
+    for e in mut q.qualify { resolve_windows(mut e, windows)? }
+}
+fn parse_select(mut s: Parser) -> Select fails { Err } {
+    let q = Select {}
+    let (named, overs) = (s.named.len(), s.overs)
+    let clean = s.wrong.len() == 0
+    if s.kw("values") {
+        q.values = parse_values(mut s)?
+        return q
+    }
+    if s.kw("table") {
+        // `TABLE t` is all of `t`, which gets no other name there. A file's name may stand for it.
+        let from = s.p
+        if s.kind() == .Text { s.p += 1 } else { let _ = s.table_name()? }
+        let to = s.p
+        s.p = from
+        q.from.push(parse_table(mut s, false)?)
+        if s.p != to {
+            s.p = to
+            fail s.error()
+        }
+        q.items.push(e_of(.Star))
+        if s.tree {
+            q.from[0].at = -1
+            q.from[0].to = -1
+        }
+        return q
+    }
+    if shows_something(s) {
+        q.from.push(parse_show(mut s)?)
+        q.items.push(e_of(.Star))
+        q.bare_show = true
+        return q
+    }
+    if s.kw("from") {
+        q.from.push(parse_from(mut s)?)
+        if !s.is_kw("select") { q.items.push(e_of(.Star)) }
+    }
+    if s.kw("select") {
+        if s.kw("distinct") {
+            if s.kw("on") {
+                s.want_op("(")?
+                if s.is_op(")") { fail s.error() }
+                q.distinct_on = parse_list(mut s, ")")?
+            } else { q.distinct = true }
+        } else { let _ = s.kw("all") }
+        loop {
+            if s.no_more_items() {
+                if q.items.len() == 0 { s.late(parse_err("SELECT clause without selection list"))? }
+                break
+            }
+            q.items.push(parse_item(mut s)?)
+            if !s.more() { break }
+        }
+    } else if q.from.len() == 0 { fail s.error() }
+    if q.from.len() == 0 && s.kw("from") { q.from.push(parse_from(mut s)?) }
+    if s.kw("where") { q.wher.push(parse_expr(mut s)?) }
+    if s.kw("group") {
+        s.want_kw("by")?
+        parse_group(mut s, mut q)?
+    }
+    if s.kw("having") { q.having.push(parse_expr(mut s)?) }
+    // DuckDB looks at the windows before the rest of the query.
+    let later = if clean { std.mem.take(mut s.wrong) } else { [] }
+    let windows: Vec<NamedWin> = []
+    if s.kw("window") {
+        windows = parse_windows(mut s)?
+        // Within the definition of a window the calls of a subquery with a WINDOW of its own are allowed.
+        s.overs = overs
+    }
+    if s.wrong.len() == 0 { s.wrong = move later } else if clean { s.wrong_at = 0 }
+    if s.kw("qualify") { q.qualify.push(parse_expr(mut s)?) }
+    if s.named.len() > named {
+        if s.tree && clean {
+            for (name, at) in s.named[named..].to_vec() { if windows.find_index({ w => eq_ci(w.name, name) }) is .None && (s.wrong.len() == 0 || s.wrong_at > at) {
+                s.wrong = [no_window(name)]
+                s.wrong_at = at
+            } }
+        }
+        if (try resolve_all(mut q, windows)) is .Err(e) { s.late(e)? }
+        s.named.truncate(named)
+    }
+    if s.kw("using") {
+        s.want_kw("sample")?
+        q.sample.push(parse_sample(mut s)?)
+    }
+    q
+}
+
+fn parse_values(mut s: Parser) -> Vec<Vec<Expr>> fails { Err } {
+    let rows: Vec<Vec<Expr>> = []
+    loop {
+        s.want_op("(")?
+        if s.is_op(")") { fail s.error() }
+        rows.push(parse_list(mut s, ")")?)
+        let (n, wide) = (rows[rows.len() - 1].len(), rows[0].len())
+        if s.tree && n != wide { s.late(parse_err("VALUES lists must all be the same length, expected $wide ${if wide == 1 { "entry" } else { "entries" }} but found a list with $n ${if n == 1 { "entry" } else { "entries" }}").placed(rows[rows.len() - 1][0].at, rows[rows.len() - 1][0].to))? }
+        if !s.more() { break }
+        if !s.is_op("(") { break }
+    }
+    rows
+}
+
+fn group_index(mut q: Select, move e: Expr) -> u64 {
+    for i in 0..q.group.len() { if same_expr(q.group[i], e) { return i } }
+    q.group.push(move e)
+    q.group.len() - 1
+}
+
+/// The sets one GROUP BY element stands for.
+fn parse_group_sets(mut s: Parser, mut q: Select) -> Vec<Vec<u64>> fails { Err } {
+    let out: Vec<Vec<u64>> = []
+    if s.is_kw("grouping") && s.kw_at(1, "sets") {
+        s.p += 2
+        s.want_op("(")?
+        loop {
+            for x in move parse_group_sets(mut s, mut q)? { out.push(move x) }
+            if s.closed()? { break }
+        }
+        return out
+    }
+    let roll = s.is_kw("rollup") && s.op_at(1, "(")
+    let cube = s.is_kw("cube") && s.op_at(1, "(")
+    if roll || cube {
+        s.p += 2
+        let parts: Vec<Vec<u64>> = []
+        if s.op(")") { s.late(parse_err("CUBE or ROLLUP column list cannot be empty"))? } else {
+            loop {
+                parts.push(parse_group_set(mut s, mut q)?)
+                if s.closed()? { break }
+            }
+        }
+        let n = parts.len()
+        if s.tree {
+            if cube && n > 15 { fail too_many_sets() }
+            told_sets(parts, [], 0, roll, mut out)
+        } else if roll {
+            for k in 0..n + 1 {
+                let set: Vec<u64> = []
+                for i in 0..n - k { set.append_copy(parts[i]) }
+                out.push(move set)
+            }
+        } else {
+            if n > 15 { fail too_many_sets() }
+            let total: u64 = 1 << n
+            for m in 0..total {
+                let set: Vec<u64> = []
+                for i in 0..n { if (m >> (n - 1 - i)) & 1 == 0 { set.append_copy(parts[i]) } }
+                out.push(move set)
+            }
+        }
+        return out
+    }
+    out.push(parse_group_set(mut s, mut q)?)
+    out
+}
+fn parse_group_set(mut s: Parser, mut q: Select) -> Vec<u64> fails { Err } {
+    let set: Vec<u64> = []
+    if s.is_op("(") && s.op_at(1, ")") {
+        s.p += 2
+        return set
+    }
+    let e = parse_expr(mut s)?
+    if s.tree { told_group(mut q, e, mut set) } else if e.k == .Func && e.name == "row" { for k in e.kids { set.push(group_index(mut q, k.clone())) } } else { set.push(group_index(mut q, move e)) }
+    set
+}
+fn too_many_sets() -> Err { parse_err("Maximum grouping set count of 65535 exceeded") }
+
+fn parse_group(mut s: Parser, mut q: Select) fails { Err } {
+    if s.kw("all") {
+        q.group_all = true
+        return
+    }
+    let sets: Vec<Vec<u64>> = []
+    sets.push([])
+    let plain = true
+    loop {
+        let part = parse_group_sets(mut s, mut q)?
+        if part.len() != 1 || part[0].len() == 0 { plain = false }
+        let next: Vec<Vec<u64>> = []
+        for a in sets {
+            for b in part {
+                let u = a.clone()
+                for x in b { if !u.contains(x) { u.push(x) } }
+                next.push(move u)
+            }
+        }
+        if next.len() > 65535 { fail too_many_sets() }
+        sets = move next
+        if !s.more() { break }
+    }
+    if !plain || s.tree { q.sets = move sets }
+    if q.group.len() == 1 && whole_star(q.group[0]) && q.group[0].name == "" {
+        q.group = []
+        q.sets = []
+        q.group_all = true
+    }
+}
+
+/// What follows a term of an ORDER BY.
+fn sort_of(mut s: Parser, move e: Expr) -> Sort fails { Err } {
+    let desc = s.kw("desc") || s.kw("descending")
+    let asc = !desc && (s.kw("asc") || s.kw("ascending"))
+    let nulls_first = false
+    let plain = !s.is_kw("nulls")
+    if s.kw("nulls") { if s.kw("first") { nulls_first = true } else { s.want_kw("last")? } }
+    Sort { e, desc, nulls_first, plain, asc }
+}
+fn parse_sorts(mut s: Parser) -> Vec<Sort> fails { Err } {
+    let out: Vec<Sort> = []
+    loop {
+        let e = parse_expr(mut s)?
+        out.push(sort_of(mut s, move e)?)
+        if !s.more() { break }
+    }
+    out
+}
+
+/// Expressions up to `close`, whose opening token was read.
+fn parse_list(mut s: Parser, close: str) -> Vec<Expr> fails { Err } {
+    let out: Vec<Expr> = []
+    if s.op(close) { return out }
+    loop {
+        out.push(parse_expr(mut s)?)
+        if s.op(close) { break }
+        s.want_op(",")?
+        if s.op(close) { break }
+    }
+    out
+}
+
+fn parse_item(mut s: Parser) -> Expr fails { Err } {
+    if s.op_at(1, ":") && (s.kind() == .Word && !not_a_name(class_of(s.toks[s.p].low)) || s.kind() == .Quoted) {
+        // `name: value`
+        let alias = s.label()?
+        s.p += 1
+        let e = parse_expr(mut s)?
+        e.alias = move alias
+        return e
+    }
+    let e = parse_expr(mut s)?
+    if !s.tree { e = star_kept(move e)? }
+    if s.kw("as") {
+        e.alias = s.label()?
+    } else if s.kind() == .Quoted || (s.kind() == .Word && !needs_as(s.toks[s.p].low)) {
+        e.alias = s.label()?
+    }
+    e
+}
+
+/// `* LIKE 'a%'` is the columns whose names are like that.
+fn star_kept(move e: Expr) -> Expr fails { Err } {
+    if e.k != .Func || e.kids.len() == 0 { return e }
+    let deep = e.name == "not" && e.kids[0].k == .Func && e.kids[0].kids.len() > 0
+    let first = if deep { e.kids[0].kids[0].clone() } else { e.kids[0].clone() }
+    let like = match if deep { e.kids[0].name.clone() } else { e.name.clone() } { "~~" | "!~~" | "~~*" | "!~~*" | "~~~" | "like" | "ilike" | "like_escape" | "ilike_escape" | "glob" | "regexp_full_match" | "regexp_matches" => true, _ => false }
+    if first.k != .Star || first.name != "" || !like { return e }
+    for x in first.x { for (n, what) in [(x.replace.len(), "Replace"), (x.rename.len(), "Rename")] { if n > 0 { fail bind_err("$what list cannot be combined with a filtering operation").placed(e.at, e.to) } } }
+    // Without EXCLUDE, SIMILAR TO matches aliases as a COLUMNS regex does.
+    if e.name == "regexp_full_match" && e.kids.len() == 2 && whole_star(first) {
+        if e.kids[1].str_const() is .Some(p) {
+            first.name = "columns"
+            first.kids.push(e_str("^(?:$p)$$"))
+            return first
+        }
+    }
+    let asks = move e
+    let name = e_of(.Col)
+    name.path.push("__lambda_col")
+    if deep { asks.kids[0].kids[0] = move name } else { asks.kids[0] = move name }
+    let r = move first
+    r.name = "columns"
+    let one: Vec<str> = []
+    one.push("__lambda_col")
+    r.kids.push(lambda(move one, move asks))
+    r
+}
+
+fn join_ahead(s: Parser) -> bool {
+    let w = s.toks[s.p].low.clone()
+    if s.kind() != .Word { return false }
+    match w {
+        "join" | "inner" | "left" | "right" | "full" | "cross" | "natural" | "asof" | "semi" | "anti" | "positional" => true,
+        _ => false,
+    }
+}
+
+fn join_of(move l: From, move r: From, jk: JK) -> From {
+    let ls: Vec<From> = []
+    ls.push(move l)
+    let rs: Vec<From> = []
+    rs.push(move r)
+    From { l: ls, r: rs, jk }
+}
+
+fn parse_from(mut s: Parser) -> From fails { Err } {
+    let start = s.p
+    let left = parse_joined(mut s)?
+    let many = false
+    while s.more() && !s.is_kw("select") {
+        let right = parse_joined(mut s)?
+        s.taller()?
+        left = join_of(move left, move right, .Cross)
+        left.comma = s.tree
+        many = true
+    }
+    // The place of tables with commas between them is all of the clause, from its word on.
+    if s.tree && many { s.place(start - 1, mut left) }
+    left
+}
+/// Gives a table the place of the tokens from `p` on.
+fn Parser.place(s: Parser, p: u64, mut f: From) {
+    f.at = s.toks[p].at.to_i64()
+    f.to = s.toks[s.p - 1].end.to_i64()
+}
+
+fn parse_joined(mut s: Parser) -> From fails { Err } {
+    let left = parse_table(mut s, false)?
+    while join_ahead(s) { left = parse_join(mut s, move left)? }
+    left
+}
+/// One join onto `left`.
+fn parse_join(mut s: Parser, move left: From) -> From fails { Err } {
+    let start = s.p
+    let natural = s.kw("natural")
+    let asof = s.kw("asof")
+    let jk: JK = .Inner
+    if s.kw("cross") { jk = .Cross } else if s.kw("positional") { jk = .Positional } else if s.kw("semi") { jk = .Semi } else if s.kw("anti") { jk = .Anti } else if s.kw("left") {
+        jk = .Left
+        let _ = s.kw("outer")
+        if s.kw("semi") { jk = .Semi } else if s.kw("anti") { jk = .Anti }
+    } else if s.kw("right") {
+        jk = .Right
+        let _ = s.kw("outer")
+    } else if s.kw("full") {
+        jk = .Full
+        let _ = s.kw("outer")
+    } else { let _ = s.kw("inner") }
+    s.want_kw("join")?
+    s.taller()?
+    let plain = jk == .Cross || jk == .Positional || natural
+    // Without a condition the join ends with its table: a PIVOT behind it turns all that is joined.
+    let right = parse_table(mut s, plain)?
+    // `a JOIN b JOIN c ON .. ON ..`: the first condition belongs to the last join.
+    while !plain && join_ahead(s) { right = parse_join(mut s, move right)? }
+    let j = join_of(move left, move right, jk)
+    j.natural = natural
+    j.asof = asof
+    if !s.kept {
+        j.at = s.toks[start].at.to_i64()
+        j.to = s.toks[s.p - 1].end.to_i64()
+    }
+    if !plain { if s.kw("on") { j.on.push(parse_expr(mut s)?) } else if s.kw("using") {
+        s.want_op("(")?
+        j.using = name_list(mut s)?
+    } else { fail s.error() } }
+    if s.tree { s.place(start, mut j) }
+    parse_turns(mut s, move j)?
+}
+
+/// A table and the PIVOTs behind it, or it `alone`.
+fn parse_table(mut s: Parser, alone: bool) -> From fails { Err } {
+    s.down()?
+    let f = parse_source(mut s)?
+    if !alone { f = parse_turns(mut s, move f)? }
+    s.deep -= 1
+    f
+}
+fn parse_source(mut s: Parser) -> From fails { Err } {
+    let start = s.p
+    let alias = ""
+    if (s.kind() == .Word || s.kind() == .Quoted || s.kind() == .Text) && s.op_at(1, ":") {
+        alias = s.any_name()?
+        s.p += 1
+    }
+    let f = From {}
+    let lateral = s.kw("lateral")
+    let asked = false
+    let joined = false
+    if s.op("(") {
+        let open = s.p - 1
+        if starts_query(s) && !lists_table(s, 0) || s.is_op("(") && paren_is_query(s) {
+            f.sub.push(parse_query(mut s)?)
+            s.want_op(")")?
+            asked = true
+        } else if shows_something(s) && !s.op_at(1, ".") {
+            let q = parse_query(mut s)?
+            if !s.tree && only_shows(q) is .Some(_) { f = q.body[0].select[0].from[0].clone() } else { f.sub.push(move q) }
+            s.want_op(")")?
+            asked = true
+        } else {
+            if lateral {
+                while s.op("(") {}
+                fail s.error()
+            }
+            let from = s.p
+            let inner = parse_joined(mut s)?
+            // Only what is joined or turned stands in them, or other parentheses.
+            if inner.l.len() == 0 && !(s.wrapped == s.p && (s.toks[from].text == "(" || s.toks[from + 1].text == ":")) { fail s.error() }
+            s.want_op(")")?
+            s.wrapped = s.p
+            if !(alias != "" || s.is_kw("tablesample") || s.is_kw("as") || s.kind() == .Quoted || (s.kind() == .Word && !not_a_name(class_of(s.toks[s.p].low)))) {
+                inner.closed = true
+                return inner
+            }
+            // A join with a name is a subquery, whose tables nobody outside sees.
+            joined = true
+            if s.tree || inner.l.len() > 0 && inner.piv.len() == 0 { f.sub.push(all_of(move inner)) } else { f = move inner }
+        }
+        if s.tree && asked { s.place(open, mut f) }
+    } else if s.op_at(1, "(") && s.kw("values") {
+        if lateral { fail s.error() }
+        let sel = Select { values: parse_values(mut s)? }
+        f.sub.push(wrap_select(move sel))
+    } else if s.kind() == .Text && !lateral {
+        s.one_part()?
+        // A name in single quotes is a table or a file as one in double quotes is.
+        f.name = s.toks[s.p].text.clone()
+        if !s.kept {
+            f.at = s.toks[s.p].at.to_i64()
+            f.to = s.toks[s.p].end.to_i64()
+        }
+        s.p += 1
+    } else {
+        let p = s.p
+        let class: u8 = if s.kind() == .Word { class_of(s.toks[p].low) } else { 0 }
+        let calls = s.op_at(1, "(")
+        if s.tree && !calls && class & NAMES_TYPE != 0 && not_a_name(class) { fail s.error_behind() }
+        // Words such as `int` and `exists` name no function there.
+        if calls && class & (NAMES_COLUMN | NAMES_TYPE) == NAMES_COLUMN {
+            s.p += 1
+            fail s.error()
+        }
+        if (s.kind() != .Word && s.kind() != .Quoted) || (if calls { class & RESERVED != 0 } else { not_a_name(class) }) { fail s.error() }
+        let name = s.label()?
+        while s.op(".") {
+            f.quals.push(move name)
+            name = s.last_name()?
+            if s.toks[s.p - 1].k == .Text {
+                if s.is_op("(") { fail s.error() }
+                break
+            }
+        }
+        if lateral && (!s.is_op("(") || alias != "") {
+            if alias != "" { s.p = p }
+            fail s.error()
+        }
+        if s.is_op("(") {
+            s.p += 1
+            let args = parse_args(mut s, name)?
+            f.func.push(if s.tree { Expr { k: .Func, name: low(name), path: f.quals.clone(), kids: args } } else { s.mark(p, e_func(low(name), move args)) })
+            if s.kw2("with", "ordinality") { f.ordinality = true }
+        } else { f.name = name }
+        if !s.kept {
+            f.at = s.toks[p].at.to_i64()
+            f.to = s.toks[s.p - 1].end.to_i64()
+        }
+    }
+    if alias == "" || f.func.len() == 0 { named_as(mut s, mut f)? }
+    if alias != "" {
+        if f.alias != "" && s.tree {
+            // Which is told with the text of the table.
+            let plain = s.clone()
+            plain.tree = false
+            plain.p = start
+            if (try parse_source(mut plain)) is .Err(e) { s.late(e)? }
+        } else if f.alias != "" {
+            let text = ""
+            if f.show != "" { text = "(${show_shown(f)}) " } else if asked { text = "(${show_query(f.sub[0])}) " } else if joined {
+                text = if f.sub.len() > 0 { show_query(f.sub[0]) } else {
+                    f.alias = ""
+                    show_query(all_of(f.clone()))
+                }
+                text = "${if text.starts_with("SELECT * FROM ") { std.text.from_utf8_lossy(text[14..]) } else { text }} "
+            } else if f.sub.len() == 0 {
+                f.quals.push(f.name.clone())
+                text = "${std.text.join(f.quals.map({ x => quote_ident(x) }), ".")} AS ${quote_ident(alias)} "
+            }
+            fail parse_err("Table reference ${text}cannot have two aliases")
+        }
+        f.alias = move alias
+    }
+    if s.tree && f.sub.len() + f.func.len() == 0 && s.kw("at") {
+        s.want_op("(")?
+        let unit = std.text.upper(s.toks[s.p].low)
+        if unit != "VERSION" && unit != "TIMESTAMP" { fail s.error() }
+        s.p += 1
+        s.want_op("=>")?
+        f.on = [node(unit, [parse_expr(mut s)?])]
+        s.want_op(")")?
+    }
+    if s.kw("tablesample") {
+        f.sample.push(parse_sample(mut s)?)
+        if lateral { s.late(parse_err("TABLESAMPLE cannot be applied to a LATERAL ${if f.func.len() > 0 { "table function" } else { "subquery" }}"))? }
+    }
+    if joined { s.wrapped = s.p }
+    if s.tree && !asked { s.place(start, mut f) }
+    f
+}
+/// Whether the VALUES that come at the token `from` from here in parentheses are a table that something is joined to, and no query.
+fn lists_table(s: Parser, from: u64) -> bool {
+    if !s.kw_at(from, "values") { return false }
+    if !s.op_at(from + 1, "(") { return true }
+    let i = from + 1
+    while s.op_at(i, "(") {
+        let open: u64 = 1
+        i += 1
+        while open > 0 && s.kind_at(i) != .End {
+            if s.op_at(i, "(") { open += 1 } else if s.op_at(i, ")") { open -= 1 }
+            i += 1
+        }
+        if s.op_at(i, ",") { i += 1 }
+    }
+    if s.kind_at(i) != .Word { return s.kind_at(i) == .Quoted }
+    match s.toks[s.p + i].low { "union" | "except" | "intersect" | "order" | "limit" | "offset" | "fetch" => false, _ => true }
+}
+
+fn shows_something(s: Parser) -> bool { s.is_kw("describe") || s.is_kw("desc") || s.is_kw("summarize") || s.is_kw("show") }
+/// `DESCRIBE t`, `SUMMARIZE SELECT ..`, `SHOW ALL TABLES`.
+fn parse_show(mut s: Parser) -> From fails { Err } {
+    let f = From { show: if s.is_kw("summarize") { "SUMMARY" } else if s.is_kw("show") { "SHOW" } else { "DESCRIBE" } }
+    s.p += 1
+    if starts_query(s) || s.is_op("(") || shows_something(s) {
+        f.sub.push(parse_query(mut s)?)
+        return f
+    }
+    if f.show == "SUMMARY" && shown_alone(s) {
+        s.late(parse_err("Expected table name with SUMMARIZE"))?
+        return f
+    }
+    let all = f.show != "SUMMARY" && s.kw("all")
+    if all { let _ = s.kw("tables") }
+    if all || shown_alone(s) { f.name = "all tables" } else if !s.op_at(1, ".") {
+        for w in ["tables", "databases", "schemas", "variables"] { if s.is_kw(w) || (s.kind() == .Quoted || s.kind() == .Text && f.show != "SHOW") && s.toks[s.p].text == w { f.name = w.clone() } }
+        if f.name != "" { s.p += 1 }
+    }
+    if f.name != "" {
+        let from = f.show != "SUMMARY" && f.name == "tables" && s.toks[s.p - 1].k == .Word && s.kw("from")
+        f.show = if from { "SHOW_FROM" } else { "SHOW_SPECIAL" }
+        if from { f.quals = if s.kind() == .Text { [s.any_name()?] } else { s.table_name()? } }
+        return f
+    }
+    let t = From {}
+    if s.kind() == .Text {
+        if f.show != "SHOW" { s.one_part()? }
+        t.name = s.toks[s.p].text.clone()
+        if t.name == "" && f.show == "SHOW" { s.late(parse_err("Expected a table name, but got an empty string"))? }
+        s.p += 1
+    } else {
+        let name = s.ident()?
+        while s.op(".") {
+            t.quals.push(move name)
+            name = s.last_name()?
+            if s.toks[s.p - 1].k == .Text { break }
+        }
+        t.name = name
+    }
+    if f.show == "SHOW" && t.quals.len() == 0 { f.name = t.name.clone() }
+    if s.tree && f.show == "SHOW" {
+        // Without a schema it may be a setting, and there is no query.
+        f.name = t.name.clone()
+        f.quals = t.quals.clone()
+        if f.quals.len() == 0 { return f }
+    }
+    f.said = true
+    f.sub.push(all_of(move t))
+    f
+}
+/// Whether nothing is said of what to show.
+fn shown_alone(s: Parser) -> bool {
+    if s.kind() != .Word { return s.kind() == .End || s.is_op(";") || s.is_op(")") }
+    match s.toks[s.p].low { "union" | "except" | "intersect" | "order" | "limit" | "offset" | "fetch" => true, _ => false }
+}
+fn all_of(move f: From) -> Query {
+    let sel = Select {}
+    sel.items.push(e_of(.Star))
+    sel.from.push(move f)
+    wrap_select(move sel)
+}
+fn wrap_select(move sel: Select) -> Query {
+    let select: Vec<Select> = []
+    select.push(move sel)
+    let body: Vec<Body> = []
+    body.push(Body { select })
+    Query { body }
+}
+
+/// Whether what follows a parenthesis is a query.
+fn opens_query(s: Parser) -> bool { starts_query(s) || shows_something(s) || s.is_op("(") && paren_is_query(s) }
+/// Whether nested parentheses open a query rather than a parenthesized join.
+fn paren_is_query(s: Parser) -> bool {
+    let i: u64 = 0
+    while s.op_at(i, "(") { i += 1 }
+    let whole = s.kw_at(i, "table") && (s.kind_at(i + 1) == .Word || s.kind_at(i + 1) == .Quoted)
+    let shows = s.kw_at(i, "describe") || s.kw_at(i, "desc") || s.kw_at(i, "summarize") || s.kw_at(i, "show")
+    if !whole && !shows && !s.kw_at(i, "select") && !s.kw_at(i, "with") && !(s.kw_at(i, "values") && !lists_table(s, i)) && !s.kw_at(i, "from") && !s.kw_at(i, "pivot") && !s.kw_at(i, "unpivot") && !s.kw_at(i, "pivot_wider") && !s.kw_at(i, "pivot_longer") { return false }
+    // `((SELECT ..) - 1)` is arithmetic on a subquery: what follows each inner parenthesis tells.
+    let open: u64 = 1
+    let j = i
+    while i > 0 {
+        while open > 0 {
+            if s.kind_at(j) == .End { return true }
+            if s.op_at(j, "(") { open += 1 } else if s.op_at(j, ")") { open -= 1 }
+            j += 1
+        }
+        let more = s.op_at(j, ")") || s.kw_at(j, "union") || s.kw_at(j, "except") || s.kw_at(j, "intersect") || s.kw_at(j, "order") || s.kw_at(j, "limit") || s.kw_at(j, "offset") || s.kw_at(j, "fetch")
+        if !more { return false }
+        open = 1
+        i -= 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------- expressions
+
+pub fn parse_expr(mut s: Parser) -> Expr fails { Err } { parse_bin(mut s, 0) ? }
+
+/// The precedence and canonical name of the binary operator at the cursor.
+fn bin_op(s: Parser) -> (u64, str) {
+    let t = s.toks[s.p].low.clone()
+    // What nearly every operand is followed by.
+    if t.len() == 1 && (t.byte(0) == ')' || t.byte(0) == ',') { return (0, "") }
+    if s.kind() == .Word {
+        return match t {
+            "or" => (1, "or"),
+            "and" => (2, "and"),
+            "is" | "isnull" | "notnull" => (4, "is"),
+            // It is also a name for what comes before it.
+            "between" if s.ends_there(1) => (0, ""),
+            "between" | "in" | "like" | "ilike" | "similar" | "glob" => (6, "in"),
+            "not" if !s.dflt && s.kw_at(1, "null") => (4, "is"),
+            "not" => if s.kw_at(1, "between") || s.kw_at(1, "in") || s.kw_at(1, "like") || s.kw_at(1, "ilike") || s.kw_at(1, "similar") || s.kw_at(1, "glob") || s.kind_at(1) == .Op && likes(s.toks[s.p + 1].text) { (6, "in") } else { (0, "") },
+            "operator" if s.tree && s.op_at(1, "(") => (7, "operator"),
+            "at" => if s.kw_at(1, "time") { (13, "at") } else { (0, "") },
+            "collate" => (12, "collate"),
+            _ => (0, ""),
+        }
+    }
+    if s.kind() != .Op { return (0, "") }
+    // `x = ANY (..)` stands as tight as `||`, so that BETWEEN and LIKE take it whole.
+    if (s.kw_at(1, "any") || s.kw_at(1, "all") || s.kw_at(1, "some")) && is_sign(t.byte(0)) { return (7, match t { "==" => "=", "!=" => "<>", _ => t }) }
+    // Sums, products and powers take no operand that starts with `~`, so in front of one these signs stand as loose as `||`.
+    if s.op_at(1, "~") && (t == "+" || t == "-" || t == "*" || t == "/" || t == "//" || t == "%" || t == "**" || t == "^") { return (7, if t == "^" { "**" } else { t }) }
+    match t {
+        "=" | "==" => (5, "="),
+        "<>" | "!=" => (5, "<>"),
+        "<" | "<=" | ">" | ">=" => (5, t),
+        "~" | "!~" | "~*" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*" | "~~~" => (6, t),
+        "||" | "->" | "->>" | "&&" | "@>" | "<@" | "^@" | "<->" | "<=>" => (7, t),
+        "&" | "|" | "<<" | ">>" => (8, t),
+        "+" | "-" => (9, t),
+        "%" if s.share_at(0) => (0, ""),
+        "*" | "/" | "%" | "//" => (10, t),
+        "^" | "**" => (11, "**"),
+        "!" => (0, ""),
+        _ if is_plain_sign(t) => (7, t),
+        _ => (0, ""),
+    }
+}
+
+fn parse_bin(mut s: Parser, min: u64) -> Expr fails { Err } {
+    s.down()?
+    let beside = std.mem.replace(mut s.high, 0)
+    let e = parse_bound_by(mut s, min)?
+    s.taller()?
+    s.high = s.high.max_with(beside)
+    s.deep -= 1
+    e
+}
+/// Whether the NOT at the token `at` is an operand of something tighter than NOT is.
+fn Parser.not_tight(s: Parser, at: u64, min: u64) -> bool { min > 3 && s.toks[at - 1].low == "from" || min > 5 && s.toks[at - 1].text != "->" }
+fn parse_bound_by(mut s: Parser, min: u64) -> Expr fails { Err } {
+    let start = s.p
+    let left = if s.is_kw("not") {
+        s.p += 1
+        if s.not_tight(start, min) {
+            // Here it is part of the subquery and of nothing that comes behind it.
+            let p = s.p
+            if !s.is_kw("exists") && (!s.op("(") || !opens_query(s)) { fail s.error() }
+            s.p = p
+            let e = primary_of(mut s)?
+            if e.k != .Exists && e.k != .Scalar { fail s.error() }
+            let no = if s.tree { s.mark(start, node("OPERATOR_NOT", [unplaced(move e)])) } else { e_1("not", move e) }
+            let whole = parse_postfix(mut s, move no)?
+            s.mark(start, move whole)
+        } else {
+            let e = parse_bin(mut s, 3)?
+            // Of several NOT only the first has a place.
+            if s.tree { s.mark(start, node("OPERATOR_NOT", [if s.toks[start + 1].low == "not" { unplaced(move e) } else { e }])) } else { e_1("not", move e) }
+        }
+    } else { parse_unary(mut s)? }
+    parse_rest(mut s, move left, min, start)?
+}
+/// The operators that follow `first`, which starts at the token `start`, as far as they bind tighter than `min`.
+fn parse_rest(mut s: Parser, move first: Expr, min: u64, start: u64) -> Expr fails { Err } {
+    let left = move first
+    let compared = false
+    let apart = false
+    let tested = false
+    let asked = false
+    // How tight the operator before stands. One that stands tighter would have been read with its operand, if it may come there at all:
+    // `a IN (b) + 1` and `a LIKE b IN (c)` are no expressions.
+    let last: u64 = if s.toks[start].k == .Word && s.toks[start].low == "not" && !s.not_tight(start, min) { 3 } else { 99 }
+    let liked = false
+    // Which of AND and OR made `left`, which then takes in what follows.
+    let chain = ""
+    // The rule of DuckDB's grammar that is being read: only the last link of a chain has a place, which is all of the chain.
+    let rule: u64 = 0
+    loop {
+        if tested && s.is_op("::") {
+            s.p += 1
+            left = s.mark(s.p - 1, cast_as(mut s, move left)?)
+            continue
+        }
+        let (own, op) = bin_op(s)
+        // Behind `x IS NULL` a sign takes all of the sum to its right: `x IS NULL::INT - 1 - 1` is 1 - 1 less. So it is behind `x = ANY (SELECT …)`.
+        let prec = if (tested || asked) && own >= 8 && own <= 11 { 7 } else { own }
+        let stop = prec == 0 || prec <= min || prec > last && !(tested && prec != 6 && prec <= 7) || prec == 6 && (liked || tested)
+        if s.tree {
+            let next = if stop { 0 } else if tested && prec > 3 { 4 } else if op == "is" && (s.kw_at(1, "distinct") || s.kw_at(1, "not") && s.kw_at(2, "distinct")) { 45 } else { prec }
+            if rule != 0 && rule != next { left = s.mark(start, move left) }
+            rule = next
+        }
+        if stop {
+            if s.tree && (s.is_kw("not") || own == 0 && (s.is_kw("at") || s.is_op("%") && last != 6) || own == 6 && (s.kind() == .Op || s.is_kw("between"))) { s.tries(1) }
+            break
+        }
+        last = prec
+        // Behind BETWEEN and LIKE there is no other of them, nor IN.
+        liked = prec == 6 && op != "in" || op == "in" && !s.is_kw("in") && !(s.is_kw("not") && s.kw_at(1, "in"))
+        if op != chain { s.taller()? }
+        if prec == 5 {
+            if compared { s.late(parse_err("Chained comparisons are not supported, use AND to combine comparisons"))? }
+        }
+        compared = prec == 5
+        if op == "is" || op == "in" {
+            let p = s.p
+            let twice = op == "is" && (s.kw_at(1, "distinct") || s.kw_at(1, "not") && s.kw_at(2, "distinct"))
+            if twice && apart { s.late(parse_err("Chained comparisons are not supported, use AND to combine comparisons"))? }
+            apart = twice
+            tested = tested || op == "is" && !twice
+            left = if op == "is" { parse_is(mut s, move left)? } else { parse_membership(mut s, move left)? }
+            if !s.tree || op == "is" && !twice { left = s.mark(p, move left) }
+            // `x IS NULL::INT` casts the answer.
+            while s.is_op("::") {
+                let sign = if s.tree { s.p } else { p }
+                s.p += 1
+                left = s.mark(sign, cast_as(mut s, move left)?)
+            }
+            continue
+        }
+        apart = false
+        let here = s.p
+        let caret = s.is_op("^")
+        s.p += 1
+        let (at, to) = (s.toks[here].at.to_i64(), s.toks[here].end.to_i64())
+        if op == "at" {
+            s.p += 1
+            s.want_kw("zone")?
+            let zone = parse_bin(mut s, 13)?
+            left = e_2("timezone", move zone, move left)
+            continue
+        }
+        if op == "collate" {
+            if s.tree {
+                let how = parse_bin(mut s, 12)?
+                if how.k != .Col && how.k != .Const { s.late(Err { kind: "Not implemented", msg: "Unexpected expression encountered for collate, ${told_key(how).split("\"")[3]}" })? }
+                left = node("COLLATE", [move left])
+                left.path = [if how.k == .Col { std.text.join(how.path, ".") } else if how.k == .Const { told_value(how) } else { "" }]
+                continue
+            }
+            left = e_1("collate", move left)
+            left.path = [parse_collation(mut s)?]
+            continue
+        }
+        if prec == 7 && (s.is_kw("any") || s.is_kw("all") || s.is_kw("some")) {
+            let all = s.is_kw("all")
+            s.p += 1
+            let regex = match op { "~" | "!~" | "~*" | "!~*" => true, _ => false }
+            let known = match op { "=" | "<>" | "<" | ">" | "<=" | ">=" => true, _ => false }
+            let open = s.p
+            let query = s.op("(") && opens_query(s)
+            if query {
+                if !known { s.late(parse_err("ANY and ALL operators require one of =,<>,>,<,>=,<= comparisons!"))? }
+                let q = parse_sub(mut s)?
+                s.want_op(")")?
+                asked = true
+                if s.tree {
+                    left = told_any(op, all, move left, move q)
+                    continue
+                }
+                if op == "=" && !all { left = in_sub(move left, move q) } else if op == "<>" && all { left = e_1("not", in_sub(move left, move q)) } else {
+                    let sub: Vec<Query> = []
+                    sub.push(move q)
+                    let l = e_of(.Scalar)
+                    l.name = "array"
+                    l.x.push(Ext { sub })
+                    l.path.push(op.clone())
+                    // What its rows are compared with settles their type.
+                    l.kids.push(left.clone())
+                    let title = if all { "(NOT (${show(left)} ${opposite(op)} ANY(${show_sub(l)})))" } else { "(${show(left)} ${if op == "<>" { "!=" } else { op }} ANY(${show_sub(l)}))" }
+                    left = compared_to(op, all, move left, move l)
+                    left.name = title
+                }
+            } else {
+                s.p = open
+                let list = parse_bin(mut s, 7)?
+                if !known && !regex { s.late(parse_err("Unsupported comparison \"$op\" for ANY/ALL subquery"))? }
+                if s.tree {
+                    left = if regex { told_some(op, all, move left, move list) } else { told_any(op, all, move left, wrap_select(Select { items: [e_func("unnest", [move list])] })) }
+                    continue
+                }
+                plain_words(mut list)
+                if regex { left = matches_some(op, all, move left, move list) } else if op == "=" && !all || op == "<>" && all {
+                    let c = e_2("list_contains", move list, move left)
+                    c.idx = SIGN
+                    left = if all { e_1("not", move c) } else { c }
+                } else {
+                    let title = if all { "(NOT (${show(left)} ${opposite(op)} ANY(SELECT unnest(${show(list)}))))" } else { "(${show(left)} ${if op == "<>" { "!=" } else { op }} ANY(SELECT unnest(${show(list)})))" }
+                    left = compared_to(op, all, move left, move list)
+                    left.name = title
+                }
+            }
+            continue
+        }
+        if prec == 6 {
+            s.p = here
+            left = parse_like(mut s, op, move left)?
+            chain = ""
+            continue
+        }
+        if op == "operator" {
+            let e = told_operator(mut s)?
+            if e.path.len() > 1 { s.late(parse_err("Too many identifiers found, expected schema.operator or operator"))? }
+            let right = parse_bin(mut s, 7)?
+            e.kids = [move left, move right]
+            left = move e
+            continue
+        }
+        let right = parse_bin(mut s, prec)?
+        // `->` is also the arrow of a lambda, which takes in all that follows.
+        if op == "->" && !s.is_op("->") && !s.is_op("->>") { right = parse_rest(mut s, move right, 0, here + 1)? }
+        left = match op {
+            _ if s.tree => told_op(s, here, prec, op, move left, move right),
+            "and" | "or" if op == chain => {
+                left.kids.push(move right)
+                left
+            }
+            "&&" => e_2("list_has_any", move left, move right),
+            "@>" => e_2("list_has_all", move left, move right),
+            "<@" => e_2("list_has_all", move right, move left),
+            "^@" => e_2("starts_with", move left, move right),
+            "<->" => e_2("list_distance", move left, move right),
+            "<=>" => e_2("list_cosine_distance", move left, move right),
+            _ => e_2(op, move left, move right),
+        }
+        chain = if op == "and" || op == "or" { op.clone() } else { "" }
+        if s.tree { continue }
+        if caret || op == "&&" || op == "@>" || op == "^@" || op == "<->" || op == "<=>" { left.idx = SIGN } else if op == "<@" { left.idx = TURNED }
+        if !s.kept {
+            left.at = at
+            left.to = to
+        }
+    }
+    left
+}
+
+fn opposite(op: str) -> str { match op { "=" => "!=", "<>" => "=", "<" => ">=", ">" => "<=", "<=" => ">", _ => "<" } }
+
+/// `x ~ ANY (list)` or `ALL`, the way DuckDB writes it out, which is also its title.
+fn matches_some(op: str, all: bool, move x: Expr, move list: Expr) -> Expr {
+    let to = Expr { k: .Col, path: ["__regex_pattern"] }
+    let hit = if op.ends_with("*") { e_func("regexp_matches", [move x, move to, e_str("i")]) } else { e_2("regexp_matches", move x, move to) }
+    let f = e_of(.Lambda)
+    f.name = "lambda"
+    f.path.push("__regex_pattern")
+    f.kids.push(if op.starts_with("!") { e_1("not", move hit) } else { hit })
+    let each = e_2("list_transform", move list, move f)
+    let g = e_of(.Lambda)
+    g.name = "lambda"
+    g.path.push("__regex_match")
+    g.kids.push(e_1("isnull", Expr { k: .Col, path: ["__regex_match"] }))
+    let c = e_of(.Case)
+    c.kids.push(e_2("list_contains", each.clone(), e_bool(!all)))
+    c.kids.push(e_bool(!all))
+    c.kids.push(e_2(">", e_1("len", e_2("list_filter", move each, move g)), e_int(0)))
+    c.kids.push(e_null())
+    c.kids.push(e_bool(all))
+    c
+}
+
+/// What an element of the list is called there, and what stands on the left, where no column of a query can be meant.
+const ELEM: str = "\x01elem"
+const LEFT: str = "\x01left"
+/// `x op ANY (list)` or `ALL`: true or false once an element settles it, null when only a null stands in the way.
+fn compared_to(op: str, all: bool, move x: Expr, move list: Expr) -> Expr {
+    let f = e_of(.Lambda)
+    f.path.push(ELEM.clone())
+    let one = e_2(op, move x, Expr { k: .Col, path: [ELEM] })
+    // The two meet as the members of `IN (SELECT ..)` do.
+    one.path.push("member")
+    f.kids.push(move one)
+    // No list at all is an empty one.
+    let each = e_2("list_transform", e_2("coalesce", move list, e_func("list_value", [])), move f)
+    let c = e_of(.Case)
+    c.kids.push(e_2("list_contains", each.clone(), e_bool(!all)))
+    c.kids.push(e_bool(!all))
+    c.kids.push(e_2("=", e_1("len", each.clone()), e_2("list_aggregate", move each, e_str("count"))))
+    c.kids.push(e_bool(all))
+    c.kids.push(e_null())
+    c
+}
+
+fn is_collation(x: str) -> bool { match x { "nocase" | "noaccent" | "nfc" | "c" | "posix" => true, _ => false } }
+fn in_sub(move left: Expr, move q: Query) -> Expr {
+    let e = e_1("", move left)
+    e.k = .InSub
+    let sub: Vec<Query> = []
+    sub.push(move q)
+    e.x.push(Ext { sub })
+    e
+}
+
+fn parse_is(mut s: Parser, move left: Expr) -> Expr fails { Err } {
+    if s.kw("isnull") { return s.null_test(false, move left) }
+    if s.kw("notnull") || s.kw2("not", "null") { return s.null_test(true, move left) }
+    s.p += 1
+    let neg = s.kw("not")
+    if s.kw("null") { return s.null_test(neg, move left) }
+    if s.tree && (s.is_kw("true") || s.is_kw("false")) {
+        s.p += 1
+        return node(if neg { "COMPARE_DISTINCT_FROM" } else { "COMPARE_NOT_DISTINCT_FROM" }, [told_cast("BOOLEAN", move left), literal("BOOLEAN", s.toks[s.p - 1].low)])
+    }
+    if s.kw("true") { return e_2(if neg { "is_distinct" } else { "is_same" }, e_cast(move left, t_bool()), e_bool(true)) }
+    if s.kw("false") { return e_2(if neg { "is_distinct" } else { "is_same" }, e_cast(move left, t_bool()), e_bool(false)) }
+    if s.kw("unknown") { return s.null_test(neg, move left) }
+    s.want_kw("distinct")?
+    s.want_kw("from")?
+    let right = parse_bin(mut s, 4)?
+    if s.tree { return node(if neg { "COMPARE_NOT_DISTINCT_FROM" } else { "COMPARE_DISTINCT_FROM" }, [move left, move right]) }
+    e_2(if neg { "is_same" } else { "is_distinct" }, move left, move right)
+}
+
+fn Parser.null_test(s: Parser, neg: bool, move e: Expr) -> Expr {
+    if s.tree { node(if neg { "OPERATOR_IS_NOT_NULL" } else { "OPERATOR_IS_NULL" }, [move e]) } else { e_1(if neg { "isnotnull" } else { "isnull" }, move e) }
+}
+
+/// Whether a sign compares a text with a pattern.
+fn likes(sign: str) -> bool { match sign { "~" | "!~" | "~*" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*" | "~~~" => true, _ => false } }
+/// What follows `left` and starts with such a sign.
+fn parse_like(mut s: Parser, op: str, move left: Expr) -> Expr fails { Err } {
+    let here = s.p
+    s.p += 1
+    let right = parse_bin(mut s, 6)?
+    let escape: Vec<Expr> = []
+    if s.kw("escape") {
+        escape.push(parse_bin(mut s, 6)?)
+        if !op.contains("~~") { s.late(parse_err("ESCAPE clause is not supported with ${if op.ends_with("*") { "case-insensitive" } else { "SIMILAR TO and" }} regular expression match operators"))? }
+    }
+    let e = match op {
+        _ if s.tree => told_op(s, here, 6, op, move left, move right),
+        "~" => e_2("regexp_matches", move left, move right),
+        "!~" => e_1("not", e_2("regexp_matches", move left, move right)),
+        "~*" => e_func("regexp_matches", [move left, move right, e_str("i")]),
+        "!~*" => e_1("not", e_func("regexp_matches", [move left, move right, e_str("i")])),
+        "~~~" => e_2("glob", move left, move right),
+        _ => e_2(op, move left, move right),
+    }
+    if escape.len() > 0 {
+        if op == "~~" { e.name = "like_escape" } else if op == "~~*" { e.name = "ilike_escape" }
+        e.kids.append_move(escape)
+    }
+    if !s.tree {
+        if op == "~~~" { e.idx = SIGN }
+        if !s.kept {
+            e.at = s.toks[here].at.to_i64()
+            e.to = s.toks[here].end.to_i64()
+        }
+    }
+    e
+}
+fn parse_membership(mut s: Parser, move left: Expr) -> Expr fails { Err } {
+    let neg = s.kw("not")
+    let p = s.p
+    let out: Expr = e_null()
+    if s.kw("between") {
+        let _ = s.kw("asymmetric")
+        let a = parse_bin(mut s, 6)?
+        s.want_kw("and")?
+        let b = parse_bin(mut s, 6)?
+        let kids: Vec<Expr> = []
+        kids.push(move left)
+        kids.push(move a)
+        kids.push(move b)
+        out = if s.tree { node("COMPARE_BETWEEN", move kids) } else { e_func("between", move kids) }
+    } else if s.kw("in") {
+        if !(s.tree && s.op_at(1, ")")) && s.op("(") {
+            if opens_query(s) {
+                let q = parse_sub(mut s)?
+                s.want_op(")")?
+                out = in_sub(move left, move q)
+                if s.tree { out.name = "COMPARE_EQUAL" }
+            } else {
+                let kids: Vec<Expr> = []
+                kids.push(move left)
+                for e in move parse_list(mut s, ")")? { kids.push(move e) }
+                out = if s.tree { told_in(move kids) } else { e_func("in", move kids) }
+            }
+            // The place of the list in parentheses, without IN.
+            if s.tree { out = s.mark(p + 1, move out) }
+        } else {
+            let list = parse_bin(mut s, 6)?
+            out = e_2("contains", move list, move left)
+            if s.tree { out = s.mark(p + 1, move out) }
+        }
+    } else {
+        let sign = s.toks[s.p].low.clone()
+        if sign == "~" || sign == "~*" || sign.starts_with("!") {
+            // `x NOT ~ y`.
+            let e = parse_like(mut s, sign, move left)?
+            if sign.starts_with("!") { s.late(parse_err("NOT cannot precede an operator that is already negated (!~~, !~~*, !~ or !~*)"))? }
+            return if s.tree { node("OPERATOR_NOT", [move e]) } else { e_1("not", move e) }
+        }
+        let ilike = sign == "ilike" || sign == "~~*"
+        let similar = sign == "similar"
+        let glob = sign == "glob" || sign == "~~~"
+        s.p += 1
+        if similar { s.want_kw("to")? }
+        let pat = parse_bin(mut s, 6)?
+        out = e_2(if similar { "regexp_full_match" } else if glob { "glob" } else if ilike { "~~*" } else { "~~" }, move left, move pat)
+        if s.kw("escape") {
+            if similar { s.late(parse_err("ESCAPE clause is not supported with SIMILAR TO and regular expression match operators"))? }
+            out.kids.push(parse_bin(mut s, 6)?)
+            if !glob { out.name = if ilike { "ilike_escape" } else { "like_escape" } }
+        }
+        // Which is no call of the function `glob`, that looks for files.
+        if glob { out.idx = SIGN }
+        if s.tree {
+            if glob { out.name = "~~~" }
+            out.idx = if similar { 0 } else { OPER }
+        }
+        // DuckDB names a negated LIKE by its own operator.
+        if neg && !similar && !glob && out.kids.len() == 2 {
+            out.name = if ilike { "!~~*" } else { "!~~" }
+            neg = false
+        }
+    }
+    if s.tree { out = s.mark(p, move out) }
+    if !neg { out } else if s.tree { node("OPERATOR_NOT", [move out]) } else { e_1("not", move out) }
+}
+
+fn parse_unary(mut s: Parser) -> Expr fails { Err } {
+    let p = s.p
+    let e = unary_of(mut s)?
+    s.mark(p, move e)
+}
+fn plain_number(e: Expr) -> bool { e.k == .Const && (e.path[0] == "INTEGER" || e.path[0] == "NUMERIC") }
+fn with_minus(e: Expr) -> Expr { literal(e.path[0], if e.name.starts_with("-") { std.text.from_utf8_lossy(e.name[1..]) } else { "-${e.name}" }) }
+fn unary_of(mut s: Parser) -> Expr fails { Err } {
+    let sign = s.toks[s.p].text.clone()
+    if s.tree && s.is_kw("operator") && s.op_at(1, "(") && s.signs_at(2) {
+        s.p += 1
+        if s.kind_at(1) == .Word && class_of(s.toks[s.p + 1].low) & NAMES_TYPE != 0 { s.tries(2) }
+        let e = told_operator(mut s)?
+        let next = s.toks[s.p].text.clone()
+        if s.kind() == .Op && (next == "~" || is_plain_sign(next)) && next != "-" && next != "+" && next != "*" && next != "#" { fail s.error() }
+        let again = s.is_op("-") || s.is_op("+") || s.is_kw("operator") && s.op_at(1, "(") && s.signs_at(2)
+        let kid = parse_bin(mut s, 13)?
+        if again { kid = unplaced(move kid) }
+        if e.path.len() == 0 && e.name == "-" && plain_number(kid) { return with_minus(kid) }
+        // Before its operand the schema is part of the name.
+        e.path.push(move e.name)
+        return Expr { k: .Func, name: low(std.text.join(e.path, ".")), idx: OPER, kids: [move kid] }
+    }
+    if s.tree && s.kind() == .Op && sign != "*" && (sign == "~" || is_plain_sign(sign)) {
+        s.p += 1
+        let again = if sign == "~" { s.is_op("~") } else { (sign == "-" || sign == "+") && (s.is_op("-") || s.is_op("+") || s.is_kw("operator") && s.op_at(1, "(") && s.signs_at(2)) }
+        let e = parse_bin(mut s, if sign == "-" || sign == "+" { 13 } else { 8 })?
+        // Of several signs only the first has a place. A minus is part of a number.
+        if again { e = unplaced(move e) }
+        if sign == "-" && plain_number(e) { return with_minus(e) }
+        return Expr { k: .Func, name: sign, idx: OPER, kids: [move e] }
+    }
+    if s.op("-") {
+        // One more than the largest of the others.
+        if s.toks[s.p].text == "170141183460469231731687303715884105728" {
+            s.p += 1
+            let c = Col.new(Type { k: .Huge, s: 1 })
+            c.push_big(I128 { lo: 0, hi: std.i64.MIN })
+            let e = e_const(move c)
+            e.literal = true
+            return parse_postfix(mut s, move e)?
+        }
+        // A minus binds looser than `::` and tighter than `*`.
+        let e = parse_bin(mut s, 13)?
+        if e.k == .Const && e.literal && e.lit[0].ty.k == .UHuge { fail Err { kind: "Not implemented", msg: "the number -${bare_words(flipped(e.lit[0].big(0)))} does not fit HUGEINT" } }
+        if e.k == .Const && e.literal && e.lit[0].ty.is_num() { return negate(move e) }
+        return e_1("-", move e)
+    }
+    if s.op("+") { return e_1("+", parse_bin(mut s, 13)?) }
+    // These take in sums and products.
+    if s.op("~") { return e_1("bit_not", parse_bin(mut s, 8)?) }
+    if s.op("@") {
+        let e = e_1("abs", parse_bin(mut s, 8)?)
+        e.idx = SIGN
+        return e
+    }
+    if s.kind() == .Op && sign != "*" && is_plain_sign(sign) {
+        s.p += 1
+        return e_1("${CALLED}${sign}", parse_bin(mut s, 8)?)
+    }
+    let e = parse_primary(mut s)?
+    parse_postfix(mut s, move e)?
+}
+
+fn negate(move e: Expr) -> Expr {
+    let c = Col.new(e.lit[0].ty)
+    match e.lit[0].ty.phys() {
+        .F => { c.push_f(0.0 - e.lit[0].f[0]) }
+        .H => { c.push_big(e.lit[0].big(0).neg()) }
+        _ if e.lit[0].i[0] == std.i64.MIN => {
+            c = Col.new(Type { k: .Huge, s: 1 })
+            c.push_big(I128.of(std.i64.MIN).neg())
+        }
+        _ => { c.push_i(0 - e.lit[0].i[0]) }
+    }
+    if c.ty.k == .Huge && c.big(0).fits_i64() {
+        let v = c.big(0).lo.to_i64()
+        c = Col.new(t_big())
+        c.push_i(v)
+    }
+    let r = e_const(move c)
+    r.literal = true
+    if e.name != "" { r.name = if e.name.starts_with("-") { e.name[1..e.name.len()].clone() } else { "-${e.name}" } } else if r.lit[0].ty.phys() == .I && r.lit[0].i[0] == 0 { r.name = "-0" }
+    r
+}
+
+/// The end of a slice nobody wrote, which was read up to the token `s.p`.
+fn Parser.open_end(s: Parser, placed: bool) -> Expr {
+    if !s.tree { return open_end() }
+    let e = e_func("list_value", [])
+    if placed { s.mark(s.p - 1, move e) } else { e }
+}
+fn open_end() -> Expr {
+    let e = e_null()
+    e.name = "open"
+    e
+}
+
+fn Parser.colons_and_minus(s: Parser) -> bool { s.is_op("::") && s.op_at(1, "-") && s.toks[s.p + 1].at == s.toks[s.p].end }
+fn parse_postfix(mut s: Parser, move e: Expr) -> Expr fails { Err } {
+    let cur = move e
+    loop {
+        let p = s.p
+        s.taller()?
+        if s.colons_and_minus() { return cur } else if s.op("::") {
+            cur = s.mark(p, cast_as(mut s, move cur)?)
+        } else if s.op("!") {
+            cur = s.mark(p, e_1("factorial", move cur))
+        } else if s.op("[") {
+            if s.op("]") {
+                s.late(parse_err("Empty subscript '[]' is not allowed"))?
+                continue
+            }
+            let lo = if s.is_op(":") || s.is_op("::") { s.open_end(false) } else { parse_expr(mut s)? }
+            if s.colons_and_minus() {
+                // `[::-1]`: two colons are one sign.
+                s.p += 1
+                let hi = s.open_end(true)
+                if s.tree { hi.to = hi.at + 1 }
+                cur = e_func("array_slice", [move cur, move lo, move hi, parse_expr(mut s)?])
+                s.want_op("]")?
+                cur.idx = SLICED
+            } else if s.op(":") {
+                let kids: Vec<Expr> = [move cur, move lo]
+                if s.is_op("-") && s.op_at(1, ":") {
+                    s.p += 1
+                    kids.push(s.open_end(false))
+                } else { kids.push(if s.is_op("]") || s.is_op(":") { s.open_end(true) } else { parse_expr(mut s)? }) }
+                if s.op(":") { kids.push(if s.is_op("]") { s.mark(s.p - 1, e_func("list_value", [])) } else { parse_expr(mut s)? }) }
+                s.want_op("]")?
+                cur = e_func("array_slice", move kids)
+                cur.idx = SLICED
+            } else {
+                s.want_op("]")?
+                cur = e_2("array_extract", move cur, move lo)
+                // In brackets, which reach into JSON where the function reads a letter.
+                cur.idx = SLICED
+            }
+            if s.tree { cur = s.mark(p, node(if cur.name == "array_slice" { "ARRAY_SLICE" } else { "ARRAY_EXTRACT" }, move cur.kids)) }
+        } else if s.is_op(".") && s.kind_at(1) != .Op {
+            s.p += 1
+            if s.kind() == .Text { fail s.error() }
+            let name = s.label()?
+            if s.is_op("(") {
+                // Method call: the receiver is the first argument.
+                s.p += 1
+                if s.tree {
+                    cur = told_method(mut s, p + 1, parse_call(mut s, name, [], true)?, move cur)?
+                    continue
+                }
+                let call = parse_call(mut s, name, [move cur], true)?
+                call.dotted = false
+                cur = move call
+            } else {
+                if s.tree {
+                    cur = node("STRUCT_EXTRACT", [move cur, s.mark(p, literal("STRING", name))])
+                    continue
+                }
+                cur = e_2("struct_extract", move cur, e_str(name))
+                // Written with a dot, which reaches into maps and JSON too.
+                cur.idx = 1
+            }
+        } else {
+            if s.is_op(".") { s.tries(1) }
+            break
+        }
+    }
+    cur
+}
+
+fn parse_number(t: str) -> Expr fails { Err } {
+    let has_e = t.contains("e") || t.contains("E")
+    if has_e {
+        let c = Col.new(t_f64())
+        let .Ok(v) = (try parse_f(t)) else { fail bad_input("Could not convert string '$t' to DOUBLE") }
+        c.push_f(v)
+        let e = e_const(move c)
+        e.literal = true
+        return e
+    }
+    let digits = t.replace(".", "")
+    let scale: u64 = if t.contains(".") { t.len() - 1 - (t.find(".") ?? 0) } else { 0 }
+    let d: [u8] = digits
+    let down = I128.of(0)
+    let fits = true
+    for c in d { if fits { if down.digit_down((c - '0').to_i64()) is .Some(x) { down = x } else { fits = false } } }
+    let v = I128.of(0)
+    if fits { if down.signed(false) is .Some(x) { v = x } else { fits = false } }
+    if !t.contains(".") && !fits {
+        let Some(v) = bare_read(t) else { fail Err { kind: "Not implemented", msg: "the number $t does not fit UHUGEINT" } }
+        let c = Col.new(t_uhuge())
+        c.push_big(flipped(v))
+        let e = e_const(move c)
+        e.literal = true
+        return e
+    }
+    if !t.contains(".") {
+        if v.fits_i64() { return e_int(v.lo.to_i64()) }
+        let c = Col.new(Type { k: .Huge, s: 1 })
+        c.push_big(v)
+        let e = e_const(move c)
+        e.literal = true
+        return e
+    }
+    if digits.len() > 38 {
+        let c = Col.new(t_f64())
+        c.push_f(parse_f(t) ?? 0.0)
+        let e = e_const(move c)
+        e.literal = true
+        return e
+    }
+    let whole: u64 = if t.starts_with(".") { 0 } else { t.find(".") ?? 0 }
+    let width = (whole + scale).max_with(1)
+    let c = Col.new(t_dec(width.to_u8(), scale.to_u8()))
+    c.push_big(v)
+    let e = e_const(move c)
+    e.literal = true
+    e
+}
+
+fn is_lambda_fn(name: str) -> bool {
+    match name {
+        "list_transform" | "array_transform" | "list_apply" | "array_apply" | "apply" | "list_filter" | "array_filter" | "filter" | "list_reduce" | "array_reduce" | "reduce" => true,
+        _ => false,
+    }
+}
+
+fn lambda(move names: Vec<str>, move body: Expr) -> Expr {
+    let kids: Vec<Expr> = []
+    kids.push(move body)
+    Expr { k: .Lambda, path: names, kids }
+}
+
+/// The same, written `lambda x: ..`.
+fn spelled(move names: Vec<str>, move body: Expr) -> Expr {
+    let e = lambda(move names, move body)
+    e.name = "lambda"
+    e
+}
+
+/// A lambda argument: `x -> ..`, `(x, i) -> ..` or `lambda x, i: ..`; otherwise an expression.
+fn parse_arg(mut s: Parser, fname: str) -> Expr fails { Err } {
+    let start = s.p
+    if s.kw("lambda") {
+        let names: Vec<str> = []
+        loop {
+            names.push(s.any_name()?)
+            if !s.op(",") || s.is_op(":") { break }
+        }
+        s.want_op(":")?
+        if s.tree {
+            let body = parse_expr(mut s)?
+            return s.mark(start, told_lambda(names, move body))
+        }
+        return spelled(move names, parse_expr(mut s)?)
+    }
+    if is_lambda_fn(fname) && !s.tree {
+        if (s.kind() == .Word || s.kind() == .Quoted) && s.op_at(1, "->") {
+            let names: Vec<str> = []
+            names.push(s.label()?)
+            s.p += 1
+            return lambda(move names, parse_expr(mut s)?)
+        }
+        if s.is_op("(") {
+            let i: u64 = 1
+            while s.kind_at(i) == .Word || s.kind_at(i) == .Quoted || s.op_at(i, ",") { i += 1 }
+            if i > 1 && s.op_at(i, ")") && s.op_at(i + 1, "->") {
+                s.p += 1
+                let names = name_list(mut s)?
+                s.p += 1
+                return lambda(move names, parse_expr(mut s)?)
+            }
+        }
+    }
+    if (s.op_at(1, ":=") || s.op_at(1, "=>")) && (s.kind() == .Quoted || s.kind() == .Word && class_of(s.toks[s.p].low) & RESERVED == 0) {
+        let name = s.label()?
+        s.p += 1
+        let e = e_1(name, parse_expr(mut s)?)
+        e.k = .Named
+        return e
+    }
+    parse_expr(mut s)?
+}
+
+/// The arguments of a function `fname`, up to the closing parenthesis.
+fn parse_args(mut s: Parser, fname: str) -> Vec<Expr> fails { Err } {
+    let out: Vec<Expr> = []
+    while !s.is_op(")") {
+        out.push(parse_arg(mut s, low(fname))?)
+        if !s.more() { break }
+    }
+    s.want_op(")")?
+    out
+}
+
+/// CALLED followed by the name of the scalar macro in an old default.
+const OLD_ARRAY: str = "\x01construct_array"
+/// Like ARRAY[...], even with a schema prefix. Only a method passes its receiver as an argument.
+fn array_call(move e: Expr, method: bool) -> Expr fails { Err } {
+    if e.dotted && !method { e.kids = e.kids[1..].to_vec() }
+    if e.kids.any({ k => k.k == .Named }) { fail parse_err("Named arguments are not supported in array constructors") }
+    let ordered = e.x.len() > 0 && e.x[0].order.len() > 0
+    if method && (e.distinct || ordered) {
+        let what = if e.distinct { "DISTINCT" } else { "ORDER BY" }
+        fail parse_err("$what is not supported in CONSTRUCT_ARRAY expressions")
+    }
+    if !method && e.kids.len() == 1 && is_bare_star(e.kids[0]) && !e.distinct && !ordered { e.kids = [] }
+    Expr { k: .Func, name: "list_value", idx: SIGN, kids: move e.kids }
+}
+
+/// A call from after its opening parenthesis on. `on` is the column it was written behind, if any, or whatever a `method` is of.
+fn parse_call(mut s: Parser, raw: str, move on: Vec<Expr>, method: bool) -> Expr fails { Err } {
+    let name = low(raw)
+    // Defaults join the new statement as SQL. A view or macro keeps its parsed tree.
+    if s.old_arrays && name == "construct_array" { s.toks[s.p - 2].low = OLD_ARRAY.clone() }
+    let dotted = on.len() > 0 || method
+    let path: Vec<str> = if s.tree && dotted && !method { on[0].path.clone() } else { [] }
+    let e = if s.tree { Expr { k: .Func, name: name.clone(), path } } else { e_func(name, move on) }
+    e.dotted = e.kids.len() > 0
+    let ext = Ext {}
+    let used = false
+    let quoted = s.toks[s.p - 2].k == .Quoted
+    if !s.tree && name != "try" && is_operator(name) && (e.dotted || quoted || !is_said(name)) { e.name = "$CALLED$name" }
+    match name {
+        _ if dotted || quoted => {}
+        "extract" => {
+            let first = s.p
+            let word = s.kind() == .Word
+            let part = s.any_name()?
+            if word && low(part) != "dec" { part = match unit_of(low(part)) {
+                "year" | "month" | "day" | "hour" | "minute" | "second" | "week" | "quarter" | "decade" | "century" | "millennium" => if KEYWORDS.contains(" ${low(part)} ") { std.text.ascii_upper_str(unit_of(low(part))) } else { part },
+                "millisecond" => "MILLISECONDS",
+                "microsecond" => "MICROSECONDS",
+                _ => part,
+            } }
+            let told = if s.tree { s.mark(first, literal("STRING", part)) } else { e_null() }
+            s.want_kw("from")?
+            let v = parse_expr(mut s)?
+            s.want_op(")")?
+            if s.tree { return e_func("date_part", [move told, move v]) }
+            return e_2("date_part", e_str(part), move v)
+        }
+        "nullif" => {
+            e.kids.push(parse_expr(mut s)?)
+            s.want_op(",")?
+            e.kids.push(parse_expr(mut s)?)
+            s.want_op(")")?
+            return e
+        }
+        "position" => {
+            let a = parse_bin(mut s, 6)?
+            if s.kw("in") {
+                let b = parse_expr(mut s)?
+                s.want_op(")")?
+                return e_2("position", move b, move a)
+            }
+            fail s.error()
+        }
+        "overlay" => {
+            e.kids.push(parse_expr(mut s)?)
+            if s.kw("placing") {
+                e.kids.push(parse_expr(mut s)?)
+                s.want_kw("from")?
+                e.kids.push(parse_expr(mut s)?)
+                if s.kw("for") { e.kids.push(parse_expr(mut s)?) }
+                s.want_op(")")?
+                return e
+            }
+            if s.op(")") { return e }
+            s.want_op(",")?
+        }
+        "substring" => {
+            let a = parse_expr(mut s)?
+            e.kids.push(move a)
+            if s.kw("for") {
+                e.kids.push(if s.tree { literal("INTEGER", "1") } else { e_int(1) })
+                e.kids.push(parse_expr(mut s)?)
+                s.want_op(")")?
+                return e
+            }
+            if s.kw("from") {
+                e.kids.push(parse_expr(mut s)?)
+                if s.kw("for") { e.kids.push(parse_expr(mut s)?) }
+                s.want_op(")")?
+                return e
+            }
+            if s.op(")") { return e }
+            s.want_op(",")?
+        }
+        "trim" => {
+            let which = if s.kw("both") { "trim" } else if s.kw("leading") { "ltrim" } else if s.kw("trailing") { "rtrim" } else { "" }
+            if which != "" { e.name = which }
+            if s.kw("from") { if s.is_op(")") { fail s.error() } } else {
+                let a = parse_expr(mut s)?
+                if s.kw("from") {
+                    loop {
+                        e.kids.push(parse_expr(mut s)?)
+                        if s.closed()? { break }
+                    }
+                    e.kids.push(move a)
+                    return e
+                }
+                e.kids.push(move a)
+                if s.op(")") { return e }
+                s.want_op(",")?
+            }
+        }
+        _ => {}
+    }
+    if !dotted && !quoted && match name { "coalesce" | "grouping" | "grouping_id" | "row" | "substring" | "overlay" => true, "try" | "unpack" => s.one_argument(0), _ => false } {
+        // Words of the grammar, which take expressions and nothing else, and nothing behind their parentheses.
+        while !(s.is_op(")") && (e.kids.len() > 0 || name != "coalesce")) {
+            e.kids.push(parse_expr(mut s)?)
+            if s.is_op(")") { break }
+            s.want_op(",")?
+        }
+        s.want_op(")")?
+        return if !s.tree { e } else if name == "try" || name == "unpack" { node("OPERATOR_${std.text.upper(name)}", e.kids.clone()) } else { told_word(move e, name) }
+    }
+    // RESPECT NULLS changes nothing, but only a window can say it.
+    let nulls = false
+    let each = if s.kw("distinct") { "DISTINCT" } else if s.kw("all") { "ALL" } else { "" }
+    if each != "" && !method && (s.is_op(")") || s.is_kw("order") || (s.is_kw("ignore") || s.is_kw("respect")) && s.kw_at(1, "nulls")) { s.late(parse_err("$each requires at least one argument"))? }
+    e.distinct = each == "DISTINCT"
+    if !s.tree && s.is_op("*") && (s.op_at(1, ")") || method && s.kw_at(1, "order")) {
+        s.p += 1
+        // Behind a method it says nothing.
+        if name == "count" && !e.distinct && !method { e.name = "count_star" } else if !method { e.kids.push(e_of(.Star)) }
+    }
+    while !s.is_op(")") {
+        if s.kw2("order", "by") {
+            if s.tree && s.kw("all") {
+                let all = e_of(.Star)
+                all.name = "columns"
+                ext.order = [sort_of(mut s, move all)?]
+            } else { ext.order = parse_sorts(mut s)? }
+            used = true
+        }
+        let said = e.kids.len() + ext.order.len() > 0
+        if said && s.kw2("ignore", "nulls") {
+            ext.ignore_nulls = true
+            used = true
+            break
+        }
+        if said && s.kw2("respect", "nulls") {
+            nulls = true
+            break
+        }
+        if ext.order.len() > 0 { break }
+        // `invoke` has its lambda first, and any `->` behind that is for JSON.
+        e.kids.push(parse_arg(mut s, if name == "invoke" && e.kids.len() == 0 { "apply" } else { name })?)
+        if s.is_op(")") { break }
+        if s.op(",") { continue }
+        if s.is_kw("ignore") || s.is_kw("respect") { if !s.kw_at(1, "nulls") { fail s.error_behind() } } else if !s.is_kw("order") { fail s.error() }
+    }
+    s.want_op(")")?
+    let array = !s.tree && name == "construct_array" && !s.old_arrays
+    if method {
+        if nulls || ext.ignore_nulls { s.late(parse_err("RESPECT/IGNORE NULLS is not supported for non-window functions"))? }
+        if used { e.x.push(move ext) }
+        if array { return array_call(move e, true)? }
+        return e
+    }
+    let within = false
+    if s.kw2("within", "group") {
+        s.want_op("(")?
+        s.want_kw("order")?
+        s.want_kw("by")?
+        let twice = ext.order.len() > 0
+        ext.order = parse_sorts(mut s)?
+        s.want_op(")")?
+        if e.distinct { s.late(parse_err("DISTINCT is not allowed in combination with WITHIN GROUP"))? }
+        if twice { s.late(parse_err("Cannot use multiple ORDER BY statements with WITHIN GROUP"))? }
+        if ext.order.len() > 1 { s.late(parse_err("Cannot use multiple ORDER BY clauses with WITHIN GROUP"))? }
+        within = true
+        if !s.tree && !array {
+            only_ordered(mut s, raw, e.kids.len())?
+            // percentile_cont(f) WITHIN GROUP (ORDER BY x) is quantile_cont(x, f ORDER BY x).
+            let f: Vec<Expr> = [ext.order[0].e.clone()]
+            for k in e.kids { f.push(k.clone()) }
+            e.kids = move f
+            e.name = ordered_name(name)
+            e.idx = WITHIN
+        }
+        used = true
+    }
+    if s.is_kw("filter") && (s.tree || s.op_at(1, "(")) {
+        s.p += 1
+        s.want_op("(")?
+        let _ = s.kw("where")
+        ext.filter.push(parse_expr(mut s)?)
+        s.want_op(")")?
+        used = true
+    }
+    let exported = s.tree && s.kw("export_state")
+    if exported && s.is_kw("over") { s.late(parse_err("EXPORT_STATE is not supported for window functions!"))? }
+    let minds = nulls || ext.ignore_nulls
+    if array && !s.is_kw("over") {
+        if used { e.x.push(move ext) }
+        return array_call(move e, false)?
+    }
+    if minds && !s.tree && !s.is_kw("over") { fail parse_err("RESPECT/IGNORE NULLS is not supported for non-window functions") }
+    if e.dotted && s.is_kw("over") && e.kids[0].k == .Col && of_system(e.kids[0].path) {
+        // A window function of the schema all of them are in.
+        e.path = e.kids[0].path.clone()
+        e.kids = e.kids[1..].to_vec()
+        e.dotted = false
+    }
+    if !e.dotted && s.kw("over") {
+        s.overs += 1
+        let w = if s.op("(") { parse_over(mut s)? } else { Ext { wname: s.ident()?, itself: true } }
+        if w.wname != "" { s.named.push((w.wname.clone(), s.p)) }
+        w.filter = std.mem.take(mut ext.filter)
+        w.order = std.mem.take(mut ext.order)
+        w.ignore_nulls = ext.ignore_nulls
+        w.minds_nulls = minds
+        w.over = true
+        ext = move w
+        used = true
+    }
+    if used { e.x.push(move ext) }
+    if !s.tree { return e }
+    told_call(mut s, move e, raw, within, minds, exported)?
+}
+
+fn ordered_name(name: str) -> str { match name { "percentile_cont" => "quantile_cont", "percentile_disc" => "quantile_disc", _ => name.clone() } }
+/// What a call with WITHIN GROUP and without OVER has to be, with `n` arguments.
+fn only_ordered(mut s: Parser, raw: str, n: u64) fails { Err } {
+    let name = low(raw)
+    if name != "percentile_cont" && name != "percentile_disc" && name != "mode" { s.late(parse_err("Unknown ordered aggregate \"$raw\"."))? }
+    if n != (if name == "mode" { 0u64 } else { 1u64 }) { s.late(parse_err("Wrong number of arguments for ${std.text.upper(name)}"))? }
+}
+fn of_system(path: Vec<str>) -> bool { eq_ci(path[path.len() - 1], "main") && (path.len() == 1 || path.len() == 2 && eq_ci(path[0], "system")) }
+
+fn parse_bound(mut s: Parser, mut out: Vec<Expr>) -> (FrameB, bool) fails { Err } {
+    if s.kw("unbounded") {
+        let pre = s.kw("preceding")
+        if !pre { s.want_kw("following")? }
+        return (.Unbounded, pre)
+    }
+    if s.kw2("current", "row") { return (.Current, true) }
+    out.push(parse_expr(mut s)?)
+    if s.kw("preceding") { return (.Pre, true) }
+    s.want_kw("following")?
+    (.Fol, false)
+}
+
+/// A window definition up to its closing parenthesis, whose opening one was read.
+fn parse_over(mut s: Parser) -> Ext fails { Err } {
+    let w = Ext {}
+    let (overs, clean) = (s.overs, s.wrong.len() == 0)
+    if s.kind() == .Quoted || s.kind() == .Word && !s.is_kw("partition") && !s.is_kw("order") && !s.is_kw("rows") && !s.is_kw("range") && !s.is_kw("groups") { w.wname = s.ident()? }
+    if s.kw2("partition", "by") {
+        loop {
+            w.part.push(parse_expr(mut s)?)
+            if !s.more() { break }
+        }
+    }
+    if s.kw2("order", "by") {
+        if s.kw("all") {
+            s.late(parse_err("Cannot ORDER BY ALL in a window expression"))?
+            let _ = sort_of(mut s, e_null())?
+        } else { w.worder = parse_sorts(mut s)? }
+    }
+    for o in w.worder { if o.e.k == .Star && o.e.name != "unpack" && o.e.kids.len() == 0 { s.late(parse_err("Cannot ORDER BY ALL in a window expression"))? } }
+    let rows = s.is_kw("rows")
+    let groups = s.is_kw("groups")
+    if rows || groups || s.is_kw("range") {
+        s.p += 1
+        w.rows = rows
+        w.groups = groups
+        w.framed = true
+        let between = s.kw("between")
+        let from = true
+        let to = false
+        if between {
+            let (lo, a) = parse_bound(mut s, mut w.lo_e)?
+            s.want_kw("and")?
+            let (hi, b) = parse_bound(mut s, mut w.hi_e)?
+            from = a
+            to = b
+            w.lo = lo
+            w.hi = hi
+        } else {
+            let (lo, a) = parse_bound(mut s, mut w.lo_e)?
+            from = a
+            w.lo = lo
+            w.hi = .Current
+        }
+        if w.lo == .Unbounded && !from { s.late(parse_err("Frame start cannot be UNBOUNDED FOLLOWING"))? }
+        if w.hi == .Unbounded && to { s.late(parse_err("Frame end cannot be UNBOUNDED PRECEDING"))? }
+        if w.hi == .Pre && w.lo == .Current { s.late(parse_err("Frame starting from current row cannot have preceding rows"))? }
+        if w.lo == .Fol && (w.hi == .Pre || w.hi == .Current) { s.late(parse_err("Frame starting from following row cannot ${if between { "have preceding rows" } else { "end with current row" }}"))? }
+        if s.kw("exclude") {
+            if s.kw2("current", "row") { w.leave = .Current } else if s.kw("group") { w.leave = .Group } else if s.kw("ties") { w.leave = .Ties } else {
+                s.want_kw("no")?
+                s.want_kw("others")?
+            }
+        }
+    }
+    s.want_op(")")?
+    if s.overs > overs {
+        // Which is said before what else is wrong with the window of such a call.
+        if clean && s.wrong.len() > 0 && s.wrong[0].msg.starts_with("window \"") { s.wrong = [] }
+        s.late(parse_err("window functions are not allowed in window definitions"))?
+    }
+    w
+}
+
+/// The function for a unit behind `INTERVAL`. Short ones such as `d` count only inside the string: here they are a column's alias.
+fn interval_unit(u: str) -> str {
+    match u {
+        "year" | "years" => "to_years",
+        "month" | "months" => "to_months",
+        "week" | "weeks" => "to_weeks",
+        "day" | "days" => "to_days",
+        "hour" | "hours" => "to_hours",
+        "minute" | "minutes" => "to_minutes",
+        "second" | "seconds" => "to_seconds",
+        "millisecond" | "milliseconds" => "to_milliseconds",
+        "microsecond" | "microseconds" => "to_microseconds",
+        "quarter" | "quarters" => "to_quarters",
+        "decade" | "decades" => "to_decades",
+        "century" | "centuries" => "to_centuries",
+        "millennium" | "millennia" => "to_millennia",
+        _ => "",
+    }
+}
+
+/// A column by its path, in what follows a star.
+fn parse_place(mut s: Parser) -> Vec<str> fails { Err } {
+    let path = [s.any_name()?]
+    while s.op(".") {
+        if s.kind() == .Text { fail s.error() }
+        path.push(s.label()?)
+    }
+    path
+}
+/// Whether both paths can be one column: where only one of them says which table or schema, it can.
+fn same_place(a: Vec<str>, b: Vec<str>) -> bool {
+    for i in 0..a.len().min_with(b.len()) { if !eq_ci(a[a.len() - 1 - i], b[b.len() - 1 - i]) { return false } }
+    true
+}
+/// Whether the token `n` further on is a name, which a query cannot start with.
+fn names_column(s: Parser, n: u64) -> bool { s.kind_at(n) == .Quoted || s.kind_at(n) == .Text || s.kind_at(n) == .Word && class_of(s.toks[s.p + n].low) & RESERVED == 0 && !(n == 2 && s.kw_at(n, "values") && s.op_at(n + 1, "(")) }
+fn parse_star(mut s: Parser, qual: str) -> Expr fails { Err } {
+    let e = e_of(.Star)
+    if qual != "" { e.path.push(qual.clone()) }
+    let x = Ext {}
+    if s.kw("exclude") || (s.is_kw("except") && names_column(s, if s.op_at(1, "(") { 2 } else { 1 }) && s.kw("except")) {
+        let paren = s.op("(")
+        loop {
+            let path = parse_place(mut s)?
+            if x.exclude.find_index({ r => same_place(r, path) }) is .Some(_) { s.late(parse_err("Duplicate entry \"${std.text.join(path, ".")}\" in EXCLUDE list"))? }
+            x.exclude.push(move path)
+            if !paren || s.closed()? { break }
+        }
+    }
+    if s.kw("replace") {
+        // `REPLACE (a + 1) AS a` has no list.
+        let paren = s.is_op("(") && s.lists_names() && s.op("(")
+        loop {
+            let one = parse_expr(mut s)?
+            s.want_kw("as")?
+            if s.kind() == .Text { fail s.error_behind() }
+            let path = parse_place(mut s)?
+            let name = path[path.len() - 1].clone()
+            if x.replace.find_index({ r => eq_ci(r.alias, name) }) is .Some(_) { s.late(parse_err("Duplicate entry \"$name\" in REPLACE list"))? }
+            if x.exclude.find_index({ r => eq_ci(r[r.len() - 1], name) }) is .Some(_) { s.late(parse_err("Column \"$name\" cannot occur in both EXCLUDE and REPLACE list"))? }
+            one.alias = move name
+            x.replace.push(move one)
+            if !paren || s.closed()? { break }
+        }
+    }
+    if s.kw("rename") {
+        let paren = s.op("(")
+        loop {
+            let path = parse_place(mut s)?
+            s.want_kw("as")?
+            for (many, what) in [(x.replace.find_index({ r => eq_ci(r.alias, path[path.len() - 1]) }), "REPLACE"), (x.exclude.find_index({ r => same_place(r, path) }), "EXCLUDE")] {
+                if many is .Some(_) { s.late(parse_err("Column \"${std.text.join(path, ".")}\" cannot occur in both $what and RENAME list"))? }
+            }
+            let to = s.ident()?
+            // The last name given to a column is the one it gets.
+            if x.rename.find_index({ r => same_place(r.path, path) }) is .Some(i) { x.rename[i].to = move to } else { x.rename.push(Rename { path, to }) }
+            if !paren || s.closed()? { break }
+        }
+    }
+    e.x.push(move x)
+    e
+}
+
+/// Whether the parentheses that end behind the token `from` hold one expression and nothing beside it.
+fn Parser.one_argument(s: Parser, from: u64) -> bool {
+    if s.op_at(from, ")") || s.kw_at(from, "distinct") || s.kw_at(from, "all") || s.op_at(from + 1, ":=") { return false }
+    // The names of `lambda x, y: …` are no arguments.
+    let names = s.kw_at(from, "lambda")
+    let (i, open): (u64, u64) = (from, 1)
+    loop {
+        if s.kind_at(i) == .End { return true }
+        if s.kind_at(i) == .Op { if s.op_at(i, "(") || s.op_at(i, "[") || s.op_at(i, "{") { open += 1 } else if s.op_at(i, ")") || s.op_at(i, "]") || s.op_at(i, "}") { open -= 1 } }
+        if open == 0 { return true }
+        if open == 1 {
+            if s.op_at(i, ":") { names = false }
+            if s.op_at(i, ",") && !names || s.kw_at(i, "order") && s.kw_at(i + 1, "by") { return false }
+        }
+        i += 1
+    }
+}
+/// Whether an AS stands right in the parentheses that open here, which hold no query.
+fn Parser.lists_names(s: Parser) -> bool {
+    if s.kw_at(1, "select") || s.kw_at(1, "with") || s.kw_at(1, "from") || s.kw_at(1, "values") && s.op_at(2, "(") { return false }
+    let (i, open): (u64, u64) = (0, 0)
+    loop {
+        if s.kind_at(i) == .End { return true }
+        if s.kind_at(i) == .Op { if s.op_at(i, "(") || s.op_at(i, "[") || s.op_at(i, "{") { open += 1 } else if s.op_at(i, ")") || s.op_at(i, "]") || s.op_at(i, "}") { open -= 1 } }
+        if open == 0 { return false }
+        if open == 1 && s.kw_at(i, "as") { return true }
+        i += 1
+    }
+}
+/// Whether a type and then text comes here, as in `DATE '2024-01-01'` or `DECIMAL(9, 2) '1.5'`.
+fn Parser.typed_text(s: Parser) -> bool {
+    let i: u64 = 1
+    if s.tree { while s.kw_at(i - 1, "setof") { i += 1 } }
+    if s.kind_at(i) == .Text { return true }
+    while s.op_at(i, ".") && (s.kind_at(i + 1) == .Word || s.kind_at(i + 1) == .Quoted) { i += 2 }
+    if s.is_kw("national") && (s.kw_at(1, "char") || s.kw_at(1, "character")) { i = 2 }
+    if s.is_kw("interval") { i = past_units(s.toks, s.p + 1) - s.p }
+    if s.kw_at(i, "precision") || s.kw_at(i, "varying") { i += 1 }
+    if s.op_at(i, "(") && (s.tree || match s.toks[s.p].low { "struct" | "map" | "tuple" | "row" => true, _ => false }) {
+        let open: u64 = 1
+        while open > 0 && s.kind_at(i) != .End {
+            i += 1
+            if s.op_at(i, "(") { open += 1 } else if s.op_at(i, ")") { open -= 1 }
+        }
+        i += 1
+    } else if s.op_at(i, "(") {
+        i += 1
+        while s.kind_at(i) == .Num || s.kind_at(i) == .Text || s.op_at(i, ",") { i += 1 }
+        if !s.op_at(i, ")") { return false }
+        i += 1
+    }
+    if (s.kw_at(i, "with") || s.kw_at(i, "without")) && s.kw_at(i + 1, "time") && s.kw_at(i + 2, "zone") { i += 3 }
+    while s.op_at(i, "[") || s.kw_at(i, "array") {
+        if s.kw_at(i, "array") { i += 1 }
+        if s.op_at(i, "[") {
+            i += 1
+            if s.tree {
+                let open: u64 = 1
+                while s.kind_at(i) != .End {
+                    if s.op_at(i, "[") { open += 1 } else if s.op_at(i, "]") { open -= 1 }
+                    if open == 0 { break }
+                    i += 1
+                }
+            } else if s.kind_at(i) == .Num { i += 1 }
+            if !s.op_at(i, "]") { return false }
+            i += 1
+        }
+    }
+    s.kind_at(i) == .Text
+}
+
+/// Whether DuckDB's grammar has a call with this word, which otherwise only names a column.
+fn calls_like(low: str) -> bool { match low { "coalesce" | "exists" | "extract" | "grouping" | "grouping_id" | "interval" | "nullif" | "overlay" | "position" | "row" | "substring" | "trim" | "try_cast" | "columns" => true, _ => false } }
+fn parse_primary(mut s: Parser) -> Expr fails { Err } {
+    let p = s.p
+    let e = primary_of(mut s)?
+    s.mark(p, move e)
+}
+fn primary_of(mut s: Parser) -> Expr fails { Err } {
+    let start = s.p
+    let k = s.kind()
+    let t = s.toks[s.p].low.clone()
+    if k == .Num {
+        if s.tree {
+            s.p += 1
+            let text = s.toks[s.p - 1].text.clone()
+            return literal(if text.contains(".") || text.contains("e") || text.contains("E") { "NUMERIC" } else { "INTEGER" }, text)
+        }
+        let v = parse_number(t)?
+        // Titles show such a number as it was written.
+        if t.contains(".") || t.contains("e") || t.contains("E") || t.len() > 1 && t.starts_with("0") || s.toks[s.p].text != t { v.name = s.toks[s.p].text.clone() }
+        s.p += 1
+        return v
+    }
+    if s.is_op("*") && s.kw_at(1, "columns") && s.op_at(2, "(") {
+        // As many arguments as there are columns.
+        s.p += 1
+        if !s.one_argument(2) {
+            s.p += 2
+            let _ = parse_arg(mut s, "list_filter")?
+            fail s.error()
+        }
+        if s.tree { return node("OPERATOR_UNPACK", [primary_of(mut s)?]) }
+        let e = parse_primary(mut s)?
+        e.name = "unpack"
+        return e
+    }
+    if s.tree && s.is_op("#") && s.kind_at(1) != .Num { fail s.error_behind() }
+    if s.is_op("#") && s.kind_at(1) == .Num {
+        s.p += 2
+        let n: Option<u64> = try std.num.parse_u64(s.toks[s.p - 1].low)
+        if (n ?? 0) == 0 { s.late(Err { kind: "Parser", msg: "Positional reference node needs to be >= 1" })? }
+        let e = if s.tree { node("POSITIONAL_REFERENCE", []) } else { e_func("#", []) }
+        e.idx = n ?? 0
+        return e
+    }
+    if k == .Word && t == "b" && s.kind_at(1) == .Text && s.toks[s.p + 1].at == s.toks[s.p].end {
+        // Bits, as `b'0101'`.
+        s.p += 2
+        let h: [u8] = s.toks[s.p - 1].text
+        if h.find_index({ x => x != '0' && x != '1' }) is .Some(i) { s.late(parse_err("Bit string literal contains a non-binary character '${std.text.from_utf8_lossy(h[i..i + 1])}'"))? }
+        if s.tree { return literal("BIT", s.toks[s.p - 1].text) }
+        let c = Col.new(t_bit())
+        read_bits(mut c, h)
+        let e = e_const(move c)
+        e.name = "B'${s.toks[s.p - 1].text}'"
+        return e
+    }
+    if k == .Word && t == "x" && s.kind_at(1) == .Text && s.toks[s.p + 1].at == s.toks[s.p].end {
+        // Bytes, as `x'00ff'`.
+        s.p += 2
+        let h: [u8] = s.toks[s.p - 1].text
+        if h.len % 2 != 0 { s.late(parse_err("Hex string literal must have an even number of hex digits"))? } else if h.find_index({ x => hex_digit(x) is .None }) is .Some(i) { s.late(parse_err("Hex string literal contains a non-hexadecimal character '${std.text.from_utf8_lossy(h[i..i + 1])}'"))? }
+        if s.tree { return literal("HEX", s.toks[s.p - 1].text) }
+        let c = Col.new(t_k(.Blob))
+        for i in 0..h.len / 2 { c.b.push_byte((hex_digit(h[2 * i]) ?? 0) * 16 + (hex_digit(h[2 * i + 1]) ?? 0)) }
+        c.end_s()
+        let e = e_const(move c)
+        e.name = "X'${s.toks[s.p - 1].text}'"
+        return e
+    }
+    if k == .Text {
+        s.p += 1
+        return if s.tree { literal("STRING", t) } else { e_str(t) }
+    }
+    if s.tree && s.is_op("$") { s.tries(1) }
+    if s.is_op("$") && s.kind_at(1) == .Quoted {
+        s.p += 1
+        s.toks[s.p].low = s.toks[s.p].text.clone()
+        s.toks[s.p].k = .Param
+        return primary_of(mut s)?
+    }
+    if k == .Param {
+        if t == "0" { s.late(parse_err("Parameter numbers must be greater than 0"))? }
+        s.p += 1
+        for (n, e) in s.args { if eq_ci(n, t) {
+            // Its text, such as in the name of a column, does not tell the value.
+            let v = e.clone()
+            if v.k == .Const { v.name = "$$$t" } else { v.path.push("$$$t") }
+            return v
+        } }
+        if s.tree && s.params.find_index({ x => eq_ci(x.0, t) }) is .None {
+            let most: u64 = 0
+            for x in s.params {
+                most = most.max_with(x.1)
+                if digit(x.0.byte(0)) != digit(t.byte(0)) { s.late(unsupported("Mixing named and positional parameters is not supported yet"))? }
+            }
+            s.params.push((t.clone(), std.num.parse_u64(t) ?? most + 1))
+        }
+        return Expr { k: .Param, name: t }
+    }
+    if k == .Op {
+        if s.op("(") {
+            if opens_query(s) {
+                let q = parse_sub(mut s)?
+                s.want_op(")")?
+                let e = e_of(.Scalar)
+                let sub: Vec<Query> = []
+                sub.push(move q)
+                e.x.push(Ext { sub })
+                return if s.tree { told_inmost(s, start, move e) } else { e }
+            }
+            let items = parse_list(mut s, ")")?
+            // A comma at the end makes one value a row.
+            let last = s.toks[s.p - 2]
+            if items.len() == 1 && !(last.k == .Op && last.text == ",") { return (try items.pop()).ok() ?? e_null() }
+            return e_func("row", move items)
+        }
+        if s.op("[") {
+            if s.op("]") { return e_func("list_value", []) }
+            let first = parse_expr(mut s)?
+            if s.kw("for") {
+                let var: Vec<str> = []
+                var.push(s.any_name()?)
+                while s.op(",") && !s.is_kw("in") { var.push(s.any_name()?) }
+                s.want_kw("in")?
+                let src = parse_bin(mut s, 0)?
+                if s.tree {
+                    let kept: Vec<Expr> = []
+                    if s.kw("if") { kept.push(parse_expr(mut s)?) }
+                    s.want_op("]")?
+                    return told_each(var, move first, move src, move kept)
+                }
+                if s.kw("if") {
+                    // Places are those in the whole list, so what is kept is chosen after the work.
+                    let pair = e_func("struct_pack", [])
+                    for (n, v) in [("filter", parse_expr(mut s)?), ("result", first)] {
+                        let k = e_1(n, v.clone())
+                        k.k = .Named
+                        pair.kids.push(move k)
+                    }
+                    s.want_op("]")?
+                    let one: Vec<str> = ["elem"]
+                    let kept = e_2("list_filter", e_2("list_apply", move src, spelled(move var, move pair)), spelled(one.clone(), elem_part("filter")))
+                    return e_2("list_apply", move kept, spelled(move one, elem_part("result")))
+                }
+                s.want_op("]")?
+                return e_2("list_apply", move src, spelled(move var, move first))
+            }
+            let kids: Vec<Expr> = []
+            kids.push(move first)
+            if !s.op("]") {
+                s.want_op(",")?
+                for e in move parse_list(mut s, "]")? { kids.push(move e) }
+            }
+            return e_func("list_value", move kids)
+        }
+        if s.op("{") {
+            let e = e_func("struct_pack", [])
+            while !s.op("}") {
+                let name = if s.kind() == .Text { s.label()? } else { s.ident()? }
+                s.want_op(":")?
+                let v = e_1(name, parse_expr(mut s)?)
+                v.k = .Named
+                e.kids.push(move v)
+                if !s.is_op("}") { s.want_op(",")? }
+            }
+            return e
+        }
+        if s.op("*") { return parse_star(mut s, "")? }
+        fail s.error_at(s.p)
+    }
+    if k == .End { fail s.error() }
+    if s.is_kw("map") && s.op_at(1, "{") {
+        s.p += 2
+        let keys: Vec<Expr> = []
+        let vals: Vec<Expr> = []
+        while !s.op("}") {
+            keys.push(parse_expr(mut s)?)
+            s.want_op(":")?
+            vals.push(parse_expr(mut s)?)
+            if !s.is_op("}") { s.want_op(",")? }
+        }
+        return e_func("map", [e_func("list_value", move keys), e_func("list_value", move vals)])
+    }
+    if (k == .Quoted || k == .Word && (t != "interval" || is_unit(s.toks, s.p + 1) || s.op_at(1, "[") || s.kw_at(1, "array"))) && s.typed_text() && (k == .Quoted || class_of(t) & RESERVED == 0 && !(t == "columns" && s.op_at(1, "(") && s.one_argument(2))) {
+        if s.tree {
+            // What cannot be read as a type may still be a call.
+            let deep = s.deep
+            if (try cast_as(mut s, literal("STRING", ""))) is .Ok(e) { if s.kind() == .Text {
+                let e = e.clone()
+                e.kids[0].name = s.toks[s.p].text.clone()
+                s.p += 1
+                return e
+            } }
+            s.deep = deep
+            s.p = start
+        } else {
+            let e = cast_as(mut s, e_null())?
+            if s.kind() != .Text { fail s.error() }
+            e.kids[0] = e_str(s.toks[s.p].text)
+            s.p += 1
+            return e
+        }
+    }
+    if k == .Word {
+        match t {
+            "null" => {
+                s.p += 1
+                return if s.tree { literal("NULL_LITERAL", "") } else { e_null() }
+            }
+            "true" | "false" => {
+                s.p += 1
+                return if s.tree { literal("BOOLEAN", t) } else { e_bool(t == "true") }
+            }
+            "case" => {
+                s.p += 1
+                return parse_case(mut s)?
+            }
+            "exists" => if s.op_at(1, "(") {
+                s.p += 2
+                let q = parse_sub(mut s)?
+                s.want_op(")")?
+                let e = e_of(.Exists)
+                let sub: Vec<Query> = []
+                sub.push(move q)
+                e.x.push(Ext { sub })
+                return e
+            }
+            "cast" | "try_cast" => if s.op_at(1, "(") {
+                s.p += 2
+                let called = s.tree && t == "try_cast" && s.is_op(")")
+                let v = if called { e_null() } else { parse_expr(mut s)? }
+                if s.tree && t == "try_cast" && (called || s.is_op(")") || s.is_op(",")) {
+                    // Without AS it is a call like any other.
+                    s.p = start
+                } else {
+                    s.want_kw("as")?
+                    let e = cast_as(mut s, move v)?
+                    s.want_op(")")?
+                    if t == "try_cast" { e.k = .TryCast }
+                    return e
+                }
+            } else if s.tree && t == "cast" { fail s.error_behind() }
+            "interval" => if s.kind_at(1) == .Text || s.kind_at(1) == .Num || s.op_at(1, "(") || s.kind_at(1) == .Param {
+                s.p += 1
+                return parse_interval(mut s)?
+            } else if s.tree && is_unit(s.toks, s.p + 1) { 
+                let to = past_units(s.toks, s.p + 1) - s.p
+                s.tries(if s.kw_at(to, "to") { to + 1 } else { to })
+            }
+            "array" => if s.op_at(1, "[") {
+                s.p += 1
+                if s.tree {
+                    let e = primary_of(mut s)?
+                    return if e.name == "list_value" { node("ARRAY_CONSTRUCTOR", move e.kids) } else { e }
+                }
+                let e = parse_primary(mut s)?
+                // Titles tell it from plain brackets.
+                if e.name == "list_value" { e.idx = SIGN }
+                return e
+            } else if s.op_at(1, "(") {
+                s.p += 2
+                let q = parse_sub(mut s)?
+                s.want_op(")")?
+                if s.tree { return told_array(move q)? }
+                let e = e_of(.Scalar)
+                e.name = "array"
+                let sub: Vec<Query> = []
+                sub.push(move q)
+                e.x.push(Ext { sub })
+                return e
+            }
+            "default" if s.tree => {
+                s.p += 1
+                return node("VALUE_DEFAULT", [])
+            }
+            // With other arguments than one it is a call.
+            "columns" => if s.op_at(1, "(") && s.one_argument(2) {
+                s.p += 2
+                if s.tree {
+                    let a = parse_expr(mut s)?
+                    s.want_op(")")?
+                    return told_columns(move a)
+                }
+                let e = if s.op("*") { parse_star(mut s, "")? } else {
+                    let a = parse_arg(mut s, "list_filter")?
+                    let st = e_of(.Star)
+                    st.kids.push(move a)
+                    st
+                }
+                s.want_op(")")?
+                if e.kids.len() == 1 && e.kids[0].k == .Star { e = e.kids[0].clone() }
+                e.name = "columns"
+                return e
+            }
+            _ => {}
+        }
+    }
+    if s.is_kw("lambda") { return parse_arg(mut s, "")? }
+    // A column reference or a function call.
+    let quoted = k == .Quoted
+    if s.tree && k == .Word && s.op_at(1, "(") && (t == "struct" || t == "tuple" || t == "map") {
+        // DuckDB reads `STRUCT(a INT)` as a type first and then misses the text behind it.
+        let (from, deep, wrong) = (s.p, s.deep, s.wrong.len())
+        if (try told_type(mut s, false)) is .Ok(_) { s.tries(0) }
+        s.p = from
+        s.deep = deep
+        s.wrong.truncate(wrong)
+    }
+    let class: u8 = if quoted { 0 } else { class_of(t) }
+    if k == .Word && s.op_at(1, "(") && class & (NAMES_COLUMN | NAMES_TYPE) == NAMES_COLUMN && !calls_like(t) {
+        // Such a word calls nothing. It may be a type, behind which a text would have to come.
+        if s.tree && (is_type_word(t) || t == "nchar" || t == "setof") { let _ = told_type(mut s, false)? } else { s.p += 1 }
+        fail s.error()
+    }
+    if s.tree && k == .Word && !s.op_at(1, "(") && not_a_name(class) && (class & NAMES_TYPE != 0 || t == "array" || t == "union") { fail s.error_behind() }
+    if !(if s.op_at(1, "(") { class & RESERVED == 0 } else { !not_a_name(class) }) { fail s.error() }
+    let first = s.label()?
+    if s.is_op("(") {
+        s.p += 1
+        let e = parse_call(mut s, first, [], false)?
+        if e.name == "unlist" && !s.tree {
+            // Another word for unnest, which only the title keeps.
+            e.path = ["", show(e)]
+            e.name = "unnest"
+        }
+        return e
+    }
+    let path: Vec<str> = []
+    path.push(first)
+    while s.is_op(".") {
+        if s.op_at(1, "*") {
+            s.p += 2
+            if path.len() > 1 { s.late(parse_err("Did not expect more than one column in front of a star expression"))? }
+            return parse_star(mut s, path[0])?
+        }
+        if (s.kind_at(1) == .Word || s.kind_at(1) == .Quoted) && s.op_at(2, "(") {
+            s.p += 1
+            let name = s.label()?
+            s.p += 1
+            let on: Vec<Expr> = []
+            on.push(Expr { k: .Col, path })
+            return parse_call(mut s, name, move on, false)?
+        }
+        s.p += 1
+        if s.kind() == .Text {
+            // Only the name of a schema may stand in single quotes, which then are part of it.
+            let (at, to) = (s.toks[s.p].at, s.toks[s.p].end)
+            if path.len() > 2 { fail s.error() }
+            s.one_part()?
+            s.p += 1
+            s.want_op(".")?
+            path.push("${s.src[at..to]}")
+            if s.kind() == .Text { fail s.error() }
+            path.push(s.label()?)
+            if s.is_op("(") { fail s.error() }
+            break
+        }
+        path.push(s.label()?)
+    }
+    if s.is_kw("array") { s.tries(1) }
+    Expr { k: .Col, path }
+}
+
+fn parse_interval(mut s: Parser) -> Expr fails { Err } {
+    let v = if s.kind() == .Text || s.kind() == .Num { parse_primary(mut s)? } else {
+        s.want_op("(")?
+        let e = parse_expr(mut s)?
+        s.want_op(")")?
+        e
+    }
+    if s.kind() == .Word {
+        let f = interval_unit(s.toks[s.p].low)
+        if f != "" {
+            if s.kw_at(1, "to") {
+                let (one, two) = (unit_of(s.toks[s.p].low), if s.kind_at(2) == .Word { unit_of(s.toks[s.p + 2].low) } else { "" })
+                if joined_units(one, two) { 
+                    s.late(parse_err("${std.text.upper(one)} TO ${std.text.upper(two)} is not supported"))?
+                    s.p += 2
+                }
+            }
+            s.p += 1
+            if s.tree {
+                let x = told_cast("DOUBLE", move v)
+                if f != "to_seconds" && f != "to_milliseconds" { x = told_cast(if f == "to_hours" || f == "to_minutes" || f == "to_microseconds" { "BIGINT" } else { "INTEGER" }, e_1("trunc", move x)) }
+                return e_1(f, move x)
+            }
+            // Only seconds and milliseconds keep their fraction.
+            if f == "to_seconds" || f == "to_milliseconds" { return e_1(f, e_cast(move v, t_f64())) }
+            return e_1(f, e_cast(e_1("trunc", e_cast(move v, t_f64())), if f == "to_hours" || f == "to_minutes" || f == "to_microseconds" { t_big() } else { t_i32() }))
+        }
+    }
+    if s.tree { told_cast("INTERVAL", move v) } else { e_cast(move v, Type { k: .Interval }) }
+}
+
+fn parse_case(mut s: Parser) -> Expr fails { Err } {
+    let e = e_of(.Case)
+    let subject: Vec<Expr> = []
+    if !s.is_kw("when") {
+        subject.push(parse_expr(mut s)?)
+        if !s.is_kw("when") { fail s.error() }
+    }
+    while s.kw("when") {
+        let w = parse_expr(mut s)?
+        s.want_kw("then")?
+        let v = parse_expr(mut s)?
+        e.kids.push(if subject.len() == 0 { w } else if s.tree { node("COMPARE_EQUAL", [subject[0].clone(), move w]) } else { e_2("=", subject[0].clone(), move w) })
+        e.kids.push(move v)
+    }
+    e.kids.push(if s.kw("else") { parse_expr(mut s)? } else if s.tree { literal("NULL_LITERAL", "") } else { e_null() })
+    s.want_kw("end")?
+    e
+}
+
+/// A cast to the type that comes next, which it remembers as it was written.
+fn cast_as(mut s: Parser, move v: Expr) -> Expr fails { Err } {
+    if s.tree {
+        let e = e_of(.Cast)
+        e.kids = [move v, told_type(mut s, false)?]
+        return e
+    }
+    let from = s.p
+    let ty = parse_type(mut s)?
+    let e = e_cast(move v, ty)
+    let to = s.p
+    let at: u64 = 0
+    e.name = written(s.toks[from..to], mut at)
+    s.p = to
+    e
+}
+/// Whether an interval can go from the one unit to the other.
+fn joined_units(one: str, two: str) -> bool { one == "year" && two == "month" || one == "day" && (two == "hour" || two == "minute" || two == "second") || one == "hour" && (two == "minute" || two == "second") || one == "minute" && two == "second" }
+/// Where the parts of an interval that start at `at` end: `DAY` or `DAY TO SECOND`.
+fn past_units(t: [Tok], at: u64) -> u64 {
+    if !is_unit(t, at) { at } else if says(t, at + 1, "to") && is_unit(t, at + 2) && joined_units(unit_of(t[at].low), unit_of(t[at + 2].low)) { at + 3 } else { at + 1 }
+}
+fn is_unit(t: [Tok], at: u64) -> bool { at < t.len && t[at].k == .Word && interval_unit(t[at].low) != "" }
+/// A type as DuckDB repeats it: words of its grammar in capitals and in full, other names as they are.
+fn written(t: [Tok], mut at: u64) -> str {
+    let name = t[at].low.clone()
+    let word = t[at].k == .Word
+    at += 1
+    let out = match if word { name.clone() } else { "" } {
+        "int" | "integer" => "INTEGER",
+        "bigint" | "smallint" | "float" | "boolean" | "interval" | "time" | "timestamp" | "varchar" | "bit" => std.text.upper(name),
+        "char" | "character" | "nchar" => "VARCHAR",
+        "national" if says(t, at, "char") || says(t, at, "character") => {
+            at += 1
+            "VARCHAR"
+        }
+        "real" => "FLOAT",
+        "decimal" | "numeric" | "dec" => "DECIMAL",
+        "struct" | "row" => "STRUCT",
+        "map" => "MAP",
+        "tuple" if says(t, at, "(") => "TUPLE",
+        "enum" if says(t, at, "(") => "ENUM",
+        "json" => "\"${t[at - 1].text}\"",
+        _ => if known_type(name) { t[at - 1].text.clone() } else { quote_ident(t[at - 1].text) },
+    }
+    // Which parts an interval has is not kept.
+    if word && name == "interval" { at = past_units(t, at) }
+    while says(t, at, ".") {
+        out.push(".${if known_type(t[at + 1].text) { t[at + 1].text.clone() } else { quote_ident(t[at + 1].text) }}")
+        at += 2
+    }
+    if out == "VARCHAR" && says(t, at, "varying") { at += 1 }
+    if word && name == "double" && says(t, at, "precision") {
+        out = "DOUBLE"
+        at += 1
+    }
+    if word && name == "bit" {
+        // DuckDB forgets how many were asked for.
+        if says(t, at, "varying") { at += 1 }
+        if says(t, at, "(") {
+            while !says(t, at, ")") { at += 1 }
+            at += 1
+        }
+    } else if says(t, at, "(") && says(t, at + 1, ")") { at += 2 } else if out == "TIMESTAMP" && says(t, at, "(") {
+        out = type_of_digits(std.num.parse_u64(t[at + 1].text) ?? 9).show()
+        at += 3
+    } else if says(t, at, "(") {
+        at += 1
+        out.push("(")
+        while !says(t, at, ")") {
+            if says(t, at, ",") {
+                at += 1
+                if says(t, at, ")") { break }
+                out.push(", ")
+            }
+            if t[at].k == .Num || t[at].k == .Text {
+                out.push(if t[at].k == .Num { t[at].text.clone() } else { show_text(t[at].text) })
+                at += 1
+                continue
+            }
+            if out.starts_with("STRUCT") {
+                out.push("${quote_ident(t[at].text)} ")
+                at += 1
+            }
+            out.push(written(t, mut at))
+        }
+        at += 1
+        out.push(")")
+    }
+    if word && (says(t, at, "with") || says(t, at, "without")) {
+        if t[at].low == "with" { out.push(" WITH TIME ZONE") }
+        at += 3
+    }
+    while says(t, at, "[") || says(t, at, "array") {
+        if says(t, at, "array") {
+            at += 1
+            if !says(t, at, "[") {
+                out.push("[]")
+                continue
+            }
+        }
+        if says(t, at + 1, "]") {
+            out.push("[]")
+            at += 2
+        } else {
+            out.push("[${t[at + 1].text}]")
+            at += 3
+        }
+    }
+    out
+}
+/// Whether a word or a sign comes at `k`.
+fn says(t: [Tok], k: u64, w: str) -> bool { k < t.len && ((t[k].k == .Word && t[k].low == w) || (t[k].k == .Op && t[k].text == w)) }
+pub fn parse_type(mut s: Parser) -> Type fails { Err } {
+    let p = s.p
+    s.down()?
+    match (try type_of(mut s)) {
+        .Ok(t) => {
+            s.deep -= 1
+            t.clone()
+        }
+        // What the grammar itself has against a type is told without a place, and what its modifiers are is part of it.
+        .Err(e) => fail if e.kind == "Parser" { e.clone() } else { e.placed(s.toks[p].at.to_i64(), s.toks[if e.msg.contains(" type parameters") { s.p - 1 } else { p }].end.to_i64()) },
+    }
+}
+fn type_of(mut s: Parser) -> Type fails { Err } {
+    // The types that are always there are in the schema `main`.
+    let from: u64 = if s.op_at(1, ".") && low(s.toks[s.p].text) == "system" { 2 } else { 0 }
+    if s.op_at(from + 1, ".") && low(s.toks[s.p + from].text) == "main" { from += 2 }
+    if from > 0 && s.kind_at(from) == .Word && !s.op_at(from + 1, ".") && known_type(s.toks[s.p + from].text) { s.p += from }
+    let quoted = s.kind() == .Quoted
+    if s.kind() == .Text { fail s.error() }
+    let said = s.label()?
+    let name = low(said)
+    let t: Type = t_null()
+    match name {
+        "enum" if s.is_op("(") => { t = parse_labels(mut s)? }
+        "struct" | "row" if !s.is_op("(") => { t = Type { k: .Struct, s: 1 } }
+        "tuple" if quoted => { t = Type { k: .Struct } }
+        "struct" | "row" => {
+            s.want_op("(")?
+            t = Type { k: .Struct }
+            loop {
+                let own = s.ident()?
+                if t.names.find_index({ x => eq_ci(x, own) }) is .Some(_) { fail bind_err("Duplicate type parameter $own for type \"STRUCT\"") }
+                t.names.push(move own)
+                t.kids.push(parse_type(mut s)?)
+                if s.closed()? { break }
+            }
+        }
+        "tuple" if !quoted => {
+            s.want_op("(")?
+            t = Type { k: .Struct }
+            loop {
+                t.names.push("")
+                t.kids.push(parse_type(mut s)?)
+                if s.closed()? { break }
+            }
+        }
+        "map" => {
+            if !s.op("(") { fail bind_err("Type \"MAP\" requires type parameters\n\tCandidate definitions:\n\tMAP(key TYPE, value TYPE)") }
+            let a = parse_type(mut s)?
+            s.want_op(",")?
+            let b = parse_type(mut s)?
+            s.want_op(")")?
+            t = Type { k: .Map }
+            t.kids.push(move a)
+            t.kids.push(move b)
+        }
+        _ => {
+            if name == "double" { let _ = s.kw("precision") }
+            if !quoted && name == "national" && (s.kw("character") || s.kw("char")) || !quoted && name == "nchar" { name = "char" }
+            if !quoted && (name == "character" || name == "char") && s.kw("varying") { name = "varchar" }
+            if name == "bit" && !quoted { let _ = s.kw("varying") }
+            let args: Vec<u64> = []
+            let open = s.is_op("(") && (s.kind_at(1) == .Num || s.op_at(1, ")"))
+            if open {
+                // Words of the grammar that are followed by nothing.
+                if !quoted && match name { "int" | "integer" | "smallint" | "bigint" | "real" | "boolean" | "interval" => true, _ => false } { fail s.error() }
+                s.p += 1
+                if !s.op(")") { loop {
+                    if s.kind() != .Num { fail if s.kind() == .Word && !not_a_name(class_of(s.toks[s.p].low)) { parse_err("Expected a constant as type modifier") } else { s.error() } }
+                    // Numbers that are out of any range stay so.
+                    args.push(std.num.parse_u64(s.toks[s.p].text) ?? std.u64.MAX)
+                    s.p += 1
+                    if s.closed()? { break }
+                } }
+            }
+            if name == "timestamp" || name == "time" {
+                if s.kw("with") {
+                    s.want_kw("time")?
+                    s.want_kw("zone")?
+                    if name == "timestamp" {
+                        if args.len() > 0 { fail parse_err("TIMESTAMP WITH TIME ZONE does not take a precision") }
+                        name = "timestamptz"
+                    } else { name = "timetz" }
+                } else if s.kw("without") {
+                    s.want_kw("time")?
+                    s.want_kw("zone")?
+                }
+            }
+            let path: Vec<str> = [said.clone()]
+            // Behind a word of the grammar a dot asks for a field of the value.
+            while s.is_op(".") && (s.kind_at(1) == .Word || s.kind_at(1) == .Quoted) && (quoted || !is_type_word(name)) {
+                s.p += 1
+                path.push(s.label()?)
+            }
+            t = if quoted && eq_ci(said, "null") { t_null() } else if path.len() > 1 || !known_type(name) { named_type(path) } else { type_named(name, args)? }
+        }
+    }
+    if t.k == .Interval && !quoted {
+        // Which parts there are is not kept, as in DuckDB.
+        s.p = past_units(s.toks, s.p)
+    }
+    loop {
+        let word = s.kw("array")
+        if !word && !s.is_op("[") { break }
+        let many: u32 = 0
+        if s.is_op("[") && s.op_at(1, "]") && !word { s.p += 2 } else if s.is_op("[") && s.kind_at(1) == .Num && s.op_at(2, "]") {
+            let said = s.toks[s.p + 1].text
+            if said.contains(".") || said.contains("e") || said.contains("E") { fail bind_err("Expected an integer as array bound instead of $said") }
+            let n = std.num.parse_u64(said.replace("_", "")) ?? std.u64.MAX
+            if n == 0 { fail bind_err("ARRAY type size must be at least 1") }
+            if n > 100000 { fail bind_err("ARRAY type size must be at most 100000") }
+            many = n.to_u32()
+            s.p += 3
+        } else if !word { fail not_after_cast() }
+        s.taller()?
+        t = t_list(move t)
+        t.fix = many
+    }
+    t
+}
+
+/// The types that DuckDB's grammar has a word for.
+fn is_type_word(low: str) -> bool {
+    match low {
+        "int" | "integer" | "smallint" | "bigint" | "real" | "boolean" | "float" | "decimal" | "dec" | "numeric" | "bit" | "time" | "timestamp" | "interval" | "char" | "character" | "varchar" | "variant" | "geometry" => true,
+        _ => false,
+    }
+}
+pub fn type_named(name: str, args: Vec<u64>) -> Type fails { Err } {
+    let what = std.text.upper(name)
+    if args.len() > 0 {
+        let most: u64 = match name {
+            "decimal" | "numeric" | "dec" => 2,
+            "float" | "timestamp" | "datetime" | "varchar" | "text" | "string" | "char" | "bpchar" | "character" | "nvarchar" => 1,
+            "time" => { fail parse_err("Type TIME does not allow any modifiers") }
+            // It takes any number of them and heeds none.
+            "bit" | "bitstring" => args.len(),
+            _ => { fail bind_err("Type \"$what\" does not take any type parameters") }
+        }
+        if args.len() > most && (name == "timestamp" || name == "float") { fail parse_err("$what only supports a single modifier") }
+        if args.len() > most { fail bind_err("Type \"$what\" does not accept type parameters (${std.text.join(args.map({ _ => "INTEGER" }), ", ")})") }
+    }
+    match name {
+        "bool" | "boolean" | "logical" => t_bool(),
+        "tinyint" | "int1" => t_int(8),
+        "smallint" | "int2" | "short" | "int16" => t_int(16),
+        "integer" | "int" | "int4" | "signed" | "int32" => t_int(32),
+        "bigint" | "int8" | "long" | "int64" => t_int(64),
+        "hugeint" | "int128" => Type { k: .Huge, s: 1 },
+        "uhugeint" | "uint128" => t_uhuge(),
+        "utinyint" | "uint8" => t_uint(8),
+        "usmallint" | "uint16" => t_uint(16),
+        "uinteger" | "uint32" => t_uint(32),
+        "ubigint" | "uint64" => t_uint(64),
+        "double" | "float8" => t_f64(),
+        "float" | "real" | "float4" => {
+            // FLOAT(n) asks for bits.
+            let bits = if args.len() > 0 { args[0] } else { 24 }
+            if bits == 0 { fail bind_err("precision for type float must be at least 1 bit") }
+            if bits > 53 { fail bind_err("precision for type float must be less than 54 bits") }
+            if bits > 24 { t_f64() } else { Type { k: .Float, p: 32 } }
+        }
+        "decimal" | "numeric" | "dec" => if args.len() == 0 { t_dec(18, 3) } else {
+            if args[0] == 0 || args[0] > 38 { fail bind_err("DECIMAL type width must be between 1 and 38") }
+            let scale: u64 = if args.len() > 1 { args[1] } else { 0 }
+            if scale > args[0] { fail bind_err("DECIMAL type scale cannot be greater than width") }
+            t_dec(args[0].to_u8(), scale.to_u8())
+        }
+        "varchar" | "text" | "string" | "char" | "bpchar" | "character" | "nvarchar" => t_str(),
+        "json" => Type { k: .Json },
+        "blob" | "bytea" | "binary" | "varbinary" => Type { k: .Blob },
+        "bit" | "bitstring" => t_bit(),
+        "uuid" => t_k(.Uuid),
+        "date" => Type { k: .Date },
+        "time" => Type { k: .Time },
+        "timestamp" | "datetime" | "timestamp_us" => type_of_digits(if args.len() > 0 { args[0] } else { 6 }),
+        "timestamp_ms" => Type { k: .Ts, p: 3 },
+        "timestamp_s" => Type { k: .Ts, p: 1 },
+        "timestamp_ns" => Type { k: .TsNs },
+        "timestamptz_ns" => Type { k: .TzNs },
+        "time_ns" => Type { k: .TimeNs },
+        "timetz" | "time with time zone" => t_k(.TimeTz),
+        "timestamptz" | "timestamp with time zone" => Type { k: .TsTz },
+        "interval" => Type { k: .Interval },
+        _ => fail Err { kind: "Catalog", msg: "Type with name $name does not exist!" },
+    }
+}
+/// TIMESTAMP with so many digits after the second.
+fn type_of_digits(n: u64) -> Type {
+    if n == 0 { Type { k: .Ts, p: 1 } } else if n <= 3 { Type { k: .Ts, p: 3 } } else if n <= 6 { Type { k: .Ts } } else { Type { k: .TsNs } }
+}
+/// Whether a word is the name of a type that is always there.
+fn known_type(name: str) -> bool { low(name) == "tuple" || (try type_named(low(name), [])) is .Ok(_) }
+
+/// A finite or infinite double, as `CAST(text AS DOUBLE)` reads one.
+pub fn parse_f(t: str) -> f64 fails { Err } {
+    let x = t.trim()
+    let l = low(x)
+    if l == "inf" || l == "infinity" || l == "+infinity" || l == "+inf" { return std.f64.INFINITY }
+    if l == "-inf" || l == "-infinity" { return std.f64.NEG_INFINITY }
+    if l == "nan" || l == "+nan" { return std.f64.NAN }
+    if l == "-nan" { return std.f64.from_bits(0xFFF8000000000000) }
+    let from: u64 = if x.starts_with("+") { 1 } else { 0 }
+    if l.ends_with(")") && (l.starts_with("nan(") || l.starts_with("+nan(") || l.starts_with("-nan(")) {
+        // Not a number, with a word in brackets that says which.
+        let end = l.len() - 1
+        let i: u64 = if l.starts_with("nan") { 4 } else { 5 }
+        while i < end && is_word(l, i) { i += 1 }
+        if i == end { return parse_f(if l.starts_with("-") { "-nan" } else { "nan" })? }
+    }
+    let y: str = x[from..x.len()]
+    try { std.num.parse_f64(y)? } catch { Malformed { .. } => fail conv_err("Could not convert string '$t' to DOUBLE") }
+}

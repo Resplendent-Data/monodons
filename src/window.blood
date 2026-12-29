@@ -1,0 +1,1329 @@
+namespace monodons
+
+// Window functions. Rows are ordered once per distinct PARTITION BY and ORDER BY, and leave in the order of the last one.
+
+/// Rows in the order of a window: `perm` lists them, and is empty when they are in order as they come. The marks say where the
+/// partition and the ties of each begin. Of the first partition `from` rows come before these.
+struct Framed { perm: Vec<u32>, part: Vec<u32>, peer: Vec<u32>, from: u64 }
+@inline
+fn Framed.row(f: Framed, i: u64) -> u64 { if f.perm.len() == 0 { i } else { f.perm[i].to_u64() } }
+fn Framed.sorted(f: Framed, move c: Col) -> Col { if f.perm.len() == 0 { c.flat() } else { c.take(f.perm) } }
+
+fn Run.window(r: Run, move c: Chunk, p: Plan) -> Chunk needs { Store, std.tasks.Tasks } fails { Err } {
+    let specs = win_specs(p)
+    let perms = win_orders(c, p, specs, r.g.env)?
+    let (out, order) = windows(move c, p, specs, perms, 0, r.g.env)?
+    if order is .Some(o) { r.take_all(move out, o) } else { out }
+}
+/// The order each of `specs` sorts the rows in, which is empty when they are in it.
+fn win_orders(c: Chunk, p: Plan, specs: Vec<u64>, env: Env) -> Vec<Vec<u32>> needs { Store } fails { Err } {
+    let perms: Vec<Vec<u32>> = []
+    for i in specs {
+        let sorts = win_sorts(p.exprs[i].x[0])
+        let keys = Chunk { n: c.n, cols: sort_keys(c, sorts, env)? }
+        perms.push(if sorts.len() == 0 || steps_up(keys, identity(sorts.len()), sorts, c.n) { [] } else { sort_order(move keys.cols, sorts, c.n, env)? })
+    }
+    perms
+}
+/// The rows with windows `p`, in the order of the last of `specs`. `sorted` says that they are in that of the only one.
+fn windowed(move c: Chunk, p: Plan, specs: Vec<u64>, sorted: bool, env: Env) -> Chunk needs { Store } fails { Err } {
+    let perms: Vec<Vec<u32>> = if sorted { [[]] } else { win_orders(c, p, specs, env)? }
+    let (out, order) = windows(move c, p, specs, perms, 0, env)?
+    if order is .Some(o) { out.take(o) } else { out }
+}
+/// The first window with each combination of PARTITION BY and ORDER BY that needs a sort of its own. Rows leave in the order of the
+/// last, so those without an order come before the others: DuckDB sorts such windows together with one that has their partitions.
+fn win_specs(p: Plan) -> Vec<u64> {
+    let first: Vec<u64> = []
+    let out: Vec<u64> = []
+    for i in 0..p.exprs.len() {
+        let x = p.exprs[i].x[0]
+        let along = x.worder.len() == 0 && p.exprs.find_index({ e => e.x[0].worder.len() > 0 && same_exprs(e.x[0].part, x.part) }) is .Some(_)
+        if along && in_any_order(p.exprs[i]) { continue }
+        // None of `first` has an order, and `out` has one without an order only where no other window has its partitions.
+        if first.find_index({ k => goes_with(p, k, x) }) is .Some(_) || out.find_index({ k => goes_with(p, k, x) }) is .Some(_) { continue }
+        if along { first.push(i) } else { out.push(i) }
+    }
+    for i in out { first.push(i) }
+    first
+}
+fn goes_with(p: Plan, k: u64, x: Ext) -> bool { same_exprs(p.exprs[k].x[0].part, x.part) && same_sorts(p.exprs[k].x[0].worder, x.worder) }
+/// Whether a window without an order is the same, to the last digit, however the rows of a partition are sorted.
+fn in_any_order(e: Expr) -> bool { whole_part(e) && (!e.x[0].framed || e.x[0].hi == .Unbounded) }
+fn win_sorts(x: Ext) -> Vec<Sort> {
+    let sorts: Vec<Sort> = []
+    for e in x.part { sorts.push(Sort { e: e.clone() }) }
+    for s in x.worder { sorts.push(s.clone()) }
+    sorts
+}
+/// Adds a column for each window, given the order each of `specs` sorts the rows in, which is empty when they are in it.
+/// Returns the order they leave in too, unless it is the one they are in.
+fn windows(move c: Chunk, p: Plan, specs: Vec<u64>, perms: Vec<Vec<u32>>, from: u64, env: Env) -> (Chunk, Option<Vec<u32>>) needs { Store } fails { Err } {
+    let n = c.n
+    let done: Vec<Option<Col>> = []
+    for _ in p.exprs { done.push(.None) }
+    // Results are kept in input order until every window is done.
+    let order: Option<Vec<u32>> = .None
+    for q in 0..specs.len() {
+        let x = p.exprs[specs[q]].x[0]
+        let mine: Vec<u64> = []
+        let peers = false
+        for k in 0..p.exprs.len() {
+            let y = p.exprs[k].x[0]
+            if done[k] is .Some(_) || !same_exprs(x.part, y.part) || !same_sorts(x.worder, y.worder) && !(y.worder.len() == 0 && in_any_order(p.exprs[k])) { continue }
+            mine.push(k)
+            if sees_ties(p.exprs[k]) { peers = true }
+        }
+        if x.part.len() == 0 && perms[q].len() == 0 {
+            let left: Vec<u64> = []
+            for k in mine { if moving_sum(p.exprs[k], c, from, env)? is .Some(v) { done[k] = .Some(v.clone()) } else { left.push(k) } }
+            mine = move left
+            if mine.len() == 0 { continue }
+        }
+        let f = framed(c, x, perms[q], peers, from, env)?
+        let inv: Vec<u32> = Vec.filled(f.perm.len(), 0)
+        for k in 0..f.perm.len() { inv[f.perm[k].to_u64()] = k.to_u32() }
+        for k in mine {
+            env.check(0)?
+            let v = win_fn(p.exprs[k], c, f, env)?
+            done[k] = .Some(if v.konst || inv.len() == 0 { move v } else { v.take(inv) })
+        }
+        if x.part.len() + x.worder.len() > 0 { order = if f.perm.len() > 0 { .Some(f.perm.clone()) } else { .None } }
+    }
+    for d in move done { c.cols.push(d ?? Col.new(t_null())) }
+    (c, order)
+}
+/// Whether a window's values depend on which rows tie.
+fn sees_ties(e: Expr) -> bool {
+    let x = e.x[0]
+    if by_order(e) { return true }
+    match e.name {
+        "rank" | "dense_rank" | "percent_rank" | "cume_dist" => true,
+        "row_number" | "ntile" | "lag" | "lead" => false,
+        _ => x.groups || x.leave == .Group || x.leave == .Ties || !x.rows && (x.lo != .Unbounded || x.hi != .Unbounded),
+    }
+}
+
+fn framed(c: Chunk, x: Ext, perm: Vec<u32>, peers: bool, from: u64, env: Env) -> Framed needs { Store } fails { Err } {
+    let np = x.part.len()
+    let sorts = win_sorts(x)
+    if !peers { sorts.truncate(np) }
+    let keys = sort_keys(c, sorts, env)?
+    let new: Vec<u8> = Vec.filled(c.n, 0)
+    for k in 0..keys.len() { mark_new(keys[k], perm, if k < np { 3 } else { 1 }, mut new) }
+    let part: Vec<u32> = Vec.with_capacity(c.n)
+    let peer: Vec<u32> = Vec.with_capacity(c.n)
+    let ps: u32 = 0
+    let qs: u32 = 0
+    for i in 0..c.n {
+        let x = new[i]
+        if x != 0 {
+            qs = i.to_u32()
+            if x > 1 { ps = qs }
+        }
+        part.push(ps)
+        peer.push(qs)
+    }
+    Framed { perm: perm.clone(), part, peer, from }
+}
+/// Marks the rows that differ from the one before them in this column.
+fn mark_new(c: Col, perm: [u32], by: u8, mut new: Vec<u8>) {
+    let n = new.len()
+    if c.konst { return }
+    if c.ty.phys() == .I && c.ok.len() == 0 {
+        let v: [i64] = c.i
+        if perm.len == 0 { for i in 1..n { new[i] |= if v[i] != v[i - 1] { by } else { 0 } } } else {
+            for i in 1..n { new[i] |= if v[perm[i].to_u64()] != v[perm[i - 1].to_u64()] { by } else { 0 } }
+        }
+        return
+    }
+    for i in 1..n {
+        let a = if perm.len == 0 { i - 1 } else { perm[i - 1].to_u64() }
+        let b = if perm.len == 0 { i } else { perm[i].to_u64() }
+        if c.dict && c.codes[a] == c.codes[b] && c.is_ok(a) == c.is_ok(b) { continue }
+        if !same_val(c, a, c, b) { new[i] |= by }
+    }
+}
+
+/// One past the last row that shares row `i`'s mark.
+fn ends(marks: [u32]) -> Vec<u32> {
+    let n = marks.len
+    let out: Vec<u32> = Vec.filled(n, 0)
+    let e = n.to_u32()
+    for k in 0..n {
+        let i = n - 1 - k
+        if i + 1 < n && marks[i + 1] != marks[i] { e = i.to_u32() + 1 }
+        out[i] = e
+    }
+    out
+}
+
+fn const_of(e: Expr, c: Chunk, env: Env) -> Col needs { Store } fails { Err } { eval_col(e, c, env)? }
+
+/// Computes one window call over the ordered rows; the result is in that order.
+fn win_fn(e: Expr, c: Chunk, f: Framed, env: Env) -> Col needs { Store } fails { Err } {
+    let n = c.n
+    let x = e.x[0]
+    let r = Col.new(e.ty)
+    let pend = ends(f.part)
+    let qend = ends(f.peer)
+    if by_order(e) {
+        let (lo, hi) = frames(x, c, f, pend, qend, env)?
+        return win_by_order(e, c, f, qend, lo, hi, env)?
+    }
+    match e.name {
+        "row_number" => {
+            for i in 0..n { r.push_i(i.to_i64() - f.part[i].to_i64() + 1) }
+            return r
+        }
+        "rank" => {
+            for i in 0..n { r.push_i(f.peer[i].to_i64() - f.part[i].to_i64() + 1) }
+            return r
+        }
+        "dense_rank" => {
+            let d: i64 = 0
+            for i in 0..n {
+                if f.part[i].to_u64() == i { d = 1 } else if f.peer[i].to_u64() == i { d += 1 }
+                r.push_i(d)
+            }
+            return r
+        }
+        "percent_rank" => {
+            for i in 0..n {
+                let m = (pend[i] - f.part[i]).to_f64()
+                r.push_f(if m <= 1.0 { 0.0 } else { (f.peer[i] - f.part[i]).to_f64() / (m - 1.0) })
+            }
+            return r
+        }
+        "cume_dist" => {
+            for i in 0..n { r.push_f((qend[i] - f.part[i]).to_f64() / (pend[i] - f.part[i]).to_f64()) }
+            return r
+        }
+        "ntile" => {
+            let b = eval_col(e.kids[0], c, env)?
+            for i in 0..n {
+                let row = f.row(i)
+                if b.is_ok(row) { r.push_i(tile_of(i.to_i64() - f.part[i].to_i64(), (pend[i] - f.part[i]).to_i64(), tiles(b.i[b.at(row)])?)) } else { r.push_null() }
+            }
+            return r
+        }
+        "lag" | "lead" => {
+            let v = eval_col(e.kids[0], c, env)?
+            let off: Option<Col> = if e.kids.len() > 1 { .Some(eval_col(e.kids[1], c, env)?) } else { .None }
+            let dflt: Option<Col> = if e.kids.len() > 2 { .Some(eval_col(e.kids[2], c, env)?) } else { .None }
+            let some = Valued.of(v, f, x.ignore_nulls)
+            for i in 0..n {
+                let row = f.row(i)
+                let k: i64 = 1
+                if off is .Some(o) {
+                    if !o.is_ok(row) {
+                        r.push_null()
+                        continue
+                    }
+                    k = within_reach(o.i[o.at(row)])
+                }
+                if e.name == "lag" { k = 0 - k }
+                let at = i.to_i64() + k
+                if x.ignore_nulls && k != 0 {
+                    // Only values count.
+                    let j = some.before(if k < 0 { i.to_u32() } else { i.to_u32() + 1 }).to_i64() + (if k < 0 { k } else { k - 1 })
+                    at = if j < 0 || j >= some.total() { -1 } else { some.at(j.to_u64()).to_i64() }
+                }
+                if at >= f.part[i].to_i64() && at < pend[i].to_i64() { r.push_from(v, f.row(at.to_u64())) } else if dflt is .Some(d) { r.push_from(d, row) } else { r.push_null() }
+            }
+            return r
+        }
+        _ => {}
+    }
+    let (lo, hi) = frames(x, c, f, pend, qend, env)?
+    if e.name == "first_value" || e.name == "last_value" || e.name == "nth_value" || x.order.len() == 0 && x.filter.len() == 0 && (e.name == "first" || e.name == "last" || e.name == "any_value") {
+        let v = eval_col(e.kids[0], c, env)?
+        let skip = x.ignore_nulls || e.name == "any_value"
+        let nth: Option<Col> = if e.name == "nth_value" { .Some(eval_col(e.kids[1], c, env)?) } else { .None }
+        let back = e.name == "last_value" || e.name == "last"
+        if x.leave == .Nothing {
+            let some = Valued.of(v, f, skip)
+            for i in 0..n {
+                let want = nth_of(nth, f.row(i))
+                let (a, b) = (some.before(lo[i]), some.before(hi[i]))
+                if b <= a || want < 1 || want > (b - a).to_i64() { r.push_null() } else { r.push_from(v, f.row(some.at(if back { b - 1 } else { a + want.to_u64() - 1 }))) }
+            }
+            return r
+        }
+        for i in 0..n {
+            let want = nth_of(nth, f.row(i))
+            let hit: i64 = -1
+            let len = if want > 0 && hi[i] > lo[i] { (hi[i] - lo[i]).to_u64() } else { 0 }
+            let k0: u64 = 0
+            while k0 < len {
+                let k = k0
+                k0 += 1
+                let at = if back { hi[i].to_u64() - 1 - k } else { lo[i].to_u64() + k }
+                if left_out(x.leave, f, qend, at, i) {
+                    // Past all that ties, but for the row itself.
+                    if x.leave == .Group || x.leave == .Ties {
+                        let own = x.leave == .Ties && (if back { at > i } else { at < i })
+                        k0 += if back { at - (if own { i + 1 } else { f.peer[i].to_u64() }) } else { (if own { i } else { qend[i].to_u64() }) - at - 1 }
+                    }
+                    continue
+                }
+                if skip && !v.is_ok(f.row(at)) { continue }
+                want -= 1
+                if want == 0 {
+                    hit = f.row(at).to_i64()
+                    break
+                }
+            }
+            if hit < 0 { r.push_null() } else { r.push_from(v, hit.to_u64()) }
+        }
+        return r
+    }
+    win_agg(e, c, f, qend, lo, hi, env)?
+}
+
+/// Which of its frame's values a row wants, from 1 on. A null wants none.
+fn nth_of(nth: Option<Col>, row: u64) -> i64 { if nth is .Some(q) { if q.is_ok(row) { q.i[q.at(row)] } else { 0 } } else { 1 } }
+
+/// The ordered rows that have a value, or all of them.
+struct Valued { all: bool, n: u64, place: Vec<u32>, count: Vec<u32> }
+fn Valued.of(v: Col, f: Framed, skip: bool) -> Valued {
+    let n = f.part.len()
+    let s = Valued { all: !skip || !v.has_nulls(), n, place: [], count: [] }
+    if s.all { return s }
+    s.count.reserve(n + 1)
+    s.count.push(0)
+    for i in 0..n {
+        if v.is_ok(f.row(i)) { s.place.push(i.to_u32()) }
+        s.count.push(s.place.len().to_u32())
+    }
+    s
+}
+/// How many of them come before place `i`, where the one numbered `j` is, and how many there are.
+@inline
+fn Valued.before(s: Valued, i: u32) -> u64 { if s.all { i.to_u64() } else { s.count[i.to_u64()].to_u64() } }
+@inline
+fn Valued.at(s: Valued, j: u64) -> u64 { if s.all { j } else { s.place[j].to_u64() } }
+fn Valued.total(s: Valued) -> i64 { (if s.all { s.n } else { s.place.len() }).to_i64() }
+
+/// Whether EXCLUDE takes row `k` out of row `i`'s frame.
+fn left_out(leave: Leave, f: Framed, qend: [u32], k: u64, i: u64) -> bool {
+    match leave {
+        .Nothing => false,
+        .Current => k == i,
+        .Group => k >= f.peer[i].to_u64() && k < qend[i].to_u64(),
+        .Ties => k != i && k >= f.peer[i].to_u64() && k < qend[i].to_u64(),
+    }
+}
+/// Each row's frame as positions in the ordered rows.
+fn frames(x: Ext, c: Chunk, f: Framed, pend: [u32], qend: [u32], env: Env) -> (Vec<u32>, Vec<u32>) needs { Store } fails { Err } {
+    let n = c.n
+    let lo: Vec<u32> = Vec.with_capacity(n)
+    let hi: Vec<u32> = Vec.with_capacity(n)
+    let whole = x.worder.len() == 0 && !x.framed
+    let rows = x.rows
+    let count = rows || x.groups
+    let a: Option<Col> = if x.lo_e.len() > 0 { .Some(eval_col(if count { cast_to(x.lo_e[0].clone(), t_big())? } else { x.lo_e[0].clone() }, c, env)?) } else { .None }
+    let b: Option<Col> = if x.hi_e.len() > 0 { .Some(eval_col(if count { cast_to(x.hi_e[0].clone(), t_big())? } else { x.hi_e[0].clone() }, c, env)?) } else { .None }
+    if x.groups { return group_frames(x, f, pend, qend, a, b)? }
+    if !rows && (a is .Some(_) || b is .Some(_)) { return range_frames(x, c, f, pend, qend, a, b, env)? }
+    for i in 0..n {
+        let s = f.part[i].to_i64()
+        let e = pend[i].to_i64()
+        if whole {
+            lo.push(s.to_u32())
+            hi.push(e.to_u32())
+            continue
+        }
+        let row = f.row(i)
+        let p = match x.lo {
+            .Unbounded => s,
+            .Current => if rows { i.to_i64() } else { f.peer[i].to_i64() },
+            .Pre => i.to_i64() - off_row(a, row, "PRECEDING")?,
+            .Fol => i.to_i64() + off_row(a, row, "FOLLOWING")?,
+        }
+        let q = match x.hi {
+            .Unbounded => e,
+            .Current => if rows { i.to_i64() + 1 } else { qend[i].to_i64() },
+            .Pre => i.to_i64() - off_row(b, row, "PRECEDING")? + 1,
+            .Fol => i.to_i64() + off_row(b, row, "FOLLOWING")? + 1,
+        }
+        if p < s { p = s }
+        if p > e { p = e }
+        if q > e { q = e }
+        if q < p { q = p }
+        lo.push(p.to_u32())
+        hi.push(q.to_u32())
+    }
+    (lo, hi)
+}
+fn off_at(c: Option<Col>, row: u64) -> i64 { if c is .Some(x) { if x.is_ok(row) { x.i[x.at(row)] } else { 0 } } else { 0 } }
+
+/// GROUPS frames: bounds are counted in groups of rows that tie.
+fn group_frames(x: Ext, f: Framed, pend: [u32], qend: [u32], a: Option<Col>, b: Option<Col>) -> (Vec<u32>, Vec<u32>) fails { Err } {
+    let n = f.part.len()
+    // Where each group begins, the place after the last one, and the group each row is in.
+    let starts: Vec<u32> = []
+    let mine: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        if f.peer[i].to_u64() == i { starts.push(i.to_u32()) }
+        mine.push(starts.len().to_u32() - 1)
+    }
+    starts.push(n.to_u32())
+    let lo: Vec<u32> = Vec.with_capacity(n)
+    let hi: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let row = f.row(i)
+        let at = mine[i].to_i64()
+        let first = mine[f.part[i].to_u64()].to_i64()
+        let past = mine[pend[i].to_u64() - 1].to_i64() + 1
+        let p = match x.lo {
+            .Unbounded => first,
+            .Current => at,
+            .Pre => at - off_group(a, row, "PRECEDING")?,
+            .Fol => at + off_group(a, row, "FOLLOWING")?,
+        }
+        let q = match x.hi {
+            .Unbounded => past,
+            .Current => at + 1,
+            .Pre => at - off_group(b, row, "PRECEDING")? + 1,
+            .Fol => at + off_group(b, row, "FOLLOWING")? + 1,
+        }
+        p = i_max(p, first)
+        if p > past { p = past }
+        if q > past { q = past }
+        q = i_max(q, p)
+        lo.push(starts[p.to_u64()])
+        hi.push(starts[q.to_u64()])
+    }
+    (lo, hi)
+}
+/// The offset of a ROWS frame. One past any partition is as good as a larger one, and can be added to.
+fn off_row(c: Option<Col>, row: u64, way: str) -> i64 fails { Err } {
+    if c is .Some(x) { if !x.is_ok(row) { fail bad_input("Window ROWS $way expression cannot be NULL") } }
+    let k = off_at(c, row)
+    if k < 0 { fail bad_input("Window ROWS $way expression cannot be negative") }
+    if k > 0xFFFFFFFF { 0xFFFFFFFF } else { k }
+}
+fn off_group(c: Option<Col>, row: u64, way: str) -> i64 fails { Err } {
+    let k = off_at(c, row)
+    if k < 0 { fail Err { kind: "Out of Range", msg: "Invalid GROUPS $way value" } }
+    // Far enough to leave any partition, and near enough to add to.
+    if k > 0xFFFFFFFF { 0xFFFFFFFF } else { k }
+}
+
+/// Each row's key moved by its frame offset, which `by` says.
+fn edge(o: Option<Col>, by: Vec<Expr>, pre: bool, key: Col, desc: bool, env: Env) -> Option<Col> needs { Store } fails { Err } {
+    let .Some(d) = o else { return .None }
+    let whole = key.ty.k == .Int && d.ty.k == .Int
+    let far = e_ref(1, d.ty)
+    // A small number takes the type of the key, whose range the edges must not leave then.
+    if whole && d.ty.p == 32 && by[0].k == .Const && d.is_ok(0) && int_fits(d.i[0], key.ty) { far = cast_to(move far, key.ty)? }
+    let v = bind_fn(if pre != desc { "-" } else { "+" }, [e_ref(0, key.ty), move far])?
+    // Wider numbers compare with the key as they are, except with the widest.
+    let cents = key.ty.k == .Dec && v.ty.k == .Dec && v.ty.s == key.ty.s && v.ty.phys() == key.ty.phys()
+    if !(whole && v.ty.k == .Int && key.ty.p < 64 || cents) { v = cast_to(move v, key.ty)? }
+    .Some(eval_col(v, Chunk { n: key.n, cols: [key.clone(), d.clone()] }, env)?)
+}
+
+/// A frame's edge lies on the side it was said to.
+fn check_edge(edge: Option<Col>, b: FrameB, key: Col, row: u64, s: Sort) fails { Err } {
+    let .Some(v) = edge else { return }
+    if !v.is_ok(row) { return }
+    let c = cmp_sort(v, row, key, row, s.desc, s.nulls_first)
+    if b == .Pre && c == .Greater || b == .Fol && c == .Less { fail Err { kind: "Out of Range", msg: "Invalid RANGE ${if b == .Pre { "PRECEDING" } else { "FOLLOWING" }} value" } }
+}
+/// Whether a column is numbers in words, none of them null, that compare as they are.
+fn plain_nums(c: Col) -> bool { c.ty.phys() == .I && !c.konst && c.ok.len() == 0 && !(c.ty.k == .Int && c.ty.s == 0 && c.ty.p == 64) }
+/// Whether the edges of frames are such numbers and never go back within a partition. A month before the end of March they may.
+fn moves_on(edge: Option<Col>, f: Framed, desc: bool) -> bool {
+    let .Some(v) = edge else { return true }
+    if !plain_nums(v) { return false }
+    let flip: i64 = if desc { -1 } else { 0 }
+    for i in 1..f.part.len() { if (v.i[f.row(i)] ^ flip) < (v.i[f.row(i - 1)] ^ flip) && f.part[i] == f.part[i - 1] { return false } }
+    true
+}
+/// RANGE frames with an offset: bounds are found by value along the single ORDER BY key. An offset of null reaches the rows that tie, as `CURRENT ROW` does.
+fn range_frames(x: Ext, c: Chunk, f: Framed, pend: [u32], qend: [u32], a: Option<Col>, b: Option<Col>, env: Env) -> (Vec<u32>, Vec<u32>) needs { Store } fails { Err } {
+    let n = c.n
+    let lo: Vec<u32> = Vec.with_capacity(n)
+    let hi: Vec<u32> = Vec.with_capacity(n)
+    let s = x.worder[0]
+    let key = eval_col(s.e, c, env)?
+    let la = edge(a, x.lo_e, x.lo == .Pre, key, s.desc, env)?
+    let hb = edge(b, x.hi_e, x.hi == .Pre, key, s.desc, env)?
+    // Plain numbers can be compared as they are, and mostly edges only move on.
+    if plain_nums(key) && moves_on(la, f, s.desc) && moves_on(hb, f, s.desc) {
+        let flip: i64 = if s.desc { -1 } else { 0 }
+        let p: u64 = 0
+        let q: u64 = 0
+        for i in 0..n {
+            let row = f.row(i)
+            let from = f.part[i].to_u64()
+            let to = pend[i].to_u64()
+            let k = key.i[row] ^ flip
+            let l = f.peer[i].to_u64()
+            let h = qend[i].to_u64()
+            if x.lo == .Unbounded { l = from } else if la is .Some(v) {
+                let e = v.i[row] ^ flip
+                if x.lo == .Pre && e > k || x.lo == .Fol && e < k { check_edge(la, x.lo, key, row, s)? }
+                if p < from { p = from }
+                while p < to && (key.i[f.row(p)] ^ flip) < e { p += 1 }
+                l = p
+            }
+            if x.hi == .Unbounded { h = to } else if hb is .Some(v) {
+                let e = v.i[row] ^ flip
+                if x.hi == .Pre && e > k || x.hi == .Fol && e < k { check_edge(hb, x.hi, key, row, s)? }
+                if q < from { q = from }
+                while q < to && (key.i[f.row(q)] ^ flip) <= e { q += 1 }
+                h = q
+            }
+            lo.push(l.to_u32())
+            hi.push(h.max_with(l).to_u32())
+        }
+        return (lo, hi)
+    }
+    for i in 0..n {
+        let row = f.row(i)
+        let from = f.part[i].to_u64()
+        let to = pend[i].to_u64()
+        if !key.is_ok(row) {
+            lo.push(if x.lo == .Unbounded { from.to_u32() } else { f.peer[i] })
+            hi.push(if x.hi == .Unbounded { to.to_u32() } else { qend[i] })
+            continue
+        }
+        check_edge(la, x.lo, key, row, s)?
+        check_edge(hb, x.hi, key, row, s)?
+        let p = f.peer[i].to_u64()
+        if x.lo == .Unbounded { p = from } else if la is .Some(v) && v.is_ok(row) {
+            // First row not before the lower bound.
+            let l = from
+            let h = to
+            while l < h {
+                let m = (l + h) / 2
+                if cmp_sort(key, f.row(m), v, row, s.desc, s.nulls_first) == .Less { l = m + 1 } else { h = m }
+            }
+            p = l
+        }
+        let q = qend[i].to_u64()
+        if x.hi == .Unbounded { q = to } else if hb is .Some(v) && v.is_ok(row) {
+            let l = from
+            let h = to
+            while l < h {
+                let m = (l + h) / 2
+                if cmp_sort(key, f.row(m), v, row, s.desc, s.nulls_first) == .Greater { h = m } else { l = m + 1 }
+            }
+            q = l
+        }
+        if q < p { q = p }
+        lo.push(p.to_u32())
+        hi.push(q.to_u32())
+    }
+    (lo, hi)
+}
+
+/// What the list function `f` makes of each list, if there is one.
+fn folded(move lists: Col, f: str, env: Env) -> Col needs { Store } fails { Err } {
+    if f == "" { return lists }
+    eval_col(bind_fn(f, [e_ref(0, lists.ty)])?, Chunk { n: lists.n, cols: [move lists] }, env)?
+}
+/// An aggregate over each row's frame.
+fn win_agg(e0: Expr, c: Chunk, f: Framed, qend: [u32], lo: [u32], hi: [u32], env: Env) -> Col needs { Store } fails { Err } {
+    let n = c.n
+    let x = e0.x[0].clone()
+    let a = e0.clone()
+    a.x[0].over = false
+    // The sum of numbers in an order of their own, which is that of a list.
+    let fold = if a.name == "ordered_sum" { "list_sum" } else if a.name == "ordered_avg" { "list_avg" } else { "" }
+    if fold != "" {
+        a.name = "list"
+        a.ty = t_list(a.kids[0].ty.clone())
+    }
+    a = told_apart(agg_args(a))
+    // Arguments in frame order, with rows the FILTER drops left out by position.
+    let args: Vec<Col> = []
+    for k in a.kids { args.push(f.sorted(eval_col(k, c, env)?)) }
+    let keep: Option<Col> = if x.filter.len() > 0 { .Some(f.sorted(eval_col(x.filter[0], c, env)?)) } else { .None }
+    let ch = Chunk { n, cols: move args }
+    let vals: Vec<Val> = []
+    for k in 0..ch.cols.len() { vals.push(Val { at: k }) }
+    // DuckDB adds up all of a partition at once only where the frame says so.
+    if (a.name == "sum" || a.name == "avg") && x.leave == .Nothing && !a.distinct && ch.cols[0].ty.phys() == .F && a.ty.k == .Float && !(x.lo == .Unbounded && whole_frame(x)) {
+        return added_frames(a.name == "avg", a.ty, ch.cols[0], keep, f.part, lo, hi, f.from, env)?
+    }
+    if (a.name == "stddev_samp" || a.name == "stddev_pop" || a.name == "var_samp" || a.name == "var_pop") && x.leave == .Nothing && !a.distinct && ch.cols[0].ty.phys() == .F && !(x.lo == .Unbounded && whole_frame(x)) {
+        return varied_frames(a, ch.cols[0].clone().flat(), keep, f.part, lo, hi, f.from, env)?
+    }
+    let fixed = true
+    for i in 0..n {
+        let end = i + 1 == n || f.part[i + 1] != f.part[i]
+        if lo[i] != f.part[i] || hi[i].to_u64() != (if end { i + 1 } else { hi[i + 1].to_u64() }) {
+            fixed = false
+            break
+        }
+    }
+    if fixed && x.leave == .Nothing && !far_sums(a, ch.cols) {
+        // Every row of a partition sees all of it.
+        let g: Vec<u32> = Vec.with_capacity(n)
+        let k: u32 = 0
+        for i in 0..n {
+            if i > 0 && f.part[i] != f.part[i - 1] { k += 1 }
+            g.push(k)
+        }
+        let st = Agg.new(a)
+        let m = if n == 0 { 0 } else { k.to_u64() + 1 }
+        st.grow(m)
+        if keep is .Some(kc) {
+            let sel = true_rows(kc)
+            st.update(vals, ch.take(sel), take_u(g, sel), 0)?
+        } else { st.update(vals, ch, g, 0)? }
+        return folded(st.finish(m, env)?, fold, env)?.take(g)
+    }
+    if !a.distinct {
+        let sums = running_sum(a, ch, keep, x.leave, f.peer, qend, lo, hi, env)?
+        if move sums is .Some(r) { return r }
+    }
+    if x.leave == .Nothing {
+        let best = moving_best(a, ch, keep, lo, hi)
+        if move best is .Some(r) { return r }
+    }
+    let some = moving_values(a, ch, keep, x.leave, f.peer, qend, lo, hi, env)?
+    if move some is .Some(r) { return r }
+    if !Agg.new(a).keeps_rows() { return by_tree(a, ch, vals, keep, x.leave, f, qend, lo, hi, env)? }
+    // Aggregates that need all their rows: each frame is a group, and as many of them go together as have a fair number of rows.
+    let r = Col.new(e0.ty)
+    if a.name == "list" && fold == "" {
+        let most: f64 = 0.0
+        for i in 0..n { if hi[i] > lo[i] { most += (hi[i] - lo[i]).to_f64() } }
+        env.fits(most * 8.0)?
+    }
+    if a.name == "string_agg" && ch.cols[0].ty.phys() == .S {
+        // How long the texts before each row are together, with something between them.
+        let sum: Vec<u64> = Vec.with_capacity(n + 1)
+        let between = if ch.cols.len() > 1 && n > 0 && ch.cols[1].ty.phys() == .S && ch.cols[1].is_ok(0) { ch.cols[1].str_at(0).len } else { 0 }
+        sum.push(0)
+        for i in 0..n { sum.push(sum[i] + (if ch.cols[0].is_ok(i) { ch.cols[0].str_at(i).len + between } else { 0 })) }
+        let most: f64 = 0.0
+        for i in 0..n { if hi[i] > lo[i] && (i == 0 || lo[i] != lo[i - 1] || hi[i] != hi[i - 1]) { most += (sum[hi[i].to_u64()] - sum[lo[i].to_u64()]).to_f64() } }
+        if keep is .None && x.leave == .Nothing && !a.distinct { env.fits(most)? }
+    }
+    let from: u64 = 0
+    let last: u64 = 0
+    while from < n {
+        env.hear(mut last)?
+        let sel: Vec<u32> = []
+        let to: Vec<u32> = []
+        let seqs: Vec<i64> = []
+        let mine: Vec<u32> = []
+        let groups: u32 = 0
+        let i = from
+        while i < n && (i == from || sel.len() < 65536) {
+            if i > from && lo[i] == lo[i - 1] && hi[i] == hi[i - 1] && (x.leave == .Nothing || x.leave == .Group && f.peer[i] == f.peer[i - 1]) {
+                mine.push(groups - 1)
+                i += 1
+                continue
+            }
+            let k0 = lo[i].to_u64()
+            while k0 < hi[i].to_u64() {
+                let k = k0
+                k0 += 1
+                if left_out(x.leave, f, qend, k, i) {
+                    // Past all that ties, but for the row itself.
+                    if x.leave == .Group || x.leave == .Ties { k0 = if x.leave == .Ties && k < i { i } else { qend[i].to_u64() } }
+                    continue
+                }
+                if keep is .Some(kc) { if !kc.is_ok(k) || kc.b[kc.at(k)] == 0 { continue } }
+                sel.push(k.to_u32())
+                to.push(groups)
+                seqs.push(k.to_i64())
+            }
+            mine.push(groups)
+            groups += 1
+            i += 1
+        }
+        let st = Agg.new(a)
+        st.grow(groups.to_u64())
+        if sel.len() > 0 { st.update_at(vals, ch.take(sel), to, 0, seqs)? }
+        let v = folded(st.finish(groups.to_u64(), env)?, fold, env)?
+        Col.append(mut r, if groups.to_u64() == mine.len() { move v } else { v.take(mine) })
+        from = i
+    }
+    r
+}
+
+/// How many rows, or nodes of the level below, share a node of the tree. As in DuckDB, whose digits go by that.
+const FAN: u64 = 16
+/// Rows of a partition that came before are counted up to this many.
+const FAN3: u64 = 4096
+/// How many frames are worked out together.
+const FRAMES_AT_ONCE: u64 = 4096
+
+/// An aggregate over any frame, from a tree of partial states: a frame is the few rows at its edges and the nodes in between,
+/// in the order of `AddTree`.
+fn by_tree(a: Expr, ch: Chunk, vals: Vec<Val>, keep: Option<Col>, leave: Leave, f: Framed, qend: [u32], lo: [u32], hi: [u32], env: Env) -> Col fails { Err } {
+    let n = ch.n
+    let tree: Vec<Agg> = []
+    let off = f.from % FAN3
+    let nodes = (n + off + FAN - 1) / FAN
+    if nodes > 1 {
+        let sel = if keep is .Some(kc) { true_rows(kc) } else { identity32(n) }
+        let g: Vec<u32> = Vec.with_capacity(sel.len())
+        let seqs: Vec<i64> = Vec.with_capacity(sel.len())
+        for k in sel {
+            g.push(((k.to_u64() + off) / FAN).to_u32())
+            seqs.push(k.to_i64())
+        }
+        let st = Agg.new(a)
+        st.grow(nodes)
+        if sel.len() == n { st.update_at(vals, ch, g, 0, seqs)? } else if sel.len() > 0 { st.update_at(vals, ch.take(sel), g, 0, seqs)? }
+        tree.push(move st)
+        while nodes > FAN {
+            let js = identity32(nodes)
+            let up: Vec<u32> = Vec.with_capacity(nodes)
+            for j in js { up.push(j / FAN.to_u32()) }
+            nodes = (nodes + FAN - 1) / FAN
+            let st = Agg.new(a)
+            st.grow(nodes)
+            st.merge(tree[tree.len() - 1], js, up, [], true, up, env)
+            env.check(0)?
+            tree.push(move st)
+        }
+    }
+    let r = Col.new(a.ty)
+    let from: u64 = 0
+    let last: u64 = 0
+    while from < n {
+        env.hear(mut last)?
+        let m = if n - from < FRAMES_AT_ONCE { n - from } else { FRAMES_AT_ONCE }
+        // For each level, which nodes go to which frame before those above it, and which ones after them.
+        let up: Vec<Picks> = []
+        let down: Vec<Picks> = []
+        for l in 0..tree.len() + 1 {
+            up.push(Picks {})
+            down.push(Picks {})
+        }
+        for k in 0..m {
+            let i = from + k
+            let p = lo[i].to_u64() + off
+            let q = hi[i].to_u64() + off
+            match leave {
+                .Nothing => add_range(mut up, mut down, p, q, k),
+                .Current => add_around(mut up, mut down, p, q, i + off, i + off + 1, k),
+                .Group => add_around(mut up, mut down, p, q, f.peer[i].to_u64() + off, qend[i].to_u64() + off, k),
+                .Ties => {
+                    add_around(mut up, mut down, p, q, f.peer[i].to_u64() + off, qend[i].to_u64() + off, k)
+                    if i + off >= p && i + off < q { add_range(mut up, mut down, i + off, i + off + 1, k) }
+                }
+            }
+        }
+        let st = Agg.new(a)
+        st.grow(m)
+        add_picked(mut st, up[0], ch, vals, keep, off)?
+        for l in 0..tree.len() { if up[l + 1].js.len() > 0 { st.merge(tree[l], up[l + 1].js, up[l + 1].to, [], true, [], env) } }
+        for z in 0..tree.len() {
+            let l = tree.len() - 1 - z
+            if down[l + 1].js.len() > 0 { st.merge(tree[l], down[l + 1].js, down[l + 1].to, [], true, [], env) }
+        }
+        add_picked(mut st, down[0], ch, vals, keep, off)?
+        env.check(0)?
+        Col.append(mut r, st.finish(m, env)?)
+        from += m
+    }
+    r
+}
+/// Adds single rows, whose numbers are `off` too high, to the frames they go to.
+fn add_picked(mut st: Agg, x: Picks, ch: Chunk, vals: Vec<Val>, keep: Option<Col>, off: u64) fails { Err } {
+    let sel: Vec<u32> = Vec.with_capacity(x.js.len())
+    let to: Vec<u32> = Vec.with_capacity(x.js.len())
+    let seqs: Vec<i64> = Vec.with_capacity(x.js.len())
+    for z in 0..x.js.len() {
+        let k = x.js[z].to_u64() - off
+        if keep is .Some(kc) { if !kc.is_ok(k) || kc.b[kc.at(k)] == 0 { continue } }
+        sel.push(k.to_u32())
+        to.push(x.to[z])
+        seqs.push(k.to_i64())
+    }
+    if sel.len() > 0 { st.update_at(vals, ch.take(sel), to, 0, seqs)? }
+}
+struct Picks { js: Vec<u32> = [], to: Vec<u32> = [] }
+
+/// Rows `p..q` without `a..b`.
+fn add_around(mut up: Vec<Picks>, mut down: Vec<Picks>, p: u64, q: u64, a: u64, b: u64, k: u64) {
+    add_range(mut up, mut down, p, if q < a { q } else { a }, k)
+    add_range(mut up, mut down, if p > b { p } else { b }, q, k)
+}
+/// Adds rows `p..q` to frame `k`: at each level what no whole node above covers.
+fn add_range(mut up: Vec<Picks>, mut down: Vec<Picks>, p0: u64, q0: u64, k: u64) {
+    let p = p0
+    let q = q0
+    let l: u64 = 0
+    let to = k.to_u32()
+    while p < q {
+        let a = (p + FAN - 1) / FAN
+        let b = q / FAN
+        if l + 1 == up.len() || a >= b {
+            up[l].add(p, q, to)
+            return
+        }
+        up[l].add(p, a * FAN, to)
+        down[l].add(b * FAN, q, to)
+        p = a
+        q = b
+        l += 1
+    }
+}
+fn Picks.add(mut x: Picks, from: u64, to: u64, k: u32) {
+    for j in from..to {
+        x.js.push(j.to_u32())
+        x.to.push(k)
+    }
+}
+
+/// The least or greatest value of frames whose edges never go back: only rows that no later one beats stay in line.
+fn moving_best(a: Expr, ch: Chunk, keep: Option<Col>, lo: [u32], hi: [u32]) -> Option<Col> {
+    if a.name != "min" && a.name != "max" || ch.cols.len() != 1 || !a.ty.same(ch.cols[0].ty) { return .None }
+    let n = ch.n
+    for i in 1..n { if lo[i] < lo[i - 1] || hi[i] < hi[i - 1] { return .None } }
+    let x = ch.cols[0]
+    let most = a.name == "max"
+    let p = x.ty.phys()
+    if p == .L || p == .T { return .None }
+    // Numbers become words, of which the least is wanted.
+    let ws: Vec<u64> = []
+    if !x.konst && (p == .I || p == .F) {
+        let uns = x.ty.k == .Int && x.ty.s == 0 && x.ty.p == 64
+        let flip: u64 = (if p == .I && !uns { 0x8000000000000000 } else { 0 }) ^ (if most { 0xFFFFFFFFFFFFFFFF } else { 0 })
+        ws.reserve(n)
+        if p == .I { for v in x.i { ws.push(v.to_u64() ^ flip) } } else { for v in x.f { ws.push(float_word(v) ^ flip) } }
+    }
+    let line: Vec<u32> = Vec.filled(n, 0)
+    let first: u64 = 0
+    let last: u64 = 0
+    let at: u64 = 0
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let h = hi[i].to_u64()
+        let l = lo[i]
+        if at < l.to_u64() { at = l.to_u64() }
+        while at < h {
+            let k = at
+            at += 1
+            if !x.is_ok(k) { continue }
+            if keep is .Some(kc) { if !kc.is_ok(k) || kc.b[kc.at(k)] == 0 { continue } }
+            while last > first {
+                let j = line[last - 1].to_u64()
+                let beats = if ws.len() > 0 { ws[k] < ws[j] } else { cmp_val(x, k, x, j) == (if most { .Greater } else { .Less }) }
+                if !beats { break }
+                last -= 1
+            }
+            line[last] = k.to_u32()
+            last += 1
+        }
+        while first < last && line[first] < l { first += 1 }
+        out.push(if first < last { line[first] } else { SKIP })
+    }
+    .Some(take_or_null(x, out, true))
+}
+
+/// The values in a frame that moves on: how often each is there, or which are there in order.
+struct Moving {
+    way: Kept
+    /// Each row's value as a number, or for `Order` its place when all rows are sorted, and the row at each place.
+    code: Vec<u32>
+    rows: Vec<u32>
+    count: Vec<u32>
+    /// Different values, and their sum, which went past the end so many times.
+    many: u64 = 0
+    sum: I128
+    over: i64 = 0
+    /// For `Mode`: where in the frame each value is first, the next row that has the same one, and the best value.
+    first: Vec<u32> = []
+    next: Vec<u32> = []
+    best: u32 = SKIP
+    /// For `Order`: a bit for each place that is taken, and a tree of how many are, by words.
+    bits: Vec<u64> = []
+}
+@derive(Copy, Eq)
+enum Kept { Different, Mode, Order }
+/// How often `r`, the sum of `a` and `b`, went past the upper end, which is -1 for the lower one. All three are upper halves; to take something off, `b` has its bits turned over.
+/// Totals may go past the end and come back, and are right again then.
+@inline
+fn laps(a: i64, b: i64, r: i64) -> i64 { if past(a, b, r) >= 0 { 0 } else if a < 0 { -1 } else { 1 } }
+@overflow(wrap)
+fn Moving.add(mut m: Moving, x: Col, k: u64) {
+    let c = m.code[k].to_u64()
+    match m.way {
+        .Order => {
+            m.bits[c >> 6] |= 1u64 << (c & 63)
+            m.many += 1
+            let w = (c >> 6) + 1
+            while w < m.count.len() {
+                m.count[w] += 1
+                w += w & (0 - w)
+            }
+        }
+        .Mode => {
+            if m.count[c] == 0 { m.first[c] = k.to_u32() }
+            m.count[c] += 1
+            if m.best == SKIP || m.beats(c, m.best.to_u64()) { m.best = c.to_u32() }
+        }
+        .Different => {
+            m.count[c] += 1
+            if m.count[c] == 1 {
+                m.many += 1
+                if m.rows.len() > 0 {
+                    let (v, was) = (x.big(k), m.sum.hi)
+                    m.sum = m.sum.add(v)
+                    m.over += laps(was, v.hi, m.sum.hi)
+                }
+            }
+        }
+    }
+}
+fn Moving.beats(m: Moving, a: u64, b: u64) -> bool { m.count[a] > m.count[b] || m.count[a] == m.count[b] && m.first[a] < m.first[b] }
+@overflow(wrap)
+fn Moving.drop(mut m: Moving, x: Col, k: u64) {
+    let c = m.code[k].to_u64()
+    match m.way {
+        .Order => {
+            m.bits[c >> 6] &= ~(1u64 << (c & 63))
+            m.many -= 1
+            let w = (c >> 6) + 1
+            while w < m.count.len() {
+                m.count[w] -= 1
+                w += w & (0 - w)
+            }
+        }
+        .Mode => {
+            m.count[c] -= 1
+            m.first[c] = m.next[k]
+        }
+        .Different => {
+            m.count[c] -= 1
+            if m.count[c] == 0 {
+                m.many -= 1
+                if m.rows.len() > 0 {
+                    let (v, was) = (x.big(k), m.sum.hi)
+                    m.sum = m.sum.sub(v)
+                    m.over += laps(was, ~v.hi, m.sum.hi)
+                }
+            }
+        }
+    }
+}
+/// The row at place `k` among those in the frame, in order.
+fn Moving.nth(m: Moving, k: u64) -> u64 {
+    let at: u64 = 0
+    let left = k.to_u32()
+    let step = 1u64 << (63 - m.count.len().leading_zeros())
+    while step > 0 {
+        if at + step < m.count.len() && m.count[at + step] <= left {
+            at += step
+            left -= m.count[at]
+        }
+        step = step >> 1
+    }
+    let w = m.bits[at]
+    for _ in 0..left { w &= w - 1 }
+    m.rows[at * 64 + w.trailing_zeros()].to_u64()
+}
+
+/// DISTINCT sums and counts, quantiles and modes of frames that move on by a few rows each time.
+@overflow(wrap)
+fn moving_values(a: Expr, ch: Chunk, keep: Option<Col>, leave: Leave, peer: [u32], qend: [u32], lo: [u32], hi: [u32], env: Env) -> Option<Col> fails { Err } {
+    if ch.cols.len() == 0 || ch.n == 0 { return .None }
+    let n = ch.n
+    let x = ch.cols[0]
+    let p = x.ty.phys()
+    if p == .L || p == .T { return .None }
+    let ints = x.ty.is_integral() || x.ty.k == .Dec
+    let share: f64 = 0.0
+    let way: Kept = match a.name {
+        "count" if a.distinct && ch.cols.len() == 1 => .Different,
+        "sum" | "avg" if a.distinct && ch.cols.len() == 1 && ints => .Different,
+        "mode" if !a.distinct && ch.cols.len() == 1 && leave == .Nothing => .Mode,
+        "quantile_cont" | "quantile_disc" | "approx_quantile" if !a.distinct && ch.cols.len() == 2 && ch.cols[1].ty.phys() == .F => .Order,
+        _ => return .None,
+    }
+    if way == .Order {
+        let q = ch.cols[1]
+        for i in 0..n { if !q.is_ok(i) || q.f[q.at(i)] != q.f[q.at(0)] { return .None } }
+        share = q.f[q.at(0)]
+    }
+    // Edges may go back a little, as long as they do not run back and forth.
+    let steps: u64 = 0
+    for i in 1..n {
+        let (l, h) = (lo[i], hi[i])
+        if way == .Mode && (l < lo[i - 1] || h < hi[i - 1]) { return .None }
+        steps += (if l < lo[i - 1] { lo[i - 1] - l } else { l - lo[i - 1] }).to_u64() + (if h < hi[i - 1] { hi[i - 1] - h } else { h - hi[i - 1] }).to_u64()
+    }
+    if steps > n * 32 && !far_sums(a, ch.cols) { return .None }
+    let order = Keyed { c: Chunk { n, cols: [x.clone()] }, at: [0], sorts: [Sort { e: e_ref(0, x.ty) }] }.order()
+    let sums = a.name == "sum" || a.name == "avg"
+    let m = Moving { way, code: Vec.filled(n, 0), rows: [], count: [], sum: I128.of(0) }
+    let counts: Vec<u8> = Vec.with_capacity(n)
+    for k in 0..n {
+        let here = x.is_ok(k)
+        if here { if keep is .Some(kc) { here = kc.is_ok(k) && kc.b[kc.at(k)] != 0 } }
+        counts.push(if here { 1 } else { 0 })
+    }
+    if way == .Order {
+        for k in 0..n { m.code[order[k].to_u64()] = k.to_u32() }
+        m.bits = Vec.filled((n + 63) / 64, 0)
+        m.count = Vec.filled(m.bits.len() + 1, 0)
+        m.rows = move order
+    } else {
+        let c: u32 = 0
+        for k in 0..n {
+            if k > 0 && !same_val(x, order[k - 1].to_u64(), x, order[k].to_u64()) { c += 1 }
+            m.code[order[k].to_u64()] = c
+        }
+        m.count = Vec.filled(c.to_u64() + 1, 0)
+        // Only a sum has rows here, which says that it wants one.
+        if sums { m.rows = [0] }
+        if way == .Mode {
+            m.first = Vec.filled(m.count.len(), SKIP)
+            m.next = Vec.filled(n, SKIP)
+            for q in 0..n {
+                let k = n - 1 - q
+                if counts[k] == 0 { continue }
+                let v = m.code[k].to_u64()
+                m.next[k] = m.first[v]
+                m.first[v] = k.to_u32()
+            }
+        }
+    }
+    let r = Col.new(a.ty)
+    let scale = if x.ty.k == .Dec { x.ty.s.to_u64() } else { 0 }
+    let long = mean_bits(x.ty, env.long)
+    let from: u64 = 0
+    let at: u64 = 0
+    // Rows that tie are a hole in the frame, which moves too. `counts` is 2 for rows that are in.
+    let hole = leave == .Group || leave == .Ties
+    let (ha, hb) = (0u64, 0u64)
+    for i in 0..n {
+        let l = lo[i].to_u64()
+        let h = hi[i].to_u64()
+        let lost = false
+        if hole && (peer[i].to_u64() != ha || qend[i].to_u64() != hb) {
+            for k in ha.max_with(from)..hb.min_with(at).max_with(ha.max_with(from)) { if counts[k] == 1 {
+                m.add(x, k)
+                counts[k] = 2
+            } }
+            ha = peer[i].to_u64()
+            hb = qend[i].to_u64()
+            for k in ha.max_with(from)..hb.min_with(at).max_with(ha.max_with(from)) { if counts[k] == 2 {
+                m.drop(x, k)
+                counts[k] = 1
+            } }
+        }
+        // A frame apart from the last one shares nothing with it.
+        let none = l >= at || h <= from
+        while from < (if none { at } else { l }) {
+            if counts[from] == 2 {
+                if way == .Mode && m.code[from] == m.best { lost = true }
+                m.drop(x, from)
+                counts[from] = 1
+            }
+            from += 1
+        }
+        if none {
+            from = l
+            at = l
+        }
+        while from > l {
+            from -= 1
+            if counts[from] == 1 && !(from >= ha && from < hb) {
+                m.add(x, from)
+                counts[from] = 2
+            }
+        }
+        while at > h {
+            at -= 1
+            if counts[at] == 2 {
+                m.drop(x, at)
+                counts[at] = 1
+            }
+        }
+        if lost {
+            // The best value lost a row: look for the best among those that are left.
+            m.best = SKIP
+            for k in from..at { if counts[k] != 0 && (m.best == SKIP || m.beats(m.code[k].to_u64(), m.best.to_u64())) { m.best = m.code[k] } }
+        }
+        while at < h {
+            if counts[at] == 1 && !(at >= ha && at < hb) {
+                m.add(x, at)
+                counts[at] = 2
+            }
+            at += 1
+        }
+        let own = i >= from && i < at && counts[i] != 0
+        if own && leave == .Current { m.drop(x, i) }
+        if own && leave == .Ties { m.add(x, i) }
+        if m.over != 0 { fail out_of_range("HUGEINT addition") }
+        if a.name == "sum" && p == .H && a.ty.k == .Dec && !big_fits(m.sum, a.ty) { fail out_of_range("DECIMAL addition") }
+        match way {
+            .Different => if a.name == "count" { r.push_i(m.many.to_i64()) } else if m.many == 0 { r.push_null() } else if a.name == "avg" {
+                r.push_f(mean_of(m.sum, m.many.to_i64(), scale, long))
+            } else { r.push_big(m.sum) }
+            .Mode => if m.best == SKIP { r.push_null() } else { r.push_from(x, m.first[m.best.to_u64()].to_u64()) }
+            .Order => if m.many == 0 { r.push_null() } else if a.name == "quantile_disc" { r.push_from(x, m.nth(quantile_at(m.many, share, false))) } else if a.name == "approx_quantile" {
+                let (at, w, rest) = near_at(m.many, share)
+                push_near(mut r, x, m.nth(at), m.nth(if w == 0.0 { at } else { at + 1 }), w, rest)
+            } else {
+                let pos = (m.many - 1).to_f64() * share.abs()
+                let w = pos - pos.floor()
+                let j = pos.floor().to_u64()
+                let q = pos.ceil().to_u64()
+                if share < 0.0 {
+                    j = m.many - 1 - j
+                    q = m.many - 1 - q
+                }
+                let u = m.nth(j)
+                push_between(mut r, x, u, if q == j { u } else { m.nth(q) }, w)?
+            }
+        }
+        if own && leave == .Current { m.add(x, i) }
+        if own && leave == .Ties { m.drop(x, i) }
+    }
+    .Some(quantile_bits(r, a))
+}
+
+/// Sums, counts and averages over frames that begin and end so many rows from each one, of rows in order without partitions.
+fn moving_sum(e: Expr, c: Chunk, from: u64, env: Env) -> Option<Col> needs { Store } fails { Err } {
+    let x = e.x[0]
+    let n = c.n
+    if !x.rows || x.leave != .Nothing || x.filter.len() + x.order.len() > 0 || e.distinct || x.lo == .Unbounded || x.hi == .Unbounded { return .None }
+    if e.name != "sum" && e.name != "avg" && e.name != "count" || e.kids.len() != 1 { return .None }
+    // Where a frame begins and ends, counted from its row.
+    let edges: Vec<i64> = [0, 0]
+    for (k, b) in [(0u64, x.lo), (1u64, x.hi)] { if b != .Current {
+        let es: [Expr] = if k == 0 { x.lo_e } else { x.hi_e }
+        let .Some(d) = whole_const(es[0]) else { return .None }
+        if d < 0 || d > 0x7FFFFFFF { return .None }
+        edges[k] = if b == .Pre { 0 - d } else { d }
+    } }
+    let p = e.kids[0].ty.phys()
+    if e.name != "count" && !(p == .F && e.ty.k == .Float) && !(p == .I && (e.kids[0].ty.is_integral() || e.kids[0].ty.k == .Dec) && (e.name == "sum" || e.ty.k == .Float)) { return .None }
+    let v = eval_col(e.kids[0], c, env)?
+    if v.konst { return .None }
+    v = Col.flat(move v)
+    if e.name != "count" && p == .I {
+        // The rows of a frame, and those passed on the way to it, add up to a word.
+        if v.ty.k == .Int && v.ty.s == 0 && v.ty.p == 64 { return .None }
+        let top: u64 = 0
+        for y in v.i { top = top.max_with((y ^ (y >> 63)).to_u64()) }
+        if top >= 0x4000000000000000 / n.min_with((edges[0].abs() + edges[1].abs() + 1).to_u64()).max_with(1) { return .None }
+    }
+    let some = v.ok.len() > 0
+    if some && p == .F { for i in 0..n { if v.ok[i] == 0 { v.f[i] = 0.0 } } }
+    if some && p == .I { for i in 0..n { if v.ok[i] == 0 { v.i[i] = 0 } } }
+    let none: Vec<f64> = []
+    let xs: [f64] = if e.name != "count" && p == .F { v.f } else { none }
+    let t = AddTree.new(xs, from)
+    let u = AddUp {}
+    let scale = if v.ty.k == .Dec { v.ty.s.to_u64() } else { 0 }
+    let long = mean_bits(v.ty, env.long)
+    let r = Col.new(e.ty)
+    let sum: i64 = 0
+    let cnt: i64 = 0
+    // The rows in the frame before.
+    let (a, b) = (0u64, 0u64)
+    let way: u64 = if e.name == "count" { 0 } else if p == .F { 1 } else { 2 }
+    let avg = e.name == "avg"
+    let last = n.to_i64()
+    for i in 0..n {
+        let l = i_max(i_min(i.to_i64() + edges[0], last), 0).to_u64()
+        let h = i_max(i_min(i.to_i64() + edges[1] + 1, last), l.to_i64()).to_u64()
+        if some {
+            while b < h {
+                cnt += v.ok[b].to_i64()
+                if way == 2 { sum += v.i[b] }
+                b += 1
+            }
+            while a < l {
+                cnt -= v.ok[a].to_i64()
+                if way == 2 { sum -= v.i[a] }
+                a += 1
+            }
+        } else {
+            cnt = (h - l).to_i64()
+            if way == 2 {
+                while b < h {
+                    sum += v.i[b]
+                    b += 1
+                }
+                while a < l {
+                    sum -= v.i[a]
+                    a += 1
+                }
+            }
+        }
+        if way == 0 {
+            r.push_i(cnt)
+            continue
+        }
+        if cnt == 0 {
+            r.push_null()
+            continue
+        }
+        if way == 2 {
+            if avg { r.push_f(mean_of(I128.of(sum), cnt, scale, long)) } else { r.push_big(I128.of(sum)) }
+            continue
+        }
+        let s = u.to(t, v.f, l + from, h + from)
+        r.push_f(if avg { s / cnt.to_f64() } else { s })
+    }
+    .Some(r)
+}
+
+/// The rows from `l` to `h` that EXCLUDE takes out of row `i`'s frame, which lie next to each other, and whether the row itself stays in for all that.
+fn hole(leave: Leave, peer: [u32], qend: [u32], i: u64, l: u64, h: u64) -> (u64, u64, bool) {
+    let own = i >= l && i < h
+    if leave == .Current { return if own { (i, i + 1, false) } else { (0, 0, false) } }
+    let (a, b) = (peer[i].to_u64().max_with(l), qend[i].to_u64().min_with(h))
+    if a < b { (a, b, own && leave == .Ties) } else { (0, 0, false) }
+}
+/// Whether sums of these numbers can pass the end of 128 bits. Some of a frame's rows may do that though all of them do not, so such sums
+/// only go where it is counted.
+fn far_sums(a: Expr, cols: [Col]) -> bool {
+    if a.name != "sum" && a.name != "avg" || cols.len == 0 || cols[0].ty.phys() != .H { return false }
+    let most: f64 = 0.0
+    for i in 0..cols[0].n { if cols[0].is_ok(i) { most += cols[0].big(i).to_f().abs() } }
+    most > 1.7e38
+}
+/// A total that went past the end of 128 bits so many times. One that did and came back is right again.
+@derive(Copy)
+struct Total { v: I128, over: i64 }
+@inline
+fn Total.plus(t: Total, u: Total) -> Total {
+    let v = t.v.add(u.v)
+    Total { v, over: t.over + u.over + laps(t.v.hi, u.v.hi, v.hi) }
+}
+@inline
+fn Total.minus(t: Total, u: Total) -> Total {
+    let v = t.v.sub(u.v)
+    Total { v, over: t.over - u.over + laps(t.v.hi, ~u.v.hi, v.hi) }
+}
+/// What the rows from `a` to `b` add up to, from running totals; `over` is empty where none can be too large.
+@inline
+fn Total.of(sum: [I128], over: [i64], a: u64, b: u64) -> Total {
+    let far = over.len > 0
+    Total { v: sum[b], over: if far { over[b] } else { 0 } }.minus(Total { v: sum[a], over: if far { over[a] } else { 0 } })
+}
+
+/// Sums, counts and averages over any frame, from running totals. Only what a frame itself adds up to may be too large: neither the
+/// totals on the way nor the rows that EXCLUDE takes out count.
+fn running_sum(a: Expr, c: Chunk, keep: Option<Col>, leave: Leave, peer: [u32], qend: [u32], lo: [u32], hi: [u32], env: Env) -> Option<Col> fails { Err } {
+    let n = c.n
+    let name = a.name
+    if name != "sum" && name != "count" && name != "count_star" && name != "avg" { return .None }
+    let counts = name == "count" || name == "count_star"
+    if !counts {
+        let p = c.cols[0].ty.phys()
+        if p != .I && p != .H || name == "avg" && a.ty.k != .Float { return .None }
+    }
+    let cnt: Vec<i64> = Vec.with_capacity(n + 1)
+    cnt.push(0)
+    if name == "count_star" { for i in 0..n { cnt.push(i.to_i64() + 1) } } else {
+        let x = c.cols[0]
+        for i in 0..n { cnt.push(cnt[i] + (if x.is_ok(i) { 1 } else { 0 })) }
+    }
+    if keep is .Some(kc) {
+        let at: i64 = 0
+        let was: i64 = 0
+        for i in 0..n {
+            let one = cnt[i + 1] - was
+            was = cnt[i + 1]
+            if kc.is_ok(i) && kc.b[kc.at(i)] != 0 { at += one }
+            cnt[i + 1] = at
+        }
+    }
+    let r = Col.new(a.ty)
+    let holes = leave != .Nothing
+    if counts {
+        for i in 0..n {
+            let (l, h) = (lo[i].to_u64(), hi[i].to_u64())
+            let m = cnt[h] - cnt[l]
+            if holes {
+                let (p, q, own) = hole(leave, peer, qend, i, l, h)
+                m -= cnt[q] - cnt[p]
+                if own { m += cnt[i + 1] - cnt[i] }
+            }
+            r.push_i(m)
+        }
+        return .Some(r)
+    }
+    let x = c.cols[0]
+    let scale = if x.ty.k == .Dec { x.ty.s.to_u64() } else { 0 }
+    let long = mean_bits(x.ty, env.long)
+    if x.ty.phys() == .I && !x.konst && !(x.ty.k == .Int && x.ty.s == 0 && x.ty.p == 64) {
+        let top: u64 = 0
+        for v in x.i { top = top.max_with((v ^ (v >> 63)).to_u64()) }
+        if top < 0x4000000000000000 / (n + 1) {
+            // All totals fit into a word.
+            let sums: Vec<i64> = Vec.with_capacity(n + 1)
+            sums.push(0)
+            let t: i64 = 0
+            for i in 0..n {
+                if cnt[i + 1] != cnt[i] { t += x.i[i] }
+                sums.push(t)
+            }
+            for i in 0..n {
+                let l = lo[i].to_u64()
+                let h = hi[i].to_u64()
+                let m = cnt[h] - cnt[l]
+                let v = sums[h] - sums[l]
+                if holes {
+                    let (p, q, own) = hole(leave, peer, qend, i, l, h)
+                    m -= cnt[q] - cnt[p]
+                    v -= sums[q] - sums[p]
+                    if own {
+                        m += cnt[i + 1] - cnt[i]
+                        v += sums[i + 1] - sums[i]
+                    }
+                }
+                if m == 0 { r.push_null() } else if name == "avg" { r.push_f(mean_of(I128.of(v), m, scale, long)) } else { r.push_big(I128.of(v)) }
+            }
+            return .Some(r)
+        }
+    }
+    let sum: Vec<I128> = Vec.with_capacity(n + 1)
+    sum.push(I128.of(0))
+    let most: f64 = 0.0
+    for i in 0..n {
+        let here = cnt[i + 1] != cnt[i]
+        sum.push(if here { sum[i].add(x.big(i)) } else { sum[i] })
+        if here { most += x.big(i).to_f().abs() }
+    }
+    let over: Vec<i64> = []
+    if most > 1.7e38 {
+        over.push(0)
+        for i in 0..n { over.push(over[i] + (if cnt[i + 1] != cnt[i] { laps(sum[i].hi, x.big(i).hi, sum[i + 1].hi) } else { 0 })) }
+    }
+    let far = over.len() > 0
+    for i in 0..n {
+        let l = lo[i].to_u64()
+        let h = hi[i].to_u64()
+        let m = cnt[h] - cnt[l]
+        let v = sum[h].sub(sum[l])
+        if far || holes {
+            let t = Total.of(sum, over, l, h)
+            if holes {
+                let (p, q, own) = hole(leave, peer, qend, i, l, h)
+                m -= cnt[q] - cnt[p]
+                t = t.minus(Total.of(sum, over, p, q))
+                if own {
+                    m += cnt[i + 1] - cnt[i]
+                    t = t.plus(Total.of(sum, over, i, i + 1))
+                }
+            }
+            if m > 0 && t.over != 0 { fail out_of_range("HUGEINT addition") }
+            v = t.v
+        }
+        if m == 0 { r.push_null() } else if name == "avg" { r.push_f(mean_of(v, m, scale, long)) } else {
+            if a.ty.k == .Dec && !big_fits(v, a.ty) { fail out_of_range("DECIMAL addition") }
+            r.push_big(v)
+        }
+    }
+    .Some(r)
+}

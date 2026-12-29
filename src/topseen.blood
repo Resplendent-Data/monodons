@@ -1,0 +1,166 @@
+namespace monodons
+
+// `row_number() <= k` and `rank() <= k` ahead of the window. Each worker remembers the `k` best first ORDER BY keys of every
+// partition it has seen, and drops rows that have as many before them, whether those came earlier or later in the same chunk. It
+// may let any row pass: the window decides as ever, over fewer rows. The `k` best rows of a partition are never dropped, so all others that pass still come after `k`.
+
+/// What to go by: the partition, the first key, how many rows, and whether rows that tie on that key go by place. `rows` is
+/// about how many rows a worker gets, and `most` how many bytes it may take to remember them.
+struct TopRows { keys: Vec<Expr>, types: Vec<Type>, by: Sort, k: u64, place: bool, rows: f64, most: u64 }
+/// What one worker has seen.
+struct TopSeen {
+    id: u64
+    g: Groups
+    /// The `k` smallest words of each group, in order, and the last of those. There is none yet where it is `NO_WORD`.
+    best: Vec<u64> = []
+    worst: Vec<u64> = []
+    /// Whether nulls have a word of their own, which takes the last bit of the others.
+    nullable: bool = false
+    place: bool
+    morsel: u64 = 0
+    /// How many rows came, and how many had when it was last asked whether this is worth it.
+    seen: u64 = 0
+    asked: u64 = 0
+    off: bool = false
+}
+const NO_WORD: u64 = 0xFFFFFFFFFFFFFFFF
+/// After how many rows to ask first, and how many bytes are too many in any case.
+const TOP_ASK: u64 = 32768
+const SEEN_BYTES: u64 = 33554432
+
+/// How many rows of each partition a filter over windows leaves at most.
+fn top_of(p: Plan) -> Option<u64> {
+    let win = p.kids[0]
+    if win.k != .Window || win.exprs.len() == 0 { return .None }
+    let w = win.kids[0].width()
+    let x = win.exprs[0].x[0]
+    if x.worder.len() == 0 || x.worder.find_index({ s => can_fail(s.e) }) is .Some(_) { return .None }
+    for e in win.exprs {
+        let y = e.x[0]
+        if !(e.name == "row_number" || e.name == "rank" || e.name == "dense_rank") || y.order.len() + y.filter.len() > 0 { return .None }
+        if !same_exprs(x.part, y.part) || !same_sorts(x.worder, y.worder) { return .None }
+    }
+    let f = facts_in(x.part)
+    gather_all([x.worder[0].e.clone()], mut f)
+    if f.volatile || f.sub || f.unnest || f.outers.len() > 0 { return .None }
+    let best: Option<u64> = .None
+    for e in p.exprs {
+        if e.k != .Func || e.kids.len() != 2 { continue }
+        let turned = e.kids[1].k == .Ref
+        let a: u64 = if turned { 1 } else { 0 }
+        if e.kids[a].k != .Ref || e.kids[a].idx < w || win.exprs[e.kids[a].idx - w].name == "dense_rank" { continue }
+        let .Some(n) = whole_const(e.kids[1 - a]) else { continue }
+        let k = match e.name {
+            "=" => n,
+            "<=" => if turned { continue } else { n },
+            "<" => if turned { continue } else { n - 1 },
+            ">=" => if turned { n } else { continue },
+            ">" => if turned { n - 1 } else { continue },
+            _ => continue,
+        }
+        if k < 1 || k > 4096 { continue }
+        if best is .Some(z) { if z <= k.to_u64() { continue } }
+        best = .Some(k.to_u64())
+    }
+    best
+}
+/// The operator for that, over the rows the windows `p` read.
+fn top_rows(p: Plan, rows: f64, most: u64) -> TopRows {
+    let x = p.exprs[0].x[0]
+    let place = x.worder.len() == 1
+    for e in p.exprs { if e.name != "row_number" { place = false } }
+    let types: Vec<Type> = []
+    for e in x.part { types.push(e.ty.clone()) }
+    TopRows { keys: x.part.clone(), types, by: x.worder[0].clone(), k: p.top, place, rows, most }
+}
+
+fn TopSeen.new(id: u64, q: TopRows) -> TopSeen {
+    let g = Groups.new(q.types, [])
+    g.placed = false
+    TopSeen { id, g, place: q.place }
+}
+/// The rows of `c` that may be among the first `q.k` of their partition, or nothing for all of them. `morsel` says where they
+/// are from: as long as those go up, so do the places of the rows.
+fn TopSeen.pick(mut t: TopSeen, q: TopRows, c: Chunk, morsel: u64, env: Env) -> Option<Vec<u32>> needs { Store } fails { Err } {
+    if t.off || c.n == 0 { return .None }
+    if morsel < t.morsel { t.place = false }
+    t.morsel = morsel
+    let ids: Vec<u32> = []
+    if q.keys.len() > 0 {
+        let vals: Vec<Val> = []
+        for e in q.keys { vals.push(eval(e, c, env)?) }
+        t.g.assign(vals, c, 0, mut ids)
+    }
+    let v = eval(q.by.e, c, env)?
+    let x = v.col(c)
+    if x.ok.len() > 0 && !t.nullable {
+        t.nullable = true
+        for w in mut t.best { w = with_null(w, q.by.nulls_first) }
+        for w in mut t.worst { w = with_null(w, q.by.nulls_first) }
+    }
+    let how = Wording { desc: q.by.desc, nulls_first: q.by.nulls_first, nullable: t.nullable, exact: false, skip: [] }
+    let ws = how.words(x, identity32(c.n), true, [])
+    let groups = if q.keys.len() > 0 { t.g.n } else { 1 }
+    let k = q.k
+    if groups > t.worst.len() && groups * (k + 1) * 8 + t.g.bytes() > q.most {
+        t.stop()
+        return .None
+    }
+    while t.worst.len() < groups { t.worst.push(NO_WORD) }
+    if k > 1 { while t.best.len() < groups * k { t.best.push(NO_WORD) } }
+    // Words of numbers say all there is to them, and the one before it came earlier.
+    let place = t.place && !t.nullable && (x.ty.phys() == .I || x.ty.phys() == .B)
+    let out: Vec<u32> = Vec.with_capacity(c.n)
+    for i in 0..c.n {
+        let g = if ids.len() > 0 { ids[i].to_u64() } else { 0 }
+        let w = ws[i]
+        let last = t.worst[g]
+        if w > last || place && w == last && w != NO_WORD { continue }
+        out.push(i.to_u32())
+        if w == last { continue }
+        if k == 1 {
+            t.worst[g] = w
+            continue
+        }
+        let at = g * k
+        let j = at + k - 1
+        while j > at && t.best[j - 1] > w {
+            t.best[j] = t.best[j - 1]
+            j -= 1
+        }
+        t.best[j] = w
+        t.worst[g] = t.best[at + k - 1]
+    }
+    // Where rows come in order of time and the latest are asked for, each is the best so far when it comes. What later rows of
+    // the same chunk have beaten goes as well.
+    if ids.len() > 0 { out.retain({ i => ws[i.to_u64()] <= t.worst[ids[i.to_u64()].to_u64()] }) } else { out.retain({ i => ws[i.to_u64()] <= t.worst[0] }) }
+    t.seen += c.n
+    if t.seen >= TOP_ASK && t.seen >= t.asked * 4 {
+        t.asked = t.seen
+        if !worth_it(groups.to_f64(), t.seen.to_f64(), q.rows.max(t.seen.to_f64()), k.to_f64()) { t.stop() }
+    }
+    if out.len() == c.n { .None } else { .Some(out) }
+}
+/// Whether enough of `all` rows are not among the `k` best ones at the time they come, when the first `seen` ones have `groups`
+/// partitions.
+fn worth_it(groups: f64, seen: f64, all: f64, k: f64) -> bool {
+    // Of `d` partitions, met at random, that many are met: d * (1 - exp(-seen / d)).
+    let least = groups
+    let most = groups.max(all)
+    for _ in 0..24 {
+        let d = (least + most) / 2.0
+        if d * (1.0 - (0.0 - seen / d).exp()) < groups { least = d } else { most = d }
+    }
+    // Row `n` of a partition passes with a chance of k / n.
+    let each = (all / most / k).max(1.0)
+    (1.0 + each.ln()) / each < 0.6
+}
+/// A word as it is where nulls have one too.
+fn with_null(w: u64, first: bool) -> u64 { if w == NO_WORD { w } else if first { (w >> 1) | 0x8000000000000000 } else { w >> 1 } }
+/// Lets everything pass from now on.
+fn TopSeen.stop(mut t: TopSeen) {
+    t.off = true
+    t.g = Groups.new([], [])
+    t.best = []
+    t.worst = []
+}

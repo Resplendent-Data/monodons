@@ -1,0 +1,313 @@
+namespace monodons
+
+// What goes into a step comes out of it once. Rows change hands often: from thread to thread, to shelves, decks and the temporary file, to
+// work that is left for later. One that is forgotten on the way, or taken twice, makes an answer wrong without a word. So they are counted at
+// both ends, a batch at a time and by each worker for itself, and where the ends differ the query stops with an error. Whoever stops early,
+// for a LIMIT or an error, never gets to where they are compared.
+
+/// Ends the query where a step lost rows or took some twice.
+fn balanced(what: str, came: u64, went: u64) fails { Err } {
+    if came != went { fail Err { kind: "INTERNAL", msg: "rows do not balance in ${what}: ${came} in, ${went} out" } }
+}
+
+/// What a worker did since it last found no more morsels.
+struct Books {
+    /// How many morsels it began, and the sum of their numbers. Of those of tables and files how many rows they have, and how many it went through, whatever became of them.
+    morsels: u64 = 0
+    places: u64 = 0
+    took: u64 = 0
+    read: u64 = 0
+    /// For whoever takes the rows and then for every operator: rows that were on their way there, rows it is through with, and rows it made.
+    steps: Vec<u64> = []
+    /// Whether anything is there.
+    on: bool = false
+}
+/// Morsels that workers share, and what those did who found no more.
+struct Feed {
+    at: std.sync.Atomic<u64>
+    from: u64
+    began: std.sync.Atomic<u64>
+    ended: std.sync.Atomic<u64>
+    morsels: std.sync.Atomic<u64>
+    places: std.sync.Atomic<u64>
+    took: std.sync.Atomic<u64>
+    gave: std.sync.Atomic<u64>
+}
+fn Feed.new(from: u64) -> Feed {
+    Feed { at: std.sync.Atomic.new(from), from, began: std.sync.Atomic.new(0u64), ended: std.sync.Atomic.new(0u64), morsels: std.sync.Atomic.new(0u64), places: std.sync.Atomic.new(0u64), took: std.sync.Atomic.new(0u64), gave: std.sync.Atomic.new(0u64) }
+}
+
+/// A worker is about to take morsels.
+fn Walk.begins(mut w: Walk, f: Feed, ops: u64) {
+    w.books.on = true
+    let _ = f.began.fetch_add(1, .Relaxed)
+    while w.books.steps.len() < (ops + 1) * 3 { w.books.steps.push(0) }
+}
+/// `n` rows go to operator `id` next, or to whoever takes them if that is `.None`.
+@inline
+fn Walk.sends(mut w: Walk, id: Option<u64>, n: u64) { w.books.steps[if id is .Some(k) { k * 3 + 3 } else { 0 }] += n }
+/// Operator `id` is through with `n` rows, of which it made `made`.
+@inline
+fn Walk.did_step(mut w: Walk, id: u64, n: u64, made: u64) {
+    w.books.steps[id * 3 + 4] += n
+    w.books.steps[id * 3 + 5] += made
+}
+/// A worker found no more morsels, and has nothing left in hand.
+fn Run.walk_ends(r: Run, mut w: Walk, f: Feed) fails { Err } {
+    if !w.books.on { return }
+    w.books.on = false
+    balanced("a scan", w.books.took, w.books.read)?
+    let _ = f.gave.fetch_add(w.books.steps[1], .Relaxed)
+    balanced("the rows a worker hands out", w.books.steps[0], w.books.steps[1])?
+    for id in 0..w.books.steps.len() / 3 - 1 {
+        let k = id * 3 + 3
+        if w.books.steps[k] + w.books.steps[k + 1] == 0 { continue }
+        balanced(r.ops[id].name(), w.books.steps[k], w.books.steps[k + 1])?
+        if r.ops[id].keeps_rows() { balanced(r.ops[id].name(), w.books.steps[k + 1], w.books.steps[k + 2])? }
+    }
+    for id in 0..w.tally.len() { if r.ops[id] is .Star(s) { s.settled(w.tally[id])? } }
+    for x in mut w.books.steps { x = 0 }
+    let _ = f.morsels.fetch_add(w.books.morsels, .Relaxed)
+    let _ = f.places.fetch_add(w.books.places, .Relaxed)
+    let _ = f.took.fetch_add(w.books.took, .Relaxed)
+    let _ = f.ended.fetch_add(1, .Relaxed)
+    w.books.morsels = 0
+    w.books.places = 0
+    w.books.took = 0
+    w.books.read = 0
+}
+fn Op.name(op: Op) -> str {
+    match op {
+        .Filter(_) => "a filter",
+        .Project(_) | .More { w: _, es: _ } => "a projection",
+        .Probe(_) | .Star(_) => "a join",
+        .Unnest { lists: _, outer: _, outs: _ } => "UNNEST",
+        .Known(_) | .Win(_) => "a window",
+        .Beside(_) | .Back(_) | .Fetch(_) => "columns that are fetched later",
+        .Answers(_) => "a subquery",
+        .Top(_) => "the first rows of each partition",
+    }
+}
+/// Whether every row that goes in comes out as one.
+fn Op.keeps_rows(op: Op) -> bool {
+    match op {
+        .Project(_) | .More { w: _, es: _ } | .Known(_) | .Beside(_) | .Back(_) | .Fetch(_) | .Win(_) => true,
+        .Probe(j) => j.p.mark || j.p.single && j.p.jk == .Left,
+        _ => false,
+    }
+}
+
+/// How many rows the tables and files have that these pipes read all of. Nothing where a pipe reads some of the pieces of a row group.
+fn Run.rows_there(r: Run, ps: Vec<Pipe>) -> Option<u64> {
+    let n: u64 = 0
+    for p in ps { match p.src {
+        .Scan { path: _, meta, groups, cols: _, filters: _, outs: _ } => {
+            if p.morsels == 0 { continue }
+            let end = p.skip + p.morsels
+            if p.skip % p.cut != 0 || end % p.cut != 0 || p.soon > 0 { return .None }
+            let m = p.skip
+            while m < end {
+                n += r.g.metas[meta].group_rows(groups[m])
+                m += p.cut
+            }
+            if p.from > 0 { n -= p.from }
+            if p.to > 0 { n -= r.g.metas[meta].group_rows(groups[end - 1]) - p.to }
+        }
+        .Tab(id) => {
+            if p.skip > 0 || p.morsels != slices(r.tables[id]) { return .None }
+            n += r.tables[id].n
+        }
+        .Count { from: _, step: _, n: m, each } => {
+            if p.skip > 0 || p.morsels != (m + each - 1) / each { return .None }
+            n += m
+        }
+        _ => {}
+    } }
+    .Some(n)
+}
+/// Whether `n` morsels whose numbers add up to `sum` can be all those from `from` up to `end`, each once.
+fn all_once(from: u64, end: u64, n: u64, sum: u64) fails { Err } {
+    balanced("the pieces of the input", end - from, n)?
+    balanced("the numbers of the pieces of the input", sum_below(end) - sum_below(from), sum)?
+}
+fn sum_below(n: u64) -> u64 { if n > 0 { n * (n - 1) / 2 } else { 0 } }
+/// Every worker is through with all morsels of the pipes, and step `what` has `went` of the rows they handed out.
+fn Run.all_in(r: Run, f: Feed, ps: Vec<Pipe>, what: str, went: u64) fails { Err } {
+    r.all_read(f, ps)?
+    balanced(what, f.gave.load(.Relaxed), went)?
+}
+/// Every worker is through with all morsels of the pipes.
+fn Run.all_read(r: Run, f: Feed, ps: Vec<Pipe>) fails { Err } {
+    balanced("the workers of a step", f.began.load(.Relaxed), f.ended.load(.Relaxed))?
+    all_once(f.from, total(ps), f.morsels.load(.Relaxed), f.places.load(.Relaxed))?
+    if f.from == 0 { if r.rows_there(ps) is .Some(n) { balanced("the scans of a step", n, f.took.load(.Relaxed))? } }
+}
+
+/// The same for morsels up to `end`, where others go on, or a LIMIT.
+fn Run.some_in(r: Run, f: Feed, end: u64, what: str, went: u64) fails { Err } {
+    balanced("the workers of a step", f.began.load(.Relaxed), f.ended.load(.Relaxed))?
+    all_once(f.from, end, f.morsels.load(.Relaxed), f.places.load(.Relaxed))?
+    balanced(what, f.gave.load(.Relaxed), went)?
+}
+
+/// Work left for later is done a part at a time, by any worker and in any order. For each part `took` says how many rows it took, plus one,
+/// and last how many parts there were so far; `all` are the rows that wait. Parts that are read once more count once.
+struct Ledger { all: u64 = 0, took: Vec<std.sync.Atomic<u64>> = [] }
+fn Ledger.new(rows: u64, parts: u64) -> Ledger { Ledger { all: rows, took: std.Vec.zeroed_atomic_u64(parts + 1) } }
+/// Part `m` took `n` rows. After the last one they have to be all there were.
+fn Ledger.note(x: Ledger, what: str, m: u64, n: u64) fails { Err } { if x.last(m, n) is .Some(sum) { balanced(what, x.all, sum)? } }
+/// Notes that, and returns what all parts took if this was the last one.
+fn Ledger.last(x: Ledger, m: u64, n: u64) -> Option<u64> {
+    if x.took.len() == 0 { return .None }
+    let parts = x.took.len() - 1
+    if !first_put(x.took[m], n + 1) || part_done(x.took[parts]) != parts { return .None }
+    let sum: u64 = 0
+    for k in 0..parts { sum += seen_in(x.took[k]) - 1 }
+    .Some(sum)
+}
+fn first_put(x: std.sync.Atomic<u64>, n: u64) -> bool { x.compare_exchange(0, n, .AcqRel, .Relaxed).1 }
+fn part_done(x: std.sync.Atomic<u64>) -> u64 { x.fetch_add(1, .AcqRel) + 1 }
+/// Gets the books ready for work in `n` parts: the rows that wait, and for groups that are counted how many rows those have to come to.
+fn Late.counts(mut w: Late, n: u64) {
+    if w.waiting() is .Some(rows) { w.waits = Ledger.new(rows, n) }
+    if w.agg.len() > 0 { w.counted = Ledger.new(w.agg[0].rows, n) }
+    // Of the rows that share a group only the first makes one.
+    if w.lone.len() > 0 { if w.lone[0].work.len() > 0 {
+        let groups = w.lone[0].few.n
+        for d in w.lone[0].decks { groups += d.n }
+        for x in w.lone[0].odd { groups -= x.len() }
+        w.counted = Ledger.new(groups, n)
+    } }
+}
+fn Late.name(w: Late) -> str {
+    if w.agg.len() > 0 { return "the grouping" }
+    if w.rows.len() > 0 { return "DISTINCT" }
+    if w.pair.len() > 0 { return if w.pair[0].p.k == .SetOp { "INTERSECT or EXCEPT" } else { "a join in parts" } }
+    if w.sort.len() > 0 || w.order.len() > 0 { return "a sort" }
+    if w.laid.len() > 0 || w.lone.len() > 0 { return "putting groups in order" }
+    if w.as_is.len() > 0 { return "rows that were kept" }
+    if w.beside.len() > 0 { return "POSITIONAL JOIN" }
+    "a window"
+}
+/// How many rows wait in such work: of groups that were made already each counts as one.
+fn Late.waiting(w: Late) -> Option<u64> {
+    if w.agg.len() > 0 { return .Some(units(w.agg[0].nest, w.agg[0].own, w.agg[0].shelves, w.agg[0].decks)) }
+    if w.rows.len() > 0 { return .Some(units(w.rows[0].nest, w.rows[0].own, w.rows[0].shelves, w.rows[0].decks)) }
+    if w.pair.len() > 0 { return .Some(shelf_rows(w.pair[0].left) + shelf_rows(w.pair[0].right)) }
+    if w.win.len() > 0 { return .Some(shelf_rows(w.win[0].shelves)) }
+    if w.order.len() > 0 { return .Some(w.order[0].all_rows()) }
+    if w.laid.len() > 0 { return .Some(w.laid[0].n) }
+    if w.cut.len() > 0 { return .Some(w.cut[0].rows.all_rows()) }
+    if w.known.len() > 0 { return .Some(w.known[0].rows[0].all_rows()) }
+    if w.run.len() > 0 { return if w.run[0].ranges.len() > 0 { .Some(w.run[0].ranges[0].all_rows()) } else { .None } }
+    let n: u64 = 0
+    if w.sort.len() > 0 {
+        for x in w.sort[0].runs { n += x.n() }
+        return .Some(n)
+    }
+    if w.as_is.len() > 0 {
+        for a in w.as_is[0].blocks { n += a.n }
+        return .Some(n)
+    }
+    if w.beside.len() > 0 {
+        for a in w.beside[0].l.blocks { n += a.n }
+        for a in w.beside[0].r.blocks { n += a.n }
+        return .Some(n)
+    }
+    if w.span.len() > 0 {
+        for a in w.span[0].blocks { n += a.n }
+        return .Some(n)
+    }
+    // Rows that make groups by themselves and the groups of several that take the place of one, or else groups.
+    if w.lone.len() > 0 {
+        for c in w.lone[0].parts { n += c.n }
+        if w.lone[0].work.len() > 0 {
+            for d in w.lone[0].decks { n += d.n }
+            n += w.lone[0].few.n
+        }
+        return .Some(n)
+    }
+    .None
+}
+fn units(nest: Vec<Vec<Latest>>, own: Vec<Latest>, shelves: Vec<Shelf>, decks: Vec<Deck>) -> u64 {
+    let n = shelf_rows(shelves)
+    for x in nest { for b in x { n += b.g.n } }
+    for b in own { n += b.g.n }
+    for d in decks { n += d.n }
+    n
+}
+fn Ranged.all_rows(w: Ranged) -> u64 { w.before[w.ranges()] }
+fn SortRun.n(x: SortRun) -> u64 {
+    let n: u64 = 0
+    for b in x.blocks { n += b.n }
+    n
+}
+/// The rows of partition `p`, by what is there of them.
+fn Shelf.part_rows(s: Shelf, p: u64) -> u64 {
+    let n: u64 = 0
+    for a in s.away[p] { n += a.n }
+    if s.open[p].len() > 0 { n + s.open[p][0].n } else { n }
+}
+fn shelf_rows(ss: Vec<Shelf>) -> u64 {
+    let n: u64 = 0
+    for s in ss { for p in 0..SPLIT { n += s.part_rows(p) } }
+    n
+}
+fn shelf_part_rows(ss: Vec<Shelf>, p: u64) -> u64 {
+    let n: u64 = 0
+    for s in ss { n += s.part_rows(p) }
+    n
+}
+fn chunk_rows(cs: Vec<Chunk>) -> u64 {
+    let n: u64 = 0
+    for c in cs { n += c.n }
+    n
+}
+fn gone_rows(gone: Vec<(u64, Away)>) -> u64 {
+    let n: u64 = 0
+    for (_, a) in gone { n += a.n }
+    n
+}
+fn parts_rows(ps: Vec<Part>) -> u64 {
+    let n: u64 = 0
+    for x in ps { n += x.c.n }
+    n
+}
+
+/// How many rows its groups have, where they are counted.
+fn Groups.counted(mut g: Groups) -> Option<u64> {
+    if g.n == 0 { return .Some(0) }
+    if !g.asks_rows() { return .None }
+    g.settle_rows()
+    let n: i64 = 0
+    for x in g.rows[0..g.n] { n += x }
+    .Some(n.to_u64())
+}
+/// How many rows some of its groups have, once `counted` has seen to it.
+fn Groups.rows_of(g: Groups, js: [u32]) -> u64 {
+    let n: i64 = 0
+    if g.asks_rows() { for j in js { n += g.rows[j.to_u64()] } }
+    n.to_u64()
+}
+/// Adds what one of several tables has, unless it is one of those that do not count.
+fn and_rows(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) { if b is .Some(y) { .Some(x + y) } else { .None } } else { .None } }
+
+/// Whether every row that joined rows were made of went on once: to each step it was looked up in, to those a condition drops, or out. `tally`
+/// has for each step how many rows it looked up and how many it made, then how many came with the stream and how many are gone for good.
+fn Star.settled(s: Star, tally: Vec<u64>) fails { Err } {
+    let k = s.steps.len()
+    if tally.len() == 0 { return }
+    let came = tally[2 * k]
+    let went = tally[2 * k + 1]
+    for i in 0..k {
+        went += tally[2 * i]
+        came += tally[2 * i + 1]
+    }
+    balanced("a join", came, went)?
+}
+/// Notes that `n` stored rows of piece `m` went out without a match. After the last piece those and the ones with a match have to be all.
+fn Track.goes(t: Track, m: u64, n: u64) fails { Err } {
+    let Some(sum) = t.rest.last(m, n) else { return }
+    for k in 0..t.seen.len() { sum += seen_in(t.seen[k]).popcount() }
+    balanced("a RIGHT or FULL join", t.rest.all, sum)?
+}

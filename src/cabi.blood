@@ -1,0 +1,363 @@
+/// The C interface. Connections are numbers. Calls return 1 when they worked, 0 when the engine faulted, -1 with the
+/// error's kind and message in `monodons_text`, or -5 when another thread is using the connection.
+namespace monodons.cabi
+
+priv const CONN: std.hot.BoxKey<monodons.Conn> = std.hot.box_key<monodons.Conn>()
+const OK: i32 = 1
+const END: i32 = 2
+const BAD: i32 = -1
+const BUSY: i32 = -5
+
+/// What runs on a large stack, since it goes as deep as a statement is nested.
+pub shareable extern service Deep {
+    fn call(what: u32, conn: u64, a: [u8], b: [u8], n: u64) -> i32 = "monodons_deep_call";
+    fn ease() = "monodons_deep_ease";
+}
+const CLOSE: u32 = 0
+const RUN: u32 = 1
+const NEXT: u32 = 2
+const EVERY: u32 = 5
+const FINISH: u32 = 3
+const SPLIT: u32 = 4
+/// Only for `c/deep.c`, which calls it on that stack.
+@export("monodons_on_deep")
+pub fn on_deep(what: u32, conn: u64, a: [u8], b: [u8], n: u64) -> i32 {
+    provide { monodons.Web, monodons.Mem, monodons.Arrow, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        match what {
+            CLOSE => close(conn, n == 0),
+            RUN => run(conn, a, b),
+            NEXT => next(conn, n, false),
+            EVERY => next(conn, n, true),
+            FINISH => finish(conn),
+            _ => statements(a, n != 0),
+        }
+    }
+}
+
+fn text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+fn say_err(e: monodons.Err) -> i32 needs { monodons.Arrow } {
+    monodons.Arrow.say("${e.kind}\x1f${e.msg}")
+    BAD
+}
+fn closed() -> i32 needs { monodons.Arrow } { say_err(monodons.Err { kind: "Connection", msg: "Connection already closed!" }) }
+/// Pairs written as `key 0x1f value 0x1e`.
+fn pairs(b: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in text(b).split("\x1e") {
+        let kv = p.split("\x1f")
+        if kv.len() >= 2 { out.push((monodons.unsealed(kv[0]), monodons.unsealed(kv[1]))) }
+    }
+    out
+}
+
+/// Copies what the last call on this thread left to say, as much as fits, and returns how long it is.
+@export("monodons_text")
+pub fn c_text(mut out: [u8]) -> u64 {
+    provide { monodons.Arrow } {
+        monodons.Arrow.said(mut out)
+        monodons.Arrow.said_len()
+    }
+}
+
+/// Leaves the version to say.
+@export("monodons_version")
+pub fn c_version() { provide { monodons.Arrow } { monodons.Arrow.say(monodons.VERSION) } }
+
+/// Opens a database, in memory when `path` is empty, and the first connection to it. `opts` are settings.
+@export("monodons_open")
+pub fn c_open(path: [u8], opts: [u8], mut out: u64) -> i32 {
+    provide { monodons.Web, monodons.Mem, monodons.Arrow } {
+        let r = try {
+            let set = monodons.Settings {}
+            for (k, v) in pairs(opts) { set.put(k, v.split("\x1d"))? }
+            monodons.Conn.start(text(path), set)?
+        }
+        match move r {
+            .Ok(c) => {
+                out = std.hot.try_box_new_shared_with_key<monodons.Conn>(move c, CONN).ok() ?? 0
+                OK
+            }
+            .Err(e) => say_err(e),
+        }
+    }
+}
+/// Another connection to the same database.
+@export("monodons_cursor")
+pub fn c_cursor(conn: u64, mut out: u64) -> i32 {
+    provide { monodons.Web, monodons.Mem, monodons.Arrow } {
+        match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+            .Busy => BUSY,
+            .Invalid => closed(),
+            .Claimed(t) => {
+                let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+                let d = try c.cursor()
+                std.hot.box_restore(move lease, move c)
+                match move d {
+                    .Ok(x) => {
+                        out = std.hot.try_box_new_shared_with_key<monodons.Conn>(move x, CONN).ok() ?? 0
+                        OK
+                    }
+                    .Err(e) => say_err(e),
+                }
+            }
+        }
+    }
+}
+@export("monodons_close")
+pub fn c_close(conn: u64) -> i32 { provide { Deep } { Deep.call(CLOSE, conn, [], [], 0) } }
+/// Closes a connection without retrying dirty sequence numbers, for cleanup after another close already failed in the same call.
+@export("monodons_close_unflushed")
+pub fn c_close_unflushed(conn: u64) -> i32 { provide { Deep } { Deep.call(CLOSE, conn, [], [], 1) } }
+fn close(conn: u64, save: bool) -> i32 needs { monodons.Web, monodons.Mem, monodons.Arrow } {
+    match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+        .Busy => BUSY,
+        .Invalid => closed(),
+        .Claimed(t) => {
+            let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+            c.drop_out()
+            let done = try c.close(save)
+            std.hot.box_retire(move lease)
+            match done {
+                .Ok(_) => OK,
+                .Err(e) => say_err(e),
+            }
+        }
+    }
+}
+/// What `monodons_interrupt` takes. It stays valid until the connection closes.
+@export("monodons_session")
+pub fn c_session(conn: u64) -> u64 {
+    match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+        .Claimed(t) => {
+            let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+            let s = c.ses
+            std.hot.box_restore(move lease, move c)
+            s
+        }
+        .Busy | .Invalid => 0,
+    }
+}
+/// Says that a statement is about to run: from now on `monodons_interrupt` is meant for that one. Nobody has to.
+@export("monodons_begin")
+pub fn c_begin(session: u64) { provide { monodons.Web } { monodons.web_begin(session, true) } }
+/// Stops the statement a connection is running, from any thread.
+@export("monodons_interrupt")
+pub fn c_interrupt(session: u64) { provide { monodons.Web } { monodons.web_stop(session) } }
+
+/// Only for `c/heap.c`, which calls it when the query of a connection takes more memory than it may.
+@export("monodons_flag_too_much")
+pub fn c_flag_too_much(flag: u64) { monodons.flag_put(flag, monodons.OVERFULL) }
+
+/// Runs statements. `args` gives parameters by name or number, each with its value as SQL. The last statement's rows
+/// are then read with `monodons_next`; a query does not start before that.
+@export("monodons_run")
+pub fn c_run(conn: u64, sql: [u8], args: [u8]) -> i32 { provide { Deep } { Deep.call(RUN, conn, sql, args, 0) } }
+fn run(conn: u64, sql: [u8], args: [u8]) -> i32 needs { monodons.Web, monodons.Mem, monodons.Arrow, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+        .Busy => BUSY,
+        .Invalid => closed(),
+        .Claimed(t) => {
+            let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+            let r = try {
+                let vals: Vec<(str, monodons.Expr)> = []
+                for (k, v) in pairs(args) { vals.push((k.clone(), monodons.value_of_text(v)?)) }
+                let s = try { std.text.from_utf8_slice(sql)? } catch { _ => fail monodons.Err { kind: "Invalid Input", msg: "the statement is not UTF-8" } }
+                c.drop_out()
+                c.run(s, vals)?
+            }
+            std.hot.box_restore(move lease, move c)
+            match r {
+                .Ok(_) => OK,
+                .Err(e) => say_err(e),
+            }
+        }
+    }
+}
+/// Writes the kind of the last statement, then each column's name and type, to `monodons_text`, and `all_again` if there is a COLLATE. Returns 2 if it has no rows to give.
+@export("monodons_columns")
+pub fn c_columns(conn: u64) -> i32 {
+    provide { monodons.Arrow } {
+        match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+            .Busy => BUSY,
+            .Invalid => closed(),
+            .Claimed(t) => {
+                let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+                let s = ""
+                let over = false
+                if c.live.len() > 0 {
+                    over = c.live[0].over
+                    s = c.live[0].kind.clone()
+                    for i in 0..c.live[0].names.len() {
+                        s.push("\x1f")
+                        s.push(monodons.sealed(c.live[0].names[i]))
+                        s.push("\x1f")
+                        s.push(monodons.sealed(c.live[0].types[i].show()))
+                    }
+                    if c.live[0].types.any({ t => t.picky() }) {
+                        s.push("\x1f")
+                        s.push(monodons.sealed(monodons.all_again(c.live[0].names, c.live[0].types)))
+                    }
+                }
+                std.hot.box_restore(move lease, move c)
+                monodons.Arrow.say(s)
+                if over { END } else { OK }
+            }
+        }
+    }
+}
+/// Writes the last statement's schema to the `ArrowSchema` at `out`. With `views`, and before any row was asked for, texts come as `vu` and `vz`,
+/// here and in the rows, else as `u` and `z`.
+@export("monodons_schema")
+pub fn c_schema(conn: u64, out: u64, views: u32) -> i32 {
+    provide { monodons.Arrow } {
+        match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+            .Busy => BUSY,
+            .Invalid => closed(),
+            .Claimed(t) => {
+                let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+                let some = c.schema_out(out, views != 0)
+                std.hot.box_restore(move lease, move c)
+                if some { OK } else { say_err(monodons.Err { kind: "Invalid Input", msg: "No open result set" }) }
+            }
+        }
+    }
+}
+/// Writes the next rows to the `ArrowArray` at `out`, or returns 2 at the end. `all` says that every row is going to be taken
+/// at once.
+@export("monodons_next")
+pub fn c_next(conn: u64, out: u64, all: u32) -> i32 { provide { Deep } { Deep.call(if all != 0 { EVERY } else { NEXT }, conn, [], [], out) } }
+fn next(conn: u64, out: u64, all: bool) -> i32 needs { monodons.Web, monodons.Mem, monodons.Arrow, std.sys.Fs, std.tasks.Tasks } {
+    match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+        .Busy => BUSY,
+        .Invalid => closed(),
+        .Claimed(t) => {
+            let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+            let r = try c.next_out(out, all)
+            std.hot.box_restore(move lease, move c)
+            match move r {
+                .Ok(some) => if some { OK } else { END },
+                .Err(e) => say_err(e),
+            }
+        }
+    }
+}
+/// Writes the next rows to the `ArrowArrayStream` at `out`, for one who takes all of them and has the `ArrowSchema` at `schema`,
+/// which the stream hands on. When it has ended, the number of 32
+/// bits at `state` is 0 if there may be more, 2 if that was all, or else what `monodons_next` returned.
+@export("monodons_rest")
+pub fn c_rest(conn: u64, schema: u64, out: u64, state: u64) { provide { monodons.Arrow } { monodons.Arrow.rest(conn, schema, out, state) } }
+/// Writes the profile of the last query that ran while `enable_profiling` was set to `monodons_text`, as JSON.
+@export("monodons_profile")
+pub fn c_profile(conn: u64) -> i32 {
+    provide { monodons.Arrow } {
+        match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+            .Busy => BUSY,
+            .Invalid => closed(),
+            .Claimed(t) => {
+                let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+                let s = c.profile.clone()
+                std.hot.box_restore(move lease, move c)
+                if s == "" { return say_err(monodons.Err { kind: "Invalid Input", msg: "No query was profiled: set enable_profiling first" }) }
+                monodons.Arrow.say(s)
+                OK
+            }
+        }
+    }
+}
+/// A number that stays the same while the last statement would find what it found when it was prepared; 0 when nobody can say.
+@export("monodons_mark")
+pub fn c_mark(conn: u64, first: u32) -> u64 {
+    provide { monodons.Web, monodons.Mem, monodons.Arrow } {
+        match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+            .Busy | .Invalid => 0,
+            .Claimed(t) => {
+                let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+                let m = c.mark(first != 0)
+                std.hot.box_restore(move lease, move c)
+                m
+            }
+        }
+    }
+}
+/// 1 while a transaction is open, otherwise 0.
+@export("monodons_in_transaction")
+pub fn c_in_transaction(conn: u64) -> u32 {
+    match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+        .Busy | .Invalid => 0,
+        .Claimed(t) => {
+            let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+            let open = c.tx != 0
+            std.hot.box_restore(move lease, move c)
+            if open { 1 } else { 0 }
+        }
+    }
+}
+/// Lets go of the last statement and what it holds.
+@export("monodons_finish")
+pub fn c_finish(conn: u64) -> i32 {
+    provide { Deep } {
+        let r = Deep.call(FINISH, conn, [], [], 0)
+        Deep.ease()
+        r
+    }
+}
+fn finish(conn: u64) -> i32 needs { monodons.Web, monodons.Mem, monodons.Arrow } {
+    match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+        .Busy => BUSY,
+        .Invalid => closed(),
+        .Claimed(t) => {
+            let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+            c.drop_out()
+            c.finish()
+            std.hot.box_restore(move lease, move c)
+            OK
+        }
+    }
+}
+/// Copies the `ArrowArrayStream` at `stream` into a temporary table, and releases it.
+@export("monodons_register")
+pub fn c_register(conn: u64, name: [u8], stream: u64) -> i32 {
+    provide { monodons.Mem, monodons.Arrow, std.tasks.PoolTasks } {
+        match std.hot.try_box_ticket<monodons.Conn>(conn, CONN) {
+            .Busy => BUSY,
+            .Invalid => closed(),
+            .Claimed(t) => {
+                let (lease, c) = std.hot.box_open<monodons.Conn>(move t)
+                let r = try c.register(text(name), stream)
+                std.hot.box_restore(move lease, move c)
+                match r {
+                    .Ok(_) => OK,
+                    .Err(e) => say_err(e),
+                }
+            }
+        }
+    }
+}
+/// Splits a script. For each statement `monodons_text` gets its kind, where its text starts and ends, and its parameters'
+/// names, separated by 0x1f, and 0x1e after each statement. Errors are JSON when `json` is not 0.
+@export("monodons_statements")
+pub fn c_statements(sql: [u8], json: i32) -> i32 { provide { Deep } { Deep.call(SPLIT, 0, sql, [], if json != 0 { 1 } else { 0 }) } }
+fn statements(sql: [u8], json: bool) -> i32 needs { monodons.Arrow } {
+    let r = try monodons.split_script(text(sql))
+    match r {
+        .Ok(s) => {
+            monodons.Arrow.say(s)
+            OK
+        }
+        .Err(e) => say_err(e.told(text(sql), json)),
+    }
+}
+/// 1 when a text is one statement for certain, or none; otherwise 2.
+@export("monodons_alone")
+pub fn c_alone(sql: [u8]) -> i32 { if monodons.alone(sql) { 1 } else { 2 } }
+/// What all databases have on disk for want of memory, see `monodons_heap_away` in `c/heap.c`. Only for tests.
+@export("monodons_away")
+pub fn c_away(mut out: [u64]) { provide { monodons.Mem } { monodons.Mem.away(mut out) } }
+/// Finds tokens: `monodons_text` gets each one's start and kind.
+@export("monodons_tokens")
+pub fn c_tokens(sql: [u8]) -> i32 {
+    provide { monodons.Arrow } {
+        monodons.Arrow.say(monodons.token_list(text(sql)))
+        OK
+    }
+}

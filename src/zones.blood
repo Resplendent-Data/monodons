@@ -1,0 +1,191 @@
+namespace monodons
+
+// Time zones. A value may name any of the 600 there are, in the last row and in any thread, so each is read from its file when a value
+// first asks for it, and then kept for as long as the process runs, for all sessions together.
+
+/// The zones this process has read.
+struct Atlas {
+    /// How all there are write their names, by those in small letters, once somebody asked for one that is no file's as it stands.
+    listed: bool = false
+    spelled: std.Map<str, str>
+    /// Where each zone is, by its name in small letters.
+    at: std.Map<str, u64>
+    names: Vec<str> = []
+    zones: Vec<time.TimeZone> = []
+}
+const ATLAS: std.hot.BoxKey<Atlas> = std.hot.box_key<Atlas>()
+/// Takes the zones read so far, which nobody else has until they are put back. In between there is nothing that waits or fails.
+fn take_atlas(id: u64) -> Option<(std.hot.BoxLease<Atlas>, Atlas)> { loop { match std.hot.try_box_ticket<Atlas>(id, ATLAS) {
+    .Claimed(t) => return .Some(std.hot.box_open<Atlas>(move t)),
+    .Busy => {}
+    .Invalid => return .None,
+} } }
+/// The one of the process. Of two that are made at the same time the first stays.
+fn the_atlas() -> u64 needs { Web } {
+    let there = Web.atlas(0)
+    if there != 0 { return there }
+    let mine = std.hot.box_new_shared<Atlas>(Atlas { spelled: std.Map.new(), at: std.Map.new() })
+    let kept = Web.atlas(mine)
+    if kept != mine { std.hot.box_drop<Atlas>(mine) }
+    kept
+}
+
+/// The zone a value names, in any spelling. Working out an expression reads no files, so it fails with `MORE_ZONES` for one that no
+/// query had yet, and is done once more after `Err.learn`. Who asks for every row keeps those it met in `Met`.
+fn Env.zone(env: Env, name: str) -> (str, time.TimeZone) fails { Err } {
+    if eq_ci(name, env.tz_name) { return (env.tz_name.clone(), env.tz.clone()) }
+    if eq_ci(name, "UTC") || eq_ci(name, "GMT") { return (if eq_ci(name, "UTC") { "UTC" } else { "GMT" }, time.TimeZone.utc()) }
+    if fixed_zone(name) is .Some(z) { return (z.0.clone(), time.TimeZone.fixed(z.1, z.0)) }
+    let Some((lease, a)) = take_atlas(env.atlas) else { fail Err { kind: MORE_ZONES, msg: name.clone() } }
+    let key = low(name)
+    let k = a.at.get(key) ?? a.zones.len()
+    let found: Option<(str, time.TimeZone)> = if k < a.zones.len() { .Some((a.names[k].clone(), a.zones[k].clone())) } else { .None }
+    let none = a.listed && !a.spelled.contains(key)
+    std.hot.box_restore(move lease, move a)
+    if found is .Some(z) { return z.clone() }
+    if none { fail no_zone(name) }
+    fail Err { kind: MORE_ZONES, msg: name.clone() }
+}
+const MORE_ZONES: str = "Time zone"
+const ALL_ZONES: str = "*"
+/// Reads the zone that was missing, if that is what is wrong, for its caller to begin again. Who meets more than a few gets all there are.
+fn Err.learn(e: Err, mut tries: u64) needs { Store } fails { Err } {
+    if e.kind != MORE_ZONES || tries > 8 { fail e.clone() }
+    Store.zone(if tries < 8 { e.msg } else { ALL_ZONES })
+    tries += 1
+}
+/// For values of files, which know nothing of the session.
+fn Env.of_files() -> Env needs { Store } { Env { atlas: Store.atlas(), ..Env.utc() } }
+/// The same for who has files at hand.
+fn Env.sure_zone(env: Env, name: str) -> (str, time.TimeZone) needs { Store } fails { Err } {
+    let tries: u64 = 0
+    loop { match (try env.zone(name)) {
+        .Ok(z) => return z.clone(),
+        .Err(e) => e.learn(mut tries)?,
+    } }
+}
+/// Puts a zone among those read, or all of them. One that is no file's name as it stands is only looked for in the list, and found by the next call.
+fn read_zone(name: str) needs { Web } {
+    let id = the_atlas()
+    let key = low(name)
+    let Some((lease, a)) = take_atlas(id) else { return }
+    let said: str = a.spelled.get(key) ?? (if short_zone(name) is .Some(z) { z.0 } else { name.clone() })
+    let listed = a.listed
+    std.hot.box_restore(move lease, move a)
+    let zone: Option<time.TimeZone> = if name == ALL_ZONES { .None } else { zone_file(said) }
+    let all: Vec<str> = []
+    if zone is .None && (!listed || name == ALL_ZONES) {
+        for (n, _) in SHORT_ZONES { all.push(n.clone()) }
+        zone_files("", mut all)
+    }
+    let Some((lease, a)) = take_atlas(id) else { return }
+    if zone is .Some(z) { if !a.at.contains(key) {
+        let _ = a.at.insert(key, a.zones.len())
+        a.names.push(said)
+        a.zones.push(z.clone())
+    } } else if !a.listed {
+        for n in all { let _ = a.spelled.insert(low(n), n.clone()) }
+        a.listed = true
+    } else if listed && name != ALL_ZONES {
+        // A file that holds no zone. Were the list not there at the start, another thread would have brought it since, and the next call looks there.
+        let _ = a.spelled.remove(key)
+    }
+    let left: Vec<str> = []
+    if name == ALL_ZONES { for n in all { if !a.at.contains(low(n)) { left.push(n.clone()) } } }
+    std.hot.box_restore(move lease, move a)
+    for n in left { read_zone(n) }
+}
+/// The zones a column named so far: few of them, over and over.
+struct Met { names: Vec<str> = [], zones: Vec<time.TimeZone> = [] }
+fn Met.find(mut m: Met, env: Env, name: str) -> u64 fails { Err } {
+    for k in 0..m.names.len() { if m.names[k] == name { return k } }
+    let z = env.zone(name)?.1
+    if m.names.len() == 8 { m = Met {} }
+    m.names.push(name.clone())
+    m.zones.push(move z)
+    m.names.len() - 1
+}
+
+fn has_zone(t: Type) -> bool { t.k == .TsTz || t.k == .TzNs || t.kids.find_index({ k => has_zone(k) }) is .Some(_) }
+
+/// A zone from its file.
+fn zone_file(name: str) -> Option<time.TimeZone> needs { Web } {
+    if short_zone(name) is .Some(z) { return zone_file(z.1) }
+    if !time.is_valid_zone_name(name) || name.starts_with("posix/") || name.starts_with("right/") || name == "posixrules" || name == "localtime" { return .None }
+    let raw: Vec<u8> = Vec.filled(4096, 0)
+    let n = Web.zone(std.bytes.of_str(name), mut raw)
+    if n > raw.len() {
+        raw = Vec.filled(n, 0)
+        n = Web.zone(std.bytes.of_str(name), mut raw).min_with(n)
+    }
+    if n == 0 { return .None }
+    try { .Some(time.TimeZone.parse(raw[0..n])?) } catch { _ => .None }
+}
+const ZONE_DIR: str = "/usr/share/zoneinfo"
+/// The names of all files below a directory of zones. `posix` and `right` repeat the others.
+fn zone_files(from: str, mut out: Vec<str>) needs { Web } {
+    for (n, k) in dir_names("$ZONE_DIR/$from") {
+        let path = "$from$n"
+        if k == .Dir || k == .DirLink { if path != "posix" && path != "right" { zone_files("$path/", mut out) } } else if !n.contains(".") { out.push(path) }
+    }
+}
+fn short_zone(name: str) -> Option<(str, str)> { if SHORT_ZONES.find_index({ z => eq_ci(z.0, name) }) is .Some(i) { .Some((SHORT_ZONES[i].0.clone(), SHORT_ZONES[i].1.clone())) } else { .None } }
+/// The short names ICU knows.
+const SHORT_ZONES: [(str, str); 27] = [
+    ("PST", "America/Los_Angeles"), ("CST", "America/Chicago"), ("AST", "America/Anchorage"), ("PNT", "America/Phoenix"), ("IET", "America/Indiana/Indianapolis"),
+    ("PRT", "America/Puerto_Rico"), ("CNT", "America/St_Johns"), ("AGT", "America/Argentina/Buenos_Aires"), ("BET", "America/Sao_Paulo"), ("ECT", "Europe/Paris"),
+    ("ART", "Africa/Cairo"), ("CAT", "Africa/Maputo"), ("EAT", "Africa/Nairobi"), ("NET", "Asia/Yerevan"), ("PLT", "Asia/Karachi"), ("IST", "Asia/Kolkata"), ("BST", "Asia/Dhaka"),
+    ("VST", "Asia/Ho_Chi_Minh"), ("CTT", "Asia/Shanghai"), ("JST", "Asia/Tokyo"), ("ACT", "Australia/Darwin"), ("AET", "Australia/Sydney"), ("SST", "Pacific/Guadalcanal"),
+    ("NST", "Pacific/Auckland"), ("MIT", "Pacific/Apia"), ("Canada/East-Saskatchewan", "America/Regina"), ("US/Pacific-New", "America/Los_Angeles"),
+]
+/// `GMT+5`, `gmt-03:30`, `GMT+0545`, `UTC-3`: the name DuckDB goes on with and the seconds east of Greenwich. `UTC` is a whole number of
+/// hours to it, whatever minutes stand behind them, written in capitals and one of the zones `Etc/GMT+12` to `Etc/GMT-14`.
+fn fixed_zone(name: str) -> Option<(str, i32)> {
+    let b = std.bytes.of_str(name)
+    // The bytes are looked at first: a cut inside a character of any other text traps.
+    if b.len() < 5 || (b[3] != '+' && b[3] != '-') || b[0] > 127 || b[1] > 127 || b[2] > 127 { return .None }
+    let west = b[3] == '-'
+    let parts: Vec<Vec<i32>> = [[]]
+    for i in 4..b.len() {
+        if b[i] == ':' { parts.push([]) } else if b[i] >= '0' && b[i] <= '9' { parts[parts.len() - 1].push((b[i] - '0').to_i32()) } else { return .None }
+    }
+    if name[0..3] == "UTC" {
+        let h = parts[0].clone()
+        if parts.len() == 1 && zeros_off(h).len() > 2 { h.truncate(h.len() - 2) }
+        h = zeros_off(h)
+        if h.len() > 2 { return .None }
+        let hours = zone_number(h)
+        if hours > if west { 12 } else { 14 } { return .None }
+        return .Some((if hours == 0 { "Etc/GMT+0" } else { "Etc/GMT${if west { "+" } else { "-" }}$hours" }, if west { 0 - hours * 3600 } else { hours * 3600 }))
+    }
+    if !eq_ci(name[0..3], "GMT") || parts.len() > 3 || parts[0].len() == 0 { return .None }
+    if parts.len() == 1 && parts[0].len() > 2 {
+        // Hmm, HHmm, Hmmss or HHmmss.
+        let all = parts[0].clone()
+        if all.len() > 6 { return .None }
+        let k = if all.len() % 2 == 1 { 1u64 } else { 2u64 }
+        parts = [all[0..k].to_vec()]
+        while k < all.len() {
+            parts.push(all[k..k + 2].to_vec())
+            k += 2
+        }
+    } else if parts[0].len() > 2 || parts[1..].find_index({ p => p.len() != 2 }) is .Some(_) { return .None }
+    let secs = 0i32
+    let each = 3600i32
+    for p in parts {
+        let v = zone_number(p)
+        if v > if each == 3600 { 23 } else { 59 } { return .None }
+        secs += v * each
+        each = each / 60
+    }
+    .Some((name.clone(), if west { 0 - secs } else { secs }))
+}
+fn zone_number(digits: [i32]) -> i32 {
+    let v = 0i32
+    for d in digits { v = v * 10 + d }
+    v
+}
+fn zeros_off(digits: Vec<i32>) -> Vec<i32> {
+    let k = digits.find_index({ d => d != 0 }) ?? digits.len()
+    digits[k..].to_vec()
+}

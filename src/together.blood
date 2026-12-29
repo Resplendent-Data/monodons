@@ -1,0 +1,142 @@
+namespace monodons
+
+// Which type two types make together: DuckDB's rules (`combine_types_rules.cpp`, `cast_rules.cpp`), one by one. What is written in
+// the query as a number or a text is of a type of its own there, for which `widen` has the rules.
+
+/// How little DuckDB likes to turn something into this type.
+fn cost_of(t: Type) -> i64 {
+    match t.k {
+        .Int => if t.s == 1 && t.p == 64 { 101 } else if t.s == 1 && t.p == 32 { 102 } else { 110 },
+        .Huge => 103,
+        .Float => if t.p == 64 { 104 } else { 110 },
+        .Dec => 105,
+        .TsNs => 119,
+        .Ts => if t.p == 0 { 120 } else if t.p == 3 { 121 } else { 122 },
+        .TsTz => 123,
+        .TzNs => 124,
+        .Str => 149,
+        .Struct | .Map | .List => 160,
+        _ => 110,
+    }
+}
+/// Whether two types are the same but for what stands in their brackets.
+fn same_kind(a: Type, b: Type) -> bool {
+    a.k == b.k && match a.k { .Int | .Float | .Ts => a.p == b.p && a.s == b.s, .List => (a.fix > 0) == (b.fix > 0), .Struct => unnamed(a) == unnamed(b), _ => true }
+}
+/// What it costs to turn one type into the other without being asked to, or -1 where that is not done.
+fn cost_to(a: Type, b: Type) -> i64 {
+    if a.k == .Null { return cost_of(b) }
+    if (a.k == .Json) != (b.k == .Json) { return -1 }
+    if a.k == .List && b.k == .List {
+        if a.fix > 0 && b.fix > 0 && a.fix != b.fix { return -1 }
+        let kid = cost_to(a.kids[0], b.kids[0])
+        if a.fix > 0 && b.fix > 0 { return if kid >= 100 { kid - 1 } else { kid } }
+        if a.fix > 0 { return if kid < 0 { -1 } else { kid + 1 } }
+        if b.fix > 0 { return kid }
+        return if kid >= 1 { kid - 1 } else { kid }
+    }
+    if a.k == .Struct && b.k == .Struct {
+        if a.kids.len() != b.kids.len() { return -1 }
+        if a.kids.len() == 0 { return 0 }
+        let named = !unnamed(a) && !unnamed(b)
+        let most: i64 = -1
+        for i in 0..a.kids.len() {
+            let at = if named { field_at(b, a.names[i]) } else { i }
+            if at == b.kids.len() { return -1 }
+            let kid = cost_to(a.kids[i], b.kids[at])
+            if kid < 0 { return -1 }
+            if kid > most { most = kid }
+        }
+        return most
+    }
+    if same_kind(a, b) { return 0 }
+    let goes = match a.k {
+        .Int => match b.k { .Int => b.p > a.p && (a.s == 0 || b.s == 1), .UHuge => a.s == 0, .Huge | .Float | .Dec => true, _ => false },
+        .Huge | .UHuge => b.k == .Float || b.k == .Dec,
+        .Float => b.k == .Float && b.p == 64 && a.p == 32,
+        .Dec => b.k == .Float,
+        .Date => b.k == .Ts || b.k == .TsTz || b.k == .TsNs || b.k == .TzNs,
+        .Ts => match b.k { .Ts => b.p == 0 || a.p == 1 && b.p == 3, .TsNs | .TsTz | .TzNs => true, _ => false },
+        .TsNs => b.k == .Ts && b.p == 0,
+        .TsTz => b.k == .TzNs,
+        .Enum => b.k == .Str,
+        _ => false,
+    }
+    if goes { cost_of(b) } else { -1 }
+}
+fn Type.is_whole(t: Type) -> bool { t.is_integral() || t.k == .UHuge }
+/// The type of a decimal beside a whole number, with room for all of its digits.
+fn dec_beside(d: Type, w: Type) -> Type {
+    let (p, s) = (d.p.to_u64(), d.s.to_u64())
+    let (need, _) = dec_props(if w.k == .UHuge { t_k(.Huge) } else { w.clone() })
+    if need > p - s { dec_of(need + s, s) } else { d.clone() }
+}
+/// The type two types make together, or `.None` where they make none. With `force` they always make one, if only the one that is further on
+/// in DuckDB's order: so it is beside `=` and in set operations.
+fn together(a: Type, b: Type, force: bool) -> Option<Type> {
+    // JSON takes in everything.
+    if a.k == .Json { return .Some(a.clone()) }
+    if b.k == .Json { return .Some(b.clone()) }
+    if a.k == .Null { return .Some(b.clone()) }
+    if b.k == .Null { return .Some(a.clone()) }
+    if (a.k == .Enum) != (b.k == .Enum) { return together(if a.k == .Enum { t_str() } else { a.clone() }, if b.k == .Enum { t_str() } else { b.clone() }, force) }
+    if a.k == .Struct && b.k == .Struct { return rows_together(a, b, force) }
+    if same_kind(a, b) {
+        if a.k == .Enum { return .Some(if a.same(b) { a.clone() } else { t_str() }) }
+        if a.k == .Dec {
+            let scale = a.s.to_u64().max_with(b.s.to_u64())
+            let whole = (a.p - a.s).to_u64().max_with((b.p - b.s).to_u64())
+            return .Some(if whole + scale > 38 { dec_of(38, 38 - whole) } else { dec_of(whole + scale, scale) })
+        }
+        if a.k == .Str { return .Some(coll_of_both(a, b)) }
+        let t = a.clone()
+        if b.fix > t.fix { t.fix = b.fix }
+        for i in 0..a.kids.len() {
+            let Some(kid) = together(a.kids[i], b.kids[i], force) else { return .None }
+            t.kids[i] = kid
+        }
+        return .Some(t)
+    }
+    let (there, back) = (cost_to(a, b), cost_to(b, a))
+    if there >= 0 && (there < back || back < 0) { return .Some(if b.k == .Dec { dec_beside(b, a) } else { b.clone() }) }
+    if back >= 0 { return .Some(if a.k == .Dec { dec_beside(a, b) } else { a.clone() }) }
+    if a.is_whole() && b.is_whole() {
+        // One with a sign and one without, of which neither holds the other: the next larger one with a sign, though that may be too small for UHUGEINT.
+        if a.k == .Huge || b.k == .Huge { return .Some(t_f64()) }
+        let wide = if a.k == .UHuge { b.p } else if b.k == .UHuge || a.p > b.p { a.p } else { b.p }
+        return .Some(if wide == 64 { Type { k: .Huge, s: 1 } } else { t_int(wide * 2) })
+    }
+    if a.k == .Bool && b.is_whole() { return .Some(b.clone()) }
+    if b.k == .Bool && a.is_whole() { return .Some(a.clone()) }
+    if !force { return .None }
+    .Some(if a.order_no() < b.order_no() { b.clone() } else { a.clone() })
+}
+/// Fields go together by name, and each side may lack some of them. Those without names go by their place.
+fn rows_together(a: Type, b: Type, force: bool) -> Option<Type> {
+    let t = a.clone()
+    if unnamed(a) || unnamed(b) {
+        if a.kids.len() != b.kids.len() { return if force { .Some(a.clone()) } else { .None } }
+        if unnamed(a) { t.names = b.names.clone() }
+        for i in 0..a.kids.len() {
+            let Some(kid) = together(a.kids[i], b.kids[i], force) else { return .None }
+            t.kids[i] = kid
+        }
+        return .Some(t)
+    }
+    for i in 0..b.kids.len() {
+        let at = field_at(a, b.names[i])
+        if at == a.kids.len() {
+            t.kids.push(b.kids[i].clone())
+            t.names.push(b.names[i].clone())
+        } else {
+            let Some(kid) = together(a.kids[at], b.kids[i], force) else { return .None }
+            t.kids[at] = kid
+        }
+    }
+    .Some(t)
+}
+/// The common type of two types, or `.None` when they do not mix implicitly.
+pub fn common(a: Type, b: Type) -> Option<Type> { together(a, b, false) }
+/// Values of any two types can be tested for being equal or stand in one column of a set operation. Where one never becomes the
+/// other, only a row that has both says so.
+pub fn forced(a: Type, b: Type) -> Type { together(a, b, true) ?? a.clone() }

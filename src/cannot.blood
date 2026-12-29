@@ -1,0 +1,151 @@
+namespace monodons
+
+/// Whether nothing in an expression can fail, whatever is in the row. Only such parts may be worked out for rows that a join, a
+/// condition or a CASE would keep from them. `can_fail` knows the usual culprits; here everything is one that is not named.
+fn sure(e: Expr) -> bool { e.k == .Func && e.name == "try" || e.kids.find_index({ k => !sure(k) }) is .None && sure_itself(e) }
+/// Whether nothing in it can fail but by a number or a date that hardly anybody has: a sum or product too large for its type, a day past the last one.
+/// This is the rule for conditions. What says no here may fail for an ordinary row, so it is asked of rows that something later takes away only as
+/// a `forgiving` one, and once more, as it is, of those that are left.
+fn only_overflows(e: Expr) -> bool {
+    if e.k == .Func && e.name == "try" { return true }
+    (sure_itself(e) || overflows_itself(e)) && e.kids.find_index({ k => !only_overflows(k) }) is .None
+}
+/// `only_overflows` of an expression whose parts are.
+fn overflows_itself(e: Expr) -> bool {
+    if e.k == .Cast { return is_moment(e.kids[0].ty) && is_moment(e.ty) }
+    e.k == .Func && match e.name {
+        "+" | "-" | "*" | "neg" | "abs" | "date_plus" | "date_minus" | "ts_add" | "ts_sub" | "ts_time" | "last_day" => true,
+        "between" | "isfinite" | "isinf" | "isnan" | "string_split" | "list_contains" | "list_has_any" | "list_has_all" | "list_any" | "list_len" | "jaro_similarity" | "jaro_winkler_similarity" | "levenshtein" => true,
+        // It is the format or the unit that may be wrong.
+        "try_strptime" => consts(e, 1),
+        "date_diff" => e.kids[0].k == .Const,
+        _ => false,
+    }
+}
+fn is_moment(t: Type) -> bool { t.k == .Date || t.k == .Ts || t.k == .TsTz }
+/// `sure` of an expression whose parts are.
+fn sure_itself(e: Expr) -> bool {
+    let float = e.ty.phys() == .F
+    match e.k {
+        .Ref | .Const | .Case | .TryCast | .Named => true,
+        .Cast => {
+            let from = e.kids[0].ty
+            let ph = from.phys()
+            let number = from.k == .Int || from.k == .Dec
+            e.ty.k == .Str && ph != .L && ph != .T || from.same(e.ty) || number && (has_room(e) || e.ty.k == .Bool) || from.k == .Bool && (float || e.ty.k == .Int) || from.k == .Ts && e.ty.k == .Date || from.k == .Date && e.ty.k == .Ts || float && e.ty.p == 64 && (number || from.k == .Huge || from.k == .Float)
+        }
+        .Func => match e.name {
+            "=" | "<>" | "<" | "<=" | ">" | ">=" | "is_same" | "is_distinct" | "in" | "in_set" | "and" | "or" | "not" | "isnull" | "isnotnull" | "coalesce" | "nullif" | "greatest" | "least" => true,
+            "trim" | "ltrim" | "rtrim" | "lower" | "upper" | "length" | "strlen" | "||" | "concat" | "concat_ws" | "contains" | "starts_with" | "ends_with" | "~~" | "!~~" | "~~*" | "!~~*" | "position" | "split_part" | "reverse" | "replace" | "translate" | "hash" | "md5" | "struct_extract" | "struct_pack" | "list_value" => true,
+            "year" | "quarter" | "month" | "week" | "day" | "dayofyear" | "dayofweek" | "isodow" | "hour" | "minute" | "second" => true,
+            // The days that are too early for these are not ones that anybody has.
+            "date_trunc" | "date_part" => e.kids[0].k == .Const && e.kids[0].lit[0].is_ok(0) && !e.kids[0].lit[0].text(0).starts_with("epoch_") && e.kids[1].ty.k != .Interval,
+            "date_diff" => e.kids[0].k == .Const && e.kids[1].ty.k == .Date && e.kids[2].ty.k == .Date,
+            "regexp_matches" | "regexp_full_match" | "regexp_extract" | "regexp_replace" | "left" | "right" | "substr" => consts(e, 1),
+            "lpad" | "rpad" => pads_few(e),
+            // It is the format or the zone that may be wrong, not the time.
+            "strftime" => e.kids.find_index({ k => k.ty.k == .Str && k.k != .Const }) is .None,
+            "timezone" => e.kids[0].k == .Const,
+            "+" | "-" | "*" | "neg" | "abs" => float || has_room(e),
+            "/" | "round" | "floor" | "ceil" | "trunc" => float,
+            "%" => float || e.kids[1].k == .Const && e.kids[1].ty.phys() == .I && e.kids[1].lit[0].is_ok(0) && e.kids[1].lit[0].i[0] > 0,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+/// Whether an `lpad` or `rpad` makes a few characters at most, and has some to do so.
+fn pads_few(e: Expr) -> bool {
+    if e.kids.len() != 3 || !consts(e, 1) || e.kids[1].ty.k != .Int || e.kids[2].ty.k != .Str { return false }
+    let n = e.kids[1].lit[0]
+    let by = e.kids[2].lit[0]
+    n.is_ok(0) && n.i[0] <= 64 && by.is_ok(0) && by.text(0).len() > 0
+}
+fn consts(e: Expr, from: u64) -> bool { e.kids[from..e.kids.len()].find_index({ k => k.k != .Const }) is .None }
+/// Whether a whole number or a decimal has room for all that an expression can come to.
+fn has_room(e: Expr) -> bool {
+    if e.ty.k == .Int && e.ty.s == 0 { return false }
+    let room: u64 = if e.ty.k == .Dec { e.ty.p.to_u64() } else if e.ty.k == .Int { digits_of(e.ty) - 1 } else { 0 }
+    digits_in(e) <= room
+}
+/// How many digits numbers of a type have at most.
+fn digits_of(t: Type) -> u64 {
+    if t.k == .Dec { return t.p.to_u64() }
+    if t.k != .Int { return 99 }
+    match t.p { 8 => 3, 16 => 5, 32 => 10, _ => if t.s == 0 { 20 } else { 19 } }
+}
+/// How many digits an expression has at most, those after the point too.
+fn digits_in(e: Expr) -> u64 {
+    if e.k == .Const && e.ty.phys() == .I && e.lit[0].is_ok(0) {
+        let n: u64 = 1
+        let v = e.lit[0].i[0] / 10
+        while v != 0 {
+            v = v / 10
+            n += 1
+        }
+        return n
+    }
+    if e.k == .Cast {
+        let from = e.kids[0].ty
+        if from.k == .Int || from.k == .Dec {
+            let (a, b) = (if from.k == .Dec { from.s.to_u64() } else { 0 }, if e.ty.k == .Dec { e.ty.s.to_u64() } else { 0 })
+            // One more where it is rounded up.
+            return if b >= a { digits_in(e.kids[0]) + b - a } else { digits_in(e.kids[0]).max_with(a - b) - (a - b) + 1 }
+        }
+    }
+    if e.k == .Func && e.kids.len() == 2 { match e.name {
+        "+" | "-" => { return digits_in(e.kids[0]).max_with(digits_in(e.kids[1])) + 1 }
+        "*" => { return digits_in(e.kids[0]) + digits_in(e.kids[1]) }
+        "%" => { if e.kids[1].k == .Const { return digits_in(e.kids[1]) } }
+        "date_part" => { if e.kids[0].k == .Const && e.kids[0].lit[0].is_ok(0) { match u_named(e.kids[0].lit[0].text(0)) {
+            .Some(.Year) | .Some(.Quarter) | .Some(.Month) | .Some(.Week) | .Some(.Day) | .Some(.Dow) | .Some(.Isodow) | .Some(.Doy) | .Some(.Hour) | .Some(.Minute) | .Some(.Second) => { return 6 }
+            _ => {}
+        } } }
+        _ => {}
+    } }
+    digits_of(e.ty)
+}
+
+/// How far from zero whole numbers and decimals of an expression over a plan's rows come at most, going by what is known of its columns. `INF` where
+/// something else can fail, or a number on the way could be too large.
+fn most_of(g: Program, p: Plan, e: Expr) -> f64 {
+    if e.ty.k != .Dec && (e.ty.k != .Int || e.ty.s == 0) { return INF }
+    if e.k == .Ref { return most_in(g, p, e.idx) }
+    let n = match e.k {
+        .Const => if e.lit[0].is_ok(0) { abs_of(e.lit[0]) } else { 0.0 },
+        .Cast => most_of(g, p, e.kids[0]) + 1.0,
+        .Func => match e.name {
+            "+" | "-" => if e.kids.len() == 2 { most_of(g, p, e.kids[0]) + most_of(g, p, e.kids[1]) } else { INF },
+            "*" => {
+                let (a, b) = (most_of(g, p, e.kids[0]), most_of(g, p, e.kids[1]))
+                if a < INF && b < INF { a * b } else { INF }
+            }
+            "neg" | "abs" => most_of(g, p, e.kids[0]),
+            _ => INF,
+        },
+        _ => INF,
+    }
+    if n < end_of(e.ty) * 0.99 { n } else { INF }
+}
+fn most_in(g: Program, p: Plan, i: u64) -> f64 {
+    let end = end_of(p.fields[i].ty)
+    match p.k {
+        .Filter | .Sort | .Limit => most_in(g, p.kids[0], i),
+        .Project => most_of(g, p.kids[0], p.exprs[i]).min(end),
+        .Scan => {
+            let .Some(m) = g.meta_of(p) else { return end }
+            let n: f64 = 0.0
+            for k in 0..g.metas[m].groups() {
+                let (none, lo, hi) = g.metas[m].range(k, p.cols[i])
+                if none is .Some(x) && x == g.metas[m].group_rows(k) { continue }
+                let (.Some(a), .Some(b)) = (lo, hi) else { return end }
+                n = n.max(abs_of(a)).max(abs_of(b))
+            }
+            n.min(end)
+        }
+        _ => end,
+    }
+}
+/// The first number a type has no room for.
+fn end_of(t: Type) -> f64 { if t.k == .Dec { pow10f((t.p - t.s).to_u64()) } else { (1u64 << (t.p.to_u64() - 1)).to_f64() } }
+fn abs_of(c: Col) -> f64 { if number_of(c) is .Some(x) { x.abs() / (if c.ty.k == .Dec { pow10f(c.ty.s.to_u64()) } else { 1.0 }) } else { INF } }

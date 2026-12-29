@@ -1,0 +1,460 @@
+namespace monodons
+
+// Aggregates over all rows, without groups: a column at a time, in loops the compiler turns into vector code.
+
+/// The sum of whole numbers, exactly. The halves of 32 bits add up apart, which no chunk can make overflow.
+@overflow(wrap)
+fn sum_words(xs: [i64], uns: bool) -> I128 {
+    let lo: i64 = 0
+    let hi: i64 = 0
+    if uns { for x in xs {
+        lo += x & 0xFFFFFFFF
+        hi += (x.to_u64() >> 32).to_i64()
+    } } else { for x in xs {
+        lo += x & 0xFFFFFFFF
+        hi += x >> 32
+    } }
+    // hi * 2^32 + lo, where lo is not negative.
+    let low = hi.to_u64() << 32
+    let r = low + lo.to_u64()
+    I128 { lo: r, hi: (hi >> 32) + (if r < low { 1 } else { 0 }) }
+}
+/// The same without the rows whose `ok` is 0.
+@overflow(wrap)
+fn sum_words_ok(xs: [i64], ok: [u8], uns: bool) -> I128 {
+    let lo: i64 = 0
+    let hi: i64 = 0
+    let os = ok[0..xs.len]
+    if uns { for i in 0..xs.len {
+        let x = xs[i] & (0 - os[i].to_i64())
+        lo += x & 0xFFFFFFFF
+        hi += (x.to_u64() >> 32).to_i64()
+    } } else { for i in 0..xs.len {
+        let x = xs[i] & (0 - os[i].to_i64())
+        lo += x & 0xFFFFFFFF
+        hi += x >> 32
+    } }
+    let low = hi.to_u64() << 32
+    let r = low + lo.to_u64()
+    I128 { lo: r, hi: (hi >> 32) + (if r < low { 1 } else { 0 }) }
+}
+@overflow(wrap)
+fn count_ok(ok: [u8]) -> i64 {
+    let n: i64 = 0
+    for x in ok { n += x.to_i64() }
+    n
+}
+/// The largest of the numbers, or the smallest, among the rows whose `ok` is not 0. There has to be one.
+fn most_i(xs: [i64], ok: [u8], max: bool) -> i64 {
+    if ok.len == 0 {
+        let v = xs[0]
+        if max { for x in xs { if x > v { v = x } } } else { for x in xs { if x < v { v = x } } }
+        return v
+    }
+    let os = ok[0..xs.len]
+    let v: i64 = if max { std.i64.MIN } else { std.i64.MAX }
+    if max { for i in 0..xs.len { if os[i] != 0 && xs[i] > v { v = xs[i] } } } else { for i in 0..xs.len { if os[i] != 0 && xs[i] < v { v = xs[i] } } }
+    v
+}
+/// The same for floats, where NaN is the largest.
+fn most_f(xs: [f64], ok: [u8], max: bool) -> f64 {
+    let v = if max { 0.0 - std.f64.INFINITY } else { std.f64.INFINITY }
+    // Whether there is a NaN, or a number.
+    let nan = false
+    let num = false
+    let all = ok.len == 0
+    for i in 0..xs.len {
+        let x = xs[i]
+        let is = all || ok[i] != 0
+        v = if is && (if max { x > v } else { x < v }) { x } else { v }
+        nan = nan || is && x != x
+        num = num || is && x == x
+    }
+    if if max { nan } else { !num } { std.f64.NAN } else { v }
+}
+/// The first eight bytes of a text as a number that sorts as they do, with zeros after its end.
+@inline(always)
+@overflow(wrap)
+fn head8(b: [u8], from: u64, to: u64) -> u64 {
+    let n = to - from
+    if from + 8 <= b.len {
+        let x = std.bytes.load_u64_be(b, from)
+        return if n >= 8 { x } else if n == 0 { 0 } else { x >> (64 - 8 * n) << (64 - 8 * n) }
+    }
+    let x: u64 = 0
+    for k in 0..8u64 { x = (x << 8) | (if k < n { b[from + k].to_u64() } else { 0 }) }
+    x
+}
+/// The place of the largest text, or the smallest, among entries whose `ok` is not 0; -1 when there is none.
+fn most_text(b: [u8], off: [u32], ok: [u8], max: bool) -> i64 {
+    let at: i64 = -1
+    let head: u64 = 0
+    for i in 0..off.len - 1 {
+        if ok.len > 0 && ok[i] == 0 { continue }
+        let from = off[i].to_u64()
+        let to = off[i + 1].to_u64()
+        let h = head8(b, from, to)
+        if at >= 0 {
+            if if max { h < head } else { h > head } { continue }
+            if h == head {
+                let j = at.to_u64()
+                let o = std.bytes.cmp(b[from..to], b[off[j].to_u64()..off[j + 1].to_u64()])
+                if o != (if max { Ordering.Greater } else { Ordering.Less }) { continue }
+            }
+        }
+        at = i.to_i64()
+        head = h
+    }
+    at
+}
+
+/// Adds all rows of a chunk to the only group. Says whether it did; the general way does the rest.
+fn Agg.whole(mut st: Agg, x: Col, n: u64) -> bool {
+    if x.konst { return false }
+    let some = x.has_nulls()
+    match st.k {
+        .Count => {
+            st.cnt[0] += if some { count_ok(x.ok[0..n]) } else { n.to_i64() }
+            true
+        }
+        .Sum | .Avg | .AvgT => {
+            let p = x.ty.phys()
+            let uns = x.ty.k == .Int && x.ty.s == 0
+            if p == .H {
+                // Upper halves this small cannot overflow when they are added up.
+                let far: i64 = 0
+                for h in x.hi[0..n] { far = far | (h ^ (h >> 63)) }
+                if some || far >= 1099511627776 { return false }
+                let lo = sum_words(x.i[0..n], true)
+                let hi: i64 = 0
+                for h in x.hi[0..n] { hi = hi.wrapping_add(h) }
+                st.add_wide(0, I128 { lo: lo.lo, hi: lo.hi.wrapping_add(hi) })
+                st.cnt[0] += n.to_i64()
+                return true
+            }
+            if p != .I { return false }
+            if st.k == .AvgT {
+                let (least, most) = mm(x.i[0..n])
+                if least == 0 - INF_US || most == INF_US { return false }
+            }
+            st.widen()
+            st.add_wide(0, if some { sum_words_ok(x.i[0..n], x.ok, uns) } else { sum_words(x.i[0..n], uns) })
+            st.cnt[0] += if some { count_ok(x.ok[0..n]) } else { n.to_i64() }
+            true
+        }
+        .Min | .Max => {
+            let max = st.k == .Max
+            let p = x.ty.phys()
+            let ok: [u8] = if some { x.ok[0..n] } else { [] }
+            if some { if count_ok(ok) == 0 { return true } }
+            if st.fixed() && p == .I {
+                let v = most_i(x.i[0..n], ok, max)
+                if st.cnt[0] == 0 || (if max { v > st.i[0] } else { v < st.i[0] }) { st.i[0] = v }
+                st.cnt[0] = 1
+                return true
+            }
+            if st.fixed() && p == .F {
+                let v = most_f(x.f[0..n], ok, max)
+                if st.cnt[0] == 0 || cmp_f(v, st.f[0]) == (if max { Ordering.Greater } else { Ordering.Less }) { st.f[0] = v }
+                st.cnt[0] = 1
+                return true
+            }
+            if p != .S {
+                if x.dict || (p != .I && p != .H) { return false }
+                let at = most_at(x, n, ok, max)
+                let want: Ordering = if max { .Greater } else { .Less }
+                if st.slot[0] == 0 || cmp_val(x, at, st.rows[0], st.slot[0].to_u64() - 1) == want {
+                    let c = Col.new(st.rows[0].ty)
+                    Col.push_from(mut c, x, at)
+                    st.rows[0] = move c
+                    st.slot[0] = 1
+                }
+                return true
+            }
+            let used: Vec<u8> = []
+            if x.dict {
+                // Not every entry of a dictionary has to be there.
+                used = Vec.filled(x.off.len() - 1, 0)
+                if some { for i in 0..n { if ok[i] != 0 { used[x.codes[i].to_u64()] = 1 } } } else { for k in x.codes { used[k.to_u64()] = 1 } }
+            }
+            let at = most_text(x.b, x.off, if x.dict { used.view_of() } else { ok }, max)
+            if at < 0 { return true }
+            let s = x.b.view_range(x.off[at.to_u64()].to_u64(), x.off[at.to_u64() + 1].to_u64())
+            if st.slot[0] > 0 {
+                let o = std.bytes.cmp(s, Col.str_at(st.rows[0], st.slot[0].to_u64() - 1))
+                if o != (if max { Ordering.Greater } else { Ordering.Less }) { return true }
+            }
+            let c = Col.new(st.rows[0].ty)
+            c.push_s(s)
+            st.i[0] = head8(s, 0, s.len).to_i64()
+            st.rows[0] = move c
+            st.slot[0] = 1
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Booleans as 0 and 1.
+fn Col.as_numbers(x: Col) -> Col {
+    let out: Vec<i64> = Vec.filled(x.b.len(), 0)
+    let to = out.slice_mut(0, x.b.len())
+    for i in 0..to.len { to[i] = x.b[i].to_i64() }
+    Col { ty: t_big(), n: x.n, i: move out, ok: x.ok.clone(), konst: x.konst }
+}
+/// The first row with the greatest or the least of `n` whole numbers of a type `most_i` is not for. One has a value.
+@overflow(wrap)
+fn most_at(x: Col, n: u64, ok: [u8], max: bool) -> u64 {
+    let at: u64 = 0
+    while ok.len > 0 && ok[at] == 0 { at += 1 }
+    // Without a sign, the lower half of a number or all of it.
+    let flip = std.i64.MIN
+    let hs: [i64] = if x.ty.phys() == .H { x.hi[0..n] } else { [] }
+    let xs = x.i[0..n]
+    let lo = xs[at] ^ flip
+    let hi: i64 = if hs.len > 0 { hs[at] } else { 0 }
+    for i in at + 1..n {
+        let v = xs[i] ^ flip
+        let h: i64 = if hs.len > 0 { hs[i] } else { 0 }
+        let more = if max { h > hi || h == hi && v > lo } else { h < hi || h == hi && v < lo }
+        if more && (ok.len == 0 || ok[i] != 0) {
+            at = i
+            lo = v
+            hi = h
+        }
+    }
+    at
+}
+
+/// What an aggregate over all rows needs of a column of whole numbers: 1 its sum, 2 its least and greatest value, 0 only how
+/// many there are. None if it has to see the values.
+fn Agg.asks(st: Agg) -> Option<u32> {
+    if st.distinct || st.a.x.len() > 0 { return .None }
+    if st.k == .CountStar { return .Some(0) }
+    if st.a.kids.len() != 1 || st.a.kids[0].k != .Ref { return .None }
+    let t = st.a.kids[0].ty
+    if t.phys() != .I || (t.k != .Dec && t.k != .Date && t.k != .Time && t.k != .Ts && t.k != .TsTz && (t.k != .Int || (t.s == 0 && t.p == 64))) { return .None }
+    match st.k { .Count => .Some(0), .Sum | .Avg => .Some(1), .Min | .Max => .Some(2), .AvgT => .Some(3), _ => .None }
+}
+/// Adds `n` rows to the only group, of whose values `fold_col` says `x`.
+fn Agg.take_sums(mut st: Agg, n: u64, x: [i64]) {
+    match st.k {
+        .CountStar => { st.cnt[0] += n.to_i64() }
+        .Count => { st.cnt[0] += x[0] }
+        .Min | .Max => {
+            if x[0] == 0 { return }
+            let v = if st.k == .Max { x[4] } else { x[3] }
+            if st.cnt[0] == 0 || (if st.k == .Max { v > st.i[0] } else { v < st.i[0] }) { st.i[0] = v }
+            st.cnt[0] = 1
+        }
+        _ => {
+            st.widen()
+            st.add_wide(0, I128 { lo: x[1].to_u64(), hi: x[2] })
+            st.cnt[0] += x[0]
+            // Times without an end count for all the others.
+            if st.k == .AvgT && x[0] > 0 {
+                if x[4] == INF_US { st.f[0] += std.f64.INFINITY }
+                if x[3] == 0 - INF_US { st.f[0] -= std.f64.INFINITY }
+            }
+        }
+    }
+}
+
+/// Which columns of a scan aggregates over all rows need, what of each, and which of them each aggregate takes.
+struct Sums { cols: Vec<u64> = [], what: Vec<u32> = [], of: Vec<u64> = [] }
+/// The columns the aggregates can take without reading any, if the pipe hands all rows of a table in memory on as they are.
+fn Run.sums_of(r: Run, p: Pipe, aggs: Vec<Expr>) -> Option<Sums> {
+    let .Scan { path: _, meta, groups: _, cols, filters, outs: _ } = p.src else { return .None }
+    let fm = r.g.metas[meta]
+    if !fm.inside || filters.len() > 0 || p.cut != 1 { return .None }
+    let out = Sums {}
+    for a in aggs {
+        let .Some(what) = Agg.new(a).asks() else { return .None }
+        if a.kids.len() == 0 {
+            out.of.push(0)
+            continue
+        }
+        // Back through what only passes columns on.
+        let i = a.kids[0].idx
+        for q in 0..p.ops.len() {
+            let .Project(es) = r.ops[p.ops[p.ops.len() - 1 - q]] else { return .None }
+            if es[i].k != .Ref { return .None }
+            i = es[i].idx
+        }
+        let c = cols[i]
+        if fm.is_made(c) || !fm.fields[c].ty.same(a.kids[0].ty) { return .None }
+        let at = out.cols.len()
+        for k in 0..out.cols.len() { if out.cols[k] == c { at = k } }
+        if at == out.cols.len() {
+            out.cols.push(c)
+            out.what.push(0)
+        }
+        out.what[at] = out.what[at] | what
+        out.of.push(at)
+    }
+    for q in p.ops { if !(r.ops[q] is .Project(_)) { return .None } }
+    .Some(out)
+}
+/// Adds all rows of a morsel to the only group without reading them. Says whether it could.
+fn Run.add_sums(r: Run, p: Pipe, m: u64, s: Sums, mut g: Groups, k: u64, mut w: Walk) -> bool needs { Store } {
+    let .Scan { path, meta, groups, cols: _, filters: _, outs: _ } = p.src else { return false }
+    let t0 = r.now()
+    let fm = r.g.metas[meta]
+    let n = fm.group_rows(groups[m])
+    let got: Vec<i64> = Vec.filled(s.cols.len() * 5 + 5, 0)
+    for k in 0..s.cols.len() { if !Store.sums(path, fm.mem[s.cols[k]].at[groups[m]], n, s.what[k], mut got.slice_mut(5 * k, 5 * k + 5)) { return false } }
+    for k in 0..s.of.len() {
+        Agg.grow(mut g.aggs[k], 1)
+        Agg.take_sums(mut g.aggs[k], n, got[5 * s.of[k]..5 * s.of[k] + 5])
+    }
+    r.note(p.pid, n, t0)
+    for q in p.ops { r.note(r.pids[q], n, r.now()) }
+    g.taken += n
+    w.books.morsels += 1
+    w.books.places += k
+    w.books.took += n
+    w.books.read += n
+    w.sends(.None, n)
+    w.books.steps[1] += n
+    true
+}
+
+/// Sums for a handful of groups. Four places a group take turns, so that no addition waits for the one before.
+@overflow(wrap)
+/// Adds a chunk whose rows are all of one group, as they are when that comes from the constant side of a join: the sum stays at hand
+/// instead of being stored and loaded for each row. False if that is not so, and nothing was done.
+fn Agg.alone(mut st: Agg, x: Col, g: [u32], n: u64) -> bool {
+    if n < 64 || !one_group(g[0..n]) { return false }
+    let p = x.ty.phys()
+    let float = st.k == .SumF || st.k == .AvgF
+    let best = (st.k == .Min || st.k == .Max) && st.fixed() && (p == .I || p == .F)
+    if x.konst && !best || !float && !best && !((st.k == .Sum || st.k == .Avg) && x.narrow()) { return false }
+    let k = g[0].to_u64()
+    if x.konst {
+        // Once is as good as many times.
+        let one = x.take([0])
+        one.konst = false
+        st.best(one, [g[0]], 1)
+        return true
+    }
+    let there = n.to_i64()
+    if x.ok.len() > 0 {
+        there = 0
+        for o in x.ok[0..n] { there += o.to_i64() }
+        if there == 0 { return true }
+    }
+    let nulls = there < n.to_i64()
+    if float {
+        // Row after row, since another order can change the last digits.
+        let s = st.f[k]
+        let xs = x.f[0..n]
+        if nulls {
+            let ok = x.ok[0..n]
+            for i in 0..n { s += if ok[i] != 0 { xs[i] } else { 0.0 } }
+        } else { for v in xs { s += v } }
+        st.f[k] = s
+        st.cnt[k] += there
+        return true
+    }
+    if best {
+        let max = st.k == .Max
+        if p == .I {
+            let b = least_or_most(x.i[0..n], if nulls { x.ok[0..n] } else { x.ok[0..0] }, max)
+            if st.cnt[k] == 0 || (if max { b > st.i[k] } else { b < st.i[k] }) { st.i[k] = b }
+            st.cnt[k] = 1
+            return true
+        }
+        let some = st.cnt[k] != 0
+        let b = st.f[k]
+        for i in 0..n { if (!nulls || x.ok[i] != 0) && (!some || cmp_f(x.f[i], b) == (if max { Ordering.Greater } else { Ordering.Less })) {
+            b = x.f[i]
+            some = true
+        } }
+        st.f[k] = b
+        st.cnt[k] = 1
+        return true
+    }
+    let xs = x.i[0..n]
+    let (lo, hi) = mm(xs)
+    let most = lo.to_f64().abs().max(hi.to_f64()) * n.to_f64()
+    if most > 9.0e18 { return false }
+    if !st.wide {
+        st.bound += most
+        if st.bound > 9.0e18 { st.widen() }
+    }
+    let s = if nulls { sum_there(xs, x.ok[0..n]) } else { sum_all(xs) }
+    if st.wide { st.add_wide(k, I128.of(s)) } else { st.i[k] += s }
+    st.cnt[k] += there
+    true
+}
+/// Whether all rows belong to the group of the first one.
+fn one_group(g: [u32]) -> bool {
+    let k = g[0]
+    if k != g[g.len - 1] || k != g[g.len / 2] { return false }
+    let other: u32 = 0
+    for x in g { other = other | (x ^ k) }
+    other == 0
+}
+@overflow(wrap)
+fn sum_there(xs: [i64], ok: [u8]) -> i64 {
+    let s: i64 = 0
+    for i in 0..xs.len { s = s + (xs[i] & (0 - ok[i].to_i64())) }
+    s
+}
+@overflow(wrap)
+fn sum_all(xs: [i64]) -> i64 {
+    let s: i64 = 0
+    for x in xs { s = s + x }
+    s
+}
+/// Of the values that are there, of which there is one at least. Without `ok` that is all of them.
+fn least_or_most(xs: [i64], ok: [u8], max: bool) -> i64 {
+    let none = if max { std.i64.MIN } else { std.i64.MAX }
+    let b = none
+    if ok.len == 0 {
+        if max { for x in xs { b = if x > b { x } else { b } } } else { for x in xs { b = if x < b { x } else { b } } }
+        return b
+    }
+    for i in 0..xs.len {
+        let v = if ok[i] != 0 { xs[i] } else { none }
+        b = if (if max { v > b } else { v < b }) { v } else { b }
+    }
+    b
+}
+fn Agg.few(mut st: Agg, x: Col, g: [u32], n: u64) -> bool {
+    if x.konst || st.n > 1024 || n < 8 * st.n || (st.k != .Sum && st.k != .Avg && st.k != .AvgT) || !x.narrow() { return false }
+    let xs = x.i[0..n]
+    let (lo, hi) = mm(xs)
+    let most = lo.to_f64().abs().max(hi.to_f64()) * n.to_f64()
+    if most > 9.0e18 { return false }
+    if !st.wide {
+        st.bound += most
+        if st.bound > 9.0e18 { st.widen() }
+    }
+    let sums: Vec<i64> = Vec.filled(st.n * 8, 0)
+    {
+        let to = sums.slice_mut(0, st.n * 8)
+        let gs = g[0..n]
+        if x.has_nulls() {
+            let ok = x.ok[0..n]
+            for i in 0..n {
+                let k = gs[i].to_u64() * 8 + (i & 3) * 2
+                let o = ok[i].to_i64()
+                to[k] = to[k] + (xs[i] & (0 - o))
+                to[k + 1] = to[k + 1] + o
+            }
+        } else { for i in 0..n {
+            let k = gs[i].to_u64() * 8 + (i & 3) * 2
+            to[k] = to[k] + xs[i]
+            to[k + 1] = to[k + 1] + 1
+        } }
+    }
+    for k in 0..st.n {
+        let s = sums[8 * k] + sums[8 * k + 2] + sums[8 * k + 4] + sums[8 * k + 6]
+        let m = sums[8 * k + 1] + sums[8 * k + 3] + sums[8 * k + 5] + sums[8 * k + 7]
+        if m == 0 { continue }
+        if st.wide { st.add_wide(k, I128.of(s)) } else { st.i[k] += s }
+        st.cnt[k] += m
+    }
+    true
+}

@@ -1,0 +1,731 @@
+/// RE2's reading of a regular expression, which is DuckDB's, for Blood's engine: every character and class is written so
+/// that it can be read in one way only, and a mistake is refused in RE2's words.
+namespace monodons
+
+/// A set of characters: those of ASCII one by one, all others together.
+@derive(Copy)
+struct Chars { a: u64 = 0, b: u64 = 0, more: bool = false }
+fn Chars.with(x: Chars, y: Chars) -> Chars { Chars { a: x.a | y.a, b: x.b | y.b, more: x.more || y.more } }
+fn Chars.meets(x: Chars, y: Chars) -> bool { x.a & y.a != 0 || x.b & y.b != 0 || (x.more && y.more) }
+fn rune_set(rs: Vec<(u32, u32)>, fold: bool) -> Chars {
+    let x = Chars {}
+    for (lo, hi) in rs {
+        if hi >= 128 { x.more = true }
+        let c = lo
+        while c <= hi && c < 128 {
+            let low = c | 32
+            if fold && (low == 's' || low == 'k') { x.more = true }
+            for d in if fold && low >= 97 && low <= 122 { [low, low - 32] } else { [c, c] } { if d < 64 { x.a |= 1u64 << d.to_u64() } else { x.b |= 1u64 << (d - 64).to_u64() } }
+            c += 1
+        }
+    }
+    x
+}
+/// What a part of a pattern can start with, what may still go on where it could also end, and whether it can match nothing.
+/// As long as the next character always decides between ways, the first way to match is the longest.
+@derive(Copy)
+struct Way { first: Chars = Chars {}, tail: Chars = Chars {}, null: bool = true }
+
+/// An open group, or the whole pattern: what to go back to once it closes, and what it can match so far.
+struct ReOpen {
+    fold: bool, multi: bool, dot: bool, swap: bool
+    /// Where it starts in the output.
+    from: u64
+    /// How often the deepest thing in it is repeated.
+    reps: u64 = 1
+    /// How many parts of different length the pattern had before it.
+    vary: u64
+    /// The alternatives before the current one, while each is plain text.
+    alts: Vec<Vec<u32>> = []
+    now: Vec<u32> = []
+    plain: bool = true
+    /// Whether every alternative is one character, and how many the current one has.
+    ones: bool = true
+    len: u64 = 0
+    /// Whether the last thing in it is the end of the text.
+    ends: bool = false
+    /// The current alternative up to its last part, that part, and the alternatives before.
+    way: Way = Way {}
+    piece: Way = Way {}
+    ways: Option<Way> = .None
+    /// Where its bracket stands in the output.
+    begin: u64 = 0
+}
+
+struct Re2 {
+    s: Vec<u8>
+    at: u64 = 0
+    out: Vec<u8> = []
+    open: Vec<ReOpen> = []
+    groups: u64 = 0
+    /// Whether it needs Unicode's tables rather than ASCII's.
+    wide: bool = false
+    folds: bool = false
+    marks: bool = false
+    vary: u64 = 0
+    /// Whether the first way to match may be shorter than the longest one, by the shape of the pattern and by what its parts
+    /// start with. Both have to say so.
+    loose: bool = false
+    clash: bool = false
+}
+const RUNE_MAX: u32 = 0x10FFFF
+
+fn Re2.bad(r: Re2, why: str, lo: u64, hi: u64) -> Err { rx_err("$why: ${std.text.from_utf8_lossy(r.s[lo..hi])}") }
+fn Re2.peek(r: Re2, k: u64) -> u8 { if r.at + k < r.s.len() { r.s[r.at + k] } else { 0 } }
+fn Re2.left(r: Re2) -> u64 { r.s.len() - r.at }
+/// Takes the next character.
+fn Re2.rune(mut r: Re2) -> u32 {
+    let (c, n) = first_char(r.s[r.at..r.s.len()])
+    r.at += n
+    c
+}
+fn Re2.top(mut r: Re2) -> u64 { r.open.len() - 1 }
+
+fn push_rune(mut out: Vec<u8>, c: u32) {
+    if c < 128 {
+        let b = c.to_u8()
+        if dig(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ' ' || b == ',' || b == ':' || b == '/' || b == '@' {
+            out.push(b)
+            return
+        }
+    } else if c < 0xD800 || c > 0xDFFF {
+        let _ = out.push_scalar(c)
+        return
+    }
+    out.push_str("\\x{")
+    let started = false
+    for k in 0..6u32 {
+        let d = ((c >> (20 - k * 4)) & 15).to_u8()
+        if d == 0 && !started && k < 5 { continue }
+        started = true
+        out.push(if d < 10 { '0' + d } else { 'A' + (d - 10) })
+    }
+    out.push('}')
+}
+/// Puts ranges in order and joins those that meet.
+fn tidy(mut rs: Vec<(u32, u32)>) {
+    std.slice.sort_by(mut rs, { a, b => cmp_i(a.0.to_i64(), b.0.to_i64()) })
+    let out: Vec<(u32, u32)> = []
+    for (a, b) in rs {
+        let n = out.len()
+        if n > 0 && a <= out[n - 1].1 + 1 { if b > out[n - 1].1 { out[n - 1].1 = b } } else { out.push((a, b)) }
+    }
+    rs = move out
+}
+/// All characters outside the ranges.
+fn others(rs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let s = rs.clone()
+    tidy(mut s)
+    let out: Vec<(u32, u32)> = []
+    let next: u32 = 0
+    for (a, b) in s {
+        if a > next { out.push((next, a - 1)) }
+        next = b + 1
+    }
+    if next <= RUNE_MAX { out.push((next, RUNE_MAX)) }
+    out
+}
+fn perl_class(c: u8) -> Option<Vec<(u32, u32)>> {
+    let rs: Vec<(u32, u32)> = match c {
+        'd' | 'D' => [(48, 57)],
+        's' | 'S' => [(9, 10), (12, 13), (32, 32)],
+        'w' | 'W' => [(48, 57), (65, 90), (95, 95), (97, 122)],
+        _ => return .None,
+    }
+    .Some(if c < 'a' { others(rs) } else { rs })
+}
+fn posix_class(name: str) -> Option<Vec<(u32, u32)>> {
+    let rs: Vec<(u32, u32)> = match name {
+        "alnum" => [(48, 57), (65, 90), (97, 122)],
+        "alpha" => [(65, 90), (97, 122)],
+        "ascii" => [(0, 127)],
+        "blank" => [(9, 9), (32, 32)],
+        "cntrl" => [(0, 31), (127, 127)],
+        "digit" => [(48, 57)],
+        "graph" => [(33, 126)],
+        "lower" => [(97, 122)],
+        "print" => [(32, 126)],
+        "punct" => [(33, 47), (58, 64), (91, 96), (123, 126)],
+        "space" => [(9, 13), (32, 32)],
+        "upper" => [(65, 90)],
+        "word" => [(48, 57), (65, 90), (95, 95), (97, 122)],
+        "xdigit" => [(48, 57), (65, 70), (97, 102)],
+        _ => return .None,
+    }
+    .Some(rs)
+}
+fn push_ranges(mut out: Vec<u8>, rs: Vec<(u32, u32)>) {
+    for (a, b) in rs {
+        push_rune(mut out, a)
+        if b == a { continue }
+        out.push('-')
+        push_rune(mut out, b)
+    }
+}
+
+fn is_octal(b: u8) -> bool { b >= '0' && b <= '7' }
+/// Reads an escape, whose backslash is next, as one character.
+fn Re2.escape(mut r: Re2) -> u32 fails { Err } {
+    let from = r.at
+    r.at += 1
+    if r.left() == 0 { fail rx_err("trailing \\") }
+    let c = r.rune()
+    if c >= 128 { fail r.bad("invalid escape sequence", from, r.at) }
+    let b = c.to_u8()
+    if !dig(b) && !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') { return c }
+    match b {
+        'n' => return 10,
+        'r' => return 13,
+        't' => return 9,
+        'a' => return 7,
+        'f' => return 12,
+        'v' => return 11,
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            if b == '0' || is_octal(r.peek(0)) {
+                let v = c - 48
+                for _ in 0..2 { if is_octal(r.peek(0)) { v = v * 8 + (r.rune() - 48) } }
+                return v
+            }
+        }
+        'x' => {
+            if r.left() > 0 && r.peek(0) == '{' {
+                r.at += 1
+                let v: u32 = 0
+                let n: u64 = 0
+                while hex1(r.peek(0)) >= 0 && r.left() > 0 {
+                    v = v * 16 + hex1(r.peek(0)).to_u32()
+                    r.at += 1
+                    n += 1
+                    if v > RUNE_MAX { fail r.bad("invalid escape sequence", from, r.at) }
+                }
+                let last = if r.left() > 0 { r.rune() } else { 0 }
+                if last == 125 && n > 0 { return v }
+            } else if r.left() > 0 {
+                let a = r.rune()
+                if r.left() > 0 {
+                    let b = r.rune()
+                    if a < 128 && b < 128 && hex1(a.to_u8()) >= 0 && hex1(b.to_u8()) >= 0 { return hex1(a.to_u8()).to_u32() * 16 + hex1(b.to_u8()).to_u32() }
+                }
+            }
+        }
+        _ => {}
+    }
+    fail r.bad("invalid escape sequence", from, r.at)
+}
+
+/// The properties RE2 has: categories, then scripts. Blood knows more, and other spellings.
+const PROPERTIES: str = " C Cc Cf Co Cs L Ll Lm Lo Lt Lu M Mc Me Mn N Nd Nl No P Pc Pd Pe Pf Pi Po Ps S Sc Sk Sm So Z Zl Zp Zs Any Adlam Ahom Anatolian_Hieroglyphs Arabic Armenian Avestan Balinese Bamum Bassa_Vah Batak Bengali Bhaiksuki Bopomofo Brahmi Braille Buginese Buhid Canadian_Aboriginal Carian Caucasian_Albanian Chakma Cham Cherokee Chorasmian Common Coptic Cuneiform Cypriot Cypro_Minoan Cyrillic Deseret Devanagari Dives_Akuru Dogra Duployan Egyptian_Hieroglyphs Elbasan Elymaic Ethiopic Georgian Glagolitic Gothic Grantha Greek Gujarati Gunjala_Gondi Gurmukhi Han Hangul Hanifi_Rohingya Hanunoo Hatran Hebrew Hiragana Imperial_Aramaic Inherited Inscriptional_Pahlavi Inscriptional_Parthian Javanese Kaithi Kannada Katakana Kawi Kayah_Li Kharoshthi Khitan_Small_Script Khmer Khojki Khudawadi Lao Latin Lepcha Limbu Linear_A Linear_B Lisu Lycian Lydian Mahajani Makasar Malayalam Mandaic Manichaean Marchen Masaram_Gondi Medefaidrin Meetei_Mayek Mende_Kikakui Meroitic_Cursive Meroitic_Hieroglyphs Miao Modi Mongolian Mro Multani Myanmar Nabataean Nag_Mundari Nandinagari New_Tai_Lue Newa Nko Nushu Nyiakeng_Puachue_Hmong Ogham Ol_Chiki Old_Hungarian Old_Italic Old_North_Arabian Old_Permic Old_Persian Old_Sogdian Old_South_Arabian Old_Turkic Old_Uyghur Oriya Osage Osmanya Pahawh_Hmong Palmyrene Pau_Cin_Hau Phags_Pa Phoenician Psalter_Pahlavi Rejang Runic Samaritan Saurashtra Sharada Shavian Siddham SignWriting Sinhala Sogdian Sora_Sompeng Soyombo Sundanese Syloti_Nagri Syriac Tagalog Tagbanwa Tai_Le Tai_Tham Tai_Viet Takri Tamil Tangsa Tangut Telugu Thaana Thai Tibetan Tifinagh Tirhuta Toto Ugaritic Vai Vithkuqi Wancho Warang_Citi Yezidi Yi Zanabazar_Square "
+/// `C` without what Unicode has not given out, which only Blood counts there, and without halves of characters, which no text has.
+const UNSEEN: [(u32, u32); 26] = [(0, 0x1F), (0x7F, 0x9F), (0xAD, 0xAD), (0x600, 0x605), (0x61C, 0x61C), (0x6DD, 0x6DD), (0x70F, 0x70F), (0x890, 0x891), (0x8E2, 0x8E2), (0x180E, 0x180E), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F), (0xE000, 0xF8FF), (0xFEFF, 0xFEFF), (0xFFF9, 0xFFFB), (0x110BD, 0x110BD), (0x110CD, 0x110CD), (0x13430, 0x1343F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0001, 0xE0001), (0xE0020, 0xE007F), (0xF0000, 0xFFFFD), (0x100000, 0x10FFFD)]
+fn is_property(name: str) -> bool { !name.contains(" ") && PROPERTIES.contains(" $name ") }
+/// Reads `\p{…}`, `\pL` or their negations, and gives it in Blood's writing.
+fn Re2.property(mut r: Re2) -> str fails { Err } {
+    let from = r.at
+    let not = r.peek(1) == 'P'
+    r.at += 2
+    if r.left() == 0 { fail r.bad("invalid character class range", from, r.at) }
+    let a = r.at
+    let name: str = ""
+    if r.rune() == 123 {
+        while r.left() > 0 && r.peek(0) != '}' { r.at += 1 }
+        if r.left() == 0 { fail r.bad("invalid character class range", from, r.at) }
+        name = std.text.from_utf8_lossy(r.s[a + 1..r.at])
+        r.at += 1
+    } else { name = std.text.from_utf8_lossy(r.s[a..r.at]) }
+    if name.starts_with("^") {
+        let rest: str = name[1..name.len()]
+        name = rest.clone()
+        not = !not
+    }
+    if name == "Any" { return if not { "" } else { "\\x{0}-\\x{10FFFF}" } }
+    if name == "Cs" { return if not { "\\x{0}-\\x{10FFFF}" } else { "" } }
+    if name == "C" {
+        r.wide = true
+        let t: Vec<u8> = []
+        let rs: Vec<(u32, u32)> = []
+        for x in UNSEEN { rs.push(x) }
+        if not { rs.push((0xD800, 0xDFFF)) }
+        push_ranges(mut t, if not { others(rs) } else { move rs })
+        return std.text.from_utf8_lossy(t)
+    }
+    let ok = name.len() > 0 && is_property(name)
+    let nb: [u8] = name
+    for b in nb { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_') { ok = false } }
+    if !ok { fail r.bad("invalid character class range", from, r.at) }
+    r.wide = true
+    if not { "\\P{$name}" } else { "\\p{$name}" }
+}
+
+/// One character of a class.
+fn Re2.member(mut r: Re2, from: u64) -> u32 fails { Err } {
+    if r.left() == 0 { fail r.bad("missing ]", from, r.s.len()) }
+    if r.peek(0) == '\\' { r.escape()? } else { r.rune() }
+}
+/// Reads `[…]`.
+fn Re2.class(mut r: Re2) -> Chars fails { Err } {
+    let from = r.at
+    r.at += 1
+    let not = r.left() > 0 && r.peek(0) == '^'
+    if not { r.at += 1 }
+    let rs: Vec<(u32, u32)> = []
+    let more: str = ""
+    let first = true
+    while r.left() > 0 && (r.peek(0) != ']' || first) {
+        first = false
+        if r.peek(0) == '[' && r.peek(1) == ':' {
+            let e = r.at + 2
+            while e + 1 < r.s.len() && !(r.s[e] == ':' && r.s[e + 1] == ']') { e += 1 }
+            if e + 1 < r.s.len() {
+                let flip = r.peek(2) == '^'
+                let name = std.text.from_utf8_lossy(r.s[r.at + (if flip { 3 } else { 2 })..e])
+                let .Some(c) = posix_class(name) else { fail r.bad("invalid character class range", r.at, e + 2) }
+                for x in if flip { others(c) } else { c.clone() } { rs.push(x) }
+                r.at = e + 2
+                continue
+            }
+        }
+        if r.peek(0) == '\\' && r.left() > 1 {
+            if r.peek(1) == 'p' || r.peek(1) == 'P' {
+                more.push(r.property()?)
+                continue
+            }
+            if perl_class(r.peek(1)) is .Some(c) {
+                for x in c { rs.push(x) }
+                r.at += 2
+                continue
+            }
+        }
+        let a = r.at
+        let lo = r.member(from)?
+        let hi = lo
+        if r.left() > 1 && r.peek(0) == '-' && r.peek(1) != ']' {
+            r.at += 1
+            hi = r.member(from)?
+            if hi < lo { fail r.bad("invalid character class range", a, r.at) }
+        }
+        rs.push((lo, hi))
+    }
+    if r.left() == 0 { fail r.bad("missing ]", from, r.s.len()) }
+    r.at += 1
+    tidy(mut rs)
+    for (_, b) in rs { if b >= 128 && b != RUNE_MAX { r.marks = true } }
+    // A class of nothing, as `\P{Any}` is, says that it takes no character at all, for an empty one cannot be written.
+    let none = rs.len() == 0 && more.len() == 0
+    r.out.push('[')
+    if not != none { r.out.push('^') }
+    if none { r.out.push_str("\\x{0}-\\x{10FFFF}") } else { push_ranges(mut r.out, rs) }
+    r.out.push_str(more)
+    r.out.push(']')
+    if more.len() > 0 { return rune_set([(0, RUNE_MAX)], false) }
+    let some = rune_set(rs, r.open[r.top()].fold)
+    if !not { return some }
+    let rest = Chars { a: some.a ^ std.u64.MAX, b: some.b ^ std.u64.MAX, more: true }
+    rest
+}
+
+/// Joins the last part to the alternative it ends.
+fn Re2.settle(mut r: Re2) {
+    let k = r.top()
+    let a = r.open[k].way
+    let b = r.open[k].piece
+    if a.tail.meets(b.first) { r.clash = true }
+    r.open[k].way = Way { first: if a.null { a.first.with(b.first) } else { a.first }, tail: if b.null { a.tail.with(b.tail) } else { b.tail }, null: a.null && b.null }
+    r.open[k].piece = Way {}
+}
+/// Notes how often the last part comes.
+fn Re2.repeat(mut r: Re2, lo: i64, hi: i64) {
+    let k = r.top()
+    let x = r.open[k].piece
+    if hi == 0 {
+        r.open[k].piece = Way {}
+        return
+    }
+    if hi != 1 && (x.null || x.tail.meets(x.first)) { r.clash = true }
+    if lo != hi { x.tail = x.tail.with(x.first) }
+    if lo == 0 { x.null = true }
+    r.open[k].piece = x
+}
+/// Notes a part that is one character long.
+fn Re2.one(mut r: Re2, c: Option<u32>, set: Chars) {
+    let k = r.top()
+    r.settle()
+    r.open[k].piece = Way { first: set, null: false }
+    r.open[k].ends = false
+    r.open[k].len += 1
+    match c {
+        .Some(x) => { r.open[k].now.push(x) }
+        .None => { r.open[k].plain = false }
+    }
+}
+/// Notes a place in the text, such as `^`.
+fn Re2.place(mut r: Re2, ends: bool) {
+    let k = r.top()
+    r.settle()
+    r.open[k].plain = false
+    r.open[k].ones = false
+    r.open[k].ends = ends
+    if r.vary > 0 && !ends { r.loose = true }
+}
+/// Notes that an alternative is over.
+fn Re2.next_way(mut r: Re2) {
+    let k = r.top()
+    r.settle()
+    let b = r.open[k].way
+    if r.open[k].ways is .Some(a) {
+        // One that can match nothing comes before others that would match something.
+        if a.null || a.first.meets(b.first) { r.clash = true }
+        b = Way { first: a.first.with(b.first), tail: a.tail.with(b.tail), null: b.null }
+    }
+    r.open[k].ways = .Some(b)
+    r.open[k].way = Way {}
+    if r.open[k].len != 1 { r.open[k].ones = false }
+    let t = std.mem.take(mut r.open[k].now)
+    r.open[k].alts.push(move t)
+    r.open[k].len = 0
+}
+/// Whether two characters are the same, or may be when case does not matter.
+fn same_rune(a: u32, b: u32, fold: bool) -> bool { a == b || (fold && (a >= 128 || b >= 128 || (a | 32) == (b | 32))) }
+/// Whether the alternatives of a group, all noted, may match at one place with different lengths.
+fn ReOpen.unsure(g: ReOpen) -> bool {
+    if g.alts.len() < 2 || g.ones { return false }
+    if !g.plain || g.vary > 0 { return true }
+    for i in 0..g.alts.len() { for j in 0..g.alts.len() {
+        if i == j || g.alts[i].len() > g.alts[j].len() { continue }
+        let begins = true
+        for k in 0..g.alts[i].len() { if !same_rune(g.alts[i][k], g.alts[j][k], g.fold) { begins = false } }
+        if begins { return true }
+    } }
+    false
+}
+
+fn times10(v: i64, d: u8) -> i64 { if v > 100000 { v } else { v * 10 + (d - '0').to_i64() } }
+/// `{2}`, `{2,}` or `{2,3}`, whose brace is next, if it is one: the least, the most or -1, and where it ends.
+fn Re2.bounds(r: Re2) -> Option<(i64, i64, u64)> {
+    let i = r.at + 1
+    let s: [u8] = r.s
+    let lo: i64 = 0
+    let n: u64 = 0
+    while i < s.len && dig(s[i]) {
+        if n == 1 && lo == 0 { return .None }
+        lo = times10(lo, s[i])
+        i += 1
+        n += 1
+    }
+    if n == 0 || i >= s.len { return .None }
+    let hi = lo
+    if s[i] == ',' {
+        i += 1
+        hi = -1
+        if i < s.len && s[i] != '}' {
+            hi = 0
+            n = 0
+            while i < s.len && dig(s[i]) {
+                if n == 1 && hi == 0 { return .None }
+                hi = times10(hi, s[i])
+                i += 1
+                n += 1
+            }
+            if n == 0 { return .None }
+        }
+    }
+    if i >= s.len || s[i] != '}' { return .None }
+    .Some((lo, hi, i + 1))
+}
+
+/// Whether only letters, marks, digits and signs like `_` are in a group's name, as far as it is not ASCII.
+fn names_group(s: [u8]) -> bool {
+    if s.find_index({ b => b >= 128 }) is .None { return true }
+    try { regex.Matcher.compile("^[\\p{L}\\p{Mn}\\p{Mc}\\p{Nd}\\p{Nl}\\p{Pc}]+$$", regex.CompileOptions { budget: .Runtime })?.is_match_bytes_at(s, 0) } catch { _ => true }
+}
+/// Reads `(?…`: flags, or a group that has flags or a name. Gives whether it opened a group.
+fn Re2.perl_group(mut r: Re2) -> bool fails { Err } {
+    let from = r.at
+    if r.peek(2) == 'P' && r.peek(3) == '<' {
+        let e = r.at + 4
+        while e < r.s.len() && r.s[e] != '>' { e += 1 }
+        if e == r.s.len() { fail r.bad("invalid named capture group", from, e) }
+        let ok = e > r.at + 4
+        for b in r.s[r.at + 4..e] { if !(dig(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128) { ok = false } }
+        if !ok || !names_group(r.s[r.at + 4..e]) { fail r.bad("invalid named capture group", from, e + 1) }
+        r.at = e + 1
+        r.groups += 1
+        r.out.push('(')
+        return true
+    }
+    r.at += 2
+    let k = r.top()
+    let (fold, multi, dot, swap) = (r.open[k].fold, r.open[k].multi, r.open[k].dot, r.open[k].swap)
+    let not = false
+    let any = false
+    loop {
+        if r.left() == 0 { fail r.bad("invalid perl operator", from, r.at) }
+        let c = r.rune()
+        match c {
+            105 => { any = true; fold = !not }
+            109 => { any = true; multi = !not }
+            115 => { any = true; dot = !not }
+            85 => { any = true; swap = !not }
+            45 => {
+                if not { fail r.bad("invalid perl operator", from, r.at) }
+                not = true
+                any = false
+            }
+            41 | 58 => {
+                if not && !any { fail r.bad("invalid perl operator", from, r.at) }
+                // The engine reads the same flags, but for `U`, which is worked out here.
+                let on: str = ""
+                let off: str = ""
+                for (f, was, now) in [("i", r.open[k].fold, fold), ("m", r.open[k].multi, multi), ("s", r.open[k].dot, dot)] { if was != now { if now { on.push(f) } else { off.push(f) } } }
+                if fold { r.folds = true }
+                let t = if off.len() > 0 { "$on-$off" } else { on.clone() }
+                if c == 58 {
+                    r.out.push_str("(?$t:")
+                    r.open_group(fold, multi, dot, swap)
+                    return true
+                }
+                if t.len() > 0 { r.out.push_str("(?$t)") }
+                r.open[k].fold = fold
+                r.open[k].multi = multi
+                r.open[k].dot = dot
+                r.open[k].swap = swap
+                return false
+            }
+            _ => fail r.bad("invalid perl operator", from, r.at),
+        }
+    }
+}
+fn Re2.open_group(mut r: Re2, fold: bool, multi: bool, dot: bool, swap: bool, begin: u64 = 0) {
+    r.open.push(ReOpen { fold, multi, dot, swap, from: r.out.len(), vary: r.vary, begin })
+}
+
+/// What a pattern became.
+/// `long` stands beside a pattern without case that ASCII's tables read, where the text is ASCII too: `s` and `k` have a third form each.
+struct Reading { text: str, wide: bool, long: Option<str> = .None, groups: u64, loose: bool }
+
+/// Reads a pattern. `lit` takes it as plain text.
+fn re2(pattern: str, fold: bool, dot: bool, lit: bool) -> Reading fails { Err } {
+    let p: [u8] = pattern
+    let r = Re2 { s: p.to_vec(), folds: fold }
+    r.open_group(fold, false, dot, false)
+    // What the last thing read was: 0 nothing that can be repeated, 1 one character, 2 a place, 3 a group.
+    let last: u64 = 0
+    let reps: u64 = 1
+    // Where the last thing ends in the output. Flags may follow it.
+    let end: u64 = 0
+    // Where the repetition before began, if the last thing was one.
+    let unary: i64 = -1
+    // Where the last thing begins in the output, and whether it is repeated already. Flags after a repetition allow another.
+    let begin: u64 = 0
+    let again = false
+    while r.left() > 0 {
+        let k = r.top()
+        let c = r.peek(0)
+        let was = unary
+        unary = -1
+        if !(c == '(' && r.peek(1) == '?') && c != '*' && c != '+' && c != '?' && c != '{' {
+            end = 0
+            begin = r.out.len()
+            again = false
+        }
+        if lit {
+            let x = r.rune()
+            push_rune(mut r.out, x)
+            if x >= 128 { r.marks = true }
+            r.one(.Some(x), rune_set([(x, x)], fold))
+            continue
+        }
+        match c {
+            '(' => {
+                let g = r.open[k].clone()
+                let start = r.out.len()
+                r.open[k].plain = false
+                if r.peek(1) == '?' {
+                    let n = r.open.len()
+                    if end == 0 { end = r.out.len() }
+                    if r.perl_group()? { if r.open.len() == n { r.open_group(g.fold, g.multi, g.dot, g.swap) } } else { continue }
+                } else {
+                    r.at += 1
+                    r.groups += 1
+                    r.out.push('(')
+                    r.open_group(g.fold, g.multi, g.dot, g.swap)
+                }
+                let t = r.top()
+                r.open[t].begin = start
+                last = 0
+                reps = 1
+                end = 0
+            }
+            ')' => {
+                if r.open.len() < 2 { fail r.bad("unexpected )", 0, r.s.len()) }
+                r.at += 1
+                r.next_way()
+                let .Some(g) = r.open.try_pop() else { break }
+                if g.unsure() { r.loose = true }
+                r.out.push(')')
+                begin = g.begin
+                reps = g.reps
+                last = if g.ones && g.alts.len() > 0 { 1 } else { 3 }
+                let t = r.top()
+                r.settle()
+                let whole = if g.ways is .Some(x) { x.clone() } else { Way {} }
+                if whole.null { whole.tail = whole.tail.with(whole.first) }
+                r.open[t].piece = whole
+                r.open[t].len += 1
+                r.open[t].plain = false
+                r.open[t].reps = r.open[t].reps.max_with(reps)
+                if last == 3 { r.open[t].ones = false }
+                r.open[t].ends = false
+            }
+            '|' => {
+                r.at += 1
+                r.next_way()
+                r.out.push('|')
+                last = 0
+                reps = 1
+            }
+            '^' | '$' => {
+                r.at += 1
+                r.out.push(c)
+                r.place(c == '$' && !r.open[k].multi)
+                last = 2
+                reps = 1
+            }
+            '.' => {
+                r.at += 1
+                r.out.push('.')
+                r.one(.None, rune_set(if r.open[k].dot { [(0, RUNE_MAX)] } else { others([(10, 10)]) }, false))
+                last = 1
+                reps = 1
+            }
+            '[' => {
+                let set = r.class()?
+                r.one(.None, set)
+                last = 1
+                reps = 1
+            }
+            '*' | '+' | '?' | '{' => {
+                let from = r.at
+                let (lo, hi, to) = if c == '*' { (0i64, -1i64, r.at + 1) } else if c == '+' { (1i64, -1i64, r.at + 1) } else if c == '?' { (0i64, 1i64, r.at + 1) } else {
+                    match r.bounds() {
+                        .Some(b) => b,
+                        .None => {
+                            r.at += 1
+                            end = 0
+                            begin = r.out.len()
+                            again = false
+                            push_rune(mut r.out, 123)
+                            r.one(.Some(123), rune_set([(123, 123)], false))
+                            last = 1
+                            reps = 1
+                            continue
+                        }
+                    }
+                }
+                r.at = to
+                let lazy = r.left() > 0 && r.peek(0) == '?'
+                if lazy { r.at += 1 }
+                if was >= 0 { fail r.bad("bad repetition operator", was.to_u64(), r.at) }
+                if c == '{' && ((hi >= 0 && hi < lo) || lo > 1000 || hi > 1000) { fail r.bad("invalid repetition size", from, r.at) }
+                if last == 0 { fail r.bad("no argument for repetition operator", from, r.at) }
+                if c == '{' && (lo > 1 || hi > 1) {
+                    reps *= (if hi < 0 { lo } else { hi }).to_u64().max_with(1)
+                    if reps > 1000 { fail r.bad("invalid repetition size", from, r.at) }
+                    r.open[k].reps = r.open[k].reps.max_with(reps)
+                }
+                let flags = if end > 0 { r.out[end..r.out.len()].to_vec() } else { [] }
+                r.out.truncate(r.out.len() - flags.len())
+                if again {
+                    let part = r.out[begin..r.out.len()].to_vec()
+                    r.out.truncate(begin)
+                    r.out.push_str("(?:")
+                    r.out.push_bytes(part)
+                    r.out.push(')')
+                }
+                again = true
+                r.out.push_bytes(r.s[from..to])
+                if lazy != r.open[k].swap { r.out.push('?') }
+                // The flags stay behind whatever repeats this next.
+                end = if flags.len() > 0 { r.out.len() } else { 0 }
+                r.out.push_bytes(flags)
+                r.open[k].plain = false
+                r.open[k].ones = false
+                r.open[k].ends = false
+                if last == 3 { r.loose = true }
+                r.repeat(lo, hi)
+                if lo != hi { r.vary += 1 }
+                unary = from.to_i64()
+            }
+            '\\' => {
+                let d = r.peek(1)
+                reps = 1
+                last = 1
+                if d == 'b' || d == 'B' {
+                    r.at += 2
+                    r.out.push_str(if d == 'b' { "\\b" } else { "\\B" })
+                    r.place(false)
+                    last = 2
+                } else if d == 'A' || d == 'z' {
+                    r.at += 2
+                    r.out.push_str(if d == 'A' { "\\A" } else { "\\z" })
+                    r.place(d == 'z')
+                    last = 2
+                } else if d == 'C' {
+                    r.at += 2
+                    r.out.push_str("(?s-u:.)")
+                    r.one(.None, rune_set([(0, RUNE_MAX)], false))
+                } else if d == 'Q' {
+                    r.at += 2
+                    last = 0
+                    while r.left() > 0 {
+                        if r.peek(0) == '\\' && r.peek(1) == 'E' {
+                            r.at += 2
+                            break
+                        }
+                        let x = r.rune()
+                        push_rune(mut r.out, x)
+                        if x >= 128 { r.marks = true }
+                        r.one(.Some(x), rune_set([(x, x)], r.open[k].fold))
+                        last = 1
+                    }
+                } else if d == 'p' || d == 'P' {
+                    let t = r.property()?
+                    r.out.push('[')
+                    r.out.push_str(if t == "" { "^\\x{0}-\\x{10FFFF}" } else { t })
+                    r.out.push(']')
+                    r.one(.None, rune_set([(0, RUNE_MAX)], false))
+                } else if perl_class(d) is .Some(rs) {
+                    r.at += 2
+                    r.out.push('[')
+                    push_ranges(mut r.out, rs)
+                    r.out.push(']')
+                    r.one(.None, rune_set(rs, r.open[k].fold))
+                } else {
+                    let x = r.escape()?
+                    push_rune(mut r.out, x)
+                    if x >= 128 { r.marks = true }
+                    r.one(.Some(x), rune_set([(x, x)], r.open[k].fold))
+                }
+            }
+            _ => {
+                let x = r.rune()
+                push_rune(mut r.out, x)
+                if x >= 128 { r.marks = true }
+                r.one(.Some(x), rune_set([(x, x)], r.open[k].fold))
+                last = 1
+                reps = 1
+            }
+        }
+    }
+    if r.open.len() > 1 { fail r.bad("missing )", 0, r.s.len()) }
+    r.next_way()
+    let g = r.open[0].clone()
+    if g.unsure() { r.loose = true }
+    // Whatever ends with the text has one length only.
+    if g.ends && g.alts.len() == 1 { r.loose = false }
+    let text = std.text.from_utf8_lossy(r.out)
+    let wide = r.wide || (r.folds && r.marks)
+    // Words are those of ASCII whatever the tables. A backslash of the text itself is written as a number, so these are not it.
+    let far = if wide || r.folds { text.replace("\\b", "(?-u:\\b)").replace("\\B", "(?-u:\\B)") } else { "" }
+    let long: Option<str> = if r.folds && !wide { .Some(far.clone()) } else { .None }
+    Reading { text: if wide { far } else { text }, wide, long, groups: r.groups, loose: r.loose && r.clash }
+}

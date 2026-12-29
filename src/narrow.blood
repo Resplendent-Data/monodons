@@ -1,0 +1,497 @@
+namespace monodons
+
+// When one input of a join turns out small, its keys go down to the scans that feed the other inputs, so those read
+// only what can match.
+
+/// How many key values are worth passing along to any scan. A large one is worth more of them.
+const KEYS: u64 = 4096
+const MOST_KEYS: u64 = 1048576
+
+/// What a condition is `among` where it holds, so that conditions go down the way keys do.
+fn just_true() -> Col {
+    let c = Col.new(t_bool())
+    c.push_b(true)
+    c
+}
+fn only_true(vals: Col) -> bool { vals.ty.k == .Bool && vals.n == 1 && vals.is_ok(0) && vals.b[vals.at(0)] != 0 }
+/// Whether a row that a join filled up with nulls from column `from` to `to` has no such key.
+fn drops_gaps(key: Expr, vals: Col, from: u64, to: u64) -> bool { !vals.has_nulls() && strict_on(key, from, to) || only_true(vals) && rejects_nulls(key, from, to) }
+/// Whether `key` is one of `vals`, or null if one of those is.
+fn among(key: Expr, vals: Col) -> Expr {
+    if only_true(vals) { return key.clone() }
+    let null = vals.has_nulls()
+    let some: Vec<u32> = []
+    if null { for i in 0..vals.n { if vals.is_ok(i) { some.push(i.to_u32()) } } }
+    let none = typed(e_1("isnull", key.clone()), t_bool())
+    if null && some.len() == 0 { return none }
+    let set = e_const(if null { vals.take(some) } else { vals.clone() })
+    set.ty = key.ty.clone()
+    set.lit[0].ok = []
+    set.lit[0].konst = false
+    set.lit[0].ready_set()
+    let e = typed(e_2("in_set", key.clone(), move set), t_bool())
+    if null { typed(e_2("or", none, move e), t_bool()) } else { e }
+}
+/// Whether a condition only says what a join asks again. Where it fails, so may the join, but not for a row that is gone by then.
+fn of_keys(e: Expr) -> bool { e.k == .Func && (e.name == "in_set" || e.name == "or" && e.kids.len() == 2 && of_keys(e.kids[1])) }
+/// Drops rows of `p` whose `key` is not `among` `vals`, as far down as that can be tested. The step above still decides,
+/// so doing nothing is always right.
+fn keep_keys(mut p: Plan, key: Expr, vals: Col) {
+    let f = facts(key)
+    if f.refs.len() == 0 || f.volatile || f.sub || f.unnest || f.outers.len() > 0 || can_fail(key) { return }
+    match p.k {
+        .Scan => {
+            let e = among(key, vals)
+            // The others are in the order `order_tests` found best.
+            let at: u64 = 0
+            while at < p.exprs.len() && filter_rank(p.exprs[at]) <= filter_rank(e) { at += 1 }
+            let _ = try p.exprs.insert(at, move e)
+        }
+        .Project => {
+            let k = key.clone()
+            if swells(k, p.exprs) { return }
+            for r in f.refs { if in_lambda(p.exprs[r]) { return } }
+            inline_refs(mut k, p.exprs)
+            keep_kid(mut p, 0, k, vals)
+        }
+        .Filter | .Sort => keep_kid(mut p, 0, key, vals),
+        .Unnest | .Apply => {
+            for r in f.refs { if r >= p.kids[0].width() { return } }
+            keep_kid(mut p, 0, key, vals)
+        }
+        .Agg => {
+            // Whole groups go or stay.
+            if p.sets.len() > 0 { return }
+            for r in f.refs { if r >= p.exprs.len() || in_lambda(p.exprs[r]) { return } }
+            let k = key.clone()
+            if swells(k, p.exprs) { return }
+            inline_refs(mut k, p.exprs)
+            keep_kid(mut p, 0, k, vals)
+        }
+        .Distinct => {
+            for r in f.refs { if !has_ref(p.exprs, r) { return } }
+            keep_kid(mut p, 0, key, vals)
+        }
+        .Window => {
+            // Whole partitions go or stay.
+            for e in p.exprs { for r in f.refs { if !has_ref(e.x[0].part, r) { return } } }
+            keep_kid(mut p, 0, key, vals)
+        }
+        .SetOp => { for i in 0..p.kids.len() { keep_kid(mut p, i, key, vals) } }
+        .Star => {
+            for i in 0..p.kids.len() {
+                let left = i > 0 && p.steps[i - 1].jk == .Left
+                if i > 0 { if p.steps[i - 1].jk != .Inner && !left || p.steps[i - 1].mark || p.steps[i - 1].single { continue } }
+                let at = if i == 0 { p.id } else { p.steps[i - 1].at }
+                if over_only(key, at, p.kids[i].width()) is .Some(k) {
+                    if left && !drops_gaps(k, vals, 0, p.kids[i].width()) { return }
+                    keep_kid(mut p, i, k, vals)
+                    return
+                }
+            }
+            // A key made of what joins found is looked at as soon as it is there, which spares its row the other joins.
+            let from: Vec<u64> = []
+            for x in f.refs { if step_with(p, x) is .Some(d) { if !from.contains(d) { from.push(d) } } }
+            if from.len() < p.steps.len() { p.exprs.push(among(key, vals)) }
+        }
+        .Join => {
+            // A row that is gone leaves its partners without one, if the join keeps such rows. What it puts in its place has to be dropped above as well.
+            if p.jk == .Positional { return }
+            let lw = p.kids[0].width()
+            let (l, r) = (p.jk == .Right || p.jk == .Full, p.jk == .Left || p.jk == .Full)
+            if over_only(key, 0, lw) is .Some(k) { if !l || drops_gaps(key, vals, 0, lw) { keep_kid(mut p, 0, k, vals) } } else if over_only(key, lw, p.kids[1].width()) is .Some(k) {
+                // Without the nearest row an ASOF join would take the next.
+                if p.asof || p.mark || p.single || p.null_aware || r && !drops_gaps(k, vals, 0, p.kids[1].width()) { return }
+                keep_kid(mut p, 1, k, vals)
+            }
+        }
+        _ => {}
+    }
+}
+fn keep_kid(mut p: Plan, i: u64, key: Expr, vals: Col) {
+    let c = std.mem.replace(mut p.kids[i], Plan { k: .Single })
+    keep_keys(mut c, key, vals)
+    p.kids[i] = move c
+}
+fn has_ref(es: Vec<Expr>, r: u64) -> bool {
+    for e in es { if e.k == .Ref && e.idx == r { return true } }
+    false
+}
+
+/// The expression over one input's own columns, if it reads nothing but slots `at..at + w`.
+fn over_only(e: Expr, at: u64, w: u64) -> Option<Expr> {
+    let refs = facts(e).refs
+    if refs.len() == 0 { return .None }
+    let top: u64 = 0
+    for r in refs {
+        if r < at || r >= at + w { return .None }
+        top = top.max_with(r)
+    }
+    let m: Vec<u64> = Vec.filled(top + 1, 0)
+    for r in refs { m[r] = r - at }
+    let k = e.clone()
+    remap(mut k, m)
+    .Some(k)
+}
+
+/// What to pass of a table's keys to a plan whose `own` must be among them: nothing when that would drop too little.
+fn Run.keys_for(r: Run, t: Table, e: Expr, p: Plan, own: Expr, most: u64) -> Option<Col> needs { Store, std.tasks.Tasks } fails { Err } {
+    if e.ty.phys() == .I && t.n <= most * 4 { if r.key_bits(t, e)? is .Some(v) {
+        let all = many_of(r.g, p, own, ASK)
+        return if all.sure && v.n.to_f64() > all.n * 0.8 { .None } else { .Some(v) }
+    } }
+    key_values(t, e, most, r.g.env)?
+}
+/// The different non-null values of `e` over a table, or nothing when there are more than `most`.
+fn key_values(t: Table, e: Expr, most: u64, env: Env) -> Option<Col> needs { Store } fails { Err } {
+    let types: Vec<Type> = []
+    types.push(e.ty.clone())
+    let g = Groups.new(types, [])
+    let ids: Vec<u32> = []
+    for c in t.chunks {
+        let vals: Vec<Val> = []
+        // One that fails says so when somebody asks for it, which nobody does if the other side is empty.
+        let .Ok(v) = (try eval(e, c, env)) else { return .None }
+        vals.push(move v)
+        g.assign(vals, c, 0, mut ids)
+        if g.n > most { return .None }
+    }
+    let sel: Vec<u32> = []
+    for i in 0..g.n { if g.keys[0].is_ok(i) { sel.push(i.to_u32()) } }
+    let r = g.keys[0].take(sel)
+    r.ok = []
+    if r.ty.phys() == .I && r.n > KEYS { std.slice.sort(mut r.i) }
+    .Some(r)
+}
+
+/// Input `j` of a star (0 is the stream) was read whole as `t`: passes its join keys to the inputs not read yet.
+fn Run.pass_keys(r: Run, mut p: Plan, j: u64, t: Table, done: Vec<bool>, streamed: bool) needs { Store, std.tasks.Tasks } fails { Err } {
+    let at = if j == 0 { p.id } else { p.steps[j - 1].at }
+    let w = p.kids[j].width()
+    let most: Vec<u64> = []
+    for k in p.kids { most.push((est(r.g, k) / 2.0).to_u64().max_with(KEYS).min_with(MOST_KEYS)) }
+    for i in 0..p.steps.len() {
+        for q in 0..p.steps[i].keys.len() {
+            let key = p.steps[i].keys[q].clone()
+            if i + 1 == j {
+                // Rows of the other side must find a match here.
+                if !must_match(p.steps[i]) { continue }
+                for o in 0..j {
+                    let open = if o == 0 { !streamed } else { !done[o - 1] && p.steps[o - 1].jk == .Inner && must_match(p.steps[o - 1]) }
+                    if !open { continue }
+                    let from = if o == 0 { p.id } else { p.steps[o - 1].at }
+                    if over_only(key, from, p.kids[o].width()) is .Some(k) { if r.keys_for(t, p.steps[i].rkeys[q], p.kids[o], k, most[o])? is .Some(v) { keep_kid(mut p, o, k, v) } }
+                }
+                // Whatever else is looked up by the same key only matters for keys that are here.
+                for m in 0..p.steps.len() { if m != i && !done[m] && !p.steps[m].null_aware { for z in 0..p.steps[m].keys.len() {
+                    if !same_expr(p.steps[m].keys[z], key) || !p.steps[m].rkeys[z].ty.same(p.steps[i].rkeys[q].ty) { continue }
+                    let own = p.steps[m].rkeys[z].clone()
+                    if r.keys_for(t, p.steps[i].rkeys[q], p.kids[m + 1], own, most[m + 1])? is .Some(v) { keep_kid(mut p, m + 1, own, v) }
+                } } }
+            } else if !done[i] && !p.steps[i].null_aware && (j == 0 || key.k == .Ref || must_match(p.steps[j - 1])) {
+                // A left join leaves nulls where it finds nothing, which match nothing here either as long as they stay nulls.
+                let own = p.steps[i].rkeys[q].clone()
+                if over_only(key, at, w) is .Some(k) { if r.keys_for(t, k, p.kids[i + 1], own, most[i + 1])? is .Some(v) { keep_kid(mut p, i + 1, own, v) } }
+            }
+        }
+    }
+}
+
+/// Input `j + 1` of a star was the last to be read of those that give the parts of a key `coalesce(a, b)`: what is looked up by
+/// that is among the values of one of them.
+fn Run.pass_either(r: Run, mut p: Plan, j: u64, builds: Vec<Table>, done: Vec<bool>) needs { Store, std.tasks.Tasks } fails { Err } {
+    for i in 0..p.steps.len() { if !done[i] && !p.steps[i].null_aware { for q in 0..p.steps[i].keys.len() {
+        let key = p.steps[i].keys[q].clone()
+        let own = p.steps[i].rkeys[q].clone()
+        if key.k != .Func || key.name != "coalesce" { continue }
+        let most = (est(r.g, p.kids[i + 1]) / 2.0).to_u64().max_with(KEYS).min_with(MOST_KEYS)
+        let all: Vec<Col> = []
+        let last = false
+        for e in key.kids {
+            // A left join leaves nulls where it finds nothing, and only of a column itself is it known that they stay nulls.
+            if e.k != .Ref || !e.ty.same(own.ty) { break }
+            let .Some(d) = step_with(p, e.idx) else { break }
+            if !done[d] { break }
+            let .Some(v) = key_values(builds[d], e_ref(e.idx - p.steps[d].at, e.ty), most, r.g.env)? else { break }
+            all.push(move v)
+            last = last || d == j
+        }
+        if !last || all.len() < key.kids.len() { continue }
+        let n: u64 = 0
+        for x in all { n += x.n }
+        let one = table_of([own.ty.clone()], Chunk { n, cols: [end_to_end(move all, own.ty)] })
+        if key_values(one, e_ref(0, own.ty), most, r.g.env)? is .Some(v) { keep_kid(mut p, i + 1, own, v) }
+    } } }
+}
+/// How many shared plans have run.
+fn Run.known(r: Run) -> u64 {
+    let n: u64 = 0
+    for x in r.done { n += if x > 0 { 1 } else { 0 } }
+    n
+}
+/// Reads a star's inputs, small and cheap ones first, each narrowing what is read after it. Returns the stream's pipes and the
+/// stored tables, or neither when the join can have no rows, or a plan to run instead when an input has no room.
+/// With `ends`, whoever takes the joined rows hands them on as they are; then the last has what columns of the tables are not there.
+fn Run.star_inputs(mut r: Run, mut p: Plan, ends: bool) -> (Vec<Pipe>, Vec<Table>, Vec<Plan>, Vec<Option<Outside>>) needs { Store, std.tasks.Tasks } fails { Err } {
+    let n = p.steps.len()
+    let size: Vec<f64> = []
+    let cost: Vec<f64> = []
+    for k in p.kids {
+        size.push(est(r.g, k))
+        cost.push(work(r.g, k))
+    }
+    let builds: Vec<Table> = []
+    let outs: Vec<Option<Outside>> = []
+    for _ in 0..n {
+        builds.push(empty_table([]))
+        outs.push(.None)
+    }
+    let done: Vec<bool> = Vec.filled(n, false)
+    let known = r.known()
+    let passed = false
+    loop {
+        if passed || r.known() != known {
+            // A shared plan that has run since makes others cheap, and its size is no guess any more. Keys make them small.
+            known = r.known()
+            passed = false
+            for k in 0..n + 1 { if k == 0 || !done[k - 1] {
+                size[k] = est(r.g, p.kids[k])
+                cost[k] = work(r.g, p.kids[k])
+            } }
+        }
+        let next: Option<u64> = .None
+        for i in 0..n {
+            // An input with conditions of its own may well be small, or empty, so it goes before the stream too, unless they are
+            // those of a join and the stream tells far sooner whether there is anything. One without any has to be small and cheap.
+            if done[i] || !must_match(p.steps[i]) || size[i + 1] > size[0] || !sifts(p.kids[i + 1]) && cost[i + 1] > (size[0] + cost[0]) * 16.0 || (kept(r.g, p.kids[i + 1]) == 1.0 && (size[i + 1] > 5000.0 || size[i + 1] * 4.0 > size[0] || cost[i + 1] > size[0] + cost[0])) { continue }
+            if next is .Some(b) { if r.due_at(p, i, size, cost) >= r.due_at(p, b, size, cost) { continue } }
+            next = .Some(i)
+        }
+        let .Some(i) = next else { break }
+        // A stream that gives only a few rows says more about the others than they say about it.
+        if size[0] <= 2048.0 && size[0] + cost[0] <= r.due_at(p, i, size, cost) { break }
+        let lean: Option<Lean> = if ends { r.leave_out(p, i) } else { .None }
+        let (t, big) = r.store_input(p, i, mut lean)?
+        if big.len() > 0 { return ([], [], [r.without(p, i, done, move builds, outs, move big)?], []) }
+        if t.n == 0 { return ([], [], [], []) }
+        done[i] = true
+        // How many rows joins make is a guess that is often far too low, and few keys cost little.
+        if kept(r.g, p.kids[i + 1]) < 1.0 || t.n.to_f64() * 10.0 < size[0] || t.n <= KEYS && joins(p.kids[0]) {
+            r.pass_keys(mut p, i + 1, t, done, false)?
+            passed = true
+        }
+        builds[i] = r.pack_input(p, i, move t, lean)?
+        if move lean is .Some(x) { outs[i] = .Some(x.out) }
+    }
+    let few = est(r.g, p.kids[0])
+    let left: f64 = 0.0
+    let rows: f64 = 0.0
+    let hard: f64 = 0.0
+    // A NOT IN filter needs nulls too, so the stream cannot narrow that input.
+    for i in 0..n { if !done[i] && !(p.steps[i].jk == .Anti && p.steps[i].null_aware) {
+        left += size[i + 1] + cost[i + 1]
+        rows += est(r.g, p.kids[i + 1])
+        if size[i + 1] >= few { hard += cost[i + 1] }
+    } }
+    // A stream that is small beside what is still to be stored, or beside the work it takes to get that, is read whole, so that
+    // its keys say what to store.
+    let most = if few * 8.0 < hard { (rows / 3.0).max(few * 2.0) } else { rows / 3.0 }
+    let fits = r.lim.memory == 0 || heft(most, p.kids[0]) < r.room().to_f64() / 8.0
+    let first: i64 = if few < most && fits { most.min(MOST_KEYS.to_f64() * 4.0).max(2048.0).to_i64() } else { 2048 }
+    let ps: Option<Vec<Pipe>> = .None
+    // An error here only counts if the other inputs turn out to have rows; the stream runs again then.
+    // One without filters that is known to be large would only be copied for that.
+    let large = first == 2048 && kept(r.g, p.kids[0]) == 1.0 && whole_scan(p.kids[0]) && few > 100000.0
+    if left > 2000.0 && !large && r.g.env.rolls == 0 && (first > 2048 || r.first_bytes(p.kids[0]) < WIDE.to_f64() * 2.0) { if (try r.pipes(p.kids[0])) is .Ok(x) {
+        let types = p.kids[0].types()
+        let at: u64 = 0
+        let used = r.used.load(.Relaxed)
+        let stop = r.sample_limit(x, p.kids[0])
+        let was = r.prof.before_sample()
+        if stop == 0 { ps = .Some(x) } else if (try r.read_some(x, types, first, mut at, stop)) is .Ok(t) {
+            let all = at == total(x)
+            // IN builds its set even for an empty stream, and a conversion there may fail.
+            if all && t.n == 0 && !p.steps.any({ s => s.null_aware }) { return ([], [], [], []) }
+            if all && t.n > 0 {
+                r.pass_keys(mut p, 0, t, done, true)?
+                passed = true
+            }
+            let m = slices(t)
+            let y = tab_pipe(r.add_table(move t), m)
+            for q in skip_morsels(x, at) { y.push(q.clone()) }
+            ps = .Some(y)
+        } else {
+            // Nothing of what it read is left.
+            r.used.store(used, .Relaxed)
+            r.prof.forget_sample(was)
+            ps = .Some(x)
+        }
+    } }
+    loop {
+        if passed { for i in 0..n { if !done[i] {
+            size[i + 1] = est(r.g, p.kids[i + 1])
+            cost[i + 1] = work(r.g, p.kids[i + 1])
+        } } }
+        let .Some(i) = next_input(p, done, size, cost) else { break }
+        let lean: Option<Lean> = if ends { r.leave_out(p, i) } else { .None }
+        let (t, big) = r.store_input(p, i, mut lean)?
+        if big.len() > 0 { return ([], [], [r.without(p, i, done, move builds, outs, move big)?], []) }
+        if t.n == 0 && must_match(p.steps[i]) { return ([], [], [], []) }
+        done[i] = true
+        passed = t.n <= MOST_KEYS
+        if passed { r.pass_keys(mut p, i + 1, t, done, true)? }
+        builds[i] = r.pack_input(p, i, move t, lean)?
+        if move lean is .Some(x) { outs[i] = .Some(x.out) }
+        r.pass_either(mut p, i, builds, done)?
+    }
+    let out = if ps is .Some(x) { x } else { r.pipes(p.kids[0])? }
+    (out, builds, [], outs)
+}
+/// The step of a star that a slot comes from, if it is one of its input's columns.
+fn step_with(p: Plan, slot: u64) -> Option<u64> {
+    for d in 0..p.steps.len() { if slot >= p.steps[d].at && slot < p.steps[d].at + p.kids[d + 1].width() { return .Some(d) } }
+    .None
+}
+/// Which input is read next after the stream: the quickest, those first without which there are no rows. One whose keys come
+/// from another waits for that, since it may then have less to read, unless it is quicker itself and could as well pass keys there.
+fn next_input(p: Plan, done: Vec<bool>, size: Vec<f64>, cost: Vec<f64>) -> Option<u64> {
+    let next: Option<u64> = .None
+    for i in 0..done.len() { if !done[i] {
+        if next is .Some(b) {
+            let (early, was) = (must_match(p.steps[i]), must_match(p.steps[b]))
+            if was && !early || was == early && size[i + 1] + cost[i + 1] >= size[b + 1] + cost[b + 1] { continue }
+        }
+        next = .Some(i)
+    } }
+    let .Some(i) = next else { return .None }
+    loop {
+        let first = i
+        for x in facts_in(p.steps[i].keys).refs { if step_with(p, x) is .Some(d) {
+            if !done[d] && (!must_match(p.steps[d]) || size[d + 1] + cost[d + 1] < size[i + 1] + cost[i + 1]) { first = d }
+        } }
+        if first == i { return .Some(i) }
+        i = first
+    }
+}
+/// What decides when input `i + 1` of a star is read: the work. Of those that take about as long, one that keeps less than the
+/// stream goes first: with none of its rows left, nothing else has to be read.
+fn Run.due_at(r: Run, p: Plan, i: u64, size: Vec<f64>, cost: Vec<f64>) -> f64 {
+    let own = kept(r.g, p.kids[i + 1])
+    (size[i + 1] + cost[i + 1]) * (if own < kept(r.g, p.kids[0]) || own < 1.0 && size[i + 1] * 2.0 <= size[0] { 0.8 } else { 1.0 })
+}
+/// Reads input `i + 1` of a star, or with `lean` what is stored of it. That goes back to nothing when it has no room.
+fn Run.store_input(mut r: Run, p: Plan, i: u64, mut lean: Option<Lean>) -> (Table, Vec<Shelf>) needs { Store, std.tasks.Tasks } fails { Err } {
+    let none: Vec<Expr> = []
+    let keys: view Vec<Expr> = if p.steps[i].splits() { p.steps[i].rkeys } else { none }
+    if lean is .Some(x) {
+        let own: view Vec<Expr> = if keys.len() > 0 { x.rkeys } else { none }
+        let (t, big) = r.stored(x.scan, own, false)?
+        if big.len() == 0 {
+            spread_out(mut t, x.at, p.kids[i + 1].types())
+            return (t, [])
+        }
+        // This time all columns have to come along, so nothing of the first scan stays.
+        r.give_back(shelf_bytes(big))
+    }
+    lean = .None
+    r.stored(p.kids[i + 1], keys, false)?
+}
+fn Run.pack_input(r: Run, p: Plan, i: u64, move t: Table, lean: Option<Lean>) -> Table needs { std.tasks.Tasks } fails { Err } {
+    let near = read_by(p, p.steps[i].at, p.kids[i + 1].width())
+    let .Some(x) = lean else {
+        mark_refs(p.steps[i].rkeys, mut near)
+        return r.packed(move t, near)?
+    }
+    let own: Vec<bool> = []
+    for c in x.at { own.push(near[c]) }
+    mark_refs(x.rkeys, mut own)
+    let was = t.bytes()
+    close_up(mut t, x.at)
+    let q = r.packed(move t, own)?
+    spread_out(mut q, x.at, p.kids[i + 1].types())
+    let _ = r.grown(was, q.bytes())?
+    q
+}
+/// Whether a plan gives every row of a file or table, so that their number is no guess.
+fn whole_scan(p: Plan) -> bool { p.k == .Scan && p.exprs.len() == 0 || p.k == .Project && whole_scan(p.kids[0]) }
+/// A sample must finish each morsel it starts. If one can make many chunks, sample only where we can start over.
+fn Run.sample_limit(r: Run, ps: Vec<Pipe>, plan: Plan) -> u64 {
+    let grows = false
+    for p in ps {
+        // A retry must not repeat a range request or the tracking of unmatched rows.
+        if p.far is .Some(_) || p.tells.len() > 0 || p.src is .Rest(_) { return 0 }
+        if p.src is .Late(k) { if r.late[k].pair.len() > 0 && r.late[k].pair[0].p.k != .SetOp { return 0 } }
+        for id in p.ops { match r.ops[id] {
+            .Probe(j) => { if j.rows.n > 1 && j.many() && !j.exists_only() && j.near.len() == 0 { return 0 } }
+            .Star(s) => { if s.fixed.len() > 0 { grows = true } }
+            .Unnest { lists: _, outer: _, outs: _ } | .Answers(_) => { grows = true }
+            _ => {}
+        } }
+    }
+    if !grows { return std.u64.MAX }
+    if !repeats(plan) || ps.any({ p => p.src is .Late(_) }) { return 0 }
+    r.used.load(.Relaxed) + if r.lim.memory == 0 { MADE_AT_ONCE } else { r.room() / 8 }
+}
+/// About how many bytes the first rows of a plan would take: a morsel for each worker.
+fn Run.first_bytes(r: Run, p: Plan) -> f64 {
+    match p.k {
+        .Project | .Filter => r.first_bytes(p.kids[0]),
+        .Scan => {
+            let n: f64 = 0.0
+            for i in 0..r.g.paths.len() { if r.g.paths[i] == p.path && r.g.metas[i].groups() > 0 {
+                let fm = r.g.metas[i]
+                for c in 0..p.width() {
+                    let at = p.cols[c]
+                    if fm.is_made(at) { continue }
+                    if fm.inside { n += fm.mem[at].len[0].to_f64() } else {
+                        let leaves: Vec<u64> = []
+                        fm.meta.nodes[at].leaves(mut leaves)
+                        for k in leaves { n += fm.meta.groups[0].parts[k].plain.to_f64() }
+                    }
+                }
+                break
+            } }
+            n * kept(r.g, p) * r.threads.to_f64()
+        }
+        _ => 0.0,
+    }
+}
+/// Which of a star's slots `at..at + w` its joins and conditions read, and do not only hand on.
+fn read_by(p: Plan, at: u64, w: u64) -> Vec<bool> {
+    let all: Vec<bool> = Vec.filled(p.width().max_with(at + w), false)
+    for s in p.steps {
+        mark_refs(s.keys, mut all)
+        mark_refs(s.cond, mut all)
+    }
+    mark_refs(p.exprs, mut all)
+    all[at..at + w].to_vec()
+}
+/// A stored input as one chunk. Of the columns that are not `near` rows are only ever picked: what a condition reads can become a
+/// key to look for (`Run.ways_of`), or is asked of all stored rows at once (`Run.thin_out`, `Star.across`).
+fn Run.packed(r: Run, move t: Table, near: Vec<bool>) -> Table needs { std.tasks.Tasks } fails { Err } {
+    if t.chunks.len() < 2 { return t }
+    let types = t.types.clone()
+    let far: Vec<bool> = []
+    for x in near { far.push(!x) }
+    table_of(types, r.whole_but(move t, far)?)
+}
+/// Whether there are joins in a plan.
+fn joins(p: Plan) -> bool { p.k == .Star || p.kids.find_index({ k => joins(k) }) is .Some(_) }
+/// Whether a stream row without a match is dropped.
+fn must_match(s: Spoke) -> bool { (s.jk == .Inner || s.jk == .Semi) && !s.mark && !s.single }
+
+/// The pipes without their first `n` morsels.
+fn skip_morsels(ps: Vec<Pipe>, n: u64) -> Vec<Pipe> {
+    let out: Vec<Pipe> = []
+    let left = n
+    for p in ps {
+        let k = left.min_with(p.morsels)
+        left -= k
+        if k == p.morsels { continue }
+        let q = p.clone()
+        q.skip += k
+        q.morsels -= k
+        out.push(move q)
+    }
+    out
+}

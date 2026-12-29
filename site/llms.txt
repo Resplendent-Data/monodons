@@ -1,0 +1,28 @@
+# Monodons
+
+> Embedded analytical SQL in Blood. Developer preview 0.3.0. Use trusted data and SQL. The compatibility target is DuckDB 2.0.1, with partial SQL and Python coverage.
+
+## Start here
+
+- [Skill](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/skills/monodons/SKILL.md): how to install, query and embed Monodons, and what differs from DuckDB. Read it before you write code. To keep it, run `npx skills add Resplendent-Data/monodons`, or save the file as `monodons/SKILL.md` in your agent's skills folder.
+
+## Install and verify
+
+- [README](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/README.md): prerequisites, wheels, installation from source and expected output.
+- [Machine-readable index](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/docs/index.json): versions, wheel addresses, and paths and test commands relative to the repository root.
+- [Installed smoke test](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/tests/preview.py): verify the actual installed package with Python isolated mode.
+
+## Build an application
+
+- [Python recipes](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/examples/python/recipes.py): parameters, Arrow registration, Parquet, batches and transactions.
+- [Python reference](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/docs/python.md): result ownership, memory settings and troubleshooting.
+- [Blood embedding](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/examples/blood/README.md): workspace, capabilities, chunk access and error handling.
+- [Compatibility](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/docs/compatibility.md): coverage, differences and limits.
+
+## Develop and measure
+
+- [Agent instructions](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/AGENTS.md): build, test and source map.
+- [Benchmark method](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/docs/benchmarks.md): rerun every query, interpret and check the results.
+- [Contributions](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/CONTRIBUTING.md): how to propose and verify a change.
+- [Security](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/SECURITY.md): trust boundaries and private reporting.
+- [Code of conduct](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/CODE_OF_CONDUCT.md): expected behavior in project spaces.

@@ -1,0 +1,506 @@
+namespace monodons
+
+// Joins without keys. A condition like `a.x BETWEEN b.low AND b.high` or `a.x = b.x OR a.y = b.y` still says where to look
+// for a row's partners, so that not every pair has to be tried. What is found this way may hold others too: the condition is
+// asked of every pair as before, and pairs come in the same order as when all are tried.
+
+/// Where the partners of a left row are: in a stretch of the stored rows, or of those with its keys, or in any of several
+/// tables by key.
+struct Ways {
+    /// What is below a value of the left row, and what is above another; at most one of each.
+    floor: Vec<Edge> = []
+    roof: Vec<Edge> = []
+    /// The stored rows, or those of each table of a join with keys.
+    parts: Vec<Lane> = []
+    /// Whether nothing else is asked of a pair, apart from keys.
+    alone: bool = false
+    any: Vec<Join> = []
+    /// The conditions that every pair which is found meets, so that nobody has to ask them again.
+    met: Vec<Expr> = []
+}
+/// A value of the left row, which the stored one may equal with `same`.
+struct Edge { e: Expr, same: bool }
+/// Stored rows, for each key from the one with the least value up. `plain` says that they lie like that.
+struct Lane {
+    order: Vec<u32>
+    plain: bool
+    /// Where the rows of each key end that have no null, when there are keys.
+    ends: Vec<u32> = []
+    /// The values that must be below, and the greatest so far of those that must be above. Neither ever goes down.
+    low: Col
+    high: Col
+    /// Whether `high` has the values themselves.
+    up: bool = true
+}
+
+/// Which side of a join a comparison's part belongs to, whose stored columns are `at..at + rw`: 1 for the left one and 2 for
+/// the stored one. 0 is neither, and 4 says that it cannot be used.
+fn side_at(e: Expr, at: u64, rw: u64, open: Vec<bool>) -> u8 {
+    let f = facts(e)
+    if f.volatile || f.sub || f.unnest || f.agg || f.win || f.outers.len() > 0 || can_fail(e) { return 4 }
+    let s: u8 = 0
+    for x in f.refs { s = s | (if x >= at && x < at + rw { 2 } else if x < open.len() && open[x] { 1 } else { 4 }) }
+    if s > 2 { 4 } else { s }
+}
+fn or_parts(e: Expr, mut out: Vec<Expr>) { if e.k == .Func && e.name == "or" { for k in e.kids { or_parts(k, mut out) } } else { out.push(e.clone()) } }
+
+/// The equalities between the two sides that a part of an OR asks for, as pairs of keys. `x IN (a, b)` gives several parts.
+fn key_parts(e: Expr, at: u64, rw: u64, open: Vec<bool>) -> Vec<Vec<(Expr, Expr)>> {
+    let out: Vec<Vec<(Expr, Expr)>> = []
+    if e.k == .Func && e.name == "in" {
+        for k in 1..e.kids.len() { if key_pair(e.kids[0], e.kids[k], at, rw, open) is .Some(p) { out.push([p]) } else { return [] } }
+        return out
+    }
+    let cs: Vec<Expr> = []
+    conjuncts(e.clone(), mut cs)
+    let ps: Vec<(Expr, Expr)> = []
+    for c in cs { if c.k == .Func && c.name == "=" { if key_pair(c.kids[0], c.kids[1], at, rw, open) is .Some(p) { ps.push(p) } } }
+    if ps.len() > 0 { out.push(move ps) }
+    out
+}
+fn key_pair(a: Expr, b: Expr, at: u64, rw: u64, open: Vec<bool>) -> Option<(Expr, Expr)> {
+    if !a.ty.same(b.ty) { return .None }
+    let x = side_at(a, at, rw, open)
+    let y = side_at(b, at, rw, open)
+    if x == 1 && y == 2 { .Some((a.clone(), b.clone())) } else if x == 2 && y == 1 { .Some((b.clone(), a.clone())) } else { .None }
+}
+
+/// The two sides of `coalesce(a = b, true)`, which `(a, ..) NOT IN (SELECT b, ..)` asks of each of its columns: equal, or a null.
+fn maybe_pair(e: Expr, at: u64, rw: u64, open: Vec<bool>) -> Option<(Expr, Expr)> {
+    if e.k != .Func || e.name != "coalesce" || e.kids.len() != 2 || e.kids[0].k != .Func || e.kids[0].name != "=" || truth(e.kids[1]) != 1 { return .None }
+    key_pair(e.kids[0].kids[0], e.kids[0].kids[1], at, rw, open)
+}
+
+/// What an expression over the stored columns is for each stored row; nothing if it fails for one.
+fn stored_col(e: Expr, at: u64, rows: Chunk, env: Env) -> Option<Col> needs { Store } {
+    let c = e.clone()
+    remap(mut c, from_zero(at, rows.cols.len()))
+    if (try eval_col(c, rows, env)) is .Ok(x) { .Some(if x.konst { x.flat() } else { x }) } else { .None }
+}
+fn from_zero(at: u64, rw: u64) -> Vec<u64> {
+    let m: Vec<u64> = Vec.filled(at, 0)
+    for i in 0..rw { m.push(i) }
+    m
+}
+
+/// From how many pairs on it is worth it.
+const WAYS_FROM: f64 = 100000.0
+/// Finds the ways `conds` give to the stored rows of `j`. Building them only pays when enough pairs are saved.
+fn Run.ways_of(r: Run, mut j: Join, conds: Vec<Expr>, at: u64, open: Vec<bool>, left: f64) needs { Store, std.tasks.Tasks } fails { Err } {
+    let n = j.rows.n
+    let each = if j.p.rkeys.len() == 0 { n.to_f64() } else { n.to_f64() / j.distinct.max_with(1).to_f64() }
+    if n < 32 || each < 12.0 || left < 4.0 || left * each < WAYS_FROM || left * each < n.to_f64() * 8.0 { return }
+    let rw = j.rows.cols.len()
+    let all: Vec<Expr> = []
+    for c in conds { conjuncts(c.clone(), mut all) }
+    if j.p.rkeys.len() == 0 {
+        let maybe: Vec<(Expr, Expr)> = []
+        for c in all { if maybe_pair(c, at, rw, open) is .Some(p) { maybe.push(p) } }
+        // When nothing else is asked and one partner will do, a row for each key is enough.
+        let sure = maybe.len() == all.len() && maybe.len() <= 3 && (j.p.jk == .Semi || j.p.jk == .Anti || j.p.mark)
+        if maybe.len() > 0 { if r.tables(maybe_keys(maybe, at, j.rows, r.g.env), j.rows, at, sure)? is .Some(w) {
+            j.ways.push(w)
+            return
+        } }
+        for c in all { if c.k == .Func && (c.name == "or" || c.name == "in") { if r.any_of(c, j.rows, at, open)? is .Some(w) {
+            j.ways.push(w)
+            return
+        } } }
+    }
+    let lanes = lanes_of(all, j, at, rw, open, r.g.env)?
+    if move lanes is .Some(w) { j.ways.push(w) }
+}
+fn Run.any_of(r: Run, c: Expr, rows: Chunk, at: u64, open: Vec<bool>) -> Option<Ways> needs { Store, std.tasks.Tasks } fails { Err } {
+    let rw = rows.cols.len()
+    let parts: Vec<Expr> = []
+    or_parts(c, mut parts)
+    let keys: Vec<Vec<(Expr, Expr)>> = []
+    for p in parts {
+        let k = key_parts(p, at, rw, open)
+        if k.len() == 0 { return .None }
+        for x in k { keys.push(x.clone()) }
+    }
+    if keys.len() > 8 { return .None }
+    r.tables(keys, rows, at, false)?
+}
+/// All ways in which up to three of these pairs can be equal or hold a null: for each pair a key of its own, or one that says
+/// that the left value is null, or that the stored one is. The others are only asked of what is found.
+fn maybe_keys(ps: Vec<(Expr, Expr)>, at: u64, rows: Chunk, env: Env) -> Vec<Vec<(Expr, Expr)>> needs { Store } {
+    let out: Vec<Vec<(Expr, Expr)>> = [[]]
+    for (a, b) in ps[..ps.len().min_with(3)] {
+        let holes = if stored_col(b, at, rows, env) is .Some(c) { c.has_nulls() } else { true }
+        let next: Vec<Vec<(Expr, Expr)>> = []
+        for ks in out {
+            let eq = ks.clone()
+            eq.push((a.clone(), b.clone()))
+            next.push(move eq)
+            let left = ks.clone()
+            left.push((bool_fn("isnull", a), e_bool(true)))
+            next.push(move left)
+            if holes {
+                let stored = ks.clone()
+                stored.push((e_bool(true), bool_fn("isnull", b)))
+                next.push(move stored)
+            }
+        }
+        out = move next
+    }
+    out
+}
+fn bool_fn(name: str, x: Expr) -> Expr {
+    let e = e_of(.Func)
+    e.name = name.clone()
+    e.ty = t_bool()
+    e.kids.push(x.clone())
+    e
+}
+/// Tables of the stored rows by each of these lists of keys; with `sure` of one row for each key.
+fn Run.tables(r: Run, keys: Vec<Vec<(Expr, Expr)>>, rows: Chunk, at: u64, sure: bool) -> Option<Ways> needs { Store, std.tasks.Tasks } fails { Err } {
+    let rw = rows.cols.len()
+    let w = Ways {}
+    let fan: f64 = 0.0
+    for ks in keys {
+        let p = Plan { k: .Join, jk: if sure { .Semi } else { .Inner } }
+        for (a, b) in ks {
+            let y = b.clone()
+            remap(mut y, from_zero(at, rw))
+            if (try eval_col(y, rows, r.g.env)) is .Err(_) { return .None }
+            p.exprs.push(a.clone())
+            p.rkeys.push(move y)
+        }
+        // A table by one number that only tells whether a key is there does not say which row has it, but the condition is asked of that row.
+        if sure && ks.len() == 1 {
+            p.exprs.push(e_bool(true))
+            p.rkeys.push(e_bool(true))
+        }
+        let j = Join.begin(move p, rows.clone(), [], r.g.env)?
+        r.by_key(mut j)?
+        fan += if sure { 1.0 } else { rows.n.to_f64() / j.distinct.max_with(1).to_f64() }
+        w.any.push(move j)
+    }
+    // Keys that nearly every row shares are no help.
+    if fan * 8.0 > rows.n.to_f64() { .None } else { .Some(w) }
+}
+fn lanes_of(all: Vec<Expr>, j: Join, at: u64, rw: u64, open: Vec<bool>, env: Env) -> Option<Ways> needs { Store } fails { Err } {
+    let rows = j.rows
+    let w = Ways {}
+    let low: Vec<Col> = []
+    let high: Vec<Col> = []
+    for c in all {
+        if c.k != .Func || c.kids.len() != 2 || !(c.name == "<" || c.name == "<=" || c.name == ">" || c.name == ">=") { continue }
+        match c.kids[0].ty.phys() {
+            .I | .F | .S | .H => {}
+            _ => { continue }
+        }
+        let Some((e, y)) = key_pair(c.kids[0], c.kids[1], at, rw, open) else { continue }
+        // `x > y` has the stored value below when the left one is written first.
+        let below = (c.name == ">" || c.name == ">=") == (side_at(c.kids[0], at, rw, open) == 1)
+        if (if below { low.len() } else { high.len() }) > 0 { continue }
+        let Some(v) = stored_col(y, at, rows, env) else { continue }
+        let edge = Edge { e, same: c.name == ">=" || c.name == "<=" }
+        if c.kids[0].ty.is_num() || c.kids[0].ty.k == .Date || c.kids[0].ty.k == .Ts || c.kids[0].ty.k == .Str && !c.kids[0].ty.picky() { w.met.push(c.clone()) }
+        if below {
+            low.push(v)
+            w.floor.push(move edge)
+        } else {
+            high.push(v)
+            w.roof.push(move edge)
+        }
+    }
+    if low.len() + high.len() == 0 { return .None }
+    // Rows with a null have no partners.
+    let sel: Vec<u32> = []
+    for i in 0..rows.n {
+        let ok = true
+        for y in low { if !y.is_ok(i) { ok = false } }
+        for y in high { if !y.is_ok(i) { ok = false } }
+        if ok { sel.push(i.to_u32()) }
+    }
+    let n = sel.len()
+    let end: view Col = if low.len() > 0 { low[0] } else { high[0] }
+    let by = end.take(sel)
+    let plain = steps_up(Chunk { n, cols: [by.clone()] }, [0], near_sort(), n)
+    if !plain { sel = take_u(sel, sort_order([by], near_sort(), n, env)?) }
+    w.alone = all.len() == low.len() + high.len()
+    if j.p.rkeys.len() == 0 { w.parts.push(lane_of(move sel, plain, [], [0, n.to_u32()], low, high)) } else {
+        // The rows of each key take the places they have in its table already, in the order of their values.
+        for d in j.dense { w.parts.push(by_kin(d.start, d.order, sel, plain, rows.n, low, high)) }
+        for t in j.shares { w.parts.push(by_kin(t.start, t.order, sel, plain, rows.n, low, high)) }
+    }
+    // A key's only row is not looked at, nor are all rows above a value when those in between go up and down.
+    if w.parts.find_index({ t => !t.up || t.ends.len() == 0 && j.p.rkeys.len() > 0 }) is .Some(_) { w.met = [] }
+    .Some(w)
+}
+fn by_kin(start: Vec<u32>, order: Vec<u32>, sel: Vec<u32>, plain: bool, n: u64, low: Vec<Col>, high: Vec<Col>) -> Lane {
+    if start.len() == 0 { return lane_of([], plain, [], [], low, high) }
+    let of: Vec<u32> = Vec.filled(n, SKIP)
+    let ends: Vec<u32> = Vec.with_capacity(start.len())
+    for k in 0..start.len() - 1 {
+        ends.push(start[k])
+        for q in start[k]..start[k + 1] { of[if order.len() > 0 { order[q.to_u64()].to_u64() } else { q.to_u64() }] = k.to_u32() }
+    }
+    // Places left over at the end of a key belong to rows with nulls, which nobody looks at.
+    let out: Vec<u32> = if order.len() > 0 { order.clone() } else { identity32(start[start.len() - 1].to_u64()) }
+    for x in sel {
+        let k = of[x.to_u64()]
+        if k == SKIP { continue }
+        out[ends[k.to_u64()].to_u64()] = x
+        ends[k.to_u64()] += 1
+    }
+    lane_of(move out, plain, move ends, start, low, high)
+}
+/// `start` says where each key's rows begin.
+fn lane_of(move order: Vec<u32>, plain: bool, move ends: Vec<u32>, start: Vec<u32>, low: Vec<Col>, high: Vec<Col>) -> Lane {
+    let none = Col { ty: t_null() }
+    let a = if low.len() > 0 { low[0].take(order) } else { none.clone() }
+    let b = if high.len() > 0 { high[0].take(order) } else { none }
+    let up = true
+    if low.len() > 0 && high.len() > 0 {
+        // The greatest value so far: before the first that is above the left one there is no partner.
+        let best: Vec<u32> = Vec.with_capacity(order.len())
+        for k in 1..start.len() {
+            let top = start[k - 1]
+            for q in start[k - 1]..start[k] {
+                if b.is_ok(q.to_u64()) && b.is_ok(top.to_u64()) && cmp_val(b, q.to_u64(), b, top.to_u64()) == .Less { up = false } else { top = q }
+                best.push(top)
+            }
+        }
+        if !up { b = b.take(best) }
+    }
+    Lane { order, plain, ends, low: a, high: b, up }
+}
+
+/// How many of the values `ys[from..to]`, which never go down, are below row `i` of `x`, or equal to it with `most`.
+fn below(y: Col, a: u64, b: u64, x: Col, i: u64, most: bool) -> u64 {
+    let from = a
+    let to = b
+    if signed(x) && !y.dict {
+        let ys: [i64] = y.i
+        let v = x.i[x.at(i)]
+        while from < to {
+            let m = (from + to) / 2
+            if ys[m] < v || (most && ys[m] == v) { from = m + 1 } else { to = m }
+        }
+        return from
+    }
+    while from < to {
+        let m = (from + to) / 2
+        let o = cmp_val(y, m, x, i)
+        if o == .Less || (most && o == .Equal) { from = m + 1 } else { to = m }
+    }
+    from
+}
+
+/// Where the rows of a left row's keys are: in which table, for which of its keys, and from where to where.
+@derive(Copy)
+struct Place { i: u32, z: u32, k: u32, from: u32, to: u32 }
+/// The places of all rows of `c` that have one, for keys `ks`. Rows whose keys only share a hash may lie among them.
+fn Join.places(j: Join, ks: Vec<Val>, c: Chunk) -> Vec<Place> {
+    let out: Vec<Place> = Vec.with_capacity(c.n)
+    if j.dense.len() > 0 {
+        let d = j.dense[0]
+        let at: Vec<u32> = []
+        let no: Vec<u32> = []
+        d.hits(ks[0].col(c), c.n, mut at, mut no)
+        let one = d.start.len() == 0
+        for q in 0..at.len() {
+            let k = no[q]
+            // The only row of a key is in its place unless some rows have no key.
+            let from = if !one { d.start[k.to_u64()] } else if d.order.len() > 0 { d.order[k.to_u64()] } else { k }
+            out.push(Place { i: at[q], z: 0, k, from, to: if one { from + 1 } else { d.start[k.to_u64() + 1] } })
+        }
+        return out
+    }
+    let hs = hashes(ks, c)
+    let null = null_rows(ks, c)
+    let n = j.shares.len()
+    for i in 0..c.n {
+        if null.len() > 0 && null[i] != 0 { continue }
+        let h = hs[i]
+        let z = share_of(h, n)
+        let t = j.shares[z]
+        let room = t.slots.len()
+        let p = slot_of(h, room)
+        while t.slots[p] != 0 {
+            let s = t.slots[p]
+            if (s ^ h) >> 32 == 0 {
+                let k = (s & 0xFFFFFFFF) - 1
+                if t.start.len() == 0 {
+                    out.push(Place { i: i.to_u32(), z: z.to_u32(), k: k.to_u32(), from: k.to_u32(), to: k.to_u32() + 1 })
+                    break
+                }
+                if t.hs[k].to_u64() == h & 0xFFFFFFFF {
+                    out.push(Place { i: i.to_u32(), z: z.to_u32(), k: k.to_u32(), from: t.start[k], to: t.start[k + 1] })
+                    break
+                }
+            }
+            p += 1
+            if p == room { p = 0 }
+        }
+    }
+    out
+}
+
+/// Pairs rows of `c` with the stored rows of `j` that may be their partners, stopping between rows once there are `most`.
+/// Returns how many rows it covered. With `once` a single one will do, if it is sure. `ks` are the row's keys.
+fn Ways.find(w: Ways, j: Join, ks: Vec<Val>, c: Chunk, env: Env, most: u64, once: bool, mut li: Vec<u32>, mut ri: Vec<u32>) -> u64 needs { Store } fails { Err } {
+    if w.any.len() > 0 { return w.find_any(c, env, most, mut li, mut ri)? }
+    let lows: Vec<Col> = []
+    let highs: Vec<Col> = []
+    for b in w.floor { lows.push(eval_col(b.e, c, env)?) }
+    for b in w.roof { highs.push(eval_col(b.e, c, env)?) }
+    let seen: Vec<u64> = []
+    // Keys that only share a hash make even the first row unsure.
+    let first = once && w.alone && j.shares.len() == 0
+    if ks.len() == 0 {
+        let to = w.parts[0].order.len().to_u32()
+        for i in 0..c.n {
+            w.look(w.parts[0], Place { i: i.to_u32(), z: 0, k: 0, from: 0, to }, lows, highs, first, mut seen, mut li, mut ri)
+            if li.len() >= most && i + 1 < c.n { return i + 1 }
+        }
+        return c.n
+    }
+    for x in j.places(ks, c) {
+        let t = w.parts[x.z.to_u64()]
+        if t.ends.len() == 0 {
+            li.push(x.i)
+            ri.push(x.from)
+        } else {
+            w.look(t, Place { i: x.i, z: x.z, k: x.k, from: x.from, to: t.ends[x.k.to_u64()] }, lows, highs, first, mut seen, mut li, mut ri)
+        }
+        if li.len() >= most && x.i.to_u64() + 1 < c.n { 
+            for q in 0..ks.len() { check_keys(ks[q].col(c), j.keys[q].col(j.rows), mut li, mut ri) }
+            return x.i.to_u64() + 1
+        }
+    }
+    if j.shares.len() > 0 { for q in 0..ks.len() { check_keys(ks[q].col(c), j.keys[q].col(j.rows), mut li, mut ri) } }
+    c.n
+}
+/// Adds the pairs of one left row, whose keys' rows are at `x`.
+fn Ways.look(w: Ways, t: Lane, x: Place, lows: Vec<Col>, highs: Vec<Col>, first: bool, mut seen: Vec<u64>, mut li: Vec<u32>, mut ri: Vec<u32>) {
+    let i = x.i.to_u64()
+    let from = x.from.to_u64()
+    let to = x.to.to_u64()
+    for v in lows { to = if v.is_ok(i) { below(t.low, from, to, v, i, w.floor[0].same) } else { from } }
+    if to > from { for v in highs { from = if v.is_ok(i) { below(t.high, from, to, v, i, !w.roof[0].same) } else { to } } }
+    if from >= to { return }
+    if first { to = from + 1 }
+    let k = ri.len()
+    let order: [u32] = t.order
+    for q in from..to {
+        li.push(x.i)
+        ri.push(order[q])
+    }
+    if !t.plain { row_order(mut ri, k, mut seen, order.len) }
+}
+fn Ways.find_any(w: Ways, c: Chunk, env: Env, most: u64, mut li: Vec<u32>, mut ri: Vec<u32>) -> u64 needs { Store } fails { Err } {
+    let ls: Vec<Vec<u32>> = []
+    let rs: Vec<Vec<u32>> = []
+    let to = c.n
+    for j in w.any {
+        let ks: Vec<Val> = []
+        for e in j.p.exprs { ks.push(eval(e, c, env)?) }
+        let a: Vec<u32> = []
+        let b: Vec<u32> = []
+        to = to.min_with(j.look(ks, c, most, mut a, mut b))
+        ls.push(move a)
+        rs.push(move b)
+    }
+    let at: Vec<u64> = Vec.filled(ls.len(), 0)
+    for i in 0..to {
+        let k = ri.len()
+        let from: u64 = 0
+        for z in 0..ls.len() {
+            let q = at[z]
+            while q < ls[z].len() && ls[z][q].to_u64() == i {
+                ri.push(rs[z][q])
+                q += 1
+            }
+            if q > at[z] { from += 1 }
+            at[z] = q
+        }
+        // The same row may have been found twice.
+        if from > 1 {
+            std.slice.sort(mut ri.slice_mut(k, ri.len()))
+            let m = k + 1
+            for q in k + 1..ri.len() { if ri[q] != ri[m - 1] {
+                ri[m] = ri[q]
+                m += 1
+            } }
+            ri.truncate(m)
+        }
+        while li.len() < ri.len() { li.push(i.to_u32()) }
+    }
+    to
+}
+/// Puts the row numbers from `k` on in order. All of them are different, and below some number not much above `n`.
+fn row_order(mut ri: Vec<u32>, k: u64, mut seen: Vec<u64>, n: u64) {
+    let m = ri.len() - k
+    if m < 2 { return }
+    if m < 64 || m * 64 < n {
+        std.slice.sort(mut ri.slice_mut(k, ri.len()))
+        return
+    }
+    let first: u64 = 0xFFFFFFFF
+    let last: u64 = 0
+    for q in k..ri.len() {
+        let w = ri[q].to_u64() >> 6
+        while seen.len() <= w { seen.push(0) }
+        seen[w] = seen[w] | (1u64 << (ri[q].to_u64() & 63))
+        first = first.min_with(w)
+        last = last.max_with(w)
+    }
+    let at = k
+    for w in first..last + 1 {
+        let x = seen[w]
+        while x != 0 {
+            ri[at] = ((w << 6) + x.trailing_zeros()).to_u32()
+            at += 1
+            x = x & (x - 1)
+        }
+        seen[w] = 0
+    }
+}
+/// What the ways take beside the stored rows themselves.
+fn Ways.bytes(w: Ways) -> u64 {
+    let n: u64 = 0
+    for t in w.parts { n += (t.order.len() + t.ends.len()) * 4 + t.low.bytes() + t.high.bytes() }
+    for j in w.any { n += j.bytes() - j.rows.bytes() }
+    n
+}
+/// Whether a pair that is found needs not be asked for `e`, a condition as it was when the ways were made.
+fn Ways.has_met(w: Ways, e: Expr) -> bool {
+    let all: Vec<Expr> = []
+    conjuncts(e.clone(), mut all)
+    all.all({ c => w.met.find_index({ x => same_expr(x, c) }) is .Some(_) })
+}
+/// The left row's expressions, one after another, so that they can be written anew for other columns.
+fn Ways.exprs(w: Ways) -> Vec<Expr> {
+    let es: Vec<Expr> = []
+    for b in w.floor { es.push(b.e.clone()) }
+    for b in w.roof { es.push(b.e.clone()) }
+    for j in w.any { for e in j.p.exprs { es.push(e.clone()) } }
+    es
+}
+fn Ways.put_exprs(mut w: Ways, es: Vec<Expr>) {
+    let k: u64 = 0
+    for b in mut w.floor {
+        b.e = es[k].clone()
+        k += 1
+    }
+    for b in mut w.roof {
+        b.e = es[k].clone()
+        k += 1
+    }
+    for j in mut w.any { for e in mut j.p.exprs {
+        e = es[k].clone()
+        k += 1
+    } }
+}
+/// How many of `n` rows a left row finds, as far as the ways tell.
+fn Ways.fan(w: Ways, n: f64) -> f64 {
+    if w.any.len() == 0 { return n * 0.1 }
+    let all: f64 = 0.0
+    for j in w.any { all += if j.exists_only() { 1.0 } else { j.rows.n.to_f64() / j.distinct.max_with(1).to_f64() } }
+    all
+}

@@ -1,0 +1,76 @@
+namespace monodons
+
+// `EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND b.x <> a.x)`, as one looks for duplicates, asks whether a key has yet another value. If any of its values is
+// not `a.x`, then the least is not or the greatest is not. So two of the rows of each key are as good as all of them, where every pair was tried before.
+
+/// How many rows a key has to have on average for this to be worth a look at all of them.
+const TWO_FROM: u64 = 8
+
+/// The stored rows that matter to a semi or anti join or a mark whose only condition is such a `<>`, unless that is nearly all of them. The columns of the
+/// stored side begin at `at`.
+fn Join.two_of_each(j: Join, at: u64, env: Env) -> Option<Chunk> needs { Store } {
+    let p = j.p
+    let n = j.rows.n
+    if p.jk != .Semi && p.jk != .Anti && !p.mark || p.asof || p.single || p.null_aware || p.cond.len() != 1 { return .None }
+    let e = p.cond[0]
+    if e.k != .Func || e.name != "<>" || e.kids.len() != 2 || facts(e).volatile { return .None }
+    let each = if p.rkeys.len() == 0 { n } else { n / j.distinct.max_with(1) }
+    if n < TWO_FROM * 4 || each < TWO_FROM { return .None }
+    let to = at + j.rows.cols.len()
+    let side: u64 = if only_of(e.kids[1], at, to) { 1 } else { 0 }
+    if !only_of(e.kids[side], at, to) || any_in(facts(e.kids[1 - side]).refs, at, to) { return .None }
+    let ph = e.kids[side].ty.phys()
+    if ph == .L || ph == .T { return .None }
+    let .Some(x) = stored_col(e.kids[side], at, j.rows, env) else { return .None }
+    let ids: Vec<u32> = []
+    let many: u64 = 1
+    if p.rkeys.len() > 0 {
+        let types: Vec<Type> = []
+        for k in j.keys { types.push(k.col(j.rows).ty.clone()) }
+        let g = Groups.new(types, [])
+        g.assign(j.keys, j.rows, 0, mut ids)
+        many = g.n
+    } else { ids = Vec.filled(n, 0) }
+    let low: Vec<u32> = Vec.filled(many, SKIP)
+    let high = low.clone()
+    let bare: Vec<u32> = []
+    let fails = !sure(e.kids[1 - side])
+    for i in 0..n {
+        // A null is not known to be anything else.
+        if !x.is_ok(i) {
+            if fails { bare.push(i.to_u32()) }
+            continue
+        }
+        let k = ids[i].to_u64()
+        if low[k] == SKIP {
+            low[k] = i.to_u32()
+            high[k] = i.to_u32()
+        } else if cmp_val(x, i, x, low[k].to_u64()) == .Less { low[k] = i.to_u32() } else if cmp_val(x, i, x, high[k].to_u64()) == .Greater { high[k] = i.to_u32() }
+    }
+    // But a row that meets nothing else may fail all the same.
+    for i in bare {
+        let k = ids[i.to_u64()].to_u64()
+        if low[k] == SKIP {
+            low[k] = i
+            high[k] = i
+        }
+    }
+    let sel: Vec<u32> = []
+    for k in 0..low.len() {
+        if low[k] == SKIP { continue }
+        sel.push(low[k])
+        if high[k] != low[k] { sel.push(high[k]) }
+    }
+    if sel.len() * 2 > n { .None } else { .Some(j.rows.take(sel)) }
+}
+/// The same join over only the rows that matter to it.
+fn Run.with_two(r: Run, move j: Join, at: u64) -> Join needs { Store, std.tasks.Tasks } fails { Err } {
+    let .Some(rows) = j.two_of_each(at, r.g.env) else { return j }
+    let p = std.mem.replace(mut j.p, Plan { k: .Single })
+    r.join_of(move p, chunk_table(move rows))?
+}
+fn chunk_table(move c: Chunk) -> Table {
+    let types: Vec<Type> = []
+    for x in c.cols { types.push(x.ty.clone()) }
+    table_of(types, move c)
+}

@@ -1,0 +1,290 @@
+namespace monodons
+
+// FOREIGN KEY. Which table refers to which stands only in the one that refers. DuckDB looks a key up in the index of the
+// other table, and some of what it refuses follows from that: a row that an UPDATE takes out of an index and puts back is
+// gone for a moment, a row does not see those that come with it, and what a transaction has deleted still counts until COMMIT.
+
+const FOREIGN: str = "FOREIGN KEY"
+/// Among the words of a statement: it also needs the tables that its tables refer to, or that refer to them.
+const KIN: str = "\0kin"
+
+/// `REFERENCES …`, behind the columns `own`.
+fn parse_link(mut s: Parser, own: Vec<str>) -> Con fails { Err } {
+    s.want_kw("references")?
+    let path = s.table_name()?
+    let k = Con { kind: FOREIGN.clone(), cols: own.clone(), to: path.pop() ?? "", way: path }
+    if s.op("(") { k.keys = name_list(mut s)? }
+    while s.kw("on") {
+        if !s.kw("delete") { s.want_kw("update")? }
+        if s.kw("cascade") || s.kw("set") { fail parse_err("FOREIGN KEY constraints cannot use CASCADE, SET NULL or SET DEFAULT") }
+        if s.kw("no") { s.want_kw("action")? } else { s.want_kw("restrict")? }
+    }
+    if k.keys.len() > 0 && k.keys.len() != own.len() { fail parse_err("The number of referencing and referenced columns for foreign keys must be the same") }
+    k
+}
+fn Con.is_key(k: Con) -> bool { k.kind == "PRIMARY KEY" || k.kind == "UNIQUE" }
+fn Con.is_link(k: Con) -> bool { k.kind == FOREIGN }
+fn no_link(why: str) -> Err { bind_err("Failed to create foreign key: $why") }
+
+/// The tables that belong to the named ones by a foreign key and are not named themselves.
+fn Catalog.kin(c: Catalog, names: std.Set<str>) -> Vec<Tab> {
+    let out: Vec<Tab> = []
+    let more: Vec<(str, str)> = []
+    for t in c.tabs { for k in t.cons { if k.is_link() {
+        let (here, there) = (names.contains_str(low(t.name)), names.contains_str(low(k.to)))
+        if there && !here { more.push((t.db.clone(), t.name.clone())) }
+        if here && !there { more.push((t.db.clone(), k.to.clone())) }
+    } } }
+    if more.len() > 0 { for t in c.tabs { if more.find_index({ m => m.0 == t.db && eq_ci(m.1, t.name) }) is .Some(_) { out.push(t.clone()) } } }
+    out
+}
+/// The other tables that refer to a table, each with the key it does that by.
+fn Cx.heirs(cx: Cx, t: Tab) -> Vec<(u64, Con)> {
+    let out: Vec<(u64, Con)> = []
+    for i in 0..cx.cat.tabs.len() { if cx.cat.tabs[i].db == t.db && !eq_ci(cx.cat.tabs[i].name, t.name) { for k in cx.cat.tabs[i].cons { if k.is_link() && eq_ci(k.to, t.name) { out.push((i, k.clone())) } } } }
+    out
+}
+fn still_main(name: str) -> Err { Err { kind: "Catalog", msg: "Could not drop the table because this table is main key table of the table \"$name\"" } }
+/// Fails if a table cannot go because another one refers to it.
+fn Cx.unlinked(cx: Cx, t: Tab) fails { Err } {
+    let l = cx.heirs(t)
+    if l.len() > 0 { fail still_main(cx.cat.tabs[l[0].0].name) }
+}
+
+/// Finds what the foreign keys of a new table refer to, or says why they cannot.
+fn check_links(cx: Cx, db: str, name: str, cols: Vec<ColDef>, mut cons: Vec<Con>) fails { Err } {
+    for i in 0..cons.len() {
+        let k = cons[i].clone()
+        if !k.is_link() { continue }
+        let mine = eq_ci(k.to, name) && k.way.len() == 0
+        let theirs = cols.clone()
+        let rules = cons.clone()
+        if !mine {
+            if k.way.len() > 0 {
+                let there = cx.places(k.way, k.to)?
+                if !there.contains(db) {
+                    if cx.locate(k.way, k.to)? is .None { fail no_table(k.to) }
+                    fail bind_err("Creating foreign keys across different schemas or catalogs is not supported")
+                }
+            }
+            if cx.cat.views.find_index({ v => v.db == db && eq_ci(v.name, k.to) }) is .Some(_) { fail bind_err("cannot reference a VIEW with a FOREIGN KEY") }
+            let .Some(j) = cx.cat.tabs.find_index({ t => t.db == db && eq_ci(t.name, k.to) }) else { fail no_table(k.to) }
+            theirs = cx.cat.tabs[j].all_cols()
+            rules = cx.cat.tabs[j].cons.clone()
+        }
+        if k.keys.len() == 0 {
+            let .Some(j) = rules.find_index({ r => r.kind == "PRIMARY KEY" }) else { fail no_link("there is no primary key for referenced table \"${k.to}\"") }
+            k.keys = rules[j].cols.clone()
+            if k.keys.len() != k.cols.len() { fail no_link("number of referencing (${std.text.join(k.cols, ", ")}) and referenced columns (${std.text.join(k.keys, ",")}) differ") }
+        }
+        if rules.find_index({ r => r.is_key() }) is .None { fail no_link("there is no primary key or unique constraint for referenced table \"${k.to}\"") }
+        let to: Vec<u64> = []
+        for n in k.keys {
+            let .Some(j) = theirs.find_index({ c => eq_ci(c.name, n) }) else { fail no_link("referenced table \"${k.to}\" does not have a column named \"$n\"") }
+            to.push(j)
+        }
+        if rules.find_index({ r => r.is_key() && same_names(r.cols, k.keys) }) is .None { fail no_link("referenced table \"${k.to}\" does not have a primary key or unique constraint on the columns ${std.text.join(k.keys, ",")}") }
+        for j in 0..k.cols.len() {
+            let n = k.cols[j].clone()
+            let .Some(at) = cols.find_index({ c => eq_ci(c.name, n) }) else { fail bind_err("column \"$n\" named in key does not exist") }
+            if cols[at].gen != "" { fail no_link("referenced column \"$n\" is a generated column") }
+            let (a, b) = (theirs[to[j]].ty.show(), cols[at].ty.show())
+            if a != b { fail no_link("incompatible types between column \"${k.keys[j]}\" (\"$a\") and column \"$n\" (\"$b\")") }
+        }
+        k.way = []
+        cons[i] = move k
+    }
+}
+fn same_names(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !eq_ci(a[i], b[i]) { return false } }
+    true
+}
+
+/// What another transaction must leave as this one saw it, for what it has written to hold. `kept`: every row of a table whose
+/// key somebody refers to now. `cut`: nobody has come to refer to a table some rows of which are gone. `same`: the version.
+pub struct Rely { kind: str, db: str, name: str, seen: u64 }
+/// Rows that a change took away, for good or to put them back, and those of them that it put back.
+pub struct Struck { gone: Vec<i64> = [], back: Vec<i64> = [] }
+
+/// Whether changing these columns takes a row out of the table's indexes and puts it back.
+fn Tab.swaps(t: Tab, set: Vec<u64>, shown: bool) -> bool {
+    if shown { return true }
+    let names: Vec<str> = []
+    for i in set {
+        if holds_list(t.cols[i].ty) { return true }
+        names.push(t.cols[i].name.clone())
+    }
+    for k in t.cons { if k.kind == "CHECK" && k.cols.len() > 1 { names.append_move(k.cols.clone()) } }
+    for n in names {
+        if t.cons.find_index({ k => k.kind != "CHECK" && k.has(n) }) is .Some(_) { return true }
+        for x in t.idx { if x.cols.find_index({ y => eq_ci(y, n) }) is .Some(_) { return true } }
+    }
+    false
+}
+fn holds_list(t: Type) -> bool { t.k == .List || t.k == .Map || t.k == .Struct && t.kids.find_index({ k => holds_list(k) }) is .Some(_) }
+
+/// Fails if a change broke a foreign key. `t` is the table after it and `cx` has it as it was; new rows are numbered from `first`.
+fn Conn.keep_links(mut c: Conn, cx: Cx, t: Tab, first: i64) needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let .Some(s) = c.struck.try_pop() else { return }
+    let rely: Vec<Rely> = []
+    let threads = cx.set.threads()
+    let old = cx.cat.tabs[cx.cat.tabs.find_index({ y => y.db == t.db && y.name == t.name }) ?? 0].clone()
+    let nr = quote(t.row_name())
+    let some: Vec<Sides> = []
+    if s.gone.len() > 0 {
+        let heirs = cx.heirs(t)
+        for k in t.cons { if k.is_link() && eq_ci(k.to, t.name) { heirs.push((cx.cat.tabs.len(), k.clone())) } }
+        if heirs.len() > 0 { rely.push(Rely { kind: "cut", db: t.db.clone(), name: t.name.clone(), seen: t.cut }) }
+        for (i, k) in heirs {
+            // What this transaction has taken from the other table still counts.
+            let seen: Vec<Tab> = [if i < cx.cat.tabs.len() { cx.cat.tabs[i].clone() } else { old.clone() }]
+            if i < cx.cat.tabs.len() { rely.push(Rely { kind: "same", db: t.db.clone(), name: seen[0].name.clone(), seen: seen[0].age }) }
+            if c.settled(seen[0]) is .Some(x) { if x.cons.find_index({ y => y.is_link() && y.to == k.to && y.cols == k.cols }) is .Some(_) { seen.push(move x) } }
+            for x in seen {
+                if x.meta.rows == 0 || old.unread_by(k, x, s.gone, threads)? { continue }
+                if some.len() == 0 { some.push(c.sides(cx, old, t, s)?) }
+                let (was, out) = (some[0].was.clone(), some[0].out.clone())
+                let from = some[0].own.beside(x, "__heir")
+                let theirs = Con { kind: "", cols: k.keys.clone() }
+                let hit = c.one_text(some[0].own, "SELECT ${key_text(t.key_sql(k, "__h"), k.cols)} FROM $was AS __w JOIN $from AS __h ON ${same_key(t.key_sql(theirs, "__w"), t.key_sql(k, "__h"))} WHERE __w.$nr IN ($out) ORDER BY __w.$nr LIMIT 1")?
+                let _ = some[0].own.cat.tabs.try_pop()
+                if hit is .Some(said) { fail Err { kind: "Constraint", msg: "Violates foreign key constraint because key \"$said\" is still referenced by a foreign key in a different table. If this is an unexpected constraint violation, please refer to our foreign key limitations in the documentation" } }
+            }
+        }
+    }
+    for k in t.cons { if k.is_link() && (t.next > first || s.back.len() > 0) {
+        let mine = eq_ci(k.to, t.name)
+        let at: u64 = 0
+        if !mine {
+            let .Some(i) = cx.cat.tabs.find_index({ y => y.db == t.db && eq_ci(y.name, k.to) }) else { fail no_table(k.to) }
+            rely.push(Rely { kind: "kept", db: t.db.clone(), name: k.to.clone(), seen: cx.cat.tabs[i].cut })
+            at = i
+        }
+        let from: view Tab = if mine { old } else { cx.cat.tabs[at] }
+            if (!mine || s.gone.len() == 0) && t.all_found(k, from, s.back, first, threads)? { continue }
+        if some.len() == 0 { some.push(c.sides(cx, old, t, s)?) }
+        let (was, now) = (some[0].was.clone(), some[0].now.clone())
+        let (out, put) = (some[0].out.clone(), some[0].put.clone())
+        let from = if mine { "(SELECT * FROM $was WHERE $nr NOT IN ($out))" } else { some[0].own.beside(cx.cat.tabs[at], "__main") }
+        let theirs = Con { kind: "", cols: k.keys.clone() }
+        let cols = t.key_sql(k, "__n")
+        let hit = c.one_text(some[0].own, "SELECT ${key_text(cols, k.keys)} FROM $now AS __n ANTI JOIN $from AS __m ON ${same_key(cols, t.key_sql(theirs, "__m"))} WHERE (__n.$nr >= $first OR __n.$nr IN ($put)) AND ${all_there(cols)} ORDER BY __n.$nr LIMIT 1")?
+        if !mine { let _ = some[0].own.cat.tabs.try_pop() }
+        if hit is .Some(said) { fail Err { kind: "Constraint", msg: "Violates foreign key constraint because key \"$said\" does not exist in the referenced table" } }
+    } }
+    c.relies = move rely
+}
+/// What the queries about foreign keys go by: a table before and after a change, and the rows it took away and put back.
+struct Sides { own: Cx, was: str, now: str, out: str, put: str }
+fn Conn.sides(mut c: Conn, cx: Cx, old: Tab, t: Tab, s: Struck) -> Sides needs { Mem, std.tasks.Tasks } fails { Err } {
+    let own = cx.clone()
+    own.exact = true
+    own.files = []
+    own.with = []
+    let gone = c.row_list(s.gone)?
+    let back = c.row_list(s.back)?
+    let was = own.beside(old, "__was")
+    let now = own.beside(t, "__now")
+    let out = "SELECT id FROM ${own.beside(gone, "__gone")}"
+    let put = "SELECT id FROM ${own.beside(back, "__back")}"
+    Sides { own, was, now, out, put }
+}
+/// Whether surely no row of `x` refers by its key `k` to one of the rows `gone` of this table.
+fn Tab.unread_by(t: Tab, k: Con, x: Tab, gone: Vec<i64>, threads: u64) -> bool needs { Mem, std.tasks.Tasks } fails { Err } {
+    let (a, b) = (t.one_number(k.keys), x.one_number(k.cols))
+    let .Some(i) = a else { return false }
+    let .Some(j) = b else { return false }
+    if gone.len() > NEW_KEYS { return false }
+    let .Some(v) = t.values_in(i, gone, std.i64.MAX)? else { return false }
+    let _ = once_each(mut v)
+    if x.count_of(j, v, std.i64.MAX, threads)? is .Some(n) { n == 0 } else { false }
+}
+/// Whether what the rows `back`, and those numbered from `first` on, refer to by the key `k` is surely all in `x`.
+fn Tab.all_found(t: Tab, k: Con, x: Tab, back: Vec<i64>, first: i64, threads: u64) -> bool needs { Mem, std.tasks.Tasks } fails { Err } {
+    let (a, b) = (t.one_number(k.cols), x.one_number(k.keys))
+    let .Some(i) = a else { return false }
+    let .Some(j) = b else { return false }
+    let new = back.len()
+    for g in 0..t.meta.sizes.len() { if t.meta.mem[t.cols.len()].hi.i[g] >= first { new += t.meta.sizes[g] } }
+    if new > NEW_KEYS { return false }
+    let .Some(v) = t.values_in(i, back, first)? else { return false }
+    // Every key is there once.
+    let _ = once_each(mut v)
+    if x.count_of(j, v, std.i64.MAX, threads)? is .Some(n) { n == v.len() } else { false }
+}
+/// A key as errors show it.
+fn key_text(cols: Vec<str>, names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for j in 0..cols.len() { out.push("${e_text("${names[j]}: ")} || CAST(${cols[j]} AS VARCHAR)") }
+    "concat_ws(', ', ${std.text.join(out, ", ")})"
+}
+/// Puts a version of a table in sight under a name of its own and returns how queries call it.
+fn Cx.beside(mut cx: Cx, t: Tab, name: str) -> str {
+    let x = t.clone()
+    x.db = "temp"
+    x.name = name.clone()
+    cx.cat.tabs.push(move x)
+    "temp.$name"
+}
+/// Row numbers as a table with the column `id`.
+fn Conn.row_list(mut c: Conn, ids: Vec<i64>) -> Tab needs { Mem, std.tasks.Tasks } fails { Err } {
+    let id = Mem.fresh()
+    c.held.push(id)
+    let t = Tab.make("temp", "", [ColDef { name: "id", ty: t_big() }], id)
+    if ids.len() > 0 { t.add(Chunk { n: ids.len(), cols: [Col { ty: t_big(), n: ids.len(), i: ids.clone() }] }, 1)? }
+    t
+}
+/// The version of a table that others see, where this connection's transaction has changed it.
+fn Conn.settled(mut c: Conn, t: Tab) -> Option<Tab> needs { Mem } {
+    if c.tx == 0 { return .None }
+    let out: Option<Tab> = .None
+    if t.db == "temp" {
+        for x in c.was { for y in x.tabs { if eq_ci(y.name, t.name) && y.age != t.age { out = .Some(y.clone()) } } }
+        return out
+    }
+    let (lease, d) = db_take(c.db)
+    let base = base_of(t.db)
+    if c.mine.len() > 0 && c.mine[0].attached_oid(base) == d.cat.attached_oid(base) {
+        for y in d.cat.tabs { if y.db == t.db && eq_ci(y.name, t.name) && y.age != t.age { out = .Some(y.clone()) } }
+    }
+    if out is .Some(y) {
+        Mem.keep(y.id)
+        c.held.push(y.id)
+    }
+    std.hot.box_restore(move lease, move d)
+    out
+}
+/// Fails unless what a change relied on is still so, now that nobody else can come between. In a transaction it has to stay so.
+fn Conn.relied(mut c: Conn, mut d: Db, rows: bool = false) fails { Err } {
+    let all = std.mem.take(mut c.relies)
+    for x in all {
+        if x.db == "temp" { continue }
+        let against = match x.kind { "kept" => "cut", "cut" => "kept", _ => "" }
+        let base = base_of(x.db)
+        let at = d.cat.attached_oid(base)
+        // write_here already refused stale files. Nobody else can change a file attached inside this transaction.
+        if c.tx != 0 && at != c.mine[0].attached_oid(base) { continue }
+        if against != "" && d.claims.find_index({ y => y.by != c.tx && y.is(against, x) && y.file == at }) is .Some(_) { fail unkept(x, rows) }
+        // Tables that somebody made since, which refer to this one.
+        let unseen = x.kind == "cut" && (if c.tx == 0 { d.cat.tabs.find_index({ t => t.newly(x, all, d.claims, c.tx) }) } else { c.mine[0].tabs.find_index({ t => t.newly(x, all, d.claims, c.tx) }) }) is .Some(_)
+        let own = c.tx != 0 && d.claims.find_index({ y => y.by == c.tx && y.is("", x) && y.file == at }) is .Some(_)
+        let there = own || x.kind == "cut" || (if c.tx == 0 { d.cat.tabs.find_index({ t => t.stays(x) }) } else { c.mine[0].tabs.find_index({ t => t.stays(x) }) }) is .Some(_)
+        if unseen || !there {
+            c.raced = true
+            fail unkept(x, rows)
+        }
+        if c.tx != 0 && x.kind != "same" && d.claims.find_index({ y => y.by == c.tx && y.is(x.kind, x) && y.file == at }) is .None {
+            d.claims.push(Claim { kind: x.kind.clone(), db: x.db.clone(), name: x.name.clone(), by: c.tx, file: at })
+        }
+    }
+}
+fn unkept(x: Rely, rows: bool) -> Err { if rows { not_kept() } else { Err { kind: "TransactionContext", msg: "Catalog write-write conflict on alter with \"${x.name}\"" } } }
+fn not_kept() -> Err { Err { kind: "TransactionContext", msg: "Conflict on update!" } }
+fn Claim.is(y: Claim, kind: str, x: Rely) -> bool { y.kind == kind && y.db == x.db && eq_ci(y.name, x.name) }
+fn Tab.stays(t: Tab, x: Rely) -> bool { t.db == x.db && eq_ci(t.name, x.name) && (if x.kind == "same" { t.age } else { t.cut }) == x.seen }
+/// Whether a table refers to that of `x` and the change that relied on `all` did not know it.
+fn Tab.newly(t: Tab, x: Rely, all: Vec<Rely>, claims: Vec<Claim>, by: u64) -> bool {
+    if t.db != x.db || eq_ci(t.name, x.name) || t.cons.find_index({ k => k.is_link() && eq_ci(k.to, x.name) }) is .None { return false }
+    all.find_index({ y => y.kind == "same" && y.db == t.db && eq_ci(y.name, t.name) }) is .None && (by == 0 || claims.find_index({ y => y.by == by && y.kind == "" && y.db == t.db && eq_ci(y.name, t.name) }) is .None)
+}

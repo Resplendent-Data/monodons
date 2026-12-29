@@ -1,0 +1,222 @@
+namespace monodons
+
+// What large tables in memory hold, as told by some of their rows. Files say that of themselves, and a table does not, so without
+// this a join would not know which of its inputs is small.
+
+/// Reading tables that have fewer rows together takes less time than looking would save.
+const LOOK_FROM: u64 = 1000000
+/// How many rows of each to look at, two neighbours at a time.
+const LOOK_ROWS: u64 = 1024
+
+/// Looks at what the joins of a program depend on: the columns they match on, and how many rows pass the filters of a scan.
+fn Program.look(mut g: Program) needs { Store } {
+    let all: u64 = 0
+    for m in g.metas { if m.inside { all += m.rows } }
+    if all < LOOK_FROM { return }
+    let want: Vec<Vec<u64>> = []
+    for _ in g.metas { want.push([]) }
+    note_looks(g, g.plan, false, mut want)
+    for p in g.shared { note_looks(g, p, false, mut want) }
+    for p in g.subs { note_looks(g, p, false, mut want) }
+    let rows: Vec<Vec<Col>> = []
+    for m in 0..g.metas.len() {
+        let cs: Vec<Col> = []
+        let said: Vec<Option<Spread>> = []
+        for c in 0..g.metas[m].fields.len() {
+            let x: Option<Col> = if want[m].contains(c) { some_rows(g.metas[m], g.paths[m], c) } else { .None }
+            said.push(if x is .Some(v) { .Some(spread_in(v, g.metas[m].spread_of(c, identity(g.metas[m].groups())), g.metas[m].rows)) } else { .None })
+            cs.push(x ?? Col.new(t_null()))
+        }
+        rows.push(move cs)
+        g.looks.push(move said)
+    }
+    let p = std.mem.replace(mut g.plan, Plan { k: .Single })
+    note_shares(g, rows, mut p)
+    g.plan = move p
+    for i in 0..g.shared.len() {
+        let q = std.mem.replace(mut g.shared[i], Plan { k: .Single })
+        note_shares(g, rows, mut q)
+        g.shared[i] = move q
+    }
+    for i in 0..g.subs.len() {
+        let q = std.mem.replace(mut g.subs[i], Plan { k: .Single })
+        note_shares(g, rows, mut q)
+        g.subs[i] = move q
+    }
+}
+
+/// Collects the columns of each table that joins in `p` match on or that filters below a join (`under`) test.
+fn note_looks(g: Program, p: Plan, under: bool, mut want: Vec<Vec<u64>>) {
+    if p.k == .Join {
+        for e in p.exprs { note_key(g, p.kids[0], e, mut want) }
+        for e in p.rkeys { note_key(g, p.kids[1], e, mut want) }
+    }
+    if p.k == .Scan && under { for e in p.exprs { if told(e) { note_key(g, p, e, mut want) } } }
+    // An inner join's equalities may still be among the conditions above it.
+    if p.k == .Filter && p.kids[0].k == .Join { for e in p.exprs { if e.k == .Func && e.name == "=" { note_key(g, p.kids[0], e, mut want) } } }
+    for k in p.kids { note_looks(g, k, under || p.k == .Join, mut want) }
+}
+fn note_key(g: Program, p: Plan, e: Expr, mut want: Vec<Vec<u64>>) {
+    for r in facts(e).refs {
+        if r >= p.width() { continue }
+        match p.k {
+            .Scan => if g.meta_of(p) is .Some(m) { if g.metas[m].inside && !want[m].contains(p.cols[r]) { want[m].push(p.cols[r]) } },
+            .Project | .Agg => if r < p.exprs.len() { note_key(g, p.kids[0], p.exprs[r], mut want) },
+            .Filter | .Sort | .Limit | .Distinct | .Window => if r < p.kids[0].width() { note_key(g, p.kids[0], e_ref(r, p.fields[r].ty), mut want) },
+            .Join => {
+                let w = p.kids[0].width()
+                if r < w { note_key(g, p.kids[0], e_ref(r, p.fields[r].ty), mut want) } else if r < w + p.kids[1].width() { note_key(g, p.kids[1], e_ref(r - w, p.fields[r].ty), mut want) }
+            }
+            _ => {}
+        }
+    }
+}
+/// Whether some rows of a table can tell how many pass a condition. What another query or a join's other side says comes later.
+fn told(e: Expr) -> bool {
+    let f = facts(e)
+    f.refs.len() > 0 && !f.volatile && !f.sub && !f.unnest && f.outers.len() == 0 && !can_fail(e) && e.name != "in_set"
+}
+
+/// Some rows of a column in memory, evenly spread, in pairs of neighbours, or all when they are few.
+fn some_rows(m: FileMeta, path: str, c: u64) -> Option<Col> needs { Store } {
+    if m.is_made(c) || m.rows == 0 { return .None }
+    let ty = m.fields[c].ty
+    if ty.phys() == .L || ty.phys() == .T { return .None }
+    let out = Col.new(ty)
+    // A stretch with a dictionary brings all of it, so there are fewer of them.
+    let times: u64 = 128
+    for g in 0..m.groups() { match Store.cut(path, m.mem[c].at[g], ty) {
+        .Apart => {}
+        .Words => { times = 8 }
+        _ => { return .None }
+    } }
+    if m.rows <= LOOK_ROWS {
+        for g in 0..m.groups() { if (try Store.column(path, m.mem[c].at[g], ty)).ok() is .Some(x) { out.append(x) } else { return .None } }
+        return .Some(out)
+    }
+    let each = LOOK_ROWS / times
+    let wide = (each * 64).min_with(m.rows / times)
+    let far = wide / (each / 2)
+    let g: u64 = 0
+    let first: u64 = 0
+    for k in 0..times {
+        let at = (m.rows - wide) / (times - 1) * k
+        while g + 1 < m.groups() && at >= first + m.group_rows(g) {
+            first += m.group_rows(g)
+            g += 1
+        }
+        let n = wide.min_with(first + m.group_rows(g) - at)
+        let pick: Vec<u32> = []
+        for i in 0..each / 2 {
+            // Not at even distances, since rows may well come in fours.
+            let x = i * far + mix(k, i) % (far - 1).max_with(1)
+            if x + 1 < n {
+                pick.push(x.to_u32())
+                pick.push(x.to_u32() + 1)
+            }
+        }
+        if pick.len() == 0 { continue }
+        let v = (try Store.part(path, m.mem[c].at[g], ty, at - first, n, true, pick, false)).ok()
+        if v is .Some(x) { out.append(x) } else { return .None }
+    }
+    .Some(out)
+}
+
+/// What such rows say of all `rows` rows of their column, beside what is `known` of it.
+fn spread_in(c: Col, known: Spread, rows: u64) -> Spread {
+    let all = rows.to_f64().max(1.0)
+    let s = Spread { ndv: all }
+    let hs: Vec<u64> = Vec.filled(c.n, 0)
+    hash_col(c, mut hs)
+    let none: u64 = 0
+    // How often a row is not like the one before says how many stretches of like rows there are.
+    let steps: u64 = 0
+    let one: Vec<u64> = []
+    for i in 0..c.n {
+        if !c.is_ok(i) { none += 1 } else if i % 2 == 0 || rows == c.n { one.push(hs[i]) }
+        if i % 2 == 1 && hs[i] != hs[i - 1] { steps += 1 }
+        if number_of(c.slice(i, i + 1)) is .Some(x) {
+            if !s.ranged || x < s.lo { s.lo = x }
+            if !s.ranged || x > s.hi { s.hi = x }
+            s.ranged = true
+        }
+    }
+    s.nulls = none.to_f64() / c.n.to_f64().max(1.0)
+    if one.len() == 0 {
+        s.ndv = 1.0
+        return s
+    }
+    std.slice.sort(mut one)
+    let n = one.len().to_f64()
+    let d: f64 = 0.0
+    let single: f64 = 0.0
+    let i: u64 = 0
+    while i < one.len() {
+        let j = i + 1
+        while j < one.len() && one[j] == one[i] { j += 1 }
+        d += 1.0
+        if j == i + 1 { single += 1.0 }
+        i = j
+    }
+    if rows == c.n {
+        s.ndv = d
+        s.sure = true
+        return s
+    }
+    // The estimate of Haas and Stokes, which grows with how many values were met just once.
+    let had = all * (1.0 - s.nulls)
+    s.ndv = n * d / (n - single + single * n / had.max(n)).max(0.001)
+    s.sure = single < n * 0.9
+    let runs = all * (steps.to_f64() + 0.5) / (c.n.to_f64() / 2.0).max(1.0)
+    if runs < s.ndv { s.ndv = runs.max(d) }
+    if s.ranged && c.ty.phys() == .I {
+        // The ends of the range were hardly among the rows.
+        let wide = if known.ranged { known.hi - known.lo + 1.0 } else { (s.hi - s.lo) * (1.0 + 2.0 / n) + 1.0 }
+        if wide < all * 2.0 { s.sure = true }
+        s.ndv = s.ndv.min(wide)
+    }
+    if known.ranged {
+        s.lo = known.lo
+        s.hi = known.hi
+    }
+    s.ndv = s.ndv.min(all).max(1.0)
+    s
+}
+
+/// Writes to each scan which share of the rows looked at passes those of its conditions that they can tell of.
+fn note_shares(g: Program, rows: Vec<Vec<Col>>, mut p: Plan) needs { Store } {
+    for k in mut p.kids { note_shares(g, rows, mut k) }
+    if p.k != .Scan || p.exprs.len() == 0 { return }
+    let .Some(m) = g.meta_of(p) else { return }
+    let c = Chunk { n: 0, cols: [] }
+    for e in p.exprs { if told(e) { for r in facts(e).refs { c.n = rows[m][p.cols[r]].n } } }
+    if c.n == 0 { return }
+    for i in 0..p.cols.len() { c.cols.push(if rows[m][p.cols[i]].n == c.n { rows[m][p.cols[i]].clone() } else { Col.nulls(g.metas[m].fields[p.cols[i]].ty, c.n) }) }
+    let sel: Option<Vec<u32>> = .None
+    let mine: Vec<Expr> = []
+    for e in p.exprs { if told(e) {
+        for r in facts(e).refs { if rows[m][p.cols[r]].n != c.n { return } }
+        mine.push(e.clone())
+        let now = (try select_one(e, c, move sel, g.env)).ok()
+        let .Some(x) = now else { return }
+        sel = move x
+    } }
+    let n = c.n.to_f64()
+    let hits = if sel is .Some(s) { s.len().to_f64() } else { n }
+    p.share = hits / n
+    // None at all says that they are few, and how few is a guess again.
+    if hits < 1.0 { p.share = pass_all(mine, g.spreads(m, p, mine, identity(g.metas[m].groups()))).min(0.5 / n) }
+}
+
+/// What is known of the columns some conditions of a scan read.
+fn Program.spreads(g: Program, m: u64, p: Plan, es: Vec<Expr>, gs: [u64]) -> Vec<Option<Spread>> {
+    // Each column's span is worked out once.
+    let have: Vec<Option<Spread>> = []
+    for _ in p.cols { have.push(.None) }
+    for r in facts_in(es).refs { have[r] = .Some(g.spread(m, p.cols[r], gs)) }
+    have
+}
+fn Program.spread(g: Program, m: u64, c: u64, gs: [u64]) -> Spread {
+    if m < g.looks.len() { if g.looks[m][c] is .Some(s) { return s.clone() } }
+    g.metas[m].spread_of(c, gs)
+}

@@ -1,0 +1,317 @@
+namespace monodons
+
+// A subquery that reads the row around it, for all of those rows at once. Most become joins as they are read (`pull`). The others
+// used to run once for each different set of values from outside: `(SELECT p.price FROM p WHERE p.item = o.item AND p.day <= o.day
+// ORDER BY p.day DESC LIMIT 1)` for every item and day. Now those sets are a table, with a number for each, that the subquery reads
+// like any other: its conditions on them are those of a join, and what it did for one set it does for each number.
+
+/// The table of sets: which shared plan stands for it, and its columns, the last of which is the number.
+struct Sets { id: u64, types: Vec<Type> }
+fn Sets.w(s: Sets) -> u64 { s.types.len() }
+fn Sets.scan(s: Sets) -> Plan {
+    let p = Plan { k: .CteScan, id: s.id }
+    for t in s.types { p.fields.push(anon(t)) }
+    p
+}
+/// The table's columns where they start at `base`, first those from outside and then the number.
+fn Sets.refs(s: Sets, base: u64) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    for i in 0..s.w() { out.push(e_ref(base + i, s.types[i])) }
+    out
+}
+fn Sets.nth(s: Sets, base: u64) -> Expr { e_ref(base + s.w() - 1, t_big()) }
+/// Rows that are compared whole, without the values from outside where nobody asks for them (`up`): some plans give null for
+/// them then and others do not, so that rows alike would be told apart. The number says which set a row is of.
+fn Sets.compared(s: Sets, move c: Plan, up: bool) -> Plan {
+    if up { return c }
+    let order = identity(c.width() - s.w())
+    order.push(c.width() - 1)
+    only_columns(move c, order)
+}
+/// Gives such rows the columns back that are left out, with nothing in them.
+fn Sets.refilled(s: Sets, move p: Plan, up: bool) -> Plan {
+    if up { return p }
+    let w = p.width() - 1
+    let q = plan_1(.Project, move p)
+    let last = (try q.fields.pop()).ok() ?? anon(t_big())
+    for i in 0..w { q.exprs.push(e_ref(i, q.fields[i].ty)) }
+    for k in 0..s.w() - 1 {
+        q.exprs.push(typed_null(s.types[k]))
+        q.fields.push(anon(s.types[k]))
+    }
+    q.exprs.push(e_ref(w, t_big()))
+    q.fields.push(move last)
+    q
+}
+
+/// Puts the subqueries of a program that are run once for each set of values into this form, where they allow it.
+fn at_once(mut g: Program) needs { Store } {
+    if g.subs.len() == 0 { return }
+    let asked: Vec<Option<Vec<Type>>> = []
+    for _ in g.subs { asked.push(.None) }
+    find_applies(g.plan, mut asked)
+    for p in g.shared { find_applies(p, mut asked) }
+    for p in g.subs { find_applies(p, mut asked) }
+    let table: Vec<i64> = Vec.filled(g.subs.len(), -1)
+    let calm: Vec<bool> = Vec.filled(g.subs.len(), false)
+    for i in 0..g.subs.len() {
+        let .Some(types) = asked[i].clone() else { continue }
+        let f = Facts {}
+        gather_plan(g.subs[i], mut f)
+        if f.volatile { continue }
+        calm[i] = harmless(g, g.subs[i], types)
+        if f.outers.len() == 0 { continue }
+        types.push(t_big())
+        let s = Sets { id: g.shared.len(), types }
+        let w = g.subs[i].width()
+        let .Some(q) = for_sets(g.subs[i], s, false) else { continue }
+        // What it gave, and for which set.
+        let order = identity(w)
+        order.push(w + s.w() - 1)
+        g.subs[i] = only_columns(move q, order)
+        table[i] = s.id.to_i64()
+        g.shared.push(Plan { k: .Single, fields: s.scan().fields })
+    }
+    mark_applies(mut g.plan, table, calm)
+    for p in mut g.shared { mark_applies(mut p, table, calm) }
+    for p in mut g.subs { mark_applies(mut p, table, calm) }
+}
+fn find_applies(p: Plan, mut asked: Vec<Option<Vec<Type>>>) {
+    for k in p.kids { find_applies(k, mut asked) }
+    if p.k != .Apply { return }
+    let types: Vec<Type> = []
+    for e in p.exprs { types.push(e.ty.clone()) }
+    asked[p.id] = .Some(move types)
+}
+fn mark_applies(mut p: Plan, table: Vec<i64>, calm: Vec<bool>) {
+    for k in mut p.kids { mark_applies(mut k, table, calm) }
+    if p.k != .Apply { return }
+    p.each = table[p.id]
+    p.harmless = calm[p.id] && p.outer && !p.all
+}
+/// Whether a plan reads the shared one `id`, itself or in one it reads.
+fn reads_shared(g: Program, p: Plan, id: u64) -> bool {
+    if p.k == .CteScan && (p.id == id || p.id < g.shared.len() && g.shared[p.id].k != .RecCte && reads_shared(g, g.shared[p.id], id)) { return true }
+    p.kids.find_index({ k => reads_shared(g, k, id) }) is .Some(_)
+}
+fn only_columns(move p: Plan, order: Vec<u64>) -> Plan {
+    let q = plan_1(.Project, move p)
+    let all = std.mem.take(mut q.fields)
+    for i in order {
+        q.exprs.push(e_ref(i, all[i].ty))
+        q.fields.push(all[i].clone())
+    }
+    q
+}
+fn all_bound(mut es: Vec<Expr>, to: Vec<Expr>) { for e in mut es { bind_outer(mut e, to) } }
+fn sorts_bound(mut es: Vec<Sort>, to: Vec<Expr>) { for s in mut es { bind_outer(mut s.e, to) } }
+
+/// What an aggregate over no rows gives, where `r` is null because there were none.
+fn of_nothing(a: Expr, move r: Expr) -> Expr {
+    if a.name == "count" || a.name == "count_star" || a.name == "count_if" || a.name == "regr_count" || a.name == "approx_count_distinct" {
+        let zero = Col.new(a.ty)
+        zero.push_big(I128.of(0))
+        return typed(e_2("coalesce", move r, e_const(move zero)), a.ty)
+    }
+    if a.name == "entropy" { return typed(e_2("coalesce", move r, e_const_f(0.0)), a.ty) }
+    r
+}
+
+/// The plan for all sets: the columns of `p` and then those of the table. `up` says whether anything above reads the values from
+/// outside, too, and not only the number. `.None` for shapes that have to be run set by set.
+fn for_sets(p0: Plan, s: Sets, up: bool) -> Option<Plan> {
+    let p = p0.clone()
+    if p.fail != "" { return .None }
+    if !plan_has_outer(p) { return .Some(if p.k == .Single { s.scan() } else { join_plans(move p, s.scan(), .Cross) }) }
+    let dw = s.w()
+    match p.k {
+        .Filter | .Sort | .Project => {
+            let own = has_outer_in(p.exprs) || p.sorts.find_index({ x => has_outer(x.e) }) is .Some(_)
+            let .Some(c) = for_sets(p.kids[0], s, up || own) else { return .None }
+            let to = s.refs(c.width() - dw)
+            all_bound(mut p.exprs, to)
+            sorts_bound(mut p.sorts, to)
+            if p.k == .Project {
+                for e in to {
+                    p.fields.push(anon(e.ty))
+                    p.exprs.push(e.clone())
+                }
+            } else { p.fields = c.fields.clone() }
+            p.kids = [move c]
+            .Some(p)
+        }
+        .Agg => {
+            if p.sets.len() > 0 { return .None }
+            let own = has_outer_in(p.exprs) || has_outer_in(p.aggs) || has_outer_in(p.cond)
+            let .Some(c) = for_sets(p.kids[0], s, own) else { return .None }
+            let base = c.width() - dw
+            let to = s.refs(base)
+            let nk = p.exprs.len()
+            let na = p.aggs.len()
+            let was = p.fields.clone()
+            all_bound(mut p.exprs, to)
+            all_bound(mut p.aggs, to)
+            all_bound(mut p.cond, to)
+            p.exprs.push(s.nth(base))
+            p.fields = []
+            for k in 0..nk { p.fields.push(was[k].clone()) }
+            p.fields.push(anon(t_big()))
+            for k in 0..na { p.fields.push(was[nk + k].clone()) }
+            p.kids = [move c]
+            if nk > 0 && !up {
+                // Nobody asks for the values.
+                let q = plan_1(.Project, move p)
+                q.fields = []
+                for k in 0..nk + na { q.exprs.push(e_ref(if k < nk { k } else { k + 1 }, was[k].ty)) }
+                for k in 0..dw - 1 { q.exprs.push(typed_null(s.types[k])) }
+                q.exprs.push(e_ref(nk, t_big()))
+                for f in was { q.fields.push(f.clone()) }
+                for t in s.types { q.fields.push(anon(t)) }
+                return .Some(q)
+            }
+            // Without keys there is a row for every set, also those nothing was found for.
+            let aggs = p.aggs.clone()
+            let j = join_plans(s.scan(), move p, if nk == 0 { .Left } else { .Inner })
+            j.exprs.push(s.nth(0))
+            j.rkeys.push(e_ref(nk, t_big()))
+            let q = plan_1(.Project, move j)
+            q.fields = []
+            for k in 0..nk { q.exprs.push(e_ref(dw + k, was[k].ty)) }
+            for k in 0..na {
+                let r = e_ref(dw + nk + 1 + k, was[nk + k].ty)
+                q.exprs.push(if nk == 0 { of_nothing(aggs[k], move r) } else { r })
+            }
+            for e in s.refs(0) { q.exprs.push(e.clone()) }
+            for f in was { q.fields.push(f.clone()) }
+            for t in s.types { q.fields.push(anon(t)) }
+            .Some(q)
+        }
+        .Distinct => {
+            if whole_rows(p) {
+                let .Some(c) = for_sets(p.kids[0], s, up) else { return .None }
+                let q = plan_1(.Distinct, s.compared(move c, up))
+                for i in 0..q.width() { q.exprs.push(e_ref(i, q.fields[i].ty)) }
+                return .Some(s.refilled(move q, up))
+            }
+            let .Some(c) = for_sets(p.kids[0], s, up || has_outer_in(p.exprs) || p.sorts.find_index({ x => has_outer(x.e) }) is .Some(_)) else { return .None }
+            let to = s.refs(c.width() - dw)
+            all_bound(mut p.exprs, to)
+            sorts_bound(mut p.sorts, to)
+            p.exprs.push(s.nth(c.width() - dw))
+            p.fields = c.fields.clone()
+            p.kids = [move c]
+            .Some(p)
+        }
+        .Limit => {
+            let .Some(c) = for_sets(p.kids[0], s, up) else { return .None }
+            let w = c.width()
+            if p.limit == 1 && p.offset == 0 {
+                let q = plan_1(.Distinct, move c)
+                q.exprs.push(s.nth(w - dw))
+                return .Some(q)
+            }
+            // The rows of each set are numbered as they come.
+            let n = typed(e_func("row_number", []), t_big())
+            n.x.push(Ext { over: true, part: [s.nth(w - dw)] })
+            let r = plan_1(.Window, move c)
+            r.exprs.push(move n)
+            r.fields.push(anon(t_big()))
+            let f = plan_1(.Filter, move r)
+            f.exprs.push(typed(e_2(">", e_ref(w, t_big()), e_const_i(p.offset)), t_bool()))
+            if p.limit >= 0 { f.exprs.push(typed(e_2("<=", e_ref(w, t_big()), e_const_i(p.offset + p.limit)), t_bool())) }
+            .Some(only_columns(move f, identity(w)))
+        }
+        .Window | .Unnest | .Apply => {
+            let .Some(c) = for_sets(p.kids[0], s, up || has_outer_in(p.exprs)) else { return .None }
+            let kw = c.width() - dw
+            let to = s.refs(kw)
+            all_bound(mut p.exprs, to)
+            if p.k == .Window { for e in mut p.exprs { for x in mut e.x { x.part.push(s.nth(kw)) } } }
+            let more = p.width() - kw
+            let fields = c.fields.clone()
+            for i in 0..more { fields.push(p.fields[kw + i].clone()) }
+            p.fields = move fields
+            p.kids = [move c]
+            let order = identity(kw)
+            for i in 0..more { order.push(kw + dw + i) }
+            for i in 0..dw { order.push(kw + i) }
+            .Some(only_columns(move p, order))
+        }
+        .SetOp => {
+            let .Some(a) = for_sets(p.kids[0], s, up) else { return .None }
+            let .Some(b) = for_sets(p.kids[1], s, up) else { return .None }
+            // `by_ends` needs no table of distinct (value, set number) pairs.
+            if p.often && p.setop == .Union { p.all = true }
+            // UNION ALL is the only one that compares nothing.
+            let any = up || p.setop == .Union && p.all
+            p.kids = [s.compared(move a, any), s.compared(move b, any)]
+            let more = p.kids[0].width() - p.width()
+            for t in s.types[s.w() - more..] { p.fields.push(anon(t)) }
+            .Some(s.refilled(move p, any))
+        }
+        .Values => {
+            // One row for each set at a time.
+            if p.rows.len() == 0 || p.rows.len() > 16 { return .None }
+            let out: Option<Plan> = .None
+            for r in p.rows {
+                let q = plan_1(.Project, s.scan())
+                q.exprs = r.clone()
+                all_bound(mut q.exprs, s.refs(0))
+                for e in s.refs(0) { q.exprs.push(e.clone()) }
+                q.fields = p.fields.clone()
+                for t in s.types { q.fields.push(anon(t)) }
+                out = .Some(if move out is .Some(a) { Plan { k: .SetOp, setop: .Union, all: true, fields: q.fields.clone(), kids: [move a, move q] } } else { q })
+            }
+            out
+        }
+        .Join => sets_join(move p, s, up),
+        _ => .None,
+    }
+}
+
+fn sets_join(move p: Plan, s: Sets, up: bool) -> Option<Plan> {
+    if p.asof || p.jk == .Right || p.jk == .Full || p.jk == .Positional { return .None }
+    let dw = s.w()
+    let w = p.kids[0].width()
+    let rw = p.kids[1].width()
+    let right = plan_has_outer(p.kids[1])
+    let own = has_outer_in(p.exprs) || has_outer_in(p.rkeys) || has_outer_in(p.cond)
+    if (p.jk == .Inner || p.jk == .Cross) && !p.mark && !p.single && right && !plan_has_outer(p.kids[0]) {
+        // The sets come in with the right side.
+        if has_outer_in(p.exprs) { return .None }
+        let .Some(r) = for_sets(p.kids[1], s, up || own) else { return .None }
+        all_bound(mut p.rkeys, s.refs(rw))
+        all_bound(mut p.cond, s.refs(w + rw))
+        for t in s.types { p.fields.push(anon(t)) }
+        p.kids[1] = move r
+        return .Some(p)
+    }
+    // NOT IN looks at all rows of the other side, which now are those of all sets.
+    if right && p.null_aware || !right && has_outer_in(p.rkeys) { return .None }
+    let .Some(l) = for_sets(p.kids[0], s, up || own) else { return .None }
+    let to = s.refs(w)
+    all_bound(mut p.exprs, to)
+    let m = identity(w)
+    for i in 0..rw { m.push(w + dw + i) }
+    remap_all(mut p.cond, m)
+    all_bound(mut p.cond, to)
+    if right {
+        let .Some(r) = for_sets(p.kids[1], s, has_outer_in(p.rkeys)) else { return .None }
+        all_bound(mut p.rkeys, s.refs(rw))
+        p.exprs.push(s.nth(w))
+        p.rkeys.push(s.nth(rw))
+        if p.jk == .Cross { p.jk = .Inner }
+        p.kids[1] = move r
+    }
+    let was = p.fields.clone()
+    p.fields = l.fields.clone()
+    p.kids[0] = move l
+    if p.jk == .Semi || p.jk == .Anti { return .Some(p) }
+    let more: u64 = if p.mark { 1 } else { rw }
+    let order = identity(w)
+    for i in 0..more { order.push(w + dw + i) }
+    for i in 0..dw { order.push(w + i) }
+    for i in 0..more { p.fields.push(was[w + i].clone()) }
+    if right && !p.mark { for t in s.types { p.fields.push(anon(t)) } }
+    .Some(only_columns(move p, order))
+}

@@ -1,0 +1,421 @@
+namespace monodons
+
+// What a database says about itself: `duckdb_tables()` and its like, the views over them, and SHOW and DESCRIBE.
+
+/// The views everybody has: the schema each is in, its name, and what it selects.
+const OWN_VIEWS: [(str, str, str); 24] = [
+    ("information_schema", "tables", "SELECT database_name AS table_catalog, schema_name AS table_schema, table_name, CASE WHEN temporary THEN 'LOCAL TEMPORARY' ELSE 'BASE TABLE' END AS table_type, NULL::VARCHAR AS self_referencing_column_name, NULL::VARCHAR AS reference_generation, NULL::VARCHAR AS user_defined_type_catalog, NULL::VARCHAR AS user_defined_type_schema, NULL::VARCHAR AS user_defined_type_name, 'YES' AS is_insertable_into, 'NO' AS is_typed, CASE WHEN temporary THEN 'PRESERVE' END AS commit_action, comment AS TABLE_COMMENT FROM duckdb_tables() UNION ALL SELECT database_name, schema_name, view_name, 'VIEW', NULL, NULL, NULL, NULL, NULL, 'NO', 'NO', NULL, comment FROM duckdb_views()"),
+    ("information_schema", "columns", "SELECT database_name AS table_catalog, schema_name AS table_schema, table_name, column_name, column_index AS ordinal_position, column_default, CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END AS is_nullable, data_type, character_maximum_length, NULL::INTEGER AS character_octet_length, numeric_precision, numeric_precision_radix, numeric_scale, NULL::INTEGER AS datetime_precision, NULL::VARCHAR AS interval_type, NULL::INTEGER AS interval_precision, NULL::VARCHAR AS character_set_catalog, NULL::VARCHAR AS character_set_schema, NULL::VARCHAR AS character_set_name, NULL::VARCHAR AS collation_catalog, NULL::VARCHAR AS collation_schema, NULL::VARCHAR AS collation_name, NULL::VARCHAR AS domain_catalog, NULL::VARCHAR AS domain_schema, NULL::VARCHAR AS domain_name, NULL::VARCHAR AS udt_catalog, NULL::VARCHAR AS udt_schema, NULL::VARCHAR AS udt_name, NULL::VARCHAR AS scope_catalog, NULL::VARCHAR AS scope_schema, NULL::VARCHAR AS scope_name, NULL::BIGINT AS maximum_cardinality, NULL::VARCHAR AS dtd_identifier, NULL::BOOL AS is_self_referencing, NULL::BOOL AS is_identity, NULL::VARCHAR AS identity_generation, NULL::VARCHAR AS identity_start, NULL::VARCHAR AS identity_increment, NULL::VARCHAR AS identity_maximum, NULL::VARCHAR AS identity_minimum, NULL::BOOL AS identity_cycle, CASE WHEN is_generated THEN 'ALWAYS' ELSE 'NEVER' END AS is_generated, generation_expression, NULL::BOOL AS is_updatable, comment AS COLUMN_COMMENT FROM duckdb_columns()"),
+    ("information_schema", "schemata", "SELECT database_name AS catalog_name, schema_name, 'duckdb' AS schema_owner, NULL::VARCHAR AS default_character_set_catalog, NULL::VARCHAR AS default_character_set_schema, NULL::VARCHAR AS default_character_set_name, sql AS sql_path FROM duckdb_schemas()"),
+    ("information_schema", "views", "SELECT database_name AS table_catalog, schema_name AS table_schema, view_name AS table_name, sql AS view_definition, 'NONE' AS check_option, 'NO' AS is_updatable, 'NO' AS is_insertable_into, 'NO' AS is_trigger_updatable, 'NO' AS is_trigger_deletable, 'NO' AS is_trigger_insertable_into FROM duckdb_views()"),
+    ("information_schema", "referential_constraints", "SELECT f.database_name AS constraint_catalog, f.schema_name AS constraint_schema, f.constraint_name AS constraint_name, c.database_name AS unique_constraint_catalog, c.schema_name AS unique_constraint_schema, c.constraint_name AS unique_constraint_name, 'NONE' AS match_option, 'NO ACTION' AS update_rule, 'NO ACTION' AS delete_rule FROM duckdb_constraints() c, duckdb_constraints() f WHERE f.constraint_type = 'FOREIGN KEY' AND (c.constraint_type = 'UNIQUE' OR c.constraint_type = 'PRIMARY KEY') AND f.database_oid = c.database_oid AND f.schema_oid = c.schema_oid AND lower(f.referenced_table) = lower(c.table_name) AND list_apply(f.referenced_column_names, lambda x: lower(x)) = list_apply(c.constraint_column_names, lambda x: lower(x))"),
+    ("information_schema", "table_constraints", "SELECT database_name AS constraint_catalog, schema_name AS constraint_schema, constraint_name, database_name AS table_catalog, schema_name AS table_schema, table_name, CASE WHEN constraint_type = 'NOT NULL' THEN 'CHECK' ELSE constraint_type END AS constraint_type, 'NO' AS is_deferrable, 'NO' AS initially_deferred, 'YES' AS enforced, 'YES' AS nulls_distinct FROM duckdb_constraints()"),
+    ("information_schema", "key_column_usage", "SELECT database_name AS constraint_catalog, schema_name AS constraint_schema, constraint_name, database_name AS table_catalog, schema_name AS table_schema, table_name, unnest(constraint_column_names) AS column_name, unnest(generate_series(1, len(constraint_column_names))) AS ordinal_position, CASE WHEN constraint_type = 'FOREIGN KEY' THEN unnest(generate_series(1, len(constraint_column_names))) END AS position_in_unique_constraint FROM duckdb_constraints() WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')"),
+    ("main", "duckdb_tables", "SELECT * FROM duckdb_tables() WHERE NOT internal"),
+    ("main", "duckdb_views", "SELECT * FROM duckdb_views() WHERE NOT internal"),
+    ("main", "duckdb_columns", "SELECT * FROM duckdb_columns() WHERE NOT internal"),
+    ("main", "duckdb_schemas", "SELECT * FROM duckdb_schemas() WHERE NOT internal"),
+    ("main", "duckdb_databases", "SELECT * FROM duckdb_databases() WHERE NOT internal"),
+    ("main", "duckdb_constraints", "SELECT * FROM duckdb_constraints()"),
+    ("main", "duckdb_indexes", "SELECT * FROM duckdb_indexes()"),
+    ("main", "duckdb_types", "SELECT * FROM duckdb_types()"),
+    ("pg_catalog", "pg_indexes", "SELECT schema_name AS schemaname, table_name AS tablename, index_name AS indexname, NULL AS tablespace, sql AS indexdef FROM duckdb_indexes()"),
+    ("main", "pragma_database_list", "SELECT database_oid AS seq, database_name AS name, path AS file FROM duckdb_databases() WHERE NOT internal ORDER BY 1"),
+    ("main", "sqlite_master", "SELECT 'table' AS type, table_name AS name, table_name AS tbl_name, 0 AS rootpage, sql FROM duckdb_tables() UNION ALL SELECT 'view', view_name, view_name, 0, sql FROM duckdb_views() UNION ALL SELECT 'index', index_name, table_name, 0, sql FROM duckdb_indexes()"),
+    ("main", "sqlite_schema", "SELECT 'table' AS type, table_name AS name, table_name AS tbl_name, 0 AS rootpage, sql FROM duckdb_tables() UNION ALL SELECT 'view', view_name, view_name, 0, sql FROM duckdb_views() UNION ALL SELECT 'index', index_name, table_name, 0, sql FROM duckdb_indexes()"),
+    ("main", "sqlite_temp_master", "SELECT 'table' AS type, table_name AS name, table_name AS tbl_name, 0 AS rootpage, sql FROM duckdb_tables() UNION ALL SELECT 'view', view_name, view_name, 0, sql FROM duckdb_views() UNION ALL SELECT 'index', index_name, table_name, 0, sql FROM duckdb_indexes()"),
+    ("main", "sqlite_temp_schema", "SELECT 'table' AS type, table_name AS name, table_name AS tbl_name, 0 AS rootpage, sql FROM duckdb_tables() UNION ALL SELECT 'view', view_name, view_name, 0, sql FROM duckdb_views() UNION ALL SELECT 'index', index_name, table_name, 0, sql FROM duckdb_indexes()"),
+    ("pg_catalog", "pg_tables", "SELECT schema_name AS schemaname, table_name AS tablename, 'duckdb' AS tableowner, NULL AS tablespace, index_count > 0 AS hasindexes, false AS hasrules, false AS hastriggers FROM duckdb_tables()"),
+    ("pg_catalog", "pg_views", "SELECT schema_name AS schemaname, view_name AS viewname, 'duckdb' AS viewowner, sql AS definition FROM duckdb_views()"),
+    ("pg_catalog", "pg_namespace", "SELECT oid, schema_name AS nspname, 0 AS nspowner, NULL AS nspacl FROM duckdb_schemas() WHERE database_name = current_database()")
+]
+/// The columns of the table functions below: a name, then s for text, b, i and o for BIGINT, INTEGER and BOOLEAN, S and
+/// B for lists, m for a map.
+const OWN_TABLES: [(str, str); 15] = [
+    ("duckdb_indexes", "database_name s database_oid b schema_name s schema_oid b index_name s index_oid b table_name s table_oid b comment s tags m is_unique o is_primary o expressions s sql s"),
+    ("duckdb_columns", "database_name s database_oid b schema_name s schema_oid b table_name s table_oid b column_name s column_index i comment s internal o column_default s is_nullable o data_type s data_type_id b character_maximum_length i numeric_precision i numeric_precision_radix i numeric_scale i tags m is_generated o generation_expression s"),
+    ("duckdb_tables", "database_name s database_oid b schema_name s schema_oid b table_name s table_oid b comment s tags m internal o temporary o has_primary_key o estimated_size b column_count b index_count b check_constraint_count b sql s"),
+    ("duckdb_views", "database_name s database_oid b schema_name s schema_oid b view_name s view_oid b comment s tags m internal o temporary o column_count b sql s is_bound o"),
+    ("duckdb_sequences", "database_name s database_oid b schema_name s schema_oid b sequence_name s sequence_oid b comment s tags m temporary o start_value b min_value b max_value b increment_by b cycle o last_value b sql s"),
+    ("duckdb_schemas", "oid b database_name s database_oid b schema_name s comment s tags m internal o sql s parent_schema s parent_schema_oid b"),
+    ("duckdb_databases", "database_name s database_oid b path s comment s tags m internal o type s readonly o encrypted o cipher s options m"),
+    ("duckdb_constraints", "database_name s database_oid b schema_name s schema_oid b table_name s table_oid b constraint_index b constraint_type s constraint_text s expression s constraint_column_indexes B constraint_column_names S constraint_name s referenced_table s referenced_column_names S"),
+    ("duckdb_variables", "name s value s type s"),
+    ("duckdb_functions", "database_name s database_oid s schema_name s function_name s alias_of s function_type s description s comment s tags m return_type s parameters S parameter_types S varargs s macro_definition s has_side_effects o internal o extension_name s function_oid b examples S stability s categories S"),
+    ("duckdb_types", "database_name s database_oid b schema_name s schema_oid b type_oid b type_name s type_size b logical_type s type_category s comment s tags m internal o extension_name s labels S parameters S parameter_types S varargs s"),
+    ("duckdb_settings", "name s value s description s input_type s scope s aliases S typed_value ?"),
+    ("duckdb_memory", "tag s memory_usage_bytes b temporary_storage_bytes b"),
+    ("pragma_table_info", "cid i name s type s notnull o dflt_value s pk o"),
+    ("pragma_version", "library_version s source_id s codename s")
+]
+
+/// What a view of everybody's selects.
+fn own_view(cx: Cx, quals: Vec<str>, name: str) -> Option<str> {
+    let n = quals.len()
+    if n > 2 || (n == 2 && !eq_ci(quals[0], "system")) { return .None }
+    let at = if n == 0 { "" } else { low(quals[n - 1]) }
+    if at == "system" { at = "main" }
+    // Without a schema only these two are looked at.
+    for (s, v, q) in OWN_VIEWS { if eq_ci(v, name) && (if n == 0 { s != "information_schema" } else { s == at }) { return .Some(q.clone()) } }
+    .None
+}
+fn known_schema(quals: Vec<str>) -> bool { quals.len() > 0 && (eq_ci(quals[quals.len() - 1], "information_schema") || eq_ci(quals[quals.len() - 1], "pg_catalog") || eq_ci(quals[0], "system")) }
+
+/// Binds a query that knows nothing of the one around it.
+fn bind_apart(mut cx: Cx, q: Query, db: str) -> Plan needs { Store } fails { Err } {
+    let scopes = std.mem.take(mut cx.scopes)
+    let ctes = std.mem.take(mut cx.ctes)
+    let lams = std.mem.take(mut cx.lams)
+    let search = cx.search.clone()
+    let near = cx.near.clone()
+    cx.seek_from(db)
+    cx.near = if db == "temp" { "" } else { cx.base(db) }
+    let p = bind_query(mut cx, q)?
+    cx.scopes = move scopes
+    cx.ctes = move ctes
+    cx.lams = move lams
+    cx.search = move search
+    cx.near = move near
+    p
+}
+
+fn text_or_null(s: str) -> Expr { if s == "" { typed_null(t_str()) } else { e_str(s) } }
+fn e_texts(l: Vec<str>) -> Expr {
+    let kids: Vec<Expr> = []
+    for x in l { kids.push(e_str(x)) }
+    e_func("list_value", kids)
+}
+/// The numbers of a database and of a schema.
+fn db_oid(cx: Cx, db: str) -> i64 {
+    if is_schema(db) { return db_oid(cx, base_of(db)) }
+    if db == "system" { return 0 }
+    if db == "temp" { return cx.temp_oid }
+    if cx.cat.files.find_index({ x => x.name == db && db != "main" }) is .Some(i) { return cx.cat.files[i].oid }
+    cx.cat.oid
+}
+fn schema_oid(cx: Cx, db: str) -> i64 {
+    if cx.cat.schemas.find_index({ x => x.key == db }) is .Some(i) { return cx.cat.schemas[i].oid }
+    if db == "temp" { return cx.temp_home }
+    if cx.cat.files.find_index({ x => x.name == db && db != "main" }) is .Some(i) { return cx.cat.files[i].home }
+    cx.cat.home
+}
+/// The name of something in `db` after CREATE.
+fn made_name(cx: Cx, db: str, name: str) -> str { if is_schema(db) { "${std.text.join(schema_path(cx, db).map({ x => quote_ident(x) }), ".")}.${quote_ident(name)}" } else { quote_ident(name) } }
+/// A constraint as DuckDB writes it, with the schema of the table it refers to.
+fn Con.shown(k: Con, cx: Cx, db: str) -> str { if k.is_link() { "FOREIGN KEY (${show_names(k.cols)}) REFERENCES ${made_name(cx, db, k.to)}(${show_names(k.keys)})" } else { k.show() } }
+fn coll_told(t: Type) -> str { if t.coll() != "" { " COLLATE ${t.coll()}" } else { "" } }
+/// A default as DuckDB writes it.
+fn dflt_text(c: ColDef) -> str { if c.dflt.trim() == "" { "" } else { match (try value_of_text(c.dflt)) { .Ok(e) => show(e), .Err(_) => c.dflt.trim().clone() } } }
+fn Tab.keys(t: Tab) -> i64 {
+    let n: i64 = 0
+    for k in t.cons { if k.kind != "CHECK" { n += 1 } }
+    n + t.idx.len().to_i64()
+}
+fn Tab.checks(t: Tab) -> i64 {
+    let n: i64 = 0
+    for k in t.cons { if k.kind == "CHECK" { n += 1 } }
+    n
+}
+fn Tab.in_primary(t: Tab, name: str) -> bool { t.cons.find_index({ k => k.kind == "PRIMARY KEY" && k.has(name) }) is .Some(_) }
+fn Tab.sql(t: Tab, cx: Cx) -> str {
+    let cols: Vec<str> = []
+    for c in t.all_cols() {
+        let own = if t.cons.find_index({ k => k.is_key() && !k.apart && k.has(c.name) }) is .Some(j) { t.cons[j].kind.clone() } else { "" }
+        if c.gen != "" {
+            cols.push("${quote_ident(c.name)} ${c.ty.show()}${coll_told(c.ty)} GENERATED ALWAYS AS(${dflt_text(ColDef { name: "", ty: c.ty.clone(), dflt: c.gen.clone() })})")
+            continue
+        }
+        cols.push("${quote_ident(c.name)} ${c.ty.show()}${coll_told(c.ty)}${if c.dflt.trim() != "" { " DEFAULT(${dflt_text(c)})" } else { "" }}${if c.not_null && !t.in_primary(c.name) { " NOT NULL" } else { "" }}${if own != "" { " $own" } else { "" }}")
+    }
+    for k in t.cons { if !k.is_key() || k.apart { cols.push(k.shown(cx, t.db)) } }
+    "CREATE ${if t.db == "temp" { "TEMP " } else { "" }}TABLE ${made_name(cx, t.db, t.name)}(${std.text.join(cols, ", ")});"
+}
+fn View.sql(v: View, cx: Cx) -> str { "CREATE ${if v.db == "temp" { "TEMP " } else { "" }}VIEW ${made_name(cx, v.db, v.name)}${if v.cols.len() > 0 { " (${show_names(v.cols)})" } else { "" }} AS ${show_query(v.q)};" }
+/// The columns a view has now, or nothing when it cannot be read any more.
+fn View.fields(v: View, cx: Cx) -> Option<Vec<Field>> needs { Store } {
+    // On the side, so that the query asking does not carry the view along.
+    let own = Cx { cat: cx.cat.clone(), search: cx.search.clone(), path: cx.path.clone(), loose: cx.loose.clone(), set: cx.set.clone(), tz: cx.tz.clone(), now: cx.now, vars: cx.vars.clone(), bare: true, flag: cx.flag, rolls: cx.rolls }
+    match (try bind_apart(mut own, v.q, v.db)) {
+        .Ok(p) => {
+            let out: Vec<Field> = []
+            for f in renamed(p.clone(), v.name, v.cols).fields { if !f.secret { out.push(f.clone()) } }
+            .Some(out)
+        }
+        .Err(_) => .None,
+    }
+}
+/// The number DuckDB has for a type.
+fn Type.code(t: Type) -> i64 {
+    match t.k {
+        .Null => 1,
+        .Bool => 10,
+        .Int => (if t.s == 1 { 11 } else { 28 }) + (match t.p { 8 => 0, 16 => 1, 32 => 2, _ => 3 }),
+        .Huge => 50,
+        .UHuge => 49,
+        .Float => if t.p == 32 { 22 } else { 23 },
+        .Dec => 21,
+        .Str | .Json => 25,
+        .Blob => 26,
+        .Bit => 36,
+        .Uuid => 54,
+        .Enum => 104,
+        .Date => 15,
+        .Time => 16,
+        .TimeTz => 34,
+        .Ts => 19,
+        .TsTz => 32,
+        .TsNs => 20,
+        .Interval => 27,
+        .List => if t.fix > 0 { 108 } else { 101 },
+        .Struct => 100,
+        .Map => 102,
+        _ => 0,
+    }
+}
+
+/// What `duckdb_columns` says about column `i` of a table or view.
+fn column_row(cx: Cx, db: str, table: str, oid: i64, c: ColDef, i: i64, none: Expr) -> Vec<Expr> {
+    let r = [e_str(db_label(cx, db)), e_int(db_oid(cx, db)), e_str(schema_label(cx, db)), e_int(schema_oid(cx, db)), e_str(table), e_int(oid), e_str(c.name), e_int(i + 1), text_or_null(c.note), e_bool(false), text_or_null(c.given()), e_bool(!c.not_null), e_str(c.ty.show()), e_int(c.ty.code()), e_null()]
+    if c.ty.k == .Dec || c.ty.k == .Float || c.ty.k == .Huge || (c.ty.k == .Int && c.ty.s == 1) {
+        r.push(e_int(if c.ty.k == .Huge { 128 } else if c.ty.k == .Float { if c.ty.p == 32 { 24 } else { 53 } } else { c.ty.p.to_i64() }))
+        r.push(e_int(if c.ty.k == .Dec { 10 } else { 2 }))
+        r.push(e_int(if c.ty.k == .Dec { c.ty.s.to_i64() } else { 0 }))
+    } else { for _ in 0..3 { r.push(e_null()) } }
+    r.push(none.clone())
+    r.push(e_bool(c.gen != ""))
+    r.push(if c.gen == "" { e_null() } else { e_str(c.formula()) })
+    r
+}
+
+fn variable_row(name: str, v: Expr) -> Vec<Expr> fails { Err } {
+    let t = eval_const(cast_to(v.clone(), t_str())?)?
+    [e_str(name), e_str(if t.is_ok(0) { t.text(0) } else { "NULL" }), e_str(v.ty.show())]
+}
+
+/// Every constraint, NOT NULL among them.
+fn Tab.all_cons(t: Tab) -> Vec<Con> {
+    let out: Vec<Con> = []
+    let implied: Vec<Con> = []
+    for c in t.cols {
+        if c.not_null { (if t.in_primary(c.name) { implied.push(Con { kind: "NOT NULL", cols: [c.name.clone()] }) } else { out.push(Con { kind: "NOT NULL", cols: [c.name.clone()] }) }) }
+    }
+    for k in t.cons { out.push(k.clone()) }
+    out.append_move(move implied)
+    out
+}
+
+/// The rows of a table function that describes the database.
+fn system_table(mut cx: Cx, name: str, args: Vec<Expr>) -> Option<Plan> needs { Store } fails { Err } {
+    let .Some(at) = OWN_TABLES.find_index({ x => x.0 == name }) else { return .None }
+    let p = Plan { k: .Values }
+    let words = OWN_TABLES[at].1.split(" ")
+    let tags = eval_const(bind_over(mut cx, [], value_of_text("MAP {}::MAP(VARCHAR, VARCHAR)")?)?)?
+    let none = e_const(tags)
+    for i in 0..words.len() / 2 { p.fields.push(Field { name: words[2 * i].clone(), ty: match words[2 * i + 1] {
+        "s" => t_str(),
+        "b" => t_big(),
+        "i" => t_i32(),
+        "o" => t_bool(),
+        "S" => t_list(t_str()),
+        "B" => t_list(t_big()),
+        _ => none.ty.clone(),
+    } }) }
+    if cx.bare { return .Some(p) }
+    if args.len() != (if name == "pragma_table_info" { 1 } else { 0 }) { fail no_match(name, args) }
+    if name == "duckdb_functions" || name == "duckdb_types" || name == "duckdb_settings" { return .Some(listing_plan(mut cx, name, words)?) }
+    match name {
+        "duckdb_columns" => {
+            for t in cx.cat.tabs { if t.oid != 0 {
+                let all = t.all_cols()
+                for i in 0..all.len() { p.rows.push(column_row(cx, t.db, t.name, t.oid, all[i], i.to_i64(), none)) }
+            } }
+            for k in 0..cx.cat.views.len() {
+                let v = cx.cat.views[k]
+                let fields = v.fields(cx) ?? []
+                for i in 0..fields.len() { p.rows.push(column_row(cx, v.db, v.name, v.oid, ColDef { name: fields[i].name.clone(), ty: fields[i].ty.clone(), note: v.note_on(fields[i].name) }, i.to_i64(), none)) }
+            }
+        }
+        "duckdb_tables" => { for t in cx.cat.tabs { if t.oid == 0 { continue }
+            p.rows.push([e_str(db_label(cx, t.db)), e_int(db_oid(cx, t.db)), e_str(schema_label(cx, t.db)), e_int(schema_oid(cx, t.db)), e_str(t.name), e_int(t.oid), text_or_null(t.note), none.clone(), e_bool(false), e_bool(t.db == "temp"), e_bool(t.cons.find_index({ k => k.kind == "PRIMARY KEY" }) is .Some(_)), e_int(t.meta.rows.to_i64()), e_int((t.cols.len() + t.made.len()).to_i64()), e_int(t.keys()), e_int(t.checks()), e_str(t.sql(cx))]) } }
+        "duckdb_views" => { for k in 0..cx.cat.views.len() {
+            let v = cx.cat.views[k]
+            let fields = v.fields(cx)
+            p.rows.push([e_str(db_label(cx, v.db)), e_int(db_oid(cx, v.db)), e_str(schema_label(cx, v.db)), e_int(schema_oid(cx, v.db)), e_str(v.name), e_int(v.oid), text_or_null(v.note), none.clone(), e_bool(false), e_bool(v.db == "temp"), if fields is .Some(l) { e_int(l.len().to_i64()) } else { e_null() }, e_str(v.sql(cx)), e_bool(fields is .Some(_))])
+        } }
+        "duckdb_sequences" => { for k in 0..cx.cat.seqs.len() {
+            let s = cx.cat.seqs[k]
+            let sql = "CREATE ${if s.db == "temp" { "TEMP " } else { "" }}SEQUENCE ${quote_ident(s.name)} INCREMENT BY ${s.step} MINVALUE ${s.min} MAXVALUE ${s.max} START ${s.at} ${if s.cycle { "CYCLE" } else { "NO CYCLE" }};"
+            p.rows.push([e_str(db_label(cx, s.db)), e_int(db_oid(cx, s.db)), e_str(schema_label(cx, s.db)), e_int(schema_oid(cx, s.db)), e_str(s.name), e_int(s.oid), text_or_null(s.note), none.clone(), e_bool(s.db == "temp"), e_int(s.first), e_int(s.min), e_int(s.max), e_int(s.step), e_bool(s.cycle), if s.used { e_int(s.last()) } else { e_null() }, e_str(sql)])
+        } }
+        "duckdb_schemas" => {
+            for db in all_dbs(cx) {
+                let above: Vec<Expr> = [e_null(), e_null()]
+                let path = schema_path(cx, db)
+                if path.len() > 1 {
+                    let up = schema_key(base_of(db), path[0..path.len() - 1].to_vec())
+                    above = [e_str(path[path.len() - 2]), e_int(schema_oid(cx, up))]
+                }
+                p.rows.push([e_int(schema_oid(cx, db)), e_str(db_label(cx, db)), e_int(db_oid(cx, db)), e_str(schema_label(cx, db)), e_null(), none.clone(), e_bool(!is_schema(db)), e_null(), above[0].clone(), above[1].clone()])
+            }
+            let inner: [(str, i64); 3] = [("main", 20000), ("information_schema", 22531), ("pg_catalog", 22532)]
+            for (s, i) in inner {
+                p.rows.push([e_int(i), e_str("system"), e_int(0), e_str(s), e_null(), none.clone(), e_bool(true), e_null(), e_null(), e_null()])
+            }
+        }
+        "duckdb_indexes" => {
+            for t in cx.cat.tabs { for x in t.idx {
+                let shown: Vec<str> = []
+                for k in x.keys { shown.push(if k.starts_with("(") { "'$k'" } else { k.clone() }) }
+                p.rows.push([e_str(db_label(cx, t.db)), e_int(db_oid(cx, t.db)), e_str(schema_label(cx, t.db)), e_int(schema_oid(cx, t.db)), e_str(x.name), e_int(x.oid), e_str(t.name), e_int(t.oid), e_null(), none.clone(), e_bool(x.unique), e_bool(false), e_str("[${std.text.join(shown, ", ")}]"), e_str("CREATE ${if x.unique { "UNIQUE " } else { "" }}INDEX ${quote_ident(x.name)} ON ${made_name(cx, t.db, t.name)}(${std.text.join(x.keys, ", ")});")])
+            } }
+        }
+        "duckdb_constraints" => {
+            let n: i64 = 0
+            for t in cx.cat.tabs { for k in t.all_cons() {
+                let at: Vec<Expr> = []
+                for x in k.cols { at.push(e_int((t.all_cols().find_index({ c => eq_ci(c.name, x) }) ?? 0).to_i64())) }
+                let ending = match k.kind { "PRIMARY KEY" => "pkey", "UNIQUE" => "key", "CHECK" => "check", "FOREIGN KEY" => "${std.text.join(k.keys, "_")}_fkey", _ => "not_null" }
+                p.rows.push([e_str(db_label(cx, t.db)), e_int(db_oid(cx, t.db)), e_str(schema_label(cx, t.db)), e_int(schema_oid(cx, t.db)), e_str(t.name), e_int(t.oid), e_int(n), e_str(k.kind), e_str(if k.kind == "NOT NULL" { "NOT NULL" } else { k.shown(cx, t.db) }), if k.kind == "CHECK" { e_str(k.said()) } else { e_null() }, e_func("list_value", at), e_texts(k.cols), e_str("${t.name}_${std.text.join(k.cols, "_")}_$ending"), if k.is_link() { e_str(k.to) } else { e_null() }, e_texts(k.keys)])
+                n += 1
+            } }
+        }
+        "duckdb_variables" => { for (n, v) in cx.vars { p.rows.push(variable_row(n, v)?) } }
+        "duckdb_memory" => {
+            let n: u64 = 0
+            let away: u64 = 0
+            for t in cx.cat.tabs { if t.spilled { away += t.bytes() } else if base_of(t.db) == "main" || t.db == "temp" { n += t.bytes() } }
+            p.rows.push([e_str("BASE_TABLE"), e_int(n.to_i64()), e_int(away.to_i64())])
+        }
+        "pragma_version" => { p.rows.push([e_func("version", []), e_str(""), e_str("")]) }
+        "pragma_table_info" => {
+            let said = if args[0].k == .Col { std.text.join(args[0].path, ".") } else if args[0].str_const() is .Some(x) { x.clone() } else { fail bind_err("pragma_table_info takes the name of a table") }
+            let s = parser(said, [])?
+            let quals = s.table_name()?
+            let from = From { name: quals.pop() ?? "" }
+            from.quals = move quals
+            // A view's columns have neither defaults nor constraints of their own.
+            let at = cx.locate(from.quals, from.name)?
+            let view = at is .Some((true, _))
+            let made = made_there(cx, at)
+            let q = bind_apart(mut cx, all_of(move from), "temp")?
+            for i in 0..q.fields.len() { if !q.fields[i].secret && !q.fields[i].hidden {
+                let own: Option<ColDef> = if view { .None } else if i < made.len() && made[i].gen != "" { .Some(made[i].clone()) } else { origin(cx, q, i) }
+                let c = own ?? ColDef { name: "", ty: t_null() }
+                p.rows.push([e_int(i.to_i64()), e_str(q.fields[i].name), e_str(q.fields[i].ty.show()), e_bool(c.not_null), text_or_null(c.given()), e_bool(c.key == "PRI")])
+            } }
+        }
+        _ => {
+            for db in all_dbs(cx) { if !is_schema(db) {
+                let f = cx.cat.files.find_index({ x => x.name == db })
+                p.rows.push([e_str(db_label(cx, db)), e_int(db_oid(cx, db)), if f is .Some(i) { text_or_null(cx.cat.files[i].path) } else { e_null() }, e_null(), none.clone(), e_bool(db == "temp"), e_str("duckdb"), e_bool(if f is .Some(i) { cx.cat.files[i].read_only } else { false }), e_bool(false), e_null(), none.clone()])
+            } }
+            p.rows.push([e_str("system"), e_int(0), e_null(), e_null(), none.clone(), e_bool(true), e_str("duckdb"), e_bool(false), e_bool(false), e_null(), none.clone()])
+        }
+    }
+    p.rows = typed_rows(mut cx, p.rows, p.fields)?
+    .Some(p)
+}
+/// Values of the types their columns have.
+fn typed_rows(mut cx: Cx, rows: Vec<Vec<Expr>>, fields: Vec<Field>) -> Vec<Vec<Expr>> needs { Store } fails { Err } {
+    let out: Vec<Vec<Expr>> = []
+    for r in rows {
+        let row: Vec<Expr> = []
+        for i in 0..r.len() { row.push(cast_to(if r[i].k == .Func { bind_over(mut cx, [], r[i])? } else { r[i].clone() }, fields[i].ty)?) }
+        out.push(move row)
+    }
+    out
+}
+/// Everything a table can be in, as tables note it.
+fn all_dbs(cx: Cx) -> Vec<str> {
+    let out: Vec<str> = ["main", "temp"]
+    for s in cx.cat.schemas { out.push(s.key.clone()) }
+    for f in cx.cat.files { if f.name != "main" { out.push(f.name.clone()) } }
+    out
+}
+/// The table column that column `i` of a plan is, if it is one as it stands.
+fn origin(cx: Cx, p: Plan, i: u64) -> Option<ColDef> {
+    match p.k {
+        .Scan => {
+            let .Some(id) = mem_id(p.path) else { return .None }
+            let .Some(t) = cx.cat.tabs.find_index({ x => x.id == id }) else { return .None }
+            if p.cols[i] < cx.cat.tabs[t].cols.len() {
+                let c = cx.cat.tabs[t].cols[p.cols[i]].clone()
+                for k in cx.cat.tabs[t].cons { if k.is_key() && k.has(c.name) && c.key != "PRI" { c.key = if k.kind == "UNIQUE" { "UNI" } else { "PRI" } } }
+                .Some(c)
+            } else { .None }
+        }
+        .Project => if p.exprs[i].k == .Ref { origin(cx, p.kids[0], p.exprs[i].idx) } else { .None },
+        .Filter | .Sort | .Limit | .Distinct => origin(cx, p.kids[0], i),
+        .Join => {
+            let w = p.kids[0].width()
+            if p.jk == .Positional { .None } else if i < w { origin(cx, p.kids[0], i) } else if p.mark || p.jk == .Semi || p.jk == .Anti { .None } else { origin(cx, p.kids[1], i - w) }
+        }
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------- SHOW, DESCRIBE and SUMMARIZE
+
+fn sort_key(cx: Cx, db: str, name: str) -> str { "${db_label(cx, db)}\0${schema_label(cx, db)}\0$name" }
+/// What SHOW without a query shows, by its name after the word SHOW.
+fn bind_listing(mut cx: Cx, f: From) -> Plan needs { Store } fails { Err } {
+    let p = Plan { k: .Values }
+    let names = match f.name {
+        "databases" => "database_name",
+        "schemas" => "database_name schema_name current",
+        "variables" => "name value type",
+        "all tables" => "database schema name column_names column_types temporary",
+        _ => "name",
+    }
+    for n in names.split(" ") { p.fields.push(Field { name: n.clone(), ty: match n { "current" | "temporary" => t_bool(), "column_names" | "column_types" => t_list(t_str()), _ => t_str() } }) }
+    if cx.bare { return renamed(move p, f.alias, f.cols) }
+    // Rows by what they are ordered by.
+    let out: Vec<(str, Vec<Expr>)> = []
+    match f.name {
+        "databases" => { for db in all_dbs(cx) { if db != "temp" && !is_schema(db) { out.push((db_label(cx, db), [e_str(db_label(cx, db))])) } } }
+        "schemas" => { for db in all_dbs(cx) { if db != "temp" { out.push((sort_key(cx, db, ""), [e_str(db_label(cx, db)), e_str(schema_label(cx, db)), e_bool(db == cx.search[1])])) } } }
+        "variables" => { for (n, v) in cx.vars { out.push((n.clone(), variable_row(n, v)?)) } }
+        "all tables" => {
+            for t in cx.cat.tabs {
+                if t.oid == 0 { continue }
+                let a: Vec<str> = []
+                let b: Vec<str> = []
+                for c in t.all_cols() {
+                    a.push(c.name.clone())
+                    b.push(c.ty.show())
+                }
+                out.push((sort_key(cx, t.db, t.name), [e_str(db_label(cx, t.db)), e_str(schema_label(cx, t.db)), e_str(t.name), e_texts(a), e_texts(b), e_bool(t.db == "temp")]))
+            }
+            for v in cx.cat.views {
+                let a: Vec<str> = []
+                let b: Vec<str> = []
+                for c in v.fields(cx) ?? [] {
+                    a.push(c.name.clone())
+                    b.push(c.ty.show())
+                }
+                out.push((sort_key(cx, v.db, v.name), [e_str(db_label(cx, v.db)), e_str(schema_label(cx, v.db)), e_str(v.name), e_texts(a), e_texts(b), e_bool(v.db == "temp")]))
+            }
+        }
+        _ => {
+            let seen: Vec<str> = []
+            if f.quals.len() == 0 {
+                seen = cx.search.clone()
+            } else {
+                let (last, n) = (low(f.quals[f.quals.len() - 1]), f.quals.len())
+                let all = all_dbs(cx)
+                for db in all { if eq_ci(db_label(cx, db), f.quals[0]) && (n == 1 || db == schema_key(base_of(db), f.quals[1..n].to_vec())) { seen.push(db.clone()) } }
+                if seen.len() == 0 && n > 1 { seen = cx.on_path(f.quals) }
+                if seen.len() == 0 && n == 1 { for db in (try cx.places([last.clone()], "")).ok() ?? [] { if db != "temp" && seen.len() == 0 { seen.push(db.clone()) } } }
+                if seen.len() == 0 && n == 1 { for db in all { if eq_ci(schema_label(cx, db), last) && db_label(cx, db) == db_label(cx, cx.search[1]) { seen.push(db.clone()) } } }
+                if seen.len() == 0 { fail Err { kind: "Catalog", msg: "SHOW TABLES FROM: No catalog + schema named \"${if n == 1 { "${db_label(cx, cx.search[1])}." } else { "" }}${std.text.join(f.quals, ".")}\" found." } }
+            }
+            for t in cx.cat.tabs { if t.oid != 0 && seen.contains(t.db) { out.push((t.name.clone(), [e_str(t.name)])) } }
+            for v in cx.cat.views { if seen.contains(v.db) { out.push((v.name.clone(), [e_str(v.name)])) } }
+        }
+    }
+    std.slice.sort_by_key(mut out, { x => x.0.clone() })
+    let rows: Vec<Vec<Expr>> = []
+    for (_, r) in out { rows.push(r.clone()) }
+    p.rows = typed_rows(mut cx, rows, p.fields)?
+    renamed(move p, f.alias, f.cols)
+}

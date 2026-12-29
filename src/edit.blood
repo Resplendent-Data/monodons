@@ -1,0 +1,884 @@
+namespace monodons
+
+// Changes to the rows of a stored table. A version of it shares every column of every row group with the one before, but for
+// what changed: new values go into a copy of the column as it is packed, or, where a few of many texts are new, beside the
+// column, and rows that are gone stay in their columns, beside a mask that says who is left. Whoever reads a column only ever
+// meets the rows that are left, with the values they have now.
+
+// ---------------------------------------------------------------- rows that are gone
+
+/// The place of a column some rows of which are gone has this bit, and leads to a head that names the column with all of its
+/// rows and the mask. All columns of a group have the same rows and the same mask.
+const HOLED: u64 = 0x4000000000000000
+fn is_holed(at: u64) -> bool { at >= HOLED && at < LENT }
+/// No mask: nobody is gone.
+const NO_MASK: u64 = 0xFFFFFFFFFFFFFFFF
+/// `n` rows are left of the `all` that the column at `at` has, `len` bytes long. The mask at `mask` has `mlen` bytes.
+@derive(Copy) struct Holed { n: u64, at: u64, len: u64, mask: u64, mlen: u64, all: u64 }
+fn holed(id: u64, at: u64) -> Holed needs { Mem } {
+    let h: [i64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    Mem.get_i64(id, at - HOLED, 8, 0, mut h)
+    Holed { n: h[0].to_u64(), at: h[2].to_u64(), len: h[3].to_u64(), mask: h[4].to_u64(), mlen: h[5].to_u64(), all: h[6].to_u64() }
+}
+/// Whether the head at `at` and the mask it names are as they were written. The column has a check of its own.
+fn holed_sound(id: u64, at: u64) -> bool needs { Mem } {
+    if Mem.sound(id, at - HOLED) != 1 { return false }
+    let h = holed(id, at)
+    Mem.sound(id, h.mask) == 1 && !is_holed(h.at) && h.n > 0 && h.n <= h.all && (!has_others(h.at) || others_sound(id, h.at))
+}
+/// What holds of a group's column whether or not rows are gone from it.
+fn holed_or_not(id: u64, at: u64, len: u64, n: u64) -> Holed needs { Mem } { if is_holed(at) { holed(id, at) } else { Holed { n, at, len, mask: NO_MASK, mlen: 0, all: n } } }
+/// Between which rows of the whole column the `n` rows lie that are left from the `from`th on, and who is gone between these,
+/// counted from the first of them.
+fn Holed.gone(h: Holed, id: u64, from: u64, n: u64) -> (u64, u64, Vec<u32>) needs { Mem } {
+    if h.mask == NO_MASK { return (from, from + n, []) }
+    let span: [u64; 2] = [0, 0]
+    let nothing: Vec<u32> = []
+    let k = Mem.holes(id, h.mask, from, n, mut span, mut nothing)
+    let out: Vec<u32> = Vec.filled(if k > 0 { k.to_u64() } else { 0 }, 0)
+    if k > 0 { let _ = Mem.holes(id, h.mask, from, n, mut span, mut out) }
+    (span[0], span[1], out)
+}
+/// Stores heads for columns of one group and returns their places.
+fn put_heads(id: u64, xs: Vec<Holed>) -> Vec<u64> needs { Mem } fails { Err } {
+    let size = xs.len() * HEAD * 8
+    let disk = Mem.on_disk(id) != 0
+    let here = if disk { Mem.fresh() } else { id }
+    defer { if disk { Mem.drop(here) } }
+    let at = no_room(Mem.block(here, size))?
+    for k in 0..xs.len() {
+        let x = xs[k]
+        Mem.put_i64(here, at + k * HEAD * 8, 8, 0, [x.n.to_i64(), 64, x.at.to_i64(), x.len.to_i64(), x.mask.to_i64(), x.mlen.to_i64(), x.all.to_i64()])
+        if disk { Mem.seal(here, at + k * HEAD * 8, HEAD * 8) }
+    }
+    if disk { at = no_room(Mem.copy(here, at, size, id))? }
+    let out: Vec<u64> = []
+    for k in 0..xs.len() { out.push(at + k * HEAD * 8 + HOLED) }
+    out
+}
+fn no_room(at: u64) -> u64 fails { Err } {
+    if at == 0xFFFFFFFFFFFFFFFF { fail Err { kind: "Out of Memory", msg: "no memory left for the table" } }
+    at
+}
+/// Stores the mask of a group from which the rows `more` go too, and returns it with how many rows are left.
+fn put_mask(id: u64, h: Holed, more: [u32]) -> (u64, u64, u64) needs { Mem } fails { Err } {
+    let out: [u64; 2] = [0, 0]
+    if Mem.on_disk(id) == 0 { return (no_room(Mem.mask(id, h.mask, h.all, more, id, mut out))?, out[1], out[0]) }
+    let here = Mem.fresh()
+    defer Mem.drop(here)
+    let at = no_room(Mem.mask(id, h.mask, h.all, more, here, mut out))?
+    Mem.seal(here, at, out[1])
+    (no_room(Mem.copy(here, at, out[1], id))?, out[1], out[0])
+}
+/// Takes the rows `gone` out of a column.
+fn Col.close(mut c: Col, gone: [u32]) needs { Mem } {
+    if gone.len == 0 { return }
+    let left = c.n - gone.len.min_with(c.n)
+    let ph = c.ty.phys()
+    if ph == .L || ph == .T {
+        let keep: Vec<u32> = Vec.with_capacity(left)
+        let j: u64 = 0
+        for i in 0..c.n { if j < gone.len && gone[j].to_u64() == i { j += 1 } else { keep.push(i.to_u32()) } }
+        c = c.take(keep)
+        return
+    }
+    if !c.konst {
+        if c.ok.len() > 0 {
+            Mem.close_u8(mut c.ok, gone)
+            c.ok.truncate(left)
+        }
+        match ph {
+            .B => {
+                Mem.close_u8(mut c.b, gone)
+                c.b.truncate(left)
+            }
+            .F => {
+                Mem.close_f64(mut c.f, gone)
+                c.f.truncate(left)
+            }
+            .S => { if c.dict {
+                Mem.close_u32(mut c.codes, gone)
+                c.codes.truncate(left)
+            } else {
+                let size = Mem.close_text(mut c.off, mut c.b, gone)
+                c.off.truncate(left + 1)
+                c.b.truncate(size)
+            } }
+            _ => {
+                Mem.close_i64(mut c.i, gone)
+                c.i.truncate(left)
+                if c.hi.len() > 0 {
+                    Mem.close_i64(mut c.hi, gone)
+                    c.hi.truncate(left)
+                }
+            }
+        }
+    }
+    c.n = left
+}
+/// The sums of `fold_col` for a column some rows of which are gone: those of all of them without what the gone ones add.
+fn fold_holed(id: u64, at: u64, what: u32, mut to: [i64]) -> bool needs { Mem } {
+    if !holed_sound(id, at) { return false }
+    let h = holed(id, at)
+    if (h.all - h.n) * 4 > h.all || !fold_col(id, h.at, h.all, what, mut to) { return false }
+    // Whole numbers of 64 bits at most are all that is ever added up here.
+    let c = cut_col(id, h.at, t_big(), 0, h.all, true, h.gone(id, 0, h.n).2, false)
+    if c.i.len() != c.n { return false }
+    let sum = I128 { lo: to[1].to_u64(), hi: to[2] }
+    for i in 0..c.n { if c.is_ok(i) {
+        // The least or greatest may be gone now.
+        if what & 2 != 0 && (c.i[i] == to[3] || c.i[i] == to[4]) { return false }
+        to[0] -= 1
+        if what & 1 != 0 { sum = sum.sub(I128.of(c.i[i])) }
+    } }
+    to[1] = sum.lo.to_i64()
+    to[2] = sum.hi
+    true
+}
+
+// ---------------------------------------------------------------- rows that have others beside the column
+
+/// The place of a column of texts, lists or structs some rows of which have new values has this bit, and leads to a head that names the
+/// column as it was. Which rows these are and a column with their values lie behind the head, all in one block. Rows that are gone
+/// go by the mask alone, whether they have others or not. Numbers are never kept this way: a copy of them is soon made.
+const OTHERS: u64 = 0x2000000000000000
+fn has_others(at: u64) -> bool { at >= OTHERS && at < HOLED }
+/// A column has others beside it only if it takes this many bytes, and for fewer than one row in so many: reading it takes longer with each.
+const OTHERS_FROM: u64 = 65536
+const OTHERS_MOST: u64 = 16
+/// `k` of the `n` rows of the column at `at`, `len` bytes long, have others, which lie at `vals`. The head with all behind it has `own` bytes.
+@derive(Copy) struct Others { n: u64, at: u64, len: u64, k: u64, own: u64, vals: u64 }
+fn others_of(id: u64, at: u64) -> Others needs { Mem } {
+    let h: [i64; 6] = [0; 6]
+    Mem.get_i64(id, at - OTHERS, 8, 0, mut h)
+    Others { n: h[0].to_u64(), at: h[2].to_u64(), len: h[3].to_u64(), k: h[4].to_u64(), own: h[5].to_u64(), vals: at - OTHERS + HEAD * 8 + pad8(h[4].to_u64() * 4) }
+}
+/// Whether the head at `at` and all behind it are as they were written. The column has a check of its own.
+fn others_sound(id: u64, at: u64) -> bool needs { Mem } { Mem.sound(id, at - OTHERS) == 1 && others_of(id, at).at < OTHERS }
+/// Whether everything a table's list says about where a group of a column lies can be so. This is asked once, when a file is opened.
+fn place_sound(id: u64, at: u64) -> bool needs { Mem } {
+    if is_holed(at) { holed_sound(id, at) && place_sound(id, holed(id, at).at) } else { !has_others(at) || others_sound(id, at) && Mem.beside(id, at - OTHERS) != 0 }
+}
+/// Whether a column none of whose rows is gone can be believed and read where it lies.
+fn lies_sound(id: u64, at: u64) -> bool needs { Mem } { if has_others(at) { others_sound(id, at) && Mem.sound(id, others_of(id, at).at) == 1 } else { Mem.sound(id, at) == 1 } }
+/// Which of the `n` rows from `from` on have others, counted from there, and where the first of these is among all of them.
+fn others_in(id: u64, at: u64, from: u64, n: u64) -> (u64, Vec<u32>) needs { Mem } {
+    let first: [u64; 1] = [0]
+    let nothing: Vec<u32> = []
+    let k = Mem.others(id, at - OTHERS, from, n, mut first, mut nothing)
+    let rows: Vec<u32> = Vec.filled(k, 0)
+    if k > 0 { let _ = Mem.others(id, at - OTHERS, from, n, mut first, mut rows) }
+    (first[0], rows)
+}
+/// Where the parts of a column of texts lie that has neither a dictionary nor one value for all rows: a byte each for what is null, or 0, the
+/// texts, and their places.
+fn text_parts(id: u64, at: u64) -> (u64, u64, u64) needs { Mem } {
+    let h: [i64; 12] = [0; 12]
+    Mem.get_i64(id, at, 8, 0, mut h)
+    let texts = at + HEAD * 8 + pad8(h[2].to_u64())
+    (if h[2] > 0 { at + HEAD * 8 } else { 0 }, texts, texts + pad8(h[3].to_u64()) + pad8(h[4].to_u64() * h[5].to_u64()) + pad8(h[7].to_u64() * h[8].to_u64()) + h[10].to_u64() * 8)
+}
+/// `cut_col` for texts some of which have others.
+fn cut_others(id: u64, at: u64, ty: Type, from: u64, n: u64, some: bool, pick: [u32], words: bool) -> Col needs { Mem } {
+    let o = others_of(id, at)
+    let (first, rows) = others_in(id, at, from, n)
+    let which: Vec<u32> = Vec.filled(pick.len, 0)
+    if rows.len() == 0 || some && Mem.rows_which(pick, rows, mut which) == 0 { return cut_col(id, o.at, ty, from, n, some, pick, words) }
+    let m = if some { pick.len } else { n }
+    let c = Col { ty: ty.clone(), n: m, off: Vec.filled(m + 1, 0) }
+    let (ok, texts, offs) = text_parts(id, o.at)
+    let (ok2, texts2, offs2) = text_parts(id, o.vals)
+    let at2 = offs2 + first * 4
+    let none: Vec<u8> = []
+    let size = if some { Mem.pick_over(id, offs + from * 4, texts, n, at2, texts2, rows.len(), pick, which, mut c.off, mut none) } else { Mem.texts_over(id, offs + from * 4, texts, n, at2, texts2, rows, mut c.off, mut none) }
+    // Such a column is only ever made of what can be read here.
+    if size == 0xFFFFFFFFFFFFFFFF { return Col.nulls(ty, m) }
+    c.b = Vec.filled(size, 0)
+    if some { let _ = Mem.pick_over(id, offs + from * 4, texts, n, at2, texts2, rows.len(), pick, which, mut c.off, mut c.b) } else { let _ = Mem.texts_over(id, offs + from * 4, texts, n, at2, texts2, rows, mut c.off, mut c.b) }
+    if ok == 0 && ok2 == 0 { return c }
+    c.ok = Vec.filled(m, 1)
+    if ok > 0 { if some { let _ = Mem.pick_u8(id, ok + from, pick, mut c.ok) } else { Mem.get(id, ok + from, mut c.ok) } }
+    let own: Vec<u8> = Vec.filled(rows.len(), 1)
+    if ok2 > 0 { Mem.get(id, ok2 + first, mut own) }
+    if some { for i in 0..m { if which[i] != 0xFFFFFFFF { c.ok[i] = own[which[i].to_u64()] } } } else { for j in 0..rows.len() { c.ok[rows[j].to_u64()] = own[j] } }
+    c
+}
+/// `rows_here` for a column some rows of which have others: what is found in it, without those rows, and what is found beside it.
+fn rows_over(id: u64, at: u64, from: u64, n: u64, t: Here, pick: [u32], mut to: [u32]) -> i64 needs { Mem } {
+    if !lies_sound(id, at) { return -1 }
+    let o = others_of(id, at)
+    let (first, rows) = others_in(id, at, from, n)
+    let which: Vec<u32> = Vec.filled(pick.len, 0)
+    if rows.len() == 0 || pick.len > 0 && Mem.rows_which(pick, rows, mut which) == 0 { return rows_here(id, o.at, from, n, t, pick, mut to) }
+    let old: Vec<u32> = []
+    let new: Vec<u32> = []
+    for i in 0..pick.len { if which[i] == 0xFFFFFFFF { old.push(pick[i]) } else { new.push(which[i]) } }
+    let none: Vec<u32> = []
+    let own: Vec<u32> = Vec.filled(if to.len == 0 { 0 } else { rows.len() }, 0)
+    let k = rows_here(id, o.vals, first, rows.len(), t, new, mut own)
+    if k < 0 { return k }
+    // None to look at is not the same as none in particular.
+    if pick.len > 0 && old.len() == 0 { return if to.len == 0 { k } else { Mem.rows_join([], rows, own[0..k.to_u64()], mut to).to_i64() } }
+    if to.len == 0 {
+        let all = rows_here(id, o.at, from, n, t, old, mut none)
+        if all < 0 || pick.len > 0 { return if all < 0 { all } else { all + k } }
+        let gone = rows_here(id, o.at, from, n, t, rows, mut none)
+        return if gone < 0 { gone } else { all - gone + k }
+    }
+    let hits: Vec<u32> = Vec.filled(if pick.len > 0 { old.len() } else { n }, 0)
+    let all = rows_here(id, o.at, from, n, t, old, mut hits)
+    if all < 0 { all } else { Mem.rows_join(hits[0..all.to_u64()], rows, own[0..k.to_u64()], mut to).to_i64() }
+}
+/// The whole of a column some rows of which have others.
+fn whole_others(id: u64, at: u64, ty: Type) -> Col needs { Mem } fails { Err } {
+    if !others_sound(id, at) { fail damaged() }
+    let o = others_of(id, at)
+    if ty.phys() == .S && Mem.sound(id, o.at) == 1 && flags_of(id, o.at) == 0 { return cut_others(id, at, ty, 0, o.n, false, [], false) }
+    let c = whole_col(id, o.at, ty)?
+    if c.n != o.n { fail damaged() }
+    c.append(whole_col(id, o.vals, ty)?)
+    c.take(with_others(id, at, o))
+}
+/// For each row of a column where its value is once those beside it are appended.
+fn with_others(id: u64, at: u64, o: Others) -> Vec<u32> needs { Mem } {
+    let mix: Vec<u32> = range_u(0, o.n)
+    let rows = others_in(id, at, 0, o.n).1
+    for j in 0..rows.len() { mix[rows[j].to_u64()] = (o.n + j).to_u32() }
+    mix
+}
+/// Lays the values `v` for the rows `rows` beside the column at `at`, `len` bytes long, together with those that are there already. Nothing
+/// comes back when that is not worth it: for small columns, those that are packed in some way, and when there are too many.
+fn put_others(id: u64, at: u64, len: u64, n: u64, ty: Type, rows: [u32], v: Col, most: u64) -> Option<(u64, u64)> needs { Mem } fails { Err } {
+    let ph = ty.phys()
+    if ph != .S && ph != .L && ph != .T || is_lent(at) || !lies_sound(id, at) { return .None }
+    let o = if has_others(at) { others_of(id, at) } else { Others { n, at, len, k: 0, own: 0, vals: 0 } }
+    if o.len < OTHERS_FROM || rows.len >= most || flags_of(id, o.at) != 0 { return .None }
+    let disk = Mem.on_disk(id) != 0
+    let to = if disk { Mem.fresh() } else { id }
+    defer { if disk { Mem.drop(to) } }
+    let plain: Option<Col> = if ph == .S { plainly(v) } else if v.konst { .Some(v.clone().flat()) } else { .None }
+    let v: view Col = if plain is .Some(x) { x } else { v }
+    let bared: Option<Col> = if disk { v.bared() } else { .None }
+    let v: view Col = if bared is .Some(x) { x } else { v }
+    let own: [u64; 1] = [0]
+    let p: u64 = 0
+    let k = rows.len
+    if ph == .S {
+        let none: Vec<u8> = []
+        let ok: [u8] = if v.has_nulls() { v.ok } else { none }
+        p = Mem.lay_texts(id, if o.k > 0 { at - OTHERS } else { NO_MASK }, to, o.at, o.len, n, most, rows, v.off, v.b, ok, mut own)
+        if p == 0xFFFFFFFFFFFFFFFE { return .None }
+        let _ = no_room(p)?
+    } else {
+        let all: Vec<u32> = rows.to_vec()
+        let both = Col.new(ty)
+        if o.k > 0 {
+            // Those that are there already, but for the rows that change again.
+            let had = others_in(id, at, 0, n).1
+            let mix: Vec<u32> = []
+            all = []
+            let j: u64 = 0
+            for i in 0..k + 1 {
+                while j < had.len() && (i == k || had[j] < rows[i]) {
+                    all.push(had[j])
+                    mix.push(j.to_u32())
+                    j += 1
+                }
+                if i == k { break }
+                if j < had.len() && had[j] == rows[i] { j += 1 }
+                all.push(rows[i])
+                mix.push((had.len() + i).to_u32())
+            }
+            both.append(whole_col(id, o.vals, ty)?)
+            both.append(v)
+            both = both.take(mix)
+        }
+        k = all.len()
+        if k >= most { return .None }
+        let vals: view Col = if o.k > 0 { both } else { v }
+        let start = HEAD * 8 + pad8(k * 4)
+        own[0] = start + col_room(vals, false)
+        p = no_room(Mem.block(to, own[0]))?
+        Mem.put_i64(to, p, 8, 0, [n.to_i64(), 32, o.at.to_i64(), o.len.to_i64(), k.to_i64(), own[0].to_i64()])
+        Mem.put_u32(to, p + HEAD * 8, all)
+        let _ = write_col(to, p + start, vals, false)
+    }
+    if disk {
+        // What is read by itself has a check of its own.
+        let vals = others_of(to, p + OTHERS).vals
+        Mem.seal(to, vals, p + own[0] - vals)
+        Mem.seal(to, p, own[0])
+        p = no_room(Mem.copy(to, p, own[0], id))?
+    }
+    .Some((p + OTHERS, o.len + own[0]))
+}
+/// How many of the rows `pick` of a column some rows of which have others are null.
+fn nulls_over(id: u64, at: u64, pick: [u32]) -> u64 needs { Mem } {
+    let o = others_of(id, at)
+    let which: Vec<u32> = Vec.filled(pick.len, 0)
+    let _ = Mem.rows_which(pick, others_in(id, at, 0, o.n).1, mut which)
+    let old: Vec<u32> = []
+    let new: Vec<u32> = []
+    for i in 0..pick.len { if which[i] == 0xFFFFFFFF { old.push(pick[i]) } else { new.push(which[i]) } }
+    nulls_at(id, o.at, old) + nulls_at(id, o.vals, new)
+}
+fn nulls_at(id: u64, at: u64, pick: [u32]) -> u64 needs { Mem } {
+    let h: [i64; 3] = [0; 3]
+    Mem.get_i64(id, at, 8, 0, mut h)
+    if pick.len == 0 || h[2] == 0 { return 0 }
+    let ok: Vec<u8> = Vec.filled(pick.len, 1)
+    let _ = Mem.pick_u8(id, at + HEAD * 8, pick, mut ok)
+    let n: u64 = 0
+    for x in ok { if x == 0 { n += 1 } }
+    n
+}
+/// The first and the last text in order of a column whose rows that count are those `c.mask` says are left, some of which have others.
+fn text_ends_over(id: u64, c: Holed, ty: Type) -> (Col, Col) needs { Mem } {
+    let o = others_of(id, c.at)
+    let lo = Col.new(ty)
+    let hi = Col.new(ty)
+    let rows = others_in(id, c.at, 0, o.n).1
+    let gone = c.gone(id, 0, c.n).2
+    let which: Vec<u32> = Vec.filled(gone.len(), 0)
+    let _ = Mem.rows_which(gone, rows, mut which)
+    which.retain({ x => x != 0xFFFFFFFF })
+    for (at, n, mask, skip) in [(o.at, o.n, c.mask, rows), (o.vals, o.k, NO_MASK, which)] {
+        let (ok, texts, offs) = text_parts(id, at)
+        let to: [u32; 2] = [0, 0]
+        if Mem.text_ends(id, offs, texts, n, ok, mask, skip, mut to) == 0 { continue }
+        let a = cut_col(id, at, ty, 0, n, true, [to[0]], false)
+        let b = cut_col(id, at, ty, 0, n, true, [to[1]], false)
+        if lo.n == 0 || cmp_val(a, 0, lo, 0) == .Less { lo = move a }
+        if hi.n == 0 || cmp_val(b, 0, hi, 0) == .Greater { hi = move b }
+    }
+    (lo, hi)
+}
+
+// ---------------------------------------------------------------- what is known of a column
+
+/// Whether one of the rows `pick` of a column, or any of its `n` rows without `pick`, has the value `x`.
+fn has_value(id: u64, at: u64, n: u64, ty: Type, x: Col, pick: [u32]) -> bool needs { Mem } fails { Err } {
+    let ph = ty.phys()
+    if ph == .I && counted_from(id, at) is .Some(a) {
+        // Each is one more than the last, so its row is known.
+        let r = steps_to(a, x.i[0])
+        if r >= n || pick.len == 0 { return r < n }
+        let (lo, hi) = (0u64, pick.len)
+        while lo + 1 < hi { if pick[(lo + hi) / 2].to_u64() <= r { lo = (lo + hi) / 2 } else { hi = (lo + hi) / 2 } }
+        return pick[lo].to_u64() == r
+    }
+    if ph == .S || ph == .I {
+        let t = if ph == .S { Here { col: 0, text: .Some(x.str_at(0).to_vec()) } } else { Here { col: 0, lo: x.i[0], hi: x.i[0] } }
+        // A stretch at a time: often it soon turns up.
+        let all = if pick.len > 0 { pick.len } else { n }
+        let to: Vec<u32> = Vec.filled(all.min_with(4096), 0)
+        let from: u64 = 0
+        let k: i64 = 0
+        while from < all && k == 0 {
+            let end = (from + 4096).min_with(all)
+            k = if pick.len > 0 { rows_here(id, at, 0, n, t, pick[from..end], mut to) } else { rows_here(id, at, from, end - from, t, [], mut to) }
+            from = end
+        }
+        if k >= 0 { return k > 0 }
+    }
+    let c = if pick.len > 0 { rows_at(id, at, ty, n, pick)? } else { whole_col(id, at, ty)? }
+    if c.konst { return c.is_ok(0) && cmp_val(c, 0, x, 0) == .Equal }
+    if c.dict {
+        // Each text once.
+        let same: Vec<bool> = Vec.filled(c.off.len(), false)
+        for k in 0..c.off.len() - 1 { same[k] = std.bytes.eq(c.b.view_range(c.off[k].to_u64(), c.off[k + 1].to_u64()), x.str_at(0)) }
+        for i in 0..c.n { if same[c.codes[i].to_u64()] && c.is_ok(i) { return true } }
+        return false
+    }
+    for i in 0..c.n { if c.is_ok(i) && cmp_val(c, i, x, 0) == .Equal { return true } }
+    false
+}
+/// With which number a column begins of which each is one more than the last and that lies nowhere.
+fn counted_from(id: u64, at: u64) -> Option<i64> needs { Mem } {
+    if is_holed(at) || has_others(at) || Mem.sound(id, at) != 1 { return .None }
+    let h: [i64; 7] = [0; 7]
+    Mem.get_i64(id, at, 8, 0, mut h)
+    if h[1] == 0 && h[2] == 0 && h[4] > 0 && h[5] == 0 { .Some(h[6]) } else { .None }
+}
+/// The least and the greatest value of a column, worked out where it lies if that can be.
+fn ends_now(id: u64, at: u64, n: u64, ty: Type) -> (Col, Col) needs { Mem } fails { Err } {
+    let ph = ty.phys()
+    let c = holed_or_not(id, at, 0, n)
+    if has_others(c.at) { return if ph == .S && lies_sound(id, c.at) { text_ends_over(id, c, ty) } else { col_range(whole_col(id, at, ty)?) } }
+    let h: [i64; 16] = [0; 16]
+    Mem.get_i64(id, c.at, 8, 0, mut h)
+    let ok = if h[2] > 0 { c.at + HEAD * 8 } else { 0 }
+    let p = c.at + HEAD * 8 + pad8(h[2].to_u64())
+    let lo = Col.new(ty)
+    let hi = Col.new(ty)
+    let odd = ty.k == .Int && ty.s == 0 && ty.p == 64
+    if ph == .I && !odd && counted_from(id, c.at) is .Some(a) {
+        let last = if c.mask == NO_MASK { c.all - 1 } else { Mem.nth(id, c.mask, c.n - 1) }
+        lo.push_i(a + (if c.mask == NO_MASK { 0 } else { Mem.nth(id, c.mask, 0).to_i64() }))
+        hi.push_i(a + last.to_i64())
+        return (lo, hi)
+    }
+    if h[1] == 0 && Mem.sound(id, c.at) == 1 && (ph == .S || ph == .I && h[5] > 0 && !odd) {
+        if ph == .I {
+            let to: [i64; 2] = [0, 0]
+            if Mem.ends(id, p, h[5].to_u32(), h[6], c.all, ok, c.mask, mut to) != 0 {
+                lo.push_i(to[0])
+                hi.push_i(to[1])
+            }
+            return (lo, hi)
+        }
+        let to: [u32; 2] = [0, 0]
+        if Mem.text_ends(id, p + pad8(h[3].to_u64()), p, c.all, ok, c.mask, [], mut to) == 0 { return (lo, hi) }
+        return (rows_at(id, c.at, ty, c.all, [to[0]])?, rows_at(id, c.at, ty, c.all, [to[1]])?)
+    }
+    col_range(whole_col(id, at, ty)?)
+}
+/// The rows `pick` of a column with `n` rows, none of which is gone.
+fn rows_at(id: u64, at: u64, ty: Type, n: u64, pick: [u32]) -> Col needs { Mem } fails { Err } {
+    if ty.phys() == .L || ty.phys() == .T || !lies_sound(id, at) || !has_others(at) && flags_of(id, at) % 2 == 1 { return whole_col(id, at, ty)?.take(pick) }
+    cut_col(id, at, ty, 0, n, true, pick, true)
+}
+/// 1 for a column that is one value for all rows, 2 for one with a dictionary.
+fn flags_of(id: u64, at: u64) -> i64 needs { Mem } {
+    let h: [i64; 2] = [0, 0]
+    Mem.get_i64(id, at, 8, 0, mut h)
+    h[1]
+}
+/// How many of the rows `pick` of a column are null, of which `nulls` of its `n` rows are.
+fn nulls_among(id: u64, h: Holed, nulls: u64, pick: [u32]) -> u64 needs { Mem } {
+    if nulls == 0 { return 0 }
+    if nulls == h.n { return pick.len }
+    if has_others(h.at) { nulls_over(id, h.at, pick) } else { nulls_at(id, h.at, pick) }
+}
+/// The least and the greatest value of a group's column once its rows `lost` have gone or have become others. `was` is how it
+/// was before, `at` and `n` are how it is now, and `new` says between which values the new ones are, if there are any that are
+/// not null: two empty columns when that is not known, as with NaN among them.
+fn ends_after(id: u64, was: Holed, m: MemCol, g: u64, at: u64, n: u64, ty: Type, lost: [u32], new: Option<(Col, Col)>) -> (Col, Col) needs { Mem } fails { Err } {
+    let lo = Col.new(ty)
+    let hi = Col.new(ty)
+    let none = m.nulls[g] == was.n
+    if !none && (!m.lo.is_ok(g) || !m.hi.is_ok(g)) { return (lo, hi) }
+    if !none && lost.len < was.n {
+        // Of many one is likely to be the first or the last, and to look at all once takes less than to look for these two.
+        if lost.len > was.all / 8 && (ty.phys() == .S || ty.phys() == .I) { return ends_now(id, at, n, ty)? }
+        // Where a new value goes further than all, it does not matter who else had the old end.
+        let (below, above) = if new is .Some((a, b)) { (a.n > 0 && cmp_val(a, 0, m.lo, g) != .Greater, b.n > 0 && cmp_val(b, 0, m.hi, g) != .Less) } else { (false, false) }
+        for (x, past) in [(m.lo.slice(g, g + 1), below), (m.hi.slice(g, g + 1), above)] { if !past && has_value(id, was.at, was.all, ty, x, lost)? && (ty.phys() == .I || !has_value(id, at, n, ty, x, [])?) { return ends_now(id, at, n, ty)? } }
+        lo.push_from(m.lo, g)
+        hi.push_from(m.hi, g)
+    }
+    if new is .Some((a, b)) {
+        if a.n == 0 { return (Col.new(ty), Col.new(ty)) }
+        if lo.n == 0 || cmp_val(a, 0, lo, 0) == .Less { lo = a.clone() }
+        if hi.n == 0 || cmp_val(b, 0, hi, 0) == .Greater { hi = b.clone() }
+    }
+    (lo, hi)
+}
+
+// ---------------------------------------------------------------- new values
+
+/// Up to this many texts a column may have in its dictionary: more, and it is read as a whole.
+const WORDS: u64 = 2048
+/// Texts without a dictionary, and one value for every row, unless that is wanted.
+fn plainly(c: Col) -> Option<Col> { if c.konst || c.dict || c.kids.len() > 0 && c.ty.phys() == .S { .Some(c.clone().flat()) } else { .None } }
+
+/// Where the parts of a column start that has `ok`, `b`, `i`, `hi`, `f`, `off` and `codes` of these sizes, and where it ends.
+fn laid(sizes: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [HEAD * 8]
+    for n in sizes { out.push(out[out.len() - 1] + pad8(n)) }
+    out
+}
+/// The narrowest way to keep whole numbers of a column that is there, `old` as `(width, base)`, together with new ones `xs`:
+/// the same one if they fit it.
+fn width_with(id: u64, at: u64, w: u32, base: i64, n: u64, xs: [i64], ok: [u8]) -> (u32, i64) needs { Mem } {
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    for i in 0..xs.len { if ok.len == 0 || ok[i] != 0 {
+        if xs[i] < lo { lo = xs[i] }
+        if xs[i] > hi { hi = xs[i] }
+    } }
+    // Nothing may lie below the base: numbers are compared by their distance from it.
+    if w > 0 && (lo > hi || lo >= base && (w == 8 || steps_to(base, hi) >> (w.to_u64() * 8) == 0)) { return (w, base) }
+    let had: [i64; 2] = [base, base]
+    if at > 0 { Mem.span(id, at, w, base, n, mut had) }
+    if lo <= hi {
+        if lo < had[0] { had[0] = lo }
+        if hi > had[1] { had[1] = hi }
+    }
+    let d = steps_to(had[0], had[1])
+    (if d < 256 { 1 } else if d < 65536 { 2 } else if d < 4294967296 { 4 } else { 8 }, had[0])
+}
+@overflow(wrap)
+fn steps_to(a: i64, b: i64) -> u64 { b.to_u64().wrapping_sub(a.to_u64()) }
+
+/// Stores a copy of the column at `at`, `n` rows of the type `ty`, in which the rows `rows` have the values `v` instead. Nothing
+/// comes back when that is no shorter way than to read it all and write it again. A `key` of texts gets a sieve again.
+fn put_patched(id: u64, at: u64, n: u64, ty: Type, rows: [u32], v: Col, key: bool) -> Option<(u64, u64)> needs { Mem } fails { Err } {
+    let ph = ty.phys()
+    if ph == .L || ph == .T || Mem.sound(id, at) != 1 { return .None }
+    let h: [i64; 16] = [0; 16]
+    Mem.get_i64(id, at, 8, 0, mut h)
+    let (konst, dict) = (h[1] == 1, h[1] == 2)
+    if !konst && !dict && h[1] != 0 { return .None }
+    let (nok, nb, ni, nhi, nf, noff) = (h[2].to_u64(), h[3].to_u64(), h[4].to_u64(), h[7].to_u64(), h[10].to_u64(), h[11].to_u64())
+    let old = laid([nok, nb, ni * across(h[5].to_u32()), nhi * across(h[8].to_u32()), nf * 8, noff * 4, h[12].to_u64() * 4])
+    let was_null = konst && nok > 0 && whole_col(id, at, ty)?.has_nulls()
+    // A dictionary for texts of which there are few.
+    let words = Col.new(t_str())
+    let codes: Vec<u32> = []
+    let more: u32 = 0
+    if ph == .S && (konst || dict) {
+        if !words_of_both(id, at, old, nb, noff, v, mut words, mut codes, mut more) { return .None }
+    }
+    let plain: Option<Col> = if words.off.len() > 1 { .None } else { plainly(v) }
+    let v: view Col = if plain is .Some(x) { x } else { v }
+    let gaps = v.has_nulls()
+    let ok = if !konst && nok > 0 || was_null || gaps { n } else { 0 }
+    let (w, base) = if ni == 0 { (0u32, 0i64) } else { width_with(id, if konst { 0 } else { at + old[2] }, if konst { 0 } else { h[5].to_u32() }, h[6], n, v.i, v.ok) }
+    let (whi, bhi) = if nhi == 0 { (0u32, 0i64) } else { width_with(id, if konst { 0 } else { at + old[3] }, if konst { 0 } else { h[8].to_u32() }, h[9], n, v.hi, v.ok) }
+    let text = ph == .S && words.off.len() == 1
+    let bytes = if ph == .B { n } else if words.off.len() > 1 { words.b.len() } else if text {
+        let gone = Mem.texts_len(id, at + old[5], n, rows)
+        if gone > nb || nb - gone + v.b.len() > 0xFFFFFFFF { return .None }
+        nb - gone + v.b.len()
+    } else { 0 }
+    let places = if text { n + 1 } else if ph == .S { words.off.len() } else { 0 }
+    let many = if ph == .S && !text { n } else { 0 }
+    let new = laid([ok, bytes, if ni > 0 { n * w.to_u64() } else { 0 }, if nhi > 0 { n * whi.to_u64() } else { 0 }, if nf > 0 { n * 8 } else { 0 }, places * 4, many * 4])
+    let len = new[7] + (if text && key { sieve_room(n) } else { 0 })
+    let disk = Mem.on_disk(id) != 0
+    let to = if disk { Mem.fresh() } else { id }
+    defer { if disk { Mem.drop(to) } }
+    let p = no_room(Mem.block(to, len))?
+    let head: [i64; 16] = [n.to_i64(), if many > 0 { 2 } else { 0 }, ok.to_i64(), bytes.to_i64(), if ni > 0 { n.to_i64() } else { 0 }, w.to_i64(), base, if nhi > 0 { n.to_i64() } else { 0 }, whi.to_i64(), bhi, if nf > 0 { n.to_i64() } else { 0 }, places.to_i64(), many.to_i64(), 0, 0, 0]
+    Mem.put_i64(to, p, 8, 0, head)
+    let fine = true
+    if ok > 0 {
+        let same: Vec<u8> = []
+        let oks: [u8] = if v.konst { same } else { v.ok }
+        fine = Mem.patch_u8(id, if konst || nok == 0 { 0 } else { at + old[0] }, n, if was_null { 0 } else { 1 }, to, p + new[0], rows, oks, if v.konst && gaps { 0 } else { 1 }) != 0
+    }
+    if ph == .B { fine = fine && Mem.patch_u8(id, if konst { 0 } else { at + old[1] }, n, if konst { whole_col(id, at, ty)?.b[0].to_u32() } else { 0 }, to, p + new[1], rows, v.b, 0) != 0 }
+    if ni > 0 { fine = fine && Mem.patch_i64(id, if konst { 0 } else { at + old[2] }, h[5].to_u32(), h[6], n, to, p + new[2], w, base, rows, v.i, v.ok) != 0 }
+    if nhi > 0 { fine = fine && Mem.patch_i64(id, if konst { 0 } else { at + old[3] }, h[8].to_u32(), h[9], n, to, p + new[3], whi, bhi, rows, v.hi, v.ok) != 0 }
+    if nf > 0 { fine = fine && Mem.patch_f64(id, if konst { 0 } else { at + old[4] }, n, if konst { whole_col(id, at, ty)?.f[0] } else { 0.0 }, to, p + new[4], rows, v.f) != 0 }
+    if text { fine = fine && Mem.patch_text(id, at + old[5], at + old[1], n, to, p + new[5], p + new[1], bytes, rows, v.off, v.b) != 0 }
+    if many > 0 {
+        Mem.put(to, p + new[1], words.b)
+        Mem.put_u32(to, p + new[5], words.off)
+        fine = fine && Mem.patch_u32(id, if konst { 0 } else { at + old[6] }, n, to, p + new[6], rows, codes, more) != 0
+    }
+    if !fine { return .None }
+    if len > new[7] { Mem.sieve(to, p, new[7], SIEVE_ROWS) }
+    if !disk { return .Some((p, len)) }
+    Mem.seal(to, p, len)
+    .Some((no_room(Mem.copy(to, p, len, id))?, len))
+}
+/// The same for a column that may have others beside it already, which then become part of it.
+fn put_joined(id: u64, at: u64, n: u64, ty: Type, rows: [u32], v: Col, key: bool) -> Option<(u64, u64)> needs { Mem } fails { Err } {
+    if !has_others(at) { return put_patched(id, at, n, ty, rows, v, key)? }
+    if ty.phys() != .S { return .None }
+    let .Some((all, _)) = put_others(id, at, 0, n, ty, rows, v, 0xFFFFFFFF)? else { return .None }
+    let o = others_of(id, all)
+    put_patched(id, o.at, n, ty, others_in(id, all, 0, n).1, whole_col(id, o.vals, ty)?, key)?
+}
+/// The dictionary of a column of texts, or of the one text it has, with those of `v` behind them, if they are few. `codes` gets
+/// which of these each row of `v` has, or nothing when all have the one at `more`.
+fn words_of_both(id: u64, at: u64, old: [u64], nb: u64, noff: u64, v: Col, mut words: Col, mut codes: Vec<u32>, mut more: u32) -> bool needs { Mem } {
+    let n = v.stored()
+    let own = if v.konst { 1 } else if v.dict { v.off.len() - 1 } else { v.n }
+    if v.kids.len() > 0 || noff - 1 + own > WORDS || own > 64 && !v.dict { return false }
+    words.off = Vec.filled(noff, 0)
+    words.b = Vec.filled(nb, 0)
+    Mem.get_u32(id, at + old[5], mut words.off)
+    Mem.get(id, at + old[1], mut words.b)
+    let place: Vec<u32> = []
+    for k in 0..own {
+        // A text that is there already is not added again.
+        let t = if v.dict { v.b.view_range(v.off[k].to_u64(), v.off[k + 1].to_u64()) } else { v.str_at(k) }
+        let found = words.off.len() - 1
+        for j in 0..(if own <= 64 { found } else { 0 }) { if std.bytes.eq(words.b.view_range(words.off[j].to_u64(), words.off[j + 1].to_u64()), t) {
+            found = j
+            break
+        } }
+        if found == words.off.len() - 1 {
+            words.b.push_bytes(t)
+            words.off.push(words.b.len().to_u32())
+        }
+        place.push(found.to_u32())
+    }
+    if v.konst {
+        more = place[0]
+        return true
+    }
+    for i in 0..n { codes.push(if v.dict { place[v.codes[i].to_u64()] } else { place[i] }) }
+    true
+}
+
+/// Gives the columns of a key that is new their sieves. What else is beside such a column stays, but for values of its own, which become part of it.
+fn Tab.add_sieves(mut t: Tab) needs { Mem } fails { Err } {
+    let id = t.id
+    for i in 0..t.cols.len() { if t.is_sifted(i) { for g in 0..t.meta.sizes.len() {
+        let c = holed_or_not(id, t.meta.mem[i].at[g], t.meta.mem[i].len[g], t.meta.sizes[g])
+        if c.all < SIEVE_FROM || is_lent(c.at) || !lies_sound(id, c.at) { continue }
+        let h: [i64; 14] = [0; 14]
+        if !has_others(c.at) { Mem.get_i64(id, c.at, 8, 0, mut h) }
+        if h[1] != 0 || h[13] != 0 { continue }
+        if has_others(c.at) {
+            let p = put_key_col(id, whole_col(id, c.at, t.cols[i].ty)?, true)?
+            c.at = p.at
+            c.len = p.len
+        } else {
+            let disk = Mem.on_disk(id) != 0
+            let to = if disk { Mem.fresh() } else { id }
+            defer { if disk { Mem.drop(to) } }
+            c.at = no_room(Mem.copy_sifted(id, c.at, c.len, to, SIEVE_ROWS))?
+            c.len += sieve_room(c.all)
+            if disk {
+                Mem.seal(to, c.at, c.len)
+                c.at = no_room(Mem.copy(to, c.at, c.len, id))?
+            }
+        }
+        t.meta.mem[i].at[g] = if c.mask == NO_MASK { c.at } else { put_heads(id, [c])?[0] }
+        t.meta.mem[i].len[g] = c.len + (if c.mask == NO_MASK { 0 } else { HEAD * 8 })
+        flushed(id)?
+    } } }
+}
+
+/// Stores a column for the rows that are left of group `g`, next to the columns the group has.
+fn Tab.put_beside(t: Tab, g: u64, c: Col) -> Piece needs { Mem } fails { Err } {
+    let last = t.meta.mem.len() - 1
+    if !is_holed(t.meta.mem[last].at[g]) { return put_col(t.id, c)? }
+    let h = holed(t.id, t.meta.mem[last].at[g])
+    // Those that are gone have the value of the first one that is left, so nothing new comes between the least and the greatest.
+    let p = put_col(t.id, if c.konst { c.clone().repeated(h.all) } else {
+        let gone = h.gone(t.id, 0, h.n).2
+        let from: Vec<u32> = Vec.with_capacity(h.all)
+        let j: u64 = 0
+        for i in 0..h.all { if j < gone.len() && gone[j].to_u64() == i {
+            j += 1
+            from.push(0)
+        } else { from.push((i - j).to_u32()) } }
+        c.take(from)
+    })?
+    p.nulls = 0
+    if c.has_nulls() { if c.konst { p.nulls = c.n } else { for i in 0..c.n { if !c.is_ok(i) { p.nulls += 1 } } } }
+    p.at = put_heads(t.id, [Holed { n: h.n, at: p.at, len: p.len, mask: h.mask, mlen: h.mlen, all: h.all }])?[0]
+    p.len += HEAD * 8
+    p
+}
+
+// ---------------------------------------------------------------- one version after another
+
+/// Rows to change, by ascending number: new values for the columns `set`, or, where `gone`, nothing. Without `gone` it is the same for
+/// all, and they go when there is nothing to `set`.
+pub struct Edits { ids: Vec<i64>, gone: Vec<bool>, set: Vec<u64>, vals: Vec<Col> }
+
+/// A version of a table in the making, which has the first `g` groups so far.
+struct Editing { r: Tab, g: u64 = 0 }
+/// The edits `from..to` belong to group `g`.
+@derive(Copy) struct Spots { g: u64, from: u64, to: u64 }
+/// A group with its edits: `n` rows are left, and `ps` are its columns where they are others than before.
+struct Edited { n: u64, ps: Vec<Option<Piece>>, seen: Option<Chunk> = .None }
+
+/// Goes on with a new version. Edits come in ascending order over any number of calls: a group is done once a later row's edit
+/// is there, or when they are `over`. Returns how many of these were used; the others have to come again. When `seen` is
+/// asked for, it receives the rows after their update or before their deletion.
+fn Tab.edit(t: Tab, mut x: Editing, e: Edits, over: bool, threads: u64, want: bool, mut seen: Vec<Chunk>) -> u64 needs { Mem, std.tasks.Tasks } fails { Err } {
+    let last = t.cols.len()
+    let id = t.id
+    let some: Vec<Spots> = []
+    let first = x.g
+    let k: u64 = 0
+    for g in first..t.meta.sizes.len() {
+        let hi = t.meta.mem[last].hi.i[g]
+        if !over && (e.ids.len() == 0 || e.ids[e.ids.len() - 1] <= hi) { break }
+        x.g = g + 1
+        let from = k
+        let end = e.ids.len()
+        if k < end && e.ids[end - 1] <= hi { k = end }
+        while k < end { if e.ids[(k + end) / 2] <= hi { k = (k + end) / 2 + 1 } else { end = (k + end) / 2 } }
+        if from < k { some.push(Spots { g, from, to: k }) }
+    }
+    let done: Vec<Edited> = []
+    if threads < 2 || some.len() < 2 || k < 4096 { for s in some { match try t.edit_group(s, e, want) {
+        .Ok(d) => { done.push(move d) }
+        .Err(why) => {
+            // A disk that is full is the reason for whatever cannot be read back.
+            flushed(id)?
+            fail why.clone()
+        }
+    } } } else {
+        let got = unlace(std.tasks.par_map(lanes(threads, some.len()), { ks =>
+            at_work()
+            let out: Vec<std.Result<Edited, Err>> = []
+            for i in ks { out.push(try t.edit_group(some[i], e, want)) }
+            out
+        }))
+        for r in move got { match move r {
+            .Ok(d) => { done.push(move d) }
+            .Err(why) => {
+                flushed(id)?
+                fail why.clone()
+            }
+        } }
+    }
+    flushed(id)?
+    done.reverse()
+    let i: u64 = 0
+    for g in first..x.g {
+        if i == some.len() || some[i].g != g {
+            x.r.keep_group(t, g)
+            continue
+        }
+        i += 1
+        let .Some(d) = done.try_pop() else { break }
+        if move d.seen is .Some(c) { seen.push(move c) }
+        if d.n == 0 { continue }
+        for j in 0..last + 1 { if d.ps[j] is .Some(p) { MemCol.push(mut x.r.meta.mem[j], p) } else { MemCol.push_group(mut x.r.meta.mem[j], t.meta.mem[j], g) } }
+        x.r.meta.sizes.push(d.n)
+        x.r.meta.rows += d.n
+    }
+    k
+}
+/// Makes the edits of one group.
+fn Tab.edit_group(t: Tab, s: Spots, e: Edits, want: bool) -> Edited needs { Mem } fails { Err } {
+    let last = t.cols.len()
+    let g = s.g
+    let id = t.id
+    let h = holed_or_not(id, t.meta.mem[last].at[g], t.meta.mem[last].len[g], t.meta.sizes[g])
+    let drops = e.gone.len() == 0 && e.set.len() == 0
+    if drops && !want && s.to - s.from == h.n { return Edited { n: 0, ps: [] } }
+    // Where the rows are among all that the columns have, and which of the edits is for each.
+    let hit: Vec<u32> = Vec.filled(s.to - s.from, 0)
+    if Mem.sound(id, h.at) == 0 { fail damaged() }
+    let nums: [i64; 16] = [0; 16]
+    Mem.get_i64(id, h.at, 8, 0, mut nums)
+    let lost = Mem.places(id, h.at + HEAD * 8, nums[5].to_u32(), nums[6], h.all, h.mask, e.ids[s.from..s.to], mut hit)
+    let gone: Vec<u32> = []
+    let up: Vec<u32> = []
+    let from: Vec<u32> = []
+    let every = e.gone.len() == 0 && lost == 0
+    if !every { for j in 0..hit.len() { if hit[j] != 0xFFFFFFFF {
+        if drops || e.gone.len() > 0 && e.gone[s.from + j] { gone.push(hit[j]) } else {
+            up.push(hit[j])
+            from.push((s.from + j).to_u32())
+        }
+    } } }
+    let ups: [u32] = if every && !drops { hit } else { up }
+    let gone: [u32] = if every && drops { hit } else { gone }
+    let out = Edited { n: h.n - gone.len, ps: Vec.with_capacity(last + 1) }
+    for _ in 0..last + 1 { out.ps.push(.None) }
+    let news: Vec<Col> = []
+    if ups.len > 0 { for v in e.vals { news.push(if every && s.from == 0 && s.to == v.n { v.clone() } else if every { v.slice(s.from, s.to) } else { v.take(from) }) } }
+    if want { out.seen = .Some(t.shown(g, h, e, hit, ups, gone.len > 0, news)?) }
+    if out.n == 0 { return out }
+    // New values first, and who is gone after that.
+    let now: Vec<Holed> = Vec.with_capacity(last + 1)
+    for i in 0..last + 1 {
+        let c = holed_or_not(id, t.meta.mem[i].at[g], t.meta.mem[i].len[g], t.meta.sizes[g])
+        now.push(c)
+        if ups.len == 0 { continue }
+        let .Some(k) = e.set.find_index({ x => x == i }) else { continue }
+        let ty = t.meta.fields[i].ty.clone()
+        let v = news[k]
+        let key = t.is_sifted(i)
+        if ups.len == h.all {
+            let p = put_key_col(id, v, key)?
+            now[i] = Holed { n: h.n, at: p.at, len: p.len, mask: h.mask, mlen: h.mlen, all: h.all }
+            out.ps[i] = .Some(move p)
+            continue
+        }
+        let p = no_piece()
+        if put_others(id, c.at, c.len, h.all, ty, ups, v, (h.all + OTHERS_MOST - 1) / OTHERS_MOST)? is .Some((at, len)) {
+            p.at = at
+            p.len = len
+        } else if put_joined(id, c.at, h.all, ty, ups, v, key)? is .Some((at, len)) {
+            p.at = at
+            p.len = len
+        } else {
+            let both = Col.new(ty)
+            both.append(whole_col(id, c.at, ty)?)
+            both.append(v)
+            let mix: Vec<u32> = range_u(0, h.all)
+            for j in 0..ups.len { mix[ups[j].to_u64()] = (h.all + j).to_u32() }
+            p = put_key_col(id, both.take(mix), key)?
+        }
+        let m = t.meta.mem[i]
+        p.nulls = m.nulls[g] - nulls_among(id, c, m.nulls[g], ups)
+        for j in 0..v.n { if !v.is_ok(j) { p.nulls += 1 } }
+        now[i] = Holed { n: h.n, at: p.at, len: p.len, mask: h.mask, mlen: h.mlen, all: h.all }
+        if h.mask != NO_MASK { p.at = put_heads(id, [now[i]])?[0] }
+        let own = if v.dict || v.kids.len() > 0 { v.clone().flat() } else { v.clone() }
+        let (lo, hi) = ends_after(id, c, m, g, p.at, h.n, ty, ups, if only_nulls(own) { .None } else { .Some(col_range(own)) })?
+        p.lo = move lo
+        p.hi = move hi
+        out.ps[i] = .Some(move p)
+    }
+    if gone.len == 0 { return out }
+    // Few rows of many are better off alone.
+    let few = out.n * 4 < h.all
+    let (mask, mlen, _) = put_mask(id, h, gone)?
+    let heads: Vec<Holed> = Vec.with_capacity(last + 1)
+    for x in now { heads.push(Holed { n: out.n, at: x.at, len: x.len, mask, mlen, all: h.all }) }
+    let at = put_heads(id, heads)?
+    for i in 0..last + 1 {
+        let ty = t.meta.fields[i].ty.clone()
+        if few {
+            out.ps[i] = .Some(put_key_col(id, whole_col(id, at[i], ty)?, t.is_sifted(i))?)
+            continue
+        }
+        // What is known of the column before the rows go, in the shape of one group.
+        let m = MemCol.new(ty)
+        if out.ps[i] is .Some(p) { m.push(p) } else { m.push_group(t.meta.mem[i], g) }
+        let (lo, hi) = if i == last { ends_of_numbers(id, now[i], heads[i]) } else { ends_after(id, now[i], m, 0, at[i], out.n, ty, gone, .None)? }
+        out.ps[i] = .Some(Piece { at: at[i], len: heads[i].len + HEAD * 8 + (if i == last { mlen } else { 0 }), nulls: m.nulls[0] - nulls_among(id, now[i], m.nulls[0], gone), lo, hi })
+    }
+    out
+}
+fn no_piece() -> Piece { Piece { at: 0, len: 0, nulls: 0, lo: Col.new(t_null()), hi: Col.new(t_null()) } }
+fn only_nulls(c: Col) -> bool {
+    for i in 0..c.stored() { if c.is_ok(i) { return false } }
+    true
+}
+/// The numbers of the first and the last row that is left: they ascend.
+fn ends_of_numbers(id: u64, was: Holed, now: Holed) -> (Col, Col) needs { Mem } {
+    let lo = Col.new(t_big())
+    let hi = Col.new(t_big())
+    let a = Mem.nth(id, now.mask, 0)
+    let b = Mem.nth(id, now.mask, now.n - 1)
+    let two = cut_col(id, was.at, t_big(), 0, was.all, true, [a.to_u32(), b.to_u32()], false)
+    lo.push_i(two.i[0])
+    hi.push_i(two.i[1])
+    (lo, hi)
+}
+/// The rows `hit` of a group after their update, or as they were before they go.
+fn Tab.shown(t: Tab, g: u64, h: Holed, e: Edits, hit: [u32], ups: [u32], some_go: bool, news: Vec<Col>) -> Chunk needs { Mem } fails { Err } {
+    let at: Vec<u32> = []
+    for p in hit { if p != 0xFFFFFFFF { at.push(p) } }
+    let out = Chunk { n: at.len(), cols: [] }
+    for i in 0..t.cols.len() {
+        let k = e.set.find_index({ x => x == i })
+        if k is .Some(j) { if ups.len == at.len() {
+            out.cols.push(news[j].clone())
+            continue
+        } }
+        let c = holed_or_not(t.id, t.meta.mem[i].at[g], t.meta.mem[i].len[g], t.meta.sizes[g])
+        let old = rows_at(t.id, c.at, t.cols[i].ty, h.all, at)?
+        if k is .Some(j) { if some_go && ups.len > 0 {
+            // Rows that go show what they had, the others what they have now.
+            let both = Col.new(t.cols[i].ty)
+            both.append(old)
+            both.append(news[j])
+            let mix: Vec<u32> = []
+            let u: u64 = 0
+            for r in 0..at.len() { if u < ups.len && ups[u] == at[r] {
+                mix.push((at.len() + u).to_u32())
+                u += 1
+            } else { mix.push(r.to_u32()) } }
+            old = both.take(mix)
+        } }
+        out.cols.push(move old)
+    }
+    out
+}

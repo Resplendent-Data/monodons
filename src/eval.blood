@@ -1,0 +1,1343 @@
+namespace monodons
+
+/// The value of an expression over a chunk: one of its columns, or a column computed for it.
+pub struct Val { at: u64 = 0, own: Vec<Col> = [] }
+pub fn Val.col(v: Val, c: Chunk) -> view Col { if v.own.len() > 0 { v.own[0] } else { c.cols[v.at] } }
+pub fn Val.take_col(move v: Val, c: Chunk) -> Col {
+    if v.own.len() > 0 { return v.own.swap_remove(0) ?? Col.new(t_null()) }
+    c.cols[v.at].clone()
+}
+pub fn own(move c: Col) -> Val {
+    let v: Vec<Col> = []
+    v.push(move c)
+    Val { own: v }
+}
+
+pub fn eval(e: Expr, c: Chunk, env: Env) -> Val needs { Store } fails { Err } {
+    let tries: u64 = 0
+    loop { match (try ev(e, c, env, c.cols.len())) {
+        .Ok(v) => return move v,
+        .Err(x) => {
+            if x.kind == NAP {
+                if e.k != .Func || e.name != "sleep_ms" { return ev(e, c, Env { awake: true, ..env.clone() }, c.cols.len())? }
+                let ms = eval(e.kids[0], c, env)?
+                env.sleep(ms.col(c), c.n)?
+                return own(Col.nulls(e.ty, c.n))
+            }
+            x.learn(mut tries)?
+        }
+    } }
+}
+pub fn eval_col(e: Expr, c: Chunk, env: Env) -> Col needs { Store } fails { Err } { move eval(e, c, env)?.take_col(c) }
+
+/// Evaluates an expression that reads no columns.
+pub fn eval_const(e: Expr) -> Col fails { Err } {
+    let c = Chunk { n: 1, cols: [] }
+    match (try ev(e, c, Env { awake: true, ..Env.utc() }, 0)) {
+        .Ok(v) => lone(move v.take_col(c)),
+        // Nobody else asks for a value before there are rows.
+        .Err(x) => fail if facts(e).sub { bind_err("Table function cannot contain subqueries") } else { x.clone() },
+    }
+}
+pub fn eval_const_in(e: Expr, env: Env) -> Col needs { Store } fails { Err } { lone(eval_col(e, Chunk { n: 1, cols: [] }, env)?) }
+fn lone(move r: Col) -> Col {
+    if r.konst {
+        r.konst = false
+        r.n = 1
+    }
+    r
+}
+
+/// Whether an expression is a constant or a plain column.
+fn trivial(e: Expr) -> bool { e.k == .Const || e.k == .Ref || e.k == .Var }
+
+/// `base` is how many of the chunk's columns come before lambda variables.
+pub fn ev(e: Expr, c: Chunk, env: Env, base: u64) -> Val fails { Err } {
+    match e.k {
+        .Ref => Val { at: e.idx },
+        .Var => Val { at: base + e.idx },
+        .Const => {
+            let k = e.lit[0].clone()
+            k.konst = true
+            k.n = c.n
+            own(move k)
+        }
+        .Cast | .TryCast => {
+            let v = ev(e.kids[0], c, env, base)?
+            let x = v.col(c)
+            if x.dict && lift_worth(x) {
+                match (try cast_col(dict_values(x), e.ty, e.k == .TryCast, env)) {
+                    .Ok(d) => return own(undict_result(x, d)),
+                    .Err(_) => { if x.ty.k == .Str && e.ty.k == .Json { if json_words(x, env)? is .Some(r) { return own(r) } } }
+                }
+            }
+            match (try cast_col(x, e.ty, e.k == .TryCast, env)) {
+                .Ok(r) => own(move r),
+                .Err(err) => {
+                    let f = err.placed(e.at, e.to)
+                    if e.path.len() > 0 && f.kind == "Conversion" { f.msg = "${f.msg} when casting from source column ${e.path[0]}" }
+                    fail f
+                }
+            }
+        }
+        .Case => own(eval_case(e, c, env, base)?),
+        .Named => ev(e.kids[0], c, env, base)?,
+        .Func => eval_call(e, c, env, base)?,
+        _ => fail Err { kind: "Internal", msg: "expression was not lowered" },
+    }
+}
+
+/// Whether a cast between whole numbers or decimals leaves every value as it is, so that sums and products can do without it.
+fn widens(from: Type, to: Type) -> bool {
+    if from.phys() != .I || (from.k == .Int && from.s == 0) { return false }
+    if from.k == .Dec { return to.k == .Dec && to.s == from.s && to.p >= from.p }
+    from.k == .Int && to.s == 1 && (to.k == .Huge || (to.k == .Int && to.p >= from.p))
+}
+
+fn lift_worth(x: Col) -> bool { !x.konst && (x.off.len() - 1) * 2 <= x.n }
+
+/// `x::JSON` where a word of the dictionary is no JSON, if all the same every row is: behind `json_valid(x)` in CASE or WHERE only NULLs have such a word, or none.
+/// It becomes an empty one, as whoever is next takes the words for JSON.
+fn json_words(x: Col, env: Env) -> Option<Col> fails { Err } {
+    let d = cast_col(dict_values(x), t_k(.Json), true, env)?
+    for i in 0..x.n { if x.is_ok(i) && !d.is_ok(x.codes[i].to_u64()) { return .None } }
+    .Some(undict_result(x, d))
+}
+
+/// A dictionary's distinct values as a plain column. Where one became NULL, as `v->'a'` does for what has no `a`, only the rows say so, and what lies there is
+/// too short to be read as JSON or bits; it is NULL here as well, unless a row has it that is not.
+fn dict_values(x: Col) -> Col {
+    let d = Col { ty: x.ty.clone(), n: x.off.len() - 1, off: x.off.clone(), b: x.b.clone() }
+    let least: u32 = match x.ty.k {
+        .Json => 1,
+        .Bit => 2,
+        _ => 0,
+    }
+    for k in 0..(if least > 0 { d.n } else { 0 }) { if x.off[k + 1] - x.off[k] < least {
+        d.ok = x.seen_words()
+        break
+    } }
+    d
+}
+
+/// Spreads per-dictionary-value results back over the rows.
+fn undict_result(x: Col, d: Col) -> Col {
+    let r: Col = Col { ty: d.ty.clone() }
+    if d.ty.phys() == .S && !d.dict && !d.konst {
+        r = Col { ty: d.ty.clone(), n: x.n, dict: true, off: d.off.clone(), b: d.b.clone(), codes: x.codes.clone(), ok: x.ok.clone() }
+        // Mostly no value of the dictionary became NULL, and then the rows' own NULLs are all there are.
+        if d.ok.len() != 0 && d.has_nulls() {
+            r.ok = Vec.filled(x.n, 0)
+            let to = r.ok.slice_mut(0, x.n)
+            let codes = x.codes[0..x.n]
+            if x.ok.len() == 0 { for i in 0..codes.len { to[i] = d.ok[codes[i].to_u64()] } } else {
+                let ok = x.ok[0..x.n]
+                for i in 0..codes.len { if ok[i] != 0 { to[i] = d.ok[codes[i].to_u64()] } }
+            }
+        }
+        return r
+    }
+    r = d.take(x.codes)
+    if x.ok.len() != 0 {
+        if r.konst { r = r.flat() }
+        if r.ok.len() == 0 || !d.has_nulls() { r.ok = x.ok.clone() } else {
+            let to = r.ok.slice_mut(0, x.n)
+            let ok = x.ok[0..x.n]
+            for i in 0..ok.len { to[i] = to[i] & ok[i] }
+        }
+    }
+    r
+}
+
+/// Functions that are not simply null for a null argument, or that must see every row.
+fn per_row(name: str) -> bool {
+    match name {
+        "coalesce" | "in_rows" | "isnull" | "isnotnull" | "concat" | "concat_ws" | "is_same" | "is_distinct" | "and" | "or" | "not" | "list_value" | "struct_pack" | "to_json" | "json_object" | "json_array" | "hash" | "random" | "uuid" | "greatest" | "least" | "list_concat" | "list_append" | "list_prepend" | "list_zip" | "list_resize" | "map" | "map_from_entries" | "map_concat" => true,
+        _ => name.starts_with("list_") || name == "field",
+    }
+}
+
+fn rows_subset(c: Chunk, sel: [u32], e: Expr, base: u64) -> Chunk {
+    let f = Facts {}
+    gather(e, mut f)
+    let cols: Vec<Col> = []
+    for i in 0..c.cols.len() { cols.push(if i >= base || f.refs.contains(i) { c.cols[i].take(sel) } else { Col.nulls(t_null(), sel.len) }) }
+    Chunk { n: sel.len, cols }
+}
+
+fn eval_case(e: Expr, c: Chunk, env: Env, base: u64) -> Col fails { Err } {
+    let n = c.n
+    let m = e.kids.len() / 2
+    let other = m.to_u32()
+    let pick: Vec<u32> = Vec.filled(n, other)
+    // How many rows take each branch, and how many none so far.
+    let counts: Vec<u64> = Vec.filled(m + 1, 0)
+    let left = n
+    for k in 0..m {
+        if left == 0 { break }
+        let before = left
+        let cond = e.kids[2 * k]
+        let done = false
+        if left == n || trivial(cond) || left * 4 >= n && !env.careful {
+            match (try ev(cond, c, env, base)) {
+                .Ok(v) => {
+                    let x = v.col(c)
+                    done = true
+                    if x.konst {
+                        if x.is_ok(0) && x.b[0] != 0 {
+                            for p in mut pick { if p == other { p = k.to_u32() } }
+                            left = 0
+                        }
+                    } else { left -= choose(x, other, k.to_u32(), mut pick.slice_mut(0, n)) }
+                }
+                .Err(err) => { if left == n { fail err.clone() } }
+            }
+        }
+        if !done {
+            // Only rows no earlier branch took may reach this condition.
+            let sel: Vec<u32> = []
+            for i in 0..n { if pick[i] == other { sel.push(i.to_u32()) } }
+            let sub = rows_subset(c, sel, cond, base)
+            let v = ev(cond, sub, env.wary(), base)?
+            let x = v.col(sub)
+            for j in 0..sel.len() {
+                if x.is_ok(j) && x.b[x.at(j)] != 0 {
+                    pick[sel[j].to_u64()] = k.to_u32()
+                    left -= 1
+                }
+            }
+        }
+        counts[k] = before - left
+    }
+    counts[m] = left
+    let parts: Vec<Val> = []
+    let compact: Vec<bool> = []
+    for k in 0..m + 1 {
+        let v: view Expr = if k < m { e.kids[2 * k + 1] } else { e.kids[2 * m] }
+        if counts[k] == n { return move ev(v, c, env, base)?.take_col(c) }
+        if counts[k] == 0 {
+            parts.push(own(Col.nulls(e.ty, n)))
+            compact.push(false)
+            continue
+        }
+        let failed = env.careful
+        if trivial(v) || counts[k] * 2 >= n && !env.careful {
+            match (try ev(v, c, env, base)) {
+                .Ok(x) => {
+                    parts.push(x.clone())
+                    compact.push(false)
+                    continue
+                }
+                .Err(_) => { failed = true }
+            }
+        }
+        let sel: Vec<u32> = Vec.with_capacity(counts[k])
+        for i in 0..n { if pick[i] == k.to_u32() { sel.push(i.to_u32()) } }
+        let sub = rows_subset(c, sel, v, base)
+        parts.push(own(move ev(v, sub, if failed { env.wary() } else { env.clone() }, base)?.take_col(sub)))
+        compact.push(true)
+    }
+    blend(e.ty, parts, compact, pick, c)
+}
+
+/// AND and OR, where a failing right side only counts for rows the left side leaves open.
+fn eval_logic(e: Expr, c: Chunk, env: Env, base: u64, stop: u8) -> Val fails { Err } {
+    let acc = ev(e.kids[0], c, env, base)?
+    for k in 1..e.kids.len() {
+        let a = acc.col(c)
+        if a.konst && a.is_ok(0) && a.b[0] == stop { return acc }
+        if !env.careful {
+            match (try ev(e.kids[k], c, env, base)) {
+                .Ok(v) => {
+                    acc = own(logic_col(a, v.col(c), stop))
+                    continue
+                }
+                .Err(_) => {}
+            }
+        }
+        let sel: Vec<u32> = []
+        for i in 0..c.n { if !(a.is_ok(i) && a.b[a.at(i)] == stop) { sel.push(i.to_u32()) } }
+        let sub = rows_subset(c, sel, e.kids[k], base)
+        let v = ev(e.kids[k], sub, env.wary(), base)?
+        let x = v.col(sub)
+        let full = Col { ty: t_bool(), n: c.n, b: Vec.filled(c.n, stop), ok: Vec.filled(c.n, 1) }
+        for j in 0..sel.len() {
+            let i = sel[j].to_u64()
+            full.b[i] = x.b[x.at(j)]
+            full.ok[i] = bit(x.is_ok(j))
+        }
+        acc = own(logic_col(a, full, stop))
+    }
+    acc
+}
+
+/// The values that are there, and `v` for the others.
+@inline(always)
+fn or_this<T: Copy>(mut to: [T], ok: [u8], v: T) {
+    for i in 0..ok.len { to[i] = if ok[i] != 0 { to[i] } else { v } }
+}
+/// The same for texts.
+@overflow(wrap)
+fn text_or(ty: Type, a: Col, v: [u8]) -> Col {
+    let n = a.n
+    let ends: Vec<u32> = Vec.filled(n + 1, 0)
+    let (ok, off, next) = (a.ok[0..n], a.off[0..n], a.off[1..n + 1])
+    let size: u64 = 0
+    {
+        let to = ends.slice_mut(1, n + 1)
+        for i in 0..n {
+            size += if ok[i] != 0 { (next[i] - off[i]).to_u64() } else { v.len }
+            to[i] = place(size)
+        }
+    }
+    let out: Vec<u8> = Vec.filled(size + 32, 0)
+    // In the order of the rows: a copy may spill over what comes after it.
+    for i in 0..n { if ok[i] != 0 { copy_text(a.b, off[i].to_u64(), (next[i] - off[i]).to_u64(), mut out, ends[i].to_u64()) } else { copy_text(v, 0, v.len, mut out, ends[i].to_u64()) } }
+    out.truncate(size)
+    Col { ty: ty.clone(), n, off: move ends, b: move out }
+}
+fn eval_coalesce(e: Expr, c: Chunk, env: Env, base: u64) -> Val fails { Err } {
+    let first = ev(e.kids[0], c, env, base)?
+    let a = first.col(c)
+    if !a.has_nulls() { return first }
+    if a.konst && e.kids.len() == 2 { return ev(e.kids[1], c, env, base)? }
+    let ph = e.ty.phys()
+    if e.kids.len() == 2 && e.kids[1].k == .Const && e.kids[1].lit[0].is_ok(0) && !a.konst && !a.dict && (ph == .I || ph == .H || ph == .F) && a.ty.phys() == ph && e.kids[1].lit[0].ty.phys() == ph {
+        let z = e.kids[1].lit[0]
+        let r = Col { ty: e.ty.clone(), n: a.n }
+        if ph == .F {
+            r.f = a.f.clone()
+            or_this(mut r.f.slice_mut(0, a.n), a.ok[0..a.n], z.f[0])
+        } else {
+            r.i = a.i.clone()
+            or_this(mut r.i.slice_mut(0, a.n), a.ok[0..a.n], z.i[0])
+        }
+        if ph == .H {
+            r.hi = a.hi.clone()
+            or_this(mut r.hi.slice_mut(0, a.n), a.ok[0..a.n], z.hi[0])
+        }
+        return own(move r)
+    }
+    if e.kids.len() == 2 && e.kids[1].k == .Const && e.kids[1].lit[0].is_ok(0) && !a.konst && !a.dict && ph == .S && e.ty.k != .Enum && a.ty.phys() == .S && e.kids[1].lit[0].ty.phys() == .S { return own(text_or(e.ty, a, e.kids[1].lit[0].str_at(0))) }
+    let pick: Vec<u32> = Vec.filled(c.n, 0)
+    let open: Vec<u32> = []
+    for i in 0..c.n { if !a.is_ok(i) { open.push(i.to_u32()) } }
+    // Filling a dictionary's nulls with a constant adds one entry.
+    if e.kids.len() == 2 && a.dict && e.kids[1].k == .Const && e.kids[1].lit[0].is_ok(0) {
+        let r = a.to_owned()
+        r.ok = []
+        let code = (r.off.len() - 1).to_u32()
+        r.b.push_bytes(e.kids[1].lit[0].str_at(0))
+        r.off.push(place(r.b.len()))
+        for i in open { r.codes[i.to_u64()] = code }
+        return own(move r)
+    }
+    let parts: Vec<Val> = []
+    let compact: Vec<bool> = []
+    parts.push(first.clone())
+    compact.push(false)
+    for k in 1..e.kids.len() {
+        if open.len() == 0 { break }
+        let full = trivial(e.kids[k])
+        let sub = if full { Chunk { n: 0, cols: [] } } else { rows_subset(c, open, e.kids[k], base) }
+        let v = if full { ev(e.kids[k], c, env, base)? } else { own(move ev(e.kids[k], sub, env, base)?.take_col(sub)) }
+        let x = v.col(c)
+        let still: Vec<u32> = []
+        for j in 0..open.len() {
+            let i = open[j]
+            let hit = if full { x.is_ok(i.to_u64()) } else { x.is_ok(j) }
+            if hit || k + 1 == e.kids.len() { pick[i.to_u64()] = k.to_u32() } else { still.push(i) }
+        }
+        if full || still.len() == 0 || k + 1 == e.kids.len() {
+            parts.push(v.clone())
+            compact.push(!full)
+        } else {
+            // Rows that stay null move on, so keep only the ones this argument answered.
+            let keep: Vec<u32> = []
+            for j in 0..open.len() { if x.is_ok(j) { keep.push(j.to_u32()) } }
+            parts.push(own(x.take(keep)))
+            compact.push(true)
+        }
+        open = move still
+    }
+    own(blend(e.ty, parts, compact, pick, c))
+}
+
+/// `TRY(…)` over rows `from..to`: null where the expression fails.
+fn try_rows(e: Expr, c: Chunk, env: Env, base: u64, from: u64, to: u64, mut out: Col) fails { Err } {
+    if from >= to { return }
+    let whole = to - from == c.n
+    let some = Chunk { n: to - from, cols: [] }
+    // A column that nothing asks for has not been read.
+    if !whole { for x in c.cols { some.cols.push(if x.ty.k == .Null && x.i.len() == 0 { Col { ty: t_null(), n: to - from } } else { x.slice(from, to) }) } }
+    let rows: view Chunk = if whole { c } else { some }
+    match (try ev(e, rows, env, base)) {
+        .Ok(v) => { Col.append(mut out, v.col(rows).to_owned().flat()) }
+        .Err(err) => {
+            if err.kind != "Conversion" && err.kind != "Invalid Input" && err.kind != "Out of Range" { fail err.clone() }
+            if to - from == 1 {
+                out.push_null()
+                return
+            }
+            let mid = from + (to - from) / 2
+            try_rows(e, c, env, base, from, mid, mut out)?
+            try_rows(e, c, env, base, mid, to, mut out)?
+        }
+    }
+}
+fn eval_call(e: Expr, c: Chunk, env: Env, base: u64) -> Val fails { Err } {
+    match e.name {
+        "and" => return eval_logic(e, c, env, base, 0)?,
+        "or" => return eval_logic(e, c, env, base, 1)?,
+        "coalesce" => return eval_coalesce(e, c, env, base)?,
+        "in_set" => {
+            let v = ev(e.kids[0], c, env, base)?
+            let x = v.col(c)
+            let set = e.kids[1].lit[0]
+            return own(if x.dict && lift_worth(x) { undict_result(x, in_col(dict_values(x), set)) } else { in_col(x, set) })
+        }
+        "places_upto" | "places_below" => {
+            let v = ev(e.kids[0], c, env, base)?
+            return own(count_places(v.col(c), e.kids[1].lit[0], e.name == "places_upto"))
+        }
+        "list_transform" | "list_filter" | "list_reduce" => return own(eval_lambda(e, c, env, base)?),
+        "list_agg" => return own(eval_list_agg(e, c, env, base)?),
+        "try" => {
+            let r = Col.new(e.ty)
+            try_rows(e.kids[0], c, env, base, 0, c.n, mut r)?
+            return own(move r)
+        }
+        _ => {}
+    }
+    let vals: Vec<Val> = []
+    let dicts: u64 = 0
+    let at: u64 = 0
+    let flat: u64 = 0
+    let sums = (e.name == "+" || e.name == "-" || e.name == "*") && (e.ty.k == .Int || e.ty.k == .Dec || e.ty.k == .Huge)
+    for k in 0..e.kids.len() {
+        let kid = e.kids[k]
+        let from: view Expr = if sums && kid.k == .Cast && widens(kid.kids[0].ty, kid.ty) { kid.kids[0] } else { kid }
+        let v = ev(from, c, env, base)?
+        let x = v.col(c)
+        if x.dict && lift_worth(x) {
+            dicts += 1
+            at = k
+        } else if !x.konst { flat += 1 }
+        vals.push(move v)
+    }
+    if dicts == 1 && flat == 0 && !per_row(e.name) {
+        // Work once per distinct value. A failure may come from a value no row uses, so then go by row.
+        let x = vals[at].col(c)
+        let d = dict_values(x)
+        let words = d.n
+        if x.ok.len() > 0 {
+            // What the function makes of a null goes last.
+            if d.ok.len() == 0 { d.ok = Vec.filled(words, 1) }
+            d.ok.push(0)
+            let end = d.off[words]
+            d.off.push(end)
+            d.n = words + 1
+        }
+        let small: Vec<Val> = []
+        for k in 0..vals.len() {
+            if k == at { small.push(own(d.clone())) } else {
+                let y = vals[k].col(c).to_owned()
+                y.n = d.n
+                small.push(own(move y))
+            }
+        }
+        let sc = Chunk { n: d.n, cols: [] }
+        match (try call_fn(e, small, sc, env)) {
+            .Ok(r) => {
+                if x.ok.len() == 0 || !r.is_ok(words) {
+                    // Without that one there is mostly none that is NULL.
+                    if x.ok.len() > 0 && !r.konst && !r.dict && r.ty.phys() == .S { r.cut(words) }
+                    return own(undict_result(x, r))
+                }
+                let y = Col { ty: x.ty.clone(), n: x.n, codes: x.codes.clone() }
+                for i in 0..x.n { if x.ok[i] == 0 { y.codes[i] = words.to_u32() } }
+                return own(undict_result(y, r))
+            }
+            .Err(_) => {}
+        }
+    }
+    let since = std.perf.now_ns()
+    let r = call_fn(e, vals, c, env)?
+    env.check(since)?
+    own(move r)
+}
+
+/// Rows a function must compute: one when every argument is constant.
+pub fn span(vals: Vec<Val>, c: Chunk) -> (u64, bool) {
+    for v in vals { if !v.col(c).konst { return (c.n, false) } }
+    (1, vals.len() > 0)
+}
+
+/// Runs `f` for each row where every argument is present; other rows are null.
+pub fn each(env: Env, vals: Vec<Val>, c: Chunk, ty: Type, f: |u64, mut Col| -> () fails E) -> Col fails E {
+    let (m, konst) = span(vals, c)
+    let r = Col.new(ty)
+    let nulls = false
+    for v in vals { if v.col(c).ok.len() > 0 { nulls = true } }
+    match ty.phys() {
+        .I | .H | .V => { r.i.reserve(m) }
+        .F => { r.f.reserve(m) }
+        .B => { r.b.reserve(m) }
+        .S => { r.off.reserve(m + 1) }
+        _ => {}
+    }
+    let from: u64 = 0
+    let step: u64 = 16
+    let last: u64 = if m > step { std.perf.now_ns() } else { 0 }
+    let before = last
+    while from < m {
+        let to = (from + step).min_with(m)
+        if !nulls { for i in from..to { f(i, mut r)? } } else { for i in from..to {
+            let good = true
+            for v in vals { if !v.col(c).is_ok(i) { good = false } }
+            if good { f(i, mut r)? } else { r.push_null() }
+        } }
+        from = to
+        if from == m { break }
+        // Many rows of what is quick and few of what is slow come between two looks at the clock.
+        let now = std.perf.now_ns()
+        if now < before + 500000 { step *= 4 } else if now > before + 4000000 { step = (step / 4).max_with(1) }
+        before = now
+        if env.quits(mut last) {
+            for _ in from..m { r.push_null() }
+            break
+        }
+    }
+    if konst {
+        r.konst = true
+        r.n = c.n
+    }
+    r
+}
+
+/// Makes every -0.0 a 0.0.
+fn plain_zeros(mut c: Col) {
+    for x in mut c.f { x = x + 0.0 }
+    for k in mut c.kids { plain_zeros(mut k) }
+}
+fn mask_col(move b: Vec<u8>, x: Col) -> Col { Col { ty: t_bool(), n: x.n, konst: x.konst, b } }
+
+/// Refuses a zero that something is divided by.
+fn no_zeros(e: Expr, a: Col, b: Col) fails { Err } {
+    let n = if a.konst && b.konst { 1 } else { a.n }
+    if b.konst && (!b.is_ok(0) || !(if b.ty.k == .Float { b.f[0] == 0.0 } else { b.big(0).is_zero() })) { return }
+    for i in 0..n {
+        let zero = if b.ty.k == .Float { b.f[b.at(i)] == 0.0 } else { b.big(i).is_zero() }
+        if zero && b.is_ok(i) && a.is_ok(i) { fail by_zero(show(e)) }
+    }
+}
+fn by_zero(what: str) -> Err {
+    Err { kind: "Invalid Input", msg: "Division by zero in expression $what. Use TRY(...) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero." }
+}
+
+fn call_fn(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Col fails { Err } {
+    let r = answer(e, vals, c, env)?
+    text_held(r)?
+    r
+}
+fn answer(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Col fails { Err } {
+    let name = e.name
+    match name {
+        "=" | "<>" | "<" | "<=" | ">" | ">=" => return cmp_col(name, vals[0].col(c), vals[1].col(c)),
+        "is_same" => return same_col(vals[0].col(c), vals[1].col(c), true),
+        "is_distinct" => return same_col(vals[0].col(c), vals[1].col(c), false),
+        "+" | "-" | "*" => return arith_col(name, vals[0].col(c), vals[1].col(c), e.ty)?,
+        "%" | "//" => {
+            if env.zero_fails && e.ty.k != .Float { no_zeros(e, vals[0].col(c), vals[1].col(c))? }
+            return arith_col(name, vals[0].col(c), vals[1].col(c), e.ty)?
+        }
+        "/" => return div_col(vals[0].col(c), vals[1].col(c), e.ty),
+        "raw_bits" | "bits_of" | "b&" | "b|" | "bxor" | "b<<" | "b>>" | "b~" | "bcount" | "blen" | "bbytes" | "bitstring_byte_comparable" | "get_bit" | "set_bit" | "bit_position" | "bitstring" => return eval_bits(e, vals, c, env)?,
+        "u+" | "u-" | "u*" | "u//" | "u%" | "u&" | "u|" | "uxor" | "u<<" | "u>>" | "u~" | "uneg" | "usign" | "uhex" | "ubin" | "utrunc" => return eval_uhuge(e, vals, c, env)?,
+        "fdiv" | "dmod" => {
+            if env.zero_fails { no_zeros(e, vals[0].col(c), vals[1].col(c))? }
+            let r = if name == "fdiv" { div_col(vals[0].col(c), vals[1].col(c), e.ty) } else { arith_col("%", vals[0].col(c), vals[1].col(c), e.ty)? }
+            let b = vals[1].col(c)
+            for i in 0..r.stored() { if b.f[b.at(i)] == 0.0 { r = null_at(move r, i) } }
+            return r
+        }
+        "between" => {
+            let x = vals[0].col(c)
+            return logic_col(cmp_col(">=", x, vals[1].col(c)), cmp_col("<=", x, vals[2].col(c)), 0)
+        }
+        "not" => {
+            let x = vals[0].col(c)
+            let b: Vec<u8> = Vec.with_capacity(x.b.len())
+            for y in x.b { b.push(1 - y) }
+            let r = mask_col(move b, x)
+            r.ok = x.ok.clone()
+            return r
+        }
+        "in_rows" => {
+            // Found, or perhaps, or not.
+            let hit = vals[0].col(c)
+            let near = vals[1].col(c)
+            let r = Col.new(t_bool())
+            for i in 0..c.n { if hit.b[hit.at(i)] != 0 { r.push_b(true) } else if near.b[near.at(i)] != 0 { r.push_null() } else { r.push_b(false) } }
+            return r
+        }
+        "isnull" | "isnotnull" => {
+            let x = vals[0].col(c)
+            let want = name == "isnotnull"
+            let b: Vec<u8> = Vec.with_capacity(x.stored())
+            if x.ty.k == .Null { for _ in 0..x.stored() { b.push(bit(!want)) } } else if x.ok.len() == 0 { b = Vec.filled(x.stored(), bit(want)) } else { for y in x.ok { b.push(if want { y } else { 1 - y }) } }
+            return mask_col(move b, x)
+        }
+        "in" => {
+            let konst = true
+            for k in 1..vals.len() { if !vals[k].col(c).konst { konst = false } }
+            if konst {
+                let items = Col.new(vals[0].col(c).ty)
+                for k in 1..vals.len() { items.push_from(vals[k].col(c), 0) }
+                return in_col(vals[0].col(c), items)
+            }
+            let acc = cmp_col("=", vals[0].col(c), vals[1].col(c))
+            for k in 2..vals.len() { acc = logic_col(acc, cmp_col("=", vals[0].col(c), vals[k].col(c)), 1) }
+            return acc
+        }
+        "nullif" => {
+            let a = vals[0].col(c)
+            if a.ty.k == .Null { return Col.nulls(e.ty, c.n) }
+            let eq = cmp_col("=", if vals.len() > 2 { vals[2].col(c) } else { a }, vals[1].col(c))
+            let hit = false
+            for i in 0..eq.stored() { if eq.is_ok(i) && eq.b[i] != 0 { hit = true } }
+            if !hit { return a.to_owned() }
+            // What becomes a null is not to keep its text or elements, unless they are short.
+            let long = !(a.ty.phys() == .S && (a.dict || a.b.len() <= a.n * 32)) && !(match a.ty.phys() { .B | .I | .F | .H | .V => true, _ => false })
+            if long && !eq.konst {
+                let to: Vec<u32> = Vec.with_capacity(a.n)
+                for i in 0..a.n { to.push(if eq.is_ok(i) && eq.b[i] != 0 { SKIP } else { i.to_u32() }) }
+                return take_or_null(a, to, true)
+            }
+            let r = a.to_owned()
+            if !a.konst && a.ok.len() == 0 && eq.ok.len() == 0 && !eq.konst && !r.dict {
+                r.ok = Vec.filled(eq.n, 1)
+                let ok = r.ok.slice_mut(0, eq.n)
+                let bs = eq.b[0..eq.n]
+                for i in 0..eq.n { ok[i] = 1 - (bs[i] & 1) }
+                return r
+            }
+            if a.konst && eq.konst { return Col.nulls(a.ty, a.n) }
+            if a.konst && !eq.konst { r = r.flat() }
+            if r.ok.len() == 0 { r.ok = Vec.filled(r.stored(), 1) }
+            for i in 0..eq.stored() { if eq.is_ok(i) && eq.b[i] != 0 { r.ok[i] = 0 } }
+            return r
+        }
+        "greatest" | "least" => {
+            let want: Ordering = if name == "greatest" { .Greater } else { .Less }
+            // Called by name intervals go by their parts, and times with zones by what they show; the largest of a window by their length and moment.
+            let raw = e.idx == BY_PARTS
+            let best: Option<Col> = if raw && vals.len() > 1 { .None } else { .Some(vals[0].col(c).to_owned()) }
+            for k in 1..vals.len() { if best is .Some(x) { best = extreme_col(x, vals[k].col(c), name == "greatest") } }
+            // As in DuckDB zero loses its sign, but for a DOUBLE.
+            let plain = vals.len() > 1 && !(e.ty.k == .Float && e.ty.p == 64)
+            if move best is .Some(r) { if vals.len() > 1 && r.ty.same(e.ty) {
+                if plain { plain_zeros(mut r) }
+                return r
+            } }
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            for i in 0..m {
+                let best: i64 = -1
+                for k in 0..vals.len() {
+                    let x = vals[k].col(c)
+                    if x.is_ok(i) && (best < 0 || (if raw { cmp_raw(x, i, vals[best.to_u64()].col(c), i, true) } else { cmp_val(x, i, vals[best.to_u64()].col(c), i) }) == want) { best = k.to_i64() }
+                }
+                if best < 0 { r.push_null() } else { r.push_from(vals[best.to_u64()].col(c), i) }
+            }
+            if plain { plain_zeros(mut r) }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            return r
+        }
+        "field" => {
+            let x = vals[0].col(c)
+            let r = x.part(e.idx)
+            return if x.konst { r.repeated(x.n) } else { r }
+        }
+        "struct_pack" => {
+            let r = Col { ty: e.ty.clone(), n: c.n }
+            for v in vals { r.kids.push(v.col(c).to_owned()) }
+            return r
+        }
+        _ => {}
+    }
+    // Moved out rather than cloned, which would copy every value.
+    let r = call_num(e, vals, c, env)?
+    if move r is .Some(x) { return x }
+    let r = call_text(e, vals, c, env)?
+    if move r is .Some(x) { return x }
+    let r = call_date(e, vals, c, env)?
+    if move r is .Some(x) { return x }
+    let r = call_extra(e, vals, c, env)?
+    if move r is .Some(x) { return x }
+    let r = call_list(e, vals, c, env)?
+    if move r is .Some(x) { return x }
+    let r = call_json(e, vals, c, env)?
+    if move r is .Some(x) { return x }
+    fail Err { kind: "Not implemented", msg: "function $name" }
+}
+
+fn null_at(move r: Col, i: u64) -> Col {
+    if r.ok.len() == 0 { r.ok = Vec.filled(r.stored(), 1) }
+    r.ok[i] = 0
+    r
+}
+
+@inline(always)
+fn map_f(x: Col, ty: Type, f: |f64| -> f64) -> Col {
+    let n = x.f.len()
+    let r = Col { ty: ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), f: Vec.filled(n, 0.0) }
+    let xs = x.f[0..n]
+    let to = r.f.slice_mut(0, n)
+    for i in 0..n { to[i] = f(xs[i]) }
+    r
+}
+
+/// Rounds the value a double really holds: 16362.05 is stored just below its tie, so it goes down.
+fn round_f(x: f64, m: f64, neg: bool) -> f64 {
+    if neg {
+        if m.is_infinite() && !x.is_nan() && !x.is_infinite() { return 0.0 }
+        let z = (x / m).round() * m
+        return if z.is_nan() || z.is_infinite() { x } else { z }
+    }
+    let p = x * m
+    let r = p.round()
+    if (p - p.trunc()).abs() == 0.5 {
+        let off = std.f64.fma(x, m, 0.0 - p)
+        if (off < 0.0 && p > 0.0) || (off > 0.0 && p < 0.0) { r = p.trunc() }
+    }
+    let y = r / m
+    if y.is_nan() || y.is_infinite() { x } else { y }
+}
+fn trunc_f(x: f64, m: f64, neg: bool) -> f64 {
+    let y = if neg { (x / m).trunc() * m } else { (x * m).trunc() / m }
+    if y.is_nan() || y.is_infinite() { x } else { y }
+}
+fn even_f(x: f64, m: f64, neg: bool) -> f64 {
+    if neg && m.is_infinite() && !x.is_nan() && !x.is_infinite() { return 0.0 }
+    let p = x * m
+    let r = p.round_ties_even()
+    let near = p.trunc()
+    if !neg && (p - near).abs() == 0.5 {
+        // As in `round_f`: what looks like a tie may lie on one side of it.
+        let off = std.f64.fma(x, m, 0.0 - p)
+        if off != 0.0 { r = if (off < 0.0) == (p > 0.0) { near } else if p > 0.0 { near + 1.0 } else { near - 1.0 } }
+    }
+    let y = if neg { (x / m).round_ties_even() * m } else { r / m }
+    if y.is_nan() || y.is_infinite() { x } else { y }
+}
+fn pow10_f(n: i64) -> f64 { std.f64.pow(10.0, (if n < 0 { 0 - n } else { n }).to_f64()).round() }
+
+/// The same for numbers of one word: each divided by `d`, a power of ten.
+@overflow(wrap)
+fn round_words(xs: [i64], d: i64, mode: u8, mut to: [i64]) {
+    if d < 1 { return }
+    let half = d / 2
+    let (m, s) = if d > 1 { goes_into(d) } else { (0u64, 0i64) }
+    if mode == 1 && d > 1 {
+        // Half of `d` added away from zero, which decimals have room for, and the rest cut off.
+        for i in 0..to.len {
+            let v = xs[i]
+            let below = v >> 63
+            to[i] = over(v + ((half ^ below) - below), m, s)
+        }
+        return
+    }
+    for i in 0..to.len {
+        let v = xs[i]
+        let q = if d == 1 { v } else { over(v, m, s) }
+        let r = v - q * d
+        let far = if r < 0 { 0 - r } else { r }
+        let one: i64 = if v < 0 { -1 } else { 1 }
+        let away = match mode {
+            1 => far >= half,
+            2 => far > half || (far == half && q & 1 == 1),
+            3 => v < 0 && r != 0,
+            4 => v > 0 && r != 0,
+            _ => false,
+        }
+        to[i] = if away { q + one } else { q }
+    }
+}
+/// Drops `drop` decimal digits from an unscaled value: 0 truncates, 1 rounds half away, 2 half to even, 3 floors, 4 ceils.
+fn drop_digits(v: I128, drop: u64, mode: u8) -> I128 {
+    if drop == 0 { return v }
+    if drop > 38 { return I128.of(0) }
+    let d = pow10(drop)
+    let (q, r) = v.divrem(d)
+    if r.is_zero() { return q }
+    // Twice the rest may not fit.
+    let o = r.abs().cmp(d.sub(r.abs()))
+    let away = match mode {
+        1 => o != .Less,
+        2 => {
+            o == .Greater || (o == .Equal && q.lo & 1 == 1)
+        }
+        3 => v.is_neg(),
+        4 => !v.is_neg(),
+        _ => false,
+    }
+    if !away { q } else if v.is_neg() { q.sub(I128.of(1)) } else { q.add(I128.of(1)) }
+}
+
+/// Two numbers that nobody else gets to draw `random()` and `uuid()` from. The clocks alone say the same to two threads that ask at once; they are
+/// for processes that went apart after the dice were made.
+fn Env.seeds(env: Env) -> (u64, u64) {
+    let h = mix(throw(env.dice), env.now_us.to_u64())
+    (h, mix(mix(h, std.perf.now_ns()), 1))
+}
+fn call_num(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Option<Col> fails { Err } {
+    let name = e.name
+    let out: Col = Col.new(t_null())
+    match name {
+        "neg" => {
+            let x = vals[0].col(c)
+            let r = Col { ty: e.ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone() }
+            match e.ty.phys() {
+                .F => { for v in x.f { r.f.push(-v) } }
+                .I => {
+                    for i in 0..x.i.len() {
+                        let v = x.i[i]
+                        let ok = v != std.i64.MIN && (e.ty.k != .Int || int_fits(0 - v, e.ty)) && !(v < 0 && e.ty.k == .Int && e.ty.s == 0)
+                        if !ok && x.is_ok(i) { fail out_of_range("negation of numeric value") }
+                        r.i.push(if ok { 0 - v } else { 0 })
+                    }
+                }
+                .V => {
+                    for i in 0..x.stored() {
+                        let v = x.iv(i)
+                        let far = v.no_minus()
+                        if far && x.is_ok(i) { fail out_of_range("negation of numeric value") }
+                        r.i.push(if far { 0 } else { 0 - v.us })
+                        r.hi.push(if far { 0 } else { Iv { mo: 0 - v.mo, d: 0 - v.d, us: 0 }.pack() })
+                    }
+                }
+                _ => {
+                    for i in 0..x.stored() {
+                        let v = x.big(i).neg()
+                        if v.hi == std.i64.MIN && v.lo == 0 && x.is_ok(i) { fail out_of_range("negation of numeric value") }
+                        r.i.push(v.lo.to_i64())
+                        r.hi.push(v.hi)
+                    }
+                }
+            }
+            out = r
+        }
+        "abs" => {
+            let x = vals[0].col(c)
+            let r = Col { ty: e.ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone() }
+            match e.ty.phys() {
+                .F => { for v in x.f { r.f.push(v.abs()) } }
+                .I => {
+                    // The least number of a type has no counterpart.
+                    if signed(x) && mm(x.i).0 > (if e.ty.k == .Int { 0 - (std.i64.MAX >> (64 - e.ty.p.to_i64())) - 1 } else { std.i64.MIN }) {
+                        r.i = Vec.filled(x.i.len(), 0)
+                        let to = r.i.slice_mut(0, x.i.len())
+                        let xs = x.i[0..x.i.len()]
+                        for i in 0..xs.len { to[i] = if xs[i] < 0 { 0i64.wrapping_sub(xs[i]) } else { xs[i] } }
+                        return .Some(r)
+                    }
+                    for i in 0..x.i.len() {
+                        let v = x.i[i]
+                        let plain = v >= 0 || (e.ty.k == .Int && e.ty.s == 0)
+                        let ok = plain || (v != std.i64.MIN && (e.ty.k != .Int || int_fits(0 - v, e.ty)))
+                        if !ok && x.is_ok(i) { fail Err { kind: "Out of Range", msg: "Overflow on abs($v)" } }
+                        r.i.push(if !ok { 0 } else if plain { v } else { 0 - v })
+                    }
+                }
+                .V => fail unsupported("abs(INTERVAL)"),
+                _ => {
+                    for i in 0..x.stored() {
+                        let v = x.big(i).abs()
+                        if v.hi < 0 && x.is_ok(i) { fail Err { kind: "Out of Range", msg: "Overflow on abs(${val_text(x, i)})" } }
+                        r.i.push(v.lo.to_i64())
+                        r.hi.push(v.hi)
+                    }
+                }
+            }
+            out = r
+        }
+        "sign" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_i(if x.ty.phys() == .F { let v = x.f[x.at(i)]
+                if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 } } else if x.big(i).is_neg() { -1 } else if x.big(i).is_zero() { 0 } else { 1 }) })
+        }
+        "round" | "round_even" | "trunc" | "floor" | "ceil" => {
+            let x = vals[0].col(c)
+            let mode: u8 = match name { "round" => 1, "round_even" => 2, "floor" => 3, "ceil" => 4, _ => 0 }
+            if x.ty.phys() == .F {
+                if vals.len() == 1 {
+                    out = match name {
+                        "round" => map_f(x, e.ty, { v => v.round() }),
+                        "round_even" => map_f(x, e.ty, { v => v.round_ties_even() }),
+                        "floor" => map_f(x, e.ty, { v => v.floor() }),
+                        "ceil" => map_f(x, e.ty, { v => v.ceil() }),
+                        _ => map_f(x, e.ty, { v => v.trunc() }),
+                    }
+                } else {
+                    let d = vals[1].col(c)
+                    if d.konst && d.is_ok(0) {
+                        let p = d.i[0]
+                        let m = pow10_f(p)
+                        let neg = p < 0
+                        out = if mode == 1 { map_f(x, e.ty, { v => round_f(v, m, neg) }) } else if mode == 2 { map_f(x, e.ty, { v => even_f(v, m, neg) }) } else { map_f(x, e.ty, { v => trunc_f(v, m, neg) }) }
+                    } else {
+                        out = each(env, vals, c, e.ty, { i, mut r =>
+                            let p = d.i[d.at(i)]
+                            let v = x.f[x.at(i)]
+                            r.push_f(if mode == 1 { round_f(v, pow10_f(p), p < 0) } else if mode == 2 { even_f(v, pow10_f(p), p < 0) } else { trunc_f(v, pow10_f(p), p < 0) })
+                        })
+                    }
+                }
+                if single(e.ty) { for v in mut out.f { v = v.to_f32().to_f64() } }
+            } else if x.ty.k == .Dec {
+                let digits: i64 = if vals.len() > 1 { let d = vals[1].col(c)
+                    if d.is_ok(0) { i_max(d.i[0], -1000) } else { 0 } } else { 0 }
+                let drop = x.ty.s.to_i64() - digits
+                if x.ty.phys() == .I && e.ty.phys() == .I && digits >= 0 && drop > 0 && drop <= 18 {
+                    let r = Col { ty: e.ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: Vec.filled(x.stored(), 0) }
+                    round_words(x.i[0..x.stored()], pow10(drop.to_u64()).lo.to_i64(), mode, mut r.i.slice_mut(0, x.stored()))
+                    return .Some(r)
+                }
+                out = each(env, vals, c, e.ty, { i, mut r =>
+                    let v = drop_digits(x.big(i), drop.to_u64(), mode)
+                    let w = if digits < 0 && !v.is_zero() { v.mul(pow10((0 - digits).to_u64()))? } else { v }
+                    if digits < 0 && !big_fits(w, e.ty) { fail out_of_range("round") }
+                    r.push_big(w)
+                })?
+            } else {
+                // Integers only change when rounding to tens and up.
+                let d = vals[1].col(c)
+                out = each(env, vals, c, e.ty, { i, mut r =>
+                    let p = d.i[d.at(i)]
+                    let v = x.big(i)
+                    let w = if p >= 0 { v } else if p < -38 { I128.of(0) } else { drop_digits(v, (0 - p).to_u64(), mode).mul(pow10((0 - p).to_u64()))? }
+                    if !big_fits(w, e.ty) { fail out_of_range("round") }
+                    r.push_big(w)
+                })?
+            }
+        }
+        "sqrt" => { out = map_f(vals[0].col(c), e.ty, { v => v.sqrt() }) }
+        "ln" | "log10" | "log2" => {
+            let x = vals[0].col(c)
+            out = if name == "ln" { map_f(x, e.ty, { v => v.ln() }) } else if name == "log10" { map_f(x, e.ty, { v => v.log10() }) } else { map_f(x, e.ty, { v => v.log2() }) }
+        }
+        "log" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_f(b.f[b.at(i)].log10() / a.f[a.at(i)].log10()) })
+        }
+        "exp" => { out = map_f(vals[0].col(c), e.ty, { v => v.exp() }) }
+        "cbrt" => { out = map_f(vals[0].col(c), e.ty, { v => v.cbrt() }) }
+        "sin" => { out = map_f(vals[0].col(c), e.ty, { v => v.sin() }) }
+        "cos" => { out = map_f(vals[0].col(c), e.ty, { v => v.cos() }) }
+        "tan" => { out = map_f(vals[0].col(c), e.ty, { v => v.tan() }) }
+        "asin" => { out = map_f(vals[0].col(c), e.ty, { v => v.asin() }) }
+        "acos" => { out = map_f(vals[0].col(c), e.ty, { v => v.acos() }) }
+        "atan" => { out = map_f(vals[0].col(c), e.ty, { v => v.atan() }) }
+        "radians" => { out = map_f(vals[0].col(c), e.ty, { v => v * (3.141592653589793 / 180.0) }) }
+        "degrees" => { out = map_f(vals[0].col(c), e.ty, { v => v * (180.0 / 3.141592653589793) }) }
+        "power" | "atan2" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_f(if name == "power" { if b.f[b.at(i)] == 2.0 { a.f[a.at(i)] * a.f[a.at(i)] } else { std.f64.pow(a.f[a.at(i)], b.f[b.at(i)]) } } else { std.f64.atan2(a.f[a.at(i)], b.f[b.at(i)]) }) })
+        }
+        "pi" => {
+            out = Col.new(e.ty)
+            out.push_f(3.141592653589793)
+            out.konst = true
+            out.n = c.n
+        }
+        "isfinite" | "isnan" | "isinf" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => let v = x.f[x.at(i)]
+                r.push_b(if name == "isnan" { v.is_nan() } else if name == "isinf" { v.is_infinite() } else { v.is_finite() }) })
+        }
+        "isfinite_t" | "isinf_t" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_b(endless(x.ty.k, x.i[x.at(i)]) == (name == "isinf_t")) })
+        }
+        "sleep_ms" => {
+            let x = vals[0].col(c)
+            if !env.awake { fail Err { kind: NAP, msg: "" } }
+            for i in 0..c.n {
+                let from = std.perf.now_ns()
+                while x.is_ok(x.at(i)) && env.still(x.i[x.at(i)], from)? > 0 {}
+            }
+            out = Col.nulls(e.ty, c.n)
+        }
+        "setseed" => {
+            let x = vals[0].col(c)
+            for i in 0..c.n { if x.is_ok(x.at(i)) { env.seed(x.f[x.at(i)])? } }
+            out = Col.nulls(e.ty, c.n)
+        }
+        "random" => {
+            if env.rolled(e, c.n) is .Some(r) { return .Some(move r) }
+            out = Col.new(e.ty)
+            let (h, k) = env.seeds()
+            for i in 0..c.n { out.push_f((mix(mix(h, i), k) >> 11).to_f64() / 9007199254740992.0) }
+        }
+        "&" | "|" | "xor" | "<<" | ">>" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            if bits_col(name, a, b, e.ty) is .Some(x) { return .Some(x) }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                if e.ty.k == .Huge {
+                    r.push_big(big_bits(name, a.big(i), b.big(i))?)
+                    return
+                }
+                let x = a.i[a.at(i)]
+                let y = b.i[b.at(i)]
+                match name {
+                    "&" => { r.push_i(x & y) }
+                    "|" => { r.push_i(x | y) }
+                    "xor" => { r.push_i(x ^ y) }
+                    "<<" => {
+                        let plain = e.ty.k == .Int && e.ty.s == 0
+                        let bits = e.ty.p.to_i64()
+                        if x < 0 && !plain { fail out_of("Cannot left-shift negative number $x") }
+                        if y < 0 && (!plain || !e.kids[1].ty.is_integral() || e.kids[1].ty.s == 1) { fail out_of("Cannot left-shift by negative number $y") }
+                        if y < 0 || y >= bits {
+                            if x != 0 { fail out_of("Left-shift value $y is out of range") }
+                            r.push_i(0)
+                            return
+                        }
+                        let v = I128 { lo: x.to_u64(), hi: 0 }
+                        let w = shift_up(v, y.to_u64())
+                        let most = if plain { std.u64.MAX >> (64 - bits).to_u64() } else { std.i64.MAX.to_u64() >> (64 - bits).to_u64() }
+                        if w.hi != 0 || w.lo > most { fail out_of("Overflow in left shift ($x << $y)") }
+                        r.push_i(w.lo.to_i64())
+                    }
+                    _ => { r.push_i(if y < 0 || y >= e.ty.p.to_i64() { 0 } else if e.ty.s == 0 { (x.to_u64() >> y.to_u64()).to_i64() } else { x >> y }) }
+                }
+            })?
+        }
+        "hash" => {
+            let (m, konst) = span(vals, c)
+            let hs = if e.kids[0].ty.zoned_in_map() { duck_hashes(kept_times(vals[0].col(c), false), m) } else { duck_hashes(vals[0].col(c), m) }
+            for k in 1..vals.len() {
+                if e.kids[k].ty.zoned_in_map() {
+                    let x = kept_times(vals[k].col(c), false)
+                    for i in 0..m { hs[i] = duck_more(hs[i], x, i) }
+                    continue
+                }
+                if e.kids[k].ty.k.nested() {
+                    for i in 0..m { hs[i] = duck_more(hs[i], vals[k].col(c), i) }
+                    continue
+                }
+                let more = duck_hashes(vals[k].col(c), m)
+                for i in 0..m { hs[i] = duck_combine(hs[i], more[i]) }
+            }
+            out = Col { ty: e.ty.clone(), n: if konst { c.n } else { m }, konst, i: Vec.with_capacity(m) }
+            for h in hs { out.i.push(h.to_i64()) }
+        }
+        _ => return .None,
+    }
+    .Some(move out)
+}
+
+fn shift_up(v: I128, by: u64) -> I128 {
+    if by == 0 { return v }
+    if by >= 64 { return I128 { lo: 0, hi: (v.lo << (by - 64)).to_i64() } }
+    I128 { lo: v.lo << by, hi: ((v.hi.to_u64() << by) | (v.lo >> (64 - by))).to_i64() }
+}
+fn shift_down(v: I128, by: u64) -> I128 {
+    if by == 0 { return v }
+    if by >= 64 { return I128 { lo: (v.hi >> (by - 64).to_i64()).to_u64(), hi: v.hi >> 63 } }
+    I128 { lo: (v.lo >> by) | (v.hi.to_u64() << (64 - by)), hi: v.hi >> by.to_i64() }
+}
+fn big_bits(op: str, a: I128, b: I128) -> I128 fails { Err } {
+    match op {
+        "&" => I128 { lo: a.lo & b.lo, hi: a.hi & b.hi },
+        "|" => I128 { lo: a.lo | b.lo, hi: a.hi | b.hi },
+        "xor" => I128 { lo: a.lo ^ b.lo, hi: a.hi ^ b.hi },
+        "<<" => {
+            if a.is_neg() { fail out_of("Cannot left-shift negative number") }
+            if b.is_neg() { fail out_of("Cannot left-shift by negative number") }
+            if b.is_neg() || b.hi != 0 || b.lo >= 127 { if !a.is_zero() { fail out_of("Overflow in left shift") } }
+            let r = if a.is_zero() { a } else { shift_up(a, b.lo) }
+            if r.is_neg() || !shift_down(r, b.lo.min_with(127)).same(a) { fail out_of("Overflow in left shift") }
+            r
+        }
+        _ => if b.is_neg() || b.hi != 0 || b.lo >= 128 { I128.of(0) } else { shift_down(a, b.lo) },
+    }
+}
+
+/// DuckDB's 64-bit finalizer, so `hash(x)` agrees with values computed elsewhere.
+@overflow(wrap)
+fn duck_mix(x0: u64) -> u64 {
+    let x = x0 ^ (x0 >> 32)
+    x = x * 0xD6E8FEB86659FD93
+    x = x ^ (x >> 32)
+    x = x * 0xD6E8FEB86659FD93
+    x ^ (x >> 32)
+}
+@overflow(wrap)
+fn duck_combine(a: u64, b: u64) -> u64 {
+    let x = a ^ (a >> 32)
+    x = x * 0xD6E8FEB86659FD93
+    x ^ b
+}
+/// Whether there is a TIMETZ in a map.
+fn Type.zoned_in_map(t: Type) -> bool { if t.k == .Map { t.has_timetz() } else { t.kids.any({ k => k.zoned_in_map() }) } }
+fn Type.has_timetz(t: Type) -> bool { t.k == .TimeTz || t.kids.any({ k => k.has_timetz() }) }
+/// The column with each TIMETZ in a map as DuckDB keeps it: there it hashes that, and elsewhere what orders them by the moment.
+fn kept_times(c: Col, in_map: bool) -> Col {
+    let r = c.clone()
+    if in_map && c.ty.k == .TimeTz { for i in 0..r.i.len() { r.i[i] = shown_time(r.i[i]) } }
+    for k in 0..c.kids.len() { r.kids[k] = kept_times(c.kids[k], in_map || c.ty.k == .Map) }
+    r
+}
+/// `duck_hash` of the first `n` rows.
+fn duck_hashes(c: Col, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(n, 0)
+    let to = out.slice_mut(0, n)
+    if c.konst || c.dict || c.ty.phys() != .I || c.ty.coarse() {
+        for i in 0..n { to[i] = duck_hash(c, i) }
+        return out
+    }
+    let xs = c.i[0..n]
+    let bits: u64 = if in_four(c.ty) { 0xFFFFFFFF } else { 0xFFFFFFFFFFFFFFFF }
+    for i in 0..n { to[i] = duck_mix(xs[i].to_u64() & bits) }
+    if c.ok.len() > 0 { for i in 0..n { if c.ok[i] == 0 { to[i] = NO_VALUE } } }
+    out
+}
+/// Whether numbers of a type count as four bytes.
+fn in_four(t: Type) -> bool { t.k == .Int && t.p < 64 || t.k == .Date || t.k == .Dec && t.p <= 9 }
+/// What stands for null.
+const NO_VALUE: u64 = 0xBF58476D1CE4E5B9
+/// What `hash` gives for a null: of a struct, it is that of a struct of nulls.
+fn duck_null(t: Type) -> u64 {
+    if t.k != .Struct || t.kids.len() == 0 { return NO_VALUE }
+    let h = duck_null(t.kids[0])
+    for k in 1..t.kids.len() { h = duck_null_more(h, t.kids[k]) }
+    h
+}
+/// A hash that goes on with a null.
+fn duck_null_more(h: u64, t: Type) -> u64 {
+    if t.k == .Struct {
+        let r = h
+        for x in t.kids { r = duck_null_more(r, x) }
+        r
+    } else if t.k.nested() { h } else { duck_combine(h, NO_VALUE) }
+}
+/// A hash that goes on with one more value: with each element of a list, and each field of a struct.
+fn duck_more(h: u64, c: Col, i: u64) -> u64 {
+    if !c.ty.k.nested() { return duck_combine(h, duck_hash(c, i)) }
+    if !c.is_ok(i) { return duck_null_more(h, c.ty) }
+    let p = c.at(i)
+    let r = h
+    if c.ty.phys() == .L {
+        for j in c.off[p]..c.off[p + 1] { r = duck_combine(r, duck_hash(c.kids[0], j.to_u64())) }
+    } else { for x in c.kids { r = duck_more(r, x, p) } }
+    r
+}
+/// What `hash` gives for a value, bit for bit as DuckDB has it.
+@overflow(wrap)
+fn duck_hash(c: Col, i: u64) -> u64 {
+    if !c.is_ok(i) { return duck_null(c.ty) }
+    let p = c.at(i)
+    match c.ty.phys() {
+        .B => duck_mix(c.b[p].to_u64()),
+        .I => {
+            let v = c.i[p]
+            // Short numbers count as four bytes, and coarse timestamps in their own unit.
+            let short = in_four(c.ty)
+            if c.ty.coarse() && !endless(.Ts, v) { v = v / (if c.ty.p == 3 { 1000 } else { 1000000 }) }
+            duck_mix(if short { v.to_u64() & 0xFFFFFFFF } else { v.to_u64() })
+        }
+        .F => if c.ty.p == 32 {
+            let x = c.f[p].to_f32()
+            duck_mix(if x == 0.0 { 0 } else if x.is_nan() { 0x7FC00000 } else { x.to_bits().to_u64() })
+        } else { duck_mix(f_bits(c.f[p])) },
+        .H => {
+            let v = if c.ty.k == .UHuge { flipped(c.big(i)) } else { c.big(i) }
+            duck_mix(v.lo) ^ duck_mix(v.hi.to_u64())
+        }
+        .V => {
+            // Whole days leave the time, and whole months the days, which are never below zero then.
+            let v = c.iv(i)
+            let d = v.d.to_i64() + div_floor(v.us, DAY_US)
+            duck_mix((v.mo.to_i64() + div_floor(d, 30)).to_u64()) ^ duck_mix(mod_floor(d, 30).to_u64()) ^ duck_mix(mod_floor(v.us, DAY_US).to_u64())
+        }
+        .S => {
+            let s = c.str_at(i)
+            if c.ty.k == .Uuid && uuid_bytes(s) is .Some(b) {
+                let (hi, lo) = (0u64, 0u64)
+                for k in 0..8u64 {
+                    hi = hi << 8 | b[k].to_u64()
+                    lo = lo << 8 | b[k + 8].to_u64()
+                }
+                return duck_mix(hi ^ (1u64 << 63)) ^ duck_mix(lo)
+            }
+            let h = 0xE17A1465u64 ^ (s.len * 0xC6A4A7935BD1E995)
+            let at: u64 = 0
+            // Where another text follows, the last bytes are read together with its first.
+            let from = c.off[if c.dict { c.codes[p].to_u64() } else { p }].to_u64()
+            while at < s.len {
+                let w: u64 = 0
+                if at + 8 <= s.len { w = std.bytes.load_u64_le(s, at) } else if from + at + 8 <= c.b.len() { w = std.bytes.load_u64_le(c.b, from + at) & (std.u64.MAX >> (8 * (8 - (s.len - at)))) } else { for k in at..s.len { w |= s[k].to_u64() << (8 * (k - at)) } }
+                h = (h ^ w) * 0xD6E8FEB86659FD93
+                at += 8
+            }
+            duck_mix(h)
+        }
+        .L => {
+            let h = NO_VALUE
+            for j in c.off[p]..c.off[p + 1] {
+                let one = duck_hash(c.kids[0], j.to_u64())
+                h = if j == c.off[p] { one } else { duck_combine(h, one) }
+            }
+            h
+        }
+        .T => {
+            if c.kids.len() == 0 { return NO_VALUE }
+            let h = duck_hash(c.kids[0], p)
+            for k in 1..c.kids.len() { h = duck_more(h, c.kids[k], p) }
+            h
+        }
+    }
+}
+
+// ---------------------------------------------------------------- lambdas
+
+/// One row per list element: the row each came from, where those of each row end, and the elements themselves.
+fn explode(l: Col, n: u64) -> (Vec<u32>, Vec<u32>, Col) {
+    let off: Vec<u32> = Vec.filled(n + 1, 0)
+    let all: u64 = 0
+    for i in 0..n {
+        if l.is_ok(i) { all += elems(l, i).end - elems(l, i).start }
+        off[i + 1] = place(all)
+    }
+    let parent: Vec<u32> = Vec.filled(all, 0)
+    let elem: Vec<u32> = Vec.filled(all, 0)
+    for i in 0..n {
+        let from = l.off[l.at(i)]
+        for j in off[i]..off[i + 1] {
+            parent[j.to_u64()] = i.to_u32()
+            elem[j.to_u64()] = from + (j - off[i])
+        }
+    }
+    (parent, off, Col.take_near(l.kids[0], elem))
+}
+
+fn lambda_chunk(c: Chunk, parent: [u32], body: Expr, base: u64) -> Chunk { rows_subset(c, parent, body, base) }
+
+fn eval_lambda(e: Expr, c: Chunk, env: Env, base: u64) -> Col fails { Err } {
+    let lv = ev(e.kids[0], c, env, base)?
+    let l = lv.col(c)
+    let lam = e.kids[1]
+    let body = lam.kids[0]
+    let n = c.n
+    if e.name == "list_reduce" { return eval_reduce(e, l, c, env, base)? }
+    let most: f64 = 0.0
+    for i in 0..n { if l.is_ok(i) { most += (elems(l, i).end - elems(l, i).start).to_f64() } }
+    env.fits(most * 8.0)?
+    let (parent, off, xs) = explode(l, n)
+    let sub = lambda_chunk(c, parent, body, base)
+    sub.cols.push(xs.clone())
+    if lam.path.len() > 1 {
+        let ix = Col.new(t_big())
+        for i in 0..n { for j in off[i]..off[i + 1] { ix.push_i((j - off[i]).to_i64() + 1) } }
+        sub.cols.push(move ix)
+    }
+    let v = if sub.n == 0 { own(Col.new(body.ty)) } else { ev(body, sub, env, base)? }
+    let r = Col { ty: e.ty.clone(), n, ok: if l.konst && l.ok.len() > 0 { Vec.filled(n, l.ok[0]) } else { l.ok.clone() } }
+    if e.name == "list_transform" {
+        r.off = move off
+        r.kids.push(move v.take_col(sub).flat())
+        return r
+    }
+    let keep = v.col(sub)
+    let sel: Vec<u32> = []
+    r.off.push(0)
+    for i in 0..n {
+        for j in off[i]..off[i + 1] { if keep.is_ok(j.to_u64()) && keep.b[keep.at(j.to_u64())] != 0 { sel.push(j) } }
+        r.off.push(place(sel.len()))
+    }
+    r.kids.push(xs.take(sel))
+    r
+}
+
+fn eval_reduce(e: Expr, l: Col, c: Chunk, env: Env, base: u64) -> Col fails { Err } {
+    let lam = e.kids[1]
+    let body = lam.kids[0]
+    let given = e.kids.len() > 2
+    let acc = Col.new(e.ty)
+    let longest: u64 = 0
+    if given {
+        let v = ev(e.kids[2], c, env, base)?
+        let x = v.col(c)
+        for i in 0..c.n { if l.is_ok(i) { acc.push_from(x, i) } else { acc.push_null() } }
+    } else {
+        let firsts: Vec<u32> = []
+        for i in 0..c.n { if l.is_ok(i) && l.off[l.at(i) + 1] > l.off[l.at(i)] { firsts.push(l.off[l.at(i)]) } else if l.is_ok(i) { fail Err { kind: "Invalid Input", msg: "Cannot perform list_reduce on an empty input list" } } }
+        let x = cast_col(l.kids[0].take(firsts), e.ty, false, env)?
+        let k: u64 = 0
+        for i in 0..c.n {
+            if l.is_ok(i) {
+                acc.push_from(x, k)
+                k += 1
+            } else { acc.push_null() }
+        }
+    }
+    for i in 0..c.n { if l.is_ok(i) { longest = longest.max_with((l.off[l.at(i) + 1] - l.off[l.at(i)]).to_u64()) } }
+    let from: u64 = if given { 0 } else { 1 }
+    for step in from..longest {
+        let rows: Vec<u32> = []
+        let elems: Vec<u32> = []
+        for i in 0..c.n {
+            let p = l.at(i)
+            if l.is_ok(i) && (l.off[p + 1] - l.off[p]).to_u64() > step {
+                rows.push(i.to_u32())
+                elems.push(l.off[p] + step.to_u32())
+            }
+        }
+        let sub = lambda_chunk(c, rows, body, base)
+        sub.cols.push(acc.take(rows))
+        sub.cols.push(l.kids[0].take(elems))
+        if lam.path.len() > 2 {
+            let at = Col.new(t_big())
+            for _ in rows { at.push_i(step.to_i64() + 1) }
+            sub.cols.push(move at)
+        }
+        let v = ev(body, sub, env, base)?
+        let x = v.col(sub)
+        let next = Col.new(e.ty)
+        let k: u64 = 0
+        for i in 0..c.n {
+            if k < rows.len() && rows[k].to_u64() == i {
+                next.push_from(x, k)
+                k += 1
+            } else { next.push_from(acc, i) }
+        }
+        acc = move next
+    }
+    acc
+}
+
+/// `list_sum`, `list_aggregate(..)` and friends: a grouped aggregate with one group per row.
+fn eval_list_agg(e: Expr, c: Chunk, env: Env, base: u64) -> Col fails { Err } {
+    let lv = ev(e.kids[0], c, env, base)?
+    let l = lv.col(c)
+    let (parent, _, xs) = explode(l, c.n)
+    let a = e.x[0].each[0]
+    let ch = Chunk { n: parent.len(), cols: [move xs] }
+    let args: Vec<Val> = []
+    for k in a.kids { args.push(ev(k, ch, env, 1)?) }
+    let st = Agg.new(told_apart(a.clone()))
+    st.grow(c.n)
+    st.update(args, ch, parent, 0)?
+    let r = st.finish(c.n, env)?
+    // A null list has no aggregate, whatever the function returns for no rows.
+    for i in 0..c.n { if !l.is_ok(i) { r = null_at(move r, i) } }
+    r
+}

@@ -1,0 +1,214 @@
+namespace monodons
+
+// Sums over the days of a calendar. `SELECT sum(CASE WHEN l.day >= c.start AND l.day <= c.day THEN l.v ELSE 0 END) FROM l, c` asks
+// of the calendar only how many of its rows have a range that `l.day` is in, and two searches among its sorted ends tell. So the
+// step goes along with one row, and what is added up is `l.v` times that number.
+
+/// How many rows a calendar has at most.
+const CALENDAR_MOST: u64 = 262144
+
+/// What becomes of an aggregate when a step goes along with one row for all: nothing, it takes a value that is the same for all, or
+/// it takes `what`, nothing for a row as such, as `often` as says a number that is 0 for no row. `rest` when each row out of range
+/// adds a zero, which is not the same as nothing.
+enum DayPart { Same, Fixed(Expr), Among { often: Expr, what: Option<Expr>, rest: bool } }
+
+/// What a condition says of the rows of a step, whose columns come from `at` on: `x` of the others is between two of its columns.
+struct Between { x: Expr, lo: Option<Expr>, lo_too: bool, hi: Option<Expr>, hi_too: bool, rows: Vec<Expr>, others: Vec<Expr> }
+
+fn mirrored(op: str) -> str { match op { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", _ => "=" } }
+/// A number of days as a time, so that both can be told apart by one scale.
+fn as_time(e: Expr) -> Expr { if e.ty.k == .Date { widened(e.clone(), Type { k: .Ts }) } else { e.clone() } }
+fn orders(op: str) -> bool { op == "=" || op == "<" || op == "<=" || op == ">" || op == ">=" }
+fn day_range(e: Expr, at: u64, to: u64) -> Option<Between> {
+    let all: Vec<Expr> = []
+    conjuncts(e.clone(), mut all)
+    let xs: Vec<Expr> = []
+    let out = Between { x: e_int(0), lo: .None, lo_too: true, hi: .None, hi_too: true, rows: [], others: [] }
+    let ends: Vec<(str, Expr)> = []
+    let times = false
+    for c in all {
+        if !quiet(c) { return .None }
+        if only_of(c, at, to) {
+            out.rows.push(moved_down(c, at))
+            continue
+        }
+        if !any_in(facts(c).refs, at, to) {
+            out.others.push(c.clone())
+            continue
+        }
+        if c.k != .Func || c.kids.len() != 2 || !orders(c.name) { return .None }
+        let left = only_of(c.kids[1], at, to)
+        let (x, y) = if left { (c.kids[0].clone(), c.kids[1].clone()) } else { (c.kids[1].clone(), c.kids[0].clone()) }
+        if !only_of(y, at, to) || any_in(facts(x).refs, at, to) { return .None }
+        for q in [x.clone(), y.clone()] {
+            if q.ty.k != .Date && q.ty.k != .Ts && !(q.ty.k == .Int && q.ty.phys() == .I && q.ty.p <= 32) && !(q.ty.k == .Int && q.ty.s == 1 && q.ty.p == 64) { return .None }
+            if q.ty.k == .Ts { times = true }
+        }
+        if !x.ty.same(y.ty) { return .None }
+        xs.push(x.clone())
+        ends.push((if left { c.name.clone() } else { mirrored(c.name).clone() }, y.clone()))
+    }
+    if xs.len() == 0 { return .None }
+    if times { for x in mut xs { x = as_time(x) } }
+    for x in xs { if !same_expr(x, xs[0]) { return .None } }
+    out.x = xs[0].clone()
+    for (op, y) in ends {
+        let end = moved_down(if times { as_time(y) } else { y.clone() }, at)
+        if op != "<" && op != "<=" {
+            if out.lo is .Some(_) { return .None }
+            out.lo = .Some(end.clone())
+            out.lo_too = op != ">"
+        }
+        if op != ">" && op != ">=" {
+            if out.hi is .Some(_) { return .None }
+            out.hi = .Some(end.clone())
+            out.hi_too = op != "<"
+        }
+    }
+    .Some(out)
+}
+/// How many of `rows` have a range that the condition's `x` is in: an expression over the others, never NULL.
+fn Run.how_many(r: Run, b: Between, rows: Chunk) -> Option<Expr> needs { Store } {
+    let env = r.g.env
+    let pass: Vec<bool> = Vec.filled(rows.n, true)
+    for c in b.rows {
+        let .Ok(v) = (try eval_col(c, rows, env)) else { return .None }
+        for i in 0..rows.n { if !v.is_ok(i) || v.b[v.at(i)] == 0 { pass[i] = false } }
+    }
+    let ends: Vec<Col> = []
+    for e in [b.lo.clone(), b.hi.clone()] { if e is .Some(q) {
+        let .Ok(v) = (try eval_col(q, rows, env)) else { return .None }
+        for i in 0..rows.n { if !v.is_ok(i) { pass[i] = false } }
+        ends.push(move v)
+    } }
+    let lo: Vec<i64> = []
+    let hi: Vec<i64> = []
+    for i in 0..rows.n { if pass[i] {
+        let from = ends[0].i[ends[0].at(i)]
+        if ends.len() == 2 {
+            // A range that nothing is in would be left before it is entered.
+            let to = ends[1].i[ends[1].at(i)]
+            if from > to || from == to && !(b.lo_too && b.hi_too) { continue }
+            hi.push(to)
+        }
+        lo.push(from)
+    } }
+    let n = lo.len()
+    if b.lo is .None { hi = std.mem.take(mut lo) }
+    let out = if b.lo is .Some(_) { day_places(if b.lo_too { "places_upto" } else { "places_below" }, b.x, move lo) } else { e_const_big(n.to_i64()) }
+    if b.hi is .Some(_) { out = typed(e_2("-", move out, day_places(if b.hi_too { "places_below" } else { "places_upto" }, b.x, move hi)), t_big()) }
+    out = typed(e_2("coalesce", move out, e_const_big(0)), t_big())
+    for c in b.others { out = if_else(c.clone(), move out, e_const_big(0)) }
+    .Some(out)
+}
+/// How many of these are below a value, or no more than it.
+fn day_places(name: str, x: Expr, move ends: Vec<i64>) -> Expr {
+    std.slice.sort_unstable(mut ends)
+    let c = Col { ty: t_big(), n: ends.len(), i: ends }
+    typed(e_2(name, x.clone(), e_const(move c)), t_big())
+}
+fn if_else(move cond: Expr, move a: Expr, move b: Expr) -> Expr {
+    let c = e_of(.Case)
+    c.ty = a.ty.clone()
+    c.kids.push(move cond)
+    c.kids.push(move a)
+    c.kids.push(move b)
+    c
+}
+/// `ends` are sorted.
+fn count_places(x: Col, ends: Col, too: bool) -> Col {
+    let m = x.stored()
+    let r = Col { ty: t_big(), ok: x.ok.clone(), n: x.n, konst: x.konst, i: Vec.with_capacity(m) }
+    let es = ends.i[0..ends.n]
+    for k in 0..m {
+        let v = x.i[k]
+        let from: u64 = 0
+        let left = es.len
+        while left > 0 {
+            let half = left / 2
+            let e = es[from + half]
+            if e < v || too && e == v {
+                from += half + 1
+                left -= half + 1
+            } else { left = half }
+        }
+        r.i.push(from.to_i64())
+    }
+    r
+}
+
+/// Whether a constant is NULL, or zero.
+fn is_null_const(e: Expr) -> bool { e.k == .Const && !e.lit[0].is_ok(0) }
+fn is_zero_const(e: Expr) -> bool {
+    if e.k == .Cast { return is_zero_const(e.kids[0]) && e.ty.k != .Str }
+    if e.k != .Const || !e.lit[0].is_ok(0) { return false }
+    match e.ty.phys() { .F => e.lit[0].f[0] == 0.0, .I => e.lit[0].i[0] == 0, .H => e.lit[0].big(0).is_zero(), _ => false }
+}
+fn any_in(xs: Vec<u64>, at: u64, to: u64) -> bool { xs.find_index({ k => k >= at && k < to }) is .Some(_) }
+/// A step without keys of which only the aggregates of `p`, right above the star, read something, and its rows.
+fn Star.calendar(s: Star, p: Plan) -> Option<(u64, u64, Chunk)> {
+    for i in 0..s.steps.len() {
+        let t = s.steps[i]
+        let (at, to) = (t.at, t.at + t.j.rows.cols.len())
+        if t.j.p.rkeys.len() > 0 || t.j.rows.n > CALENDAR_MOST || t.j.p.jk == .Left || !t.tellable() || p.aggs.find_index({ a => any_in(facts(a).refs, at, to) }) is .None { continue }
+        if s.filters.find_index({ f => any_in(f.slots, at, to) }) is .Some(_) || s.steps.find_index({ q => any_in(q.kslots, at, to) || any_in(q.cslots, at, to) || any_in(q.wslots, at, to) }) is .Some(_) { continue }
+        if p.exprs.find_index({ e => any_in(facts(e).refs, at, to) }) is .Some(_) || p.cond.find_index({ e => any_in(facts(e).refs, at, to) }) is .Some(_) { continue }
+        let rows = Chunk { n: t.j.rows.n, cols: [] }
+        for c in t.j.rows.cols { rows.cols.push(c.together()) }
+        return .Some((i, at, move rows))
+    }
+    .None
+}
+/// What becomes of the aggregates of `p` when a step whose slots come from `at` on goes along with one row, or nothing if it cannot.
+fn Run.parts_of(mut r: Run, p: Plan, at: u64, rows: Chunk) -> Option<Vec<DayPart>> needs { Store, std.tasks.Tasks } fails { Err } {
+    let to = at + rows.cols.len()
+    let out: Vec<DayPart> = []
+    let some = false
+    for a in p.aggs {
+        if !any_in(facts(a).refs, at, to) {
+            out.push(.Same)
+            continue
+        }
+        if a.over() || a.distinct || a.kids.len() > 1 { return .None }
+        if a.x.len() > 0 { if a.x[0].order.len() > 0 { return .None } }
+        let when = if a.x.len() > 0 { a.x[0].filter.clone() } else { [] }
+        if when.len() == 0 && deaf(a) && a.name != "first" && a.name != "any_value" && only_of(a.kids[0], at, to) && quiet(a.kids[0]) {
+            // The same for every group.
+            let q = Plan { k: .Agg, fields: [anon(a.ty)], aggs: [a.clone()] }
+            q.aggs[0].kids[0] = moved_down(a.kids[0], at)
+            q.kids.push(Plan { k: .Values, fields: [] })
+            let types: Vec<Type> = []
+            for c in rows.cols {
+                q.kids[0].fields.push(anon(c.ty))
+                types.push(c.ty.clone())
+            }
+            let own = r.tab(table_of(types, rows.clone()))
+            let got = r.aggregate(own, q)?
+            let one = r.finished(got, [a.ty.clone()])?.whole()
+            if one.n != 1 { return .None }
+            out.push(.Fixed(typed(e_const(one.cols[0].take([0])), a.ty)))
+            continue
+        }
+        let what: Option<Expr> = if a.kids.len() == 1 { .Some(a.kids[0].clone()) } else { .None }
+        let rest = false
+        if when.len() == 0 {
+            let .Some(c) = what else { return .None }
+            if c.k != .Case || c.kids.len() < 2 || c.kids.len() > 3 { return .None }
+            when.push(c.kids[0].clone())
+            if c.kids.len() == 3 { if !is_null_const(c.kids[2]) {
+                if a.name != "sum" || !is_zero_const(c.kids[2]) { return .None }
+                rest = true
+            } }
+            what = .Some(c.kids[1].clone())
+        }
+        if when.len() != 1 { return .None }
+        if what is .Some(v) { if any_in(facts(v).refs, at, to) || !steady(v) { return .None } }
+        let plain = match a.name { "sum" => weighs(typed(e_1("sum", a.kids[0].clone()), a.ty)), "count" | "count_star" | "min" | "max" | "bool_or" | "bool_and" => true, _ => false }
+        if !plain { return .None }
+        let .Some(b) = day_range(when[0], at, to) else { return .None }
+        let .Some(often) = r.how_many(b, rows) else { return .None }
+        out.push(.Among { often, what, rest })
+        some = true
+    }
+    if some { .Some(out) } else { .None }
+}

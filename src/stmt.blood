@@ -1,0 +1,757 @@
+namespace monodons
+
+// Statements other than queries. Those that change rows keep the text of their parts: `Db` builds queries from it.
+
+/// `key` is PRI or UNI where somebody asks about a column that is part of a key.
+/// `gen` is what a generated column is worked out from. `seqs` are the sequence keys the default depended on when bound.
+pub struct ColDef { name: str, ty: Type, dflt: str = "", not_null: bool = false, note: str = "", key: str = "", gen: str = "", seqs: Vec<str> = [] }
+
+@derive(Copy, Eq)
+pub enum Act { Insert, Update, Delete, Nothing }
+
+/// A WHEN clause of MERGE. `side` is 0 for matched rows, 1 for source rows without a match, 2 for target rows without one.
+pub struct When { side: u64, cond: str = "", act: Act = .Nothing, sets: Vec<(str, str)> = [], cols: Vec<str> = [], vals: Vec<str> = [], star: bool = false, by_name: bool = false, plain: bool = false, fault: Vec<str> = [] }
+
+/// INSERT, UPDATE, DELETE or MERGE.
+pub struct Change {
+    act: Act
+    /// The WITH clause before it.
+    ctes: Vec<Cte> = []
+    merge: bool = false
+    table: Vec<str>
+    alias: str = ""
+    cols: Vec<str> = []
+    by_name: bool = false
+    /// The rows to insert.
+    body: Vec<Query> = []
+    /// Which rows and columns of a VALUES list are DEFAULT.
+    dflts: Vec<(u64, u64)> = []
+    sets: Vec<(str, str)> = []
+    from: str = ""
+    wher: str = ""
+    ret: str = ""
+    /// ON CONFLICT, if it is there.
+    clash: Vec<Clash> = []
+    whens: Vec<When> = []
+}
+
+/// Text between two tokens, where parameters written `?` become numbered ones. The line break ends a trailing comment.
+fn Parser.text(s: Parser, from: u64, to: u64) -> str {
+    let out: str = ""
+    let at = s.toks[from].at
+    for i in from..to {
+        if s.toks[i].k != .Param || !s.src[s.toks[i].at..].starts_with("?") { continue }
+        out.push(s.src[at..s.toks[i].at])
+        // A question mark ends an identifier, but a dollar sign continues it: SELECT? must not become SELECT$1.
+        if i > from && s.toks[i - 1].end == s.toks[i].at { out.push(" ") }
+        out.push("$$${s.toks[i].text} ")
+        at = s.toks[i].end
+    }
+    out.push(s.src[at..s.toks[to].at])
+    out.push("\n")
+    out
+}
+/// Removing the CREATE prefix can change which wide spaces `ascii_spaces` sees inside quotes.
+fn Parser.keeps_tokens(s: Parser, from: u64, text: str) -> bool {
+    if !has_wide_space(text) { return true }
+    let .Ok(saved) = try lex(text) else { return false }
+    if saved.len() != s.p - from + 1 { return false }
+    for i in 0..s.p - from {
+        let original = s.toks[from + i]
+        if saved[i].text != original.text { return false }
+        // The parser marks the quoted name after a dollar sign as a parameter.
+        if saved[i].k != original.k && !(original.k == .Param && saved[i].k == .Quoted && i > 0 && saved[i - 1].k == .Op && saved[i - 1].text == "$") { return false }
+    }
+    true
+}
+fn changed_definition() -> Err { parse_err("A stored definition would read differently after reopening the database; check Unicode spaces and quotes in comments") }
+fn Parser.expr_text(mut s: Parser) -> str fails { Err } {
+    let at = s.p
+    let e = parse_expr(mut s)?
+    if has_star(e) { fail bind_err("STAR expression is not supported here") }
+    s.text(at, s.p)
+}
+/// A table's name, after the catalog and schema that may come before it.
+fn Parser.table_name(mut s: Parser) -> Vec<str> fails { Err } {
+    let n: Vec<str> = []
+    n.push(s.ident()?)
+    while s.op(".") { n.push(s.label()?) }
+    n
+}
+fn parse_setting(mut s: Parser) -> Vec<str> fails { Err } {
+    let out: Vec<str> = []
+    if s.op("[") {
+        while !s.op("]") {
+            if s.kind() == .End { fail s.error() }
+            out.push(s.toks[s.p].text.clone())
+            s.p += 1
+            if !s.op(",") && !s.is_op("]") { fail s.error() }
+        }
+        return out
+    }
+    let neg = s.op("-")
+    out.push("${if neg { "-" } else { "" }}${s.toks[s.p].text}")
+    s.p += 1
+    if s.is_op(",") { fail parse_err("SET can only contain a single value") }
+    out
+}
+
+/// The values of the setting `name`. Text stands for a list where a setting is one.
+fn said_values(mut s: Parser, name: str) -> Vec<str> fails { Err } {
+    let listed = s.is_op("[")
+    let v = parse_setting(mut s)?
+    if listed || !(eq_ci(name, "allowed_paths") || eq_ci(name, "allowed_directories")) { return v }
+    let c = Col.new(t_str())
+    c.push_s(v[0])
+    let .Ok(l) = (try cast_col(c, t_list(t_str()), false, Env.utc())) else { fail Err { kind: "Invalid Input", msg: "Failed to cast value: Type VARCHAR with value '${v[0]}' can't be cast to the destination type VARCHAR[]" } }
+    [l.kids[0].text(i) for i in 0..l.kids[0].n]
+}
+
+/// Whether an INSERT, UPDATE, DELETE, TRUNCATE or MERGE starts here.
+fn starts_change(s: Parser) -> bool { s.is_kw("insert") || s.is_kw("update") || s.is_kw("delete") || s.is_kw("truncate") || s.is_kw("merge") }
+fn parse_change(mut s: Parser) -> Change fails { Err } {
+    if parse_other(mut s)? is .Some(.Change { c }) { return c.clone() }
+    fail s.error()
+}
+/// Reads a statement that is not a query, or returns nothing if one does not start here.
+fn parse_other(mut s: Parser) -> Option<Stmt> fails { Err } {
+    if s.kw("insert") {
+        let clash: Vec<Clash> = []
+        if s.kw("or") {
+            if s.kw("replace") { clash.push(Clash { update: true, whole: true }) } else {
+                s.want_kw("ignore")?
+                clash.push(Clash {})
+            }
+        }
+        s.want_kw("into")?
+        let c = Change { act: .Insert, table: s.table_name()?, clash }
+        if s.kw("as") { c.alias = s.ident()? }
+        let query = s.op_at(1, "(") || s.kw_at(1, "select") || s.kw_at(1, "with") || s.kw_at(1, "from") || s.kw_at(1, "values") && s.op_at(2, "(") || s.kw_at(1, "table") && s.kind_at(2) == .Word || s.kw_at(1, "describe") || s.kw_at(1, "summarize") || s.kw_at(1, "show")
+        if s.is_op("(") && !query {
+            s.p += 1
+            c.cols = name_list(mut s)?
+        }
+        if s.kw("by") { if s.kw("name") { c.by_name = true } else { s.want_kw("position")? } }
+        if s.kw("overriding") {
+            // Which of two goes first matters to columns that make their own values, of which there are none.
+            if !s.kw("system") { s.want_kw("user")? }
+            s.want_kw("value")?
+        }
+        if s.kw2("default", "values") { if c.cols.len() > 0 { fail parse_err("You can not provide both a column list and DEFAULT VALUES, please remove one of the two") } } else if s.kw("values") {
+            // DEFAULT is not an expression, so rows are read here.
+            let sel = Select {}
+            loop {
+                s.want_op("(")?
+                let row: Vec<Expr> = []
+                loop {
+                    if s.kw("default") {
+                        c.dflts.push((sel.values.len(), row.len()))
+                        row.push(e_const(Col.nulls(t_null(), 1)))
+                    } else { row.push(parse_expr(mut s)?) }
+                    if s.closed()? { break }
+                }
+                sel.values.push(move row)
+                if !s.more() { break }
+            }
+            c.body.push(wrap_select(move sel))
+        } else { c.body.push(parse_query(mut s)?) }
+        if s.kw("on") {
+            s.want_kw("conflict")?
+            if c.clash.len() > 0 { fail parse_err("You can not provide both OR REPLACE|IGNORE and an ON CONFLICT clause, please remove the first if you want to have more granual control") }
+            c.clash.push(parse_clash(mut s)?)
+        }
+        c.ret = parse_returning(mut s)?
+        return .Some(.Change { c })
+    }
+    if s.kw("update") {
+        let c = Change { act: .Update, table: s.table_name()? }
+        c.alias = parse_alias(mut s)?
+        s.want_kw("set")?
+        c.sets = parse_sets(mut s)?
+        if s.kw("from") {
+            let at = s.p
+            let _f = parse_from(mut s)?
+            c.from = s.text(at, s.p)
+        }
+        if s.kw("where") { c.wher = s.expr_text()? }
+        c.ret = parse_returning(mut s)?
+        return .Some(.Change { c })
+    }
+    if s.kw("delete") {
+        s.want_kw("from")?
+        let c = Change { act: .Delete, table: s.table_name()? }
+        c.alias = parse_alias(mut s)?
+        if s.kw("using") {
+            let at = s.p
+            let _f = parse_from(mut s)?
+            c.from = s.text(at, s.p)
+        }
+        if s.kw("where") { c.wher = s.expr_text()? }
+        c.ret = parse_returning(mut s)?
+        return .Some(.Change { c })
+    }
+    if s.kw("truncate") {
+        let _ = s.kw("table")
+        let c = Change { act: .Delete, table: s.table_name()? }
+        // It may have another name that nothing can use.
+        let _ = parse_alias(mut s)?
+        return .Some(.Change { c })
+    }
+    if s.kw("merge") {
+        s.want_kw("into")?
+        let c = Change { act: .Update, merge: true, table: s.table_name()? }
+        c.alias = parse_alias(mut s)?
+        s.want_kw("using")?
+        let at = s.p
+        let _f = parse_table(mut s, false)?
+        c.from = s.text(at, s.p)
+        if s.kw("on") { c.wher = s.expr_text()? } else {
+            s.want_kw("using")?
+            s.want_op("(")?
+            c.cols = name_list(mut s)?
+        }
+        while s.kw("when") {
+            let w = parse_when(mut s)?
+            let what = "WHEN ${if w.side == 0 { "MATCHED" } else if w.side == 1 { "NOT MATCHED" } else { "NOT MATCHED BY SOURCE" }}"
+            if w.side == 1 && (w.act == .Update || w.act == .Delete) { fail parse_err("WHEN NOT MATCHED (BY TARGET) cannot be combined with UPDATE or DELETE actions - as there is no corresponding row in the target to update or delete.\nDid you mean to use WHEN MATCHED or WHEN NOT MATCHED BY SOURCE?") }
+            if c.whens.find_index({ x => x.side == w.side && x.cond == "" }) is .Some(_) { fail parse_err("Unconditional $what clause was already defined - any following $what clause would be unreachable") }
+            c.whens.push(move w)
+        }
+        if c.whens.len() == 0 { fail s.error() }
+        c.ret = parse_returning(mut s)?
+        return .Some(.Change { c })
+    }
+    if s.kw("alter") {
+        let view = s.kw("view")
+        if !view { s.want_kw("table")? }
+        let quiet = s.kw2("if", "exists")
+        let table = s.table_name()?
+        if view {
+            s.want_kw("rename")?
+            s.want_kw("to")?
+            return .Some(.Alter { table, quiet, a: .View { to: s.ident()? } })
+        }
+        return .Some(.Alter { table, quiet, a: parse_alter(mut s)? })
+    }
+    if s.kw("drop") {
+        let what = low(s.label()?)
+        if (what == "macro" || what == "function") && s.kw("table") { what.push(" table") }
+        let quiet = s.kw2("if", "exists")
+        let name = s.table_name()?
+        let all = s.kw("cascade")
+        if !all { let _ = s.kw("restrict") }
+        return .Some(.Drop { what, name, quiet, all })
+    }
+    if s.kw("call") {
+        let f = From {}
+        f.quals = if s.is_kw("glob") { [s.label()?] } else { s.table_name()? }
+        let name = f.quals.pop() ?? ""
+        s.want_op("(")?
+        f.func.push(e_func(low(name), parse_args(mut s, name)?))
+        return .Some(.Call { q: all_of(move f) })
+    }
+    if s.kw("explain") {
+        let run = s.kw("analyze")
+        let form = ""
+        if s.is_op("(") && s.kind_at(1) == .Word && !" select with from values table pivot unpivot describe desc show summarize ".contains(" ${s.toks[s.p + 1].low} ") {
+            s.p += 1
+            loop {
+                let what = low(s.label()?)
+                let told = ""
+                if s.op("(") {
+                    told = low(s.label()?)
+                    s.want_op(")")?
+                } else if !s.is_op(",") && !s.is_op(")") {
+                    told = low(s.toks[s.p].text)
+                    s.p += 1
+                }
+                match what {
+                    "analyze" => { run = true }
+                    "format" => {
+                        if form != "" { fail Err { kind: "Invalid Input", msg: "FORMAT can not be provided more than once" } }
+                        if told == "" { fail Err { kind: "Invalid Input", msg: "FORMAT requires a single format name, e.g. FORMAT json" } }
+                        form = told
+                    }
+                    _ => fail Err { kind: "Not implemented", msg: "Unimplemented explain type: $what" },
+                }
+                if s.closed()? { break }
+            }
+            match form {
+                "" | "default" | "text" | "query_tree" | "query_tree_optimizer" | "no_output" | "json" => {}
+                "html" | "graphviz" | "yaml" | "mermaid" => fail unsupported("EXPLAIN (FORMAT $form)"),
+                _ => fail Err { kind: "Invalid Input", msg: "\"$form\" is not a valid FORMAT argument, valid options are: default, text, query_tree, query_tree_optimizer, no_output, json, html, graphviz, yaml, mermaid" },
+            }
+        }
+        for w in ["explain", "attach", "detach", "use", "comment", "export", "import"] { if s.is_kw(w) { fail s.error() } }
+        let pragma = s.is_kw("pragma")
+        let st = parse_stmt(mut s)?
+        if st is .Select { q } { if q.ctes.find_index({ x => x.change.len() > 0 }) is .None && !pragma { return .Some(.Explain { q: q.clone(), run, form }) } }
+        if pragma && !(st is .Set { .. }) { fail bind_err("PRAGMA function does not have a function specified") }
+        let of: Vec<Stmt> = []
+        of.push(move st)
+        return .Some(.Explained { of, run, form })
+    }
+    if s.kw("begin") || s.kw2("start", "transaction") || s.kw("start") {
+        if s.toks[s.p - 1].low == "begin" && !s.kw("transaction") { let _ = s.kw("work") }
+        let ro = s.kw2("read", "only")
+        if !ro { let _ = s.kw2("read", "write") }
+        return .Some(.Begin { ro })
+    }
+    if s.kw("commit") || s.kw("rollback") || s.kw("abort") || s.kw("end") {
+        let how = s.toks[s.p - 1].low.clone()
+        let undo = how != "commit" && how != "end"
+        if !s.kw("transaction") { let _ = s.kw("work") }
+        return .Some(.End { undo })
+    }
+    if s.kw("comment") {
+        s.want_kw("on")?
+        let word = s.p
+        let what = low(s.label()?)
+        match what {
+            "table" | "column" | "view" | "sequence" | "type" => {}
+            "macro" | "function" => {
+                what = "macro"
+                let _ = s.kw("table")
+            }
+            "schema" | "database" | "index" => fail Err { kind: "Not implemented", msg: "Adding comments to ${if what == "index" { "indexes" } else { "${what}s" }} is not implemented" }
+            _ => {
+                s.p = word
+                fail s.error()
+            }
+        }
+        let path: Vec<str> = []
+        path.push(s.ident()?)
+        while s.op(".") { path.push(s.label()?) }
+        s.want_kw("is")?
+        let text = if s.kw("null") { "" } else {
+            if s.kind() != .Text { fail s.error() }
+            s.p += 1
+            s.toks[s.p - 1].text.clone()
+        }
+        return .Some(.Note { what, path, text })
+    }
+    if s.kw("attach") {
+        let _ = s.kw("database")
+        let quiet = s.kw("if")
+        if quiet {
+            s.want_kw("not")?
+            s.want_kw("exists")?
+        }
+        if s.kind() != .Text { fail parse_err("ATTACH needs a quoted file name") }
+        let path = s.toks[s.p].text.clone()
+        s.p += 1
+        let alias = if s.kw("as") { s.ident()? } else if path == "" || path == ":memory:" { "memory" } else { file_stem(path) }
+        let read_only = false
+        let more: Vec<(str, str)> = []
+        if s.op("(") { while !s.op(")") {
+            let name = low(s.label()?)
+            let on = true
+            let said = ""
+            if !s.is_op(",") && !s.is_op(")") {
+                on = s.toks[s.p].low != "false"
+                said = s.toks[s.p].text.clone()
+                s.p += 1
+            }
+            if name == "read_only" { read_only = on } else { more.push((name, said)) }
+            if !s.is_op(")") { s.want_op(",")? }
+        } }
+        return .Some(.Attach { path, alias, read_only, quiet, more })
+    }
+    if s.kw("detach") {
+        let _ = s.kw("database")
+        let quiet = s.kw2("if", "exists")
+        return .Some(.Detach { alias: s.ident()?, quiet })
+    }
+    // Nothing to do: tables are always tidy, and their statistics always there.
+    if s.kw("checkpoint") || s.kw2("force", "checkpoint") {
+        return .Some(.Checkpoint { db: if s.kind() == .Word || s.kind() == .Quoted { s.ident()? } else { "" } })
+    }
+    if s.is_kw("vacuum") || s.is_kw("analyze") || s.is_kw("analyse") {
+        if s.kw("vacuum") && s.is_op("(") && (s.kw_at(1, "analyze") || s.kw_at(1, "analyse")) && s.op_at(2, ")") { s.p += 3 }
+        if !s.kw("analyze") { let _ = s.kw("analyse") }
+        if s.kind() == .Word || s.kind() == .Quoted {
+            // The table has to be there all the same.
+            let f = From {}
+            f.quals = s.table_name()?
+            f.name = f.quals.pop() ?? ""
+            let cols = if s.op("(") { name_list(mut s)? } else { [] }
+            return .Some(.Tidy { f, cols })
+        }
+        return .Some(.Tidy { f: From {}, cols: [] })
+    }
+    for what in ["load", "install", "export", "import"] { if s.is_kw(what) && (what == "load" || what == "install" || s.kw_at(1, "database")) {
+        s.p += if s.kw_at(1, "database") { 2 } else { 1 }
+        let path = s.toks[s.p].text.clone()
+        s.p += 1
+        if what == "install" && s.kw("from") { s.p += 1 }
+        if what == "export" && s.op("(") { while !s.op(")") {
+            if s.kind() == .End { fail s.error() }
+            s.p += 1
+        } }
+        return .Some(.Elsewhere { what: std.text.upper(what), path })
+    } }
+    if s.is_kw("prepare") || s.is_kw("execute") || s.is_kw("deallocate") { return parse_prepared(mut s)? }
+    if s.kw("reset") {
+        if s.is_kw("variable") && (s.kind_at(1) == .Word || s.kind_at(1) == .Quoted) {
+            s.p += 1
+            return .Some(.Unlet { name: s.ident()? })
+        }
+        if !s.kw("session") { let _ = s.kw("global") }
+        if s.kw2("time", "zone") { return .Some(.Reset { name: "timezone" }) }
+        return .Some(.Reset { name: s.label()? })
+    }
+    if s.is_kw("use") {
+        s.p += 1
+        let all: Vec<str> = []
+        for p in s.table_name()? { all.push(quote(p)) }
+        return .Some(.Set { name: "schema", values: [std.text.join(all, ".")] })
+    }
+    if s.kw("pragma") {
+        let name = s.label()?
+        if s.op("=") { return .Some(.Set { name, values: said_values(mut s, name)? }) }
+        match low(name) {
+            "show_tables" | "show_databases" | "show_tables_expanded" => {
+                let what = match low(name) { "show_tables" => "tables", "show_databases" => "databases", _ => "all tables" }
+                return .Some(.Call { q: all_of(From { show: "SHOW_SPECIAL", name: what.clone() }) })
+            }
+            "database_list" => return .Some(.Call { q: all_of(From { name: "pragma_database_list" }) }),
+            "table_info" | "version" => {
+                let f = From {}
+                f.func.push(e_func("pragma_${low(name)}", if s.op("(") { parse_args(mut s, name)? } else { [] }))
+                return .Some(.Call { q: all_of(move f) })
+            }
+            "enable_profile" | "enable_profiling" | "disable_profile" | "disable_profiling" | "enable_progress_bar" | "disable_progress_bar" | "enable_print_progress_bar" | "disable_print_progress_bar" => {}
+            "enable_optimizer" | "disable_optimizer" | "enable_object_cache" | "disable_object_cache" | "enable_verification" | "disable_verification" | "verify_parallelism" | "disable_verify_parallelism" => {}
+            "force_checkpoint" | "enable_checkpoint_on_shutdown" | "disable_checkpoint_on_shutdown" => {}
+            "database_size" | "storage_info" | "metadata_info" | "show" | "collations" | "functions" | "platform" | "user_agent" | "extension_versions" | "import_database" | "copy_database" | "json_execute_serialized_sql" | "add_parquet_key" => fail unsupported("PRAGMA $name"),
+            _ => fail Err { kind: "Catalog", msg: "Pragma Function with name $name does not exist!" },
+        }
+        return .Some(.Skip)
+    }
+    .None
+}
+
+fn parse_alias(mut s: Parser) -> str fails { Err } {
+    if s.kw("as") { return s.ident()? }
+    if (s.kind() == .Word && class_of(s.toks[s.p].low) & RESERVED == 0 && !s.is_kw("set")) || s.kind() == .Quoted { return s.ident()? }
+    ""
+}
+fn parse_returning(mut s: Parser) -> str fails { Err } {
+    if !s.kw("returning") { return "" }
+    let at = s.p
+    loop {
+        let _i = parse_item(mut s)?
+        if !s.more() { break }
+    }
+    s.text(at, s.p)
+}
+fn parse_sets(mut s: Parser) -> Vec<(str, str)> fails { Err } {
+    let out: Vec<(str, str)> = []
+    loop {
+        if s.op("(") {
+            // Several columns at once, from a row of as many values or all from the same one.
+            let names = name_list(mut s)?
+            s.want_op("=")?
+            let row = s.kw("row")
+            let from = s.p
+            if s.op("(") && !s.is_kw("select") && !s.is_kw("with") && !s.is_kw("from") {
+                let vals: Vec<str> = []
+                loop {
+                    vals.push(if s.kw("default") { "" } else { s.expr_text()? })
+                    if !s.more() { break }
+                }
+                s.want_op(")")?
+                if s.is_op(",") || s.is_kw("where") || s.is_kw("from") || s.is_kw("returning") || s.is_op(";") || s.kind() == .End || s.is_kw("when") {
+                    if vals.len() == names.len() {
+                        for i in 0..names.len() { out.push((names[i].clone(), vals[i].clone())) }
+                        if !s.more() { break }
+                        continue
+                    }
+                    if row || vals.len() > 1 { fail parse_err("Could not perform assignment, expected ${names.len()} values, got ${vals.len()}") }
+                }
+            }
+            if row { fail s.error() }
+            s.p = from
+            let one = s.expr_text()?
+            for n in names { out.push((n.clone(), one.clone())) }
+            if !s.more() { break }
+            continue
+        }
+        let n = s.label()?
+        if s.is_op(".") { fail parse_err("Qualified column names in UPDATE .. SET not supported") }
+        s.want_op("=")?
+        out.push((n, if s.kw("default") { "" } else { s.expr_text()? }))
+        if !s.more() { break }
+    }
+    out
+}
+/// `BY NAME` or `BY POSITION`, which is what is meant without either.
+fn says_name(mut s: Parser) -> bool fails { Err } {
+    if !s.kw("by") { return false }
+    if s.kw("name") { return true }
+    s.want_kw("position")?
+    false
+}
+fn parse_when(mut s: Parser) -> When fails { Err } {
+    let w = When { side: 0 }
+    if s.kw("not") {
+        s.want_kw("matched")?
+        w.side = 1
+        if s.kw("by") { if s.kw("source") { w.side = 2 } else { s.want_kw("target")? } }
+    } else { s.want_kw("matched")? }
+    if s.kw("and") { w.cond = s.expr_text()? }
+    s.want_kw("then")?
+    if s.kw("error") { w.fault.push(if s.kind() == .End || s.is_kw("when") || s.is_kw("returning") || s.is_op(";") { "" } else { s.expr_text()? }) } else if s.kw("delete") { w.act = .Delete } else if s.kw("do") { s.want_kw("nothing")? } else if s.kw("update") {
+        w.act = .Update
+        if s.kw("set") { if s.op("*") { w.star = true } else { w.sets = parse_sets(mut s)? } } else {
+            w.star = true
+            w.by_name = says_name(mut s)?
+        }
+    } else {
+        s.want_kw("insert")?
+        w.act = .Insert
+        if s.is_op("*") || s.is_kw("by") {
+            w.star = true
+            w.by_name = says_name(mut s)?
+            let _ = s.op("*")
+        } else if s.kw2("default", "values") { w.plain = true } else {
+            if s.op("(") {
+                w.cols = name_list(mut s)?
+                if !s.is_kw("values") { fail s.error() }
+            }
+            if s.kw("values") {
+                s.want_op("(")?
+                loop {
+                    w.vals.push(if s.kw("default") { "" } else { s.expr_text()? })
+                    if s.closed()? { break }
+                }
+            } else { w.star = true }
+        }
+    }
+    w
+}
+
+pub enum Alteration {
+    Add { c: ColDef, quiet: bool }
+    DropCol { name: str, quiet: bool }
+    RenameCol { name: str, to: str }
+    /// A field within a column; `c` is the one that is added.
+    Part { path: Vec<str>, c: ColDef, act: Touch, quiet: bool }
+    Rename { to: str }
+    View { to: str }
+    Retype { name: str, ty: Type, using: str }
+    Default { name: str, e: str }
+    Null { name: str, not_null: bool }
+    Key { k: Con }
+}
+fn parse_alter(mut s: Parser) -> Alteration fails { Err } {
+    if s.kw("add") {
+        if s.is_kw("primary") || s.is_kw("unique") || s.is_kw("check") || s.is_kw("constraint") || s.is_kw("foreign") {
+            if parse_con(mut s, "")? is .Some(k) { if k.kind != "CHECK" { return .Key { k: k.clone() } } }
+            fail unsupported("No support for adding CHECK constraints with ALTER TABLE")
+        }
+        let _ = s.kw("column")
+        let quiet = false
+        if s.kw("if") {
+            s.want_kw("not")?
+            s.want_kw("exists")?
+            quiet = true
+        }
+        let path = names_before(mut s)?
+        let cons: Vec<Con> = []
+        let c = parse_col_def(mut s, mut cons)?
+        if c.gen != "" { fail parse_err("Adding generated columns after table creation is not supported yet") }
+        if path.len() > 0 {
+            if c.not_null || cons.len() > 0 { fail unsupported("Adding NOT NULL constraints to nested fields is not supported") }
+            return .Part { path, c: c.clone(), act: .Add { name: c.name.clone(), ty: c.ty.clone(), value: "" }, quiet }
+        }
+        if cons.len() > 0 { fail parse_err("Adding columns with constraints not yet supported") }
+        return .Add { c, quiet }
+    }
+    if s.kw("drop") {
+        let _ = s.kw("column")
+        let quiet = s.kw2("if", "exists")
+        let path = names_before(mut s)?
+        let name = s.ident()?
+        if !s.kw("cascade") { let _ = s.kw("restrict") }
+        if path.len() > 0 { return .Part { path, c: ColDef { name: name.clone(), ty: t_null() }, act: .Drop { name }, quiet } }
+        return .DropCol { name, quiet }
+    }
+    if s.kw("rename") {
+        if s.kw("to") { return .Rename { to: s.ident()? } }
+        let _ = s.kw("column")
+        let path = names_before(mut s)?
+        let name = s.ident()?
+        s.want_kw("to")?
+        if path.len() > 0 { return .Part { path, c: ColDef { name: name.clone(), ty: t_null() }, act: .Rename { name, to: s.ident()? }, quiet: false } }
+        return .RenameCol { name, to: s.ident()? }
+    }
+    s.want_kw("alter")?
+    let _ = s.kw("column")
+    let name = s.ident()?
+    if s.kw("drop") {
+        if s.kw("default") { return .Default { name, e: "" } }
+        s.want_kw("not")?
+        s.want_kw("null")?
+        return .Null { name, not_null: false }
+    }
+    if s.kw2("set", "default") { return .Default { name, e: s.expr_text()? } }
+    if s.kw2("set", "not") {
+        s.want_kw("null")?
+        return .Null { name, not_null: true }
+    }
+    if s.kw("set") { s.want_kw("data")? }
+    s.want_kw("type")?
+    // Without a type the column takes that of the expression.
+    let ty = if s.is_kw("using") { Type { k: .Named } } else if s.kind() == .End || s.is_op(";") { fail parse_err("Omitting the type is only possible in combination with USING") } else { parse_type(mut s)? }
+    if s.kw("collate") { ty = with_collation(mut s, ty)? }
+    .Retype { name, ty, using: if s.kw("using") { s.expr_text()? } else { "" } }
+}
+/// The names before the last one in `a.b.c`.
+fn names_before(mut s: Parser) -> Vec<str> fails { Err } {
+    let out: Vec<str> = []
+    while (s.kind() == .Word || s.kind() == .Quoted) && s.op_at(1, ".") {
+        out.push(s.label()?)
+        s.p += 1
+    }
+    out
+}
+fn parse_col_def(mut s: Parser, mut cons: Vec<Con>) -> ColDef fails { Err } {
+    let name = s.ident()?
+    let c = ColDef { name, ty: if s.is_kw("as") || s.is_kw("generated") && s.kw_at(1, "always") { t_null() } else { parse_type(mut s)? } }
+    if s.is_kw("generated") && s.kw_at(1, "by") { fail parse_err("for a generated column, GENERATED ALWAYS must be specified") }
+    let made = s.kw2("generated", "always")
+    if made { s.want_kw("as")? }
+    if made || s.kw("as") { c.gen = parse_made(mut s, c.name)? }
+    loop {
+        if s.is_kw("constraint") && (s.kw_at(2, "not") || s.kw_at(2, "null") || s.kw_at(2, "default")) { s.p += 2 }
+        if s.kw("not") {
+            s.want_kw("null")?
+            c.not_null = true
+        } else if s.kw("null") {} else if s.kw("default") {
+            if c.gen != "" { fail parse_err("Not allowed to set default on a generated column") }
+            s.dflt = true
+            c.dflt = s.expr_text()?
+            s.dflt = false
+        } else if s.kw("collate") {
+            if c.gen != "" { fail parse_err("Collations are not supported on generated columns") }
+            c.ty = with_collation(mut s, c.ty)?
+        } else if parse_con(mut s, c.name)? is .Some(k) { cons.push(k.clone()) } else { break }
+    }
+    c
+}
+
+/// A file's name without its folder and ending.
+fn file_stem(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    name.split(".")[0].clone()
+}
+
+/// Whether a list of nothing but names and then AS come here.
+fn only_names(s: Parser) -> bool {
+    let i: u64 = 1
+    loop {
+        if s.kind_at(i) != .Word && s.kind_at(i) != .Quoted { return false }
+        if s.op_at(i + 1, ")") { return s.kw_at(i + 2, "as") }
+        if !s.op_at(i + 1, ",") { return false }
+        i += 2
+    }
+}
+fn parse_table_def(mut s: Parser, replace: bool, temp: bool) -> Stmt fails { Err } {
+    let quiet = false
+    if s.kw("if") {
+        s.want_kw("not")?
+        s.want_kw("exists")?
+        quiet = true
+    }
+    let name = s.table_name()?
+    let cols: Vec<ColDef> = []
+    let cons: Vec<Con> = []
+    let q: Vec<Query> = []
+    let names: Vec<str> = []
+    if s.is_op("(") && only_names(s) {
+        s.p += 1
+        names = name_list(mut s)?
+        for i in 0..names.len() { if names[..i].find_index({ x => eq_ci(x, names[i]) }) is .Some(_) { fail Err { kind: "Catalog", msg: "Column with name \"${names[i]}\" already exists!" } } }
+    }
+    if names.len() == 0 && s.op("(") {
+        loop {
+            if parse_con(mut s, "")? is .Some(k) { cons.push(k.clone()) } else { cols.push(parse_col_def(mut s, mut cons)?) }
+            if s.closed()? { break }
+        }
+    } else {
+        s.want_kw("as")?
+        let whole = parse_query(mut s)?
+        if s.kw("with") {
+            let none = s.kw("no")
+            s.want_kw("data")?
+            if none {
+                let f = From {}
+                f.sub.push(move whole)
+                whole = all_of(move f)
+                whole.limit.push(e_int(0))
+            }
+        }
+        whole.asks = s.asks
+        whole.writes = s.writes
+        q.push(move whole)
+    }
+    if s.kw2("on", "commit") {
+        // Tables keep their rows as it is.
+        if s.kw("delete") { fail unsupported("ON COMMIT DELETE ROWS") }
+        s.want_kw("preserve")?
+        s.want_kw("rows")?
+    }
+    .Table { name, cols, cons, names, q, replace, quiet, temp }
+}
+/// The rest of CREATE SEQUENCE.
+fn parse_sequence(mut s: Parser, replace: bool, temp: bool) -> Stmt fails { Err } {
+    let quiet = s.kw("if")
+    if quiet {
+        s.want_kw("not")?
+        s.want_kw("exists")?
+    }
+    let path = s.table_name()?
+    let q = Sequence { name: path[path.len() - 1].clone() }
+    let seen: Vec<str> = []
+    let first: Option<i64> = .None
+    let min: Option<i64> = .None
+    let max: Option<i64> = .None
+    loop {
+        let none = s.kw("no")
+        let what = if s.kw("start") { "Start" } else if s.kw("increment") { "Increment by" } else if s.kw("minvalue") { "Minvalue" } else if s.kw("maxvalue") { "Maxvalue" } else if s.kw("cycle") { "Cycle" } else if none { fail s.error() } else { break }
+        if seen.contains(what) { fail parse_err("$what should be passed at most once") }
+        seen.push(what.clone())
+        match what {
+            "Cycle" => { q.cycle = !none }
+            _ if none => { if what == "Start" || what == "Increment by" { fail s.error() } }
+            "Start" => {
+                let _ = s.kw("with")
+                first = .Some(parse_whole(mut s)?)
+            }
+            "Increment by" => {
+                let _ = s.kw("by")
+                q.step = parse_whole(mut s)?
+            }
+            "Minvalue" => { min = .Some(parse_whole(mut s)?) }
+            _ => { max = .Some(parse_whole(mut s)?) }
+        }
+    }
+    if q.step == 0 { fail parse_err("Increment must not be zero") }
+    q.min = min ?? if q.step > 0 { 1 } else { -9223372036854775807 - 1 }
+    q.max = max ?? if q.step > 0 { 9223372036854775807 } else { -1 }
+    q.first = first ?? if q.step > 0 { q.min } else { q.max }
+    q.at = q.first
+    if q.max <= q.min { fail parse_err("MINVALUE (${q.min}) must be less than MAXVALUE (${q.max})") }
+    if q.first < q.min { fail parse_err("START value (${q.first}) cannot be less than MINVALUE (${q.min})") }
+    if q.first > q.max { fail parse_err("START value (${q.first}) cannot be greater than MAXVALUE (${q.max})") }
+    .Sequence { name: path, q, replace, quiet, temp }
+}
+fn parse_whole(mut s: Parser) -> i64 fails { Err } {
+    let neg = s.op("-")
+    if s.kind() != .Num { fail s.error() }
+    let x = try { std.num.parse_i64("${if neg { "-" } else { "" }}${s.toks[s.p].text}")? } catch { _ => fail s.error() }
+    s.p += 1
+    x
+}

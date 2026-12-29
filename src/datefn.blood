@@ -1,0 +1,702 @@
+namespace monodons
+
+// Date, time and interval functions.
+
+fn six(x: f64) -> f64 { (x * 1000000.0).round_ties_even() / 1000000.0 }
+/// What is left of a month goes to days, and what is left of those to seconds, each with six digits as in PostgreSQL. A product and the sum
+/// after it are rounded once, as in DuckDB.
+fn scale_iv(v: Iv, m: f64, by: str) -> Iv fails { Err } {
+    let mo = v.mo.to_f64() * m
+    let days = v.d.to_f64() * m
+    if !in_32(mo) || !in_32(days) { fail far_iv(by) }
+    let whole = mo.trunc()
+    let wd = days.trunc()
+    let more = six(std.f64.fma(v.mo.to_f64(), m, 0.0 - whole) * 30.0)
+    let rest = six((std.f64.fma(v.d.to_f64(), m, 0.0 - wd) + more - more.trunc()) * 86400.0)
+    if rest.abs() >= 86400.0 {
+        let extra = (rest / 86400.0).trunc()
+        wd += extra
+        if !in_32(wd) { fail far_iv(by) }
+        rest -= extra * 86400.0
+    }
+    wd += more.trunc()
+    let us = std.f64.fma(v.us.to_f64(), m, rest * 1000000.0).round_ties_even()
+    if !in_32(wd) || !(us >= -9223372036854775808.0 && us < 9223372036854775808.0) { fail far_iv(by) }
+    Iv { mo: whole.to_i32(), d: wd.to_i32(), us: us.to_i64() }
+}
+fn in_32(x: f64) -> bool { x >= -2147483648.0 && x <= 2147483647.0 }
+fn far_iv(by: str) -> Err { Err { kind: "Out of Range", msg: "Overflow in $by" } }
+/// A length of time as days and what is left of the last one.
+fn split_days(us: i64) -> Iv { Iv { mo: 0, d: (us / DAY_US).to_i32(), us: us % DAY_US } }
+
+/// The local wall-clock value of a date or timestamp in microseconds.
+fn local_us(c: Col, i: u64, env: Env) -> i64 fails { Err } {
+    let v = c.i[c.at(i)]
+    match c.ty.k {
+        .Date => day_us(v)?,
+        .TsTz => to_local(v, env.tz)?,
+        _ => v,
+    }
+}
+/// The same as a day and the time in it, for dates that timestamps do not reach.
+fn local_day(c: Col, i: u64, env: Env) -> (i64, i64) {
+    let v = c.i[c.at(i)]
+    match c.ty.k {
+        .Date => (v, 0),
+        .Time => (0, v),
+        .TsTz => clock_in(v, env.tz),
+        _ => (div_floor(v, DAY_US), mod_floor(v, DAY_US)),
+    }
+}
+
+/// A day that dates reach.
+fn in_dates(days: i64, y: i64, m: i64, d: i64) -> i64 fails { Err } {
+    if days >= INF_DAY || days <= 0 - INF_DAY { fail conv_err("Date out of range: $y-$m-$d") }
+    days
+}
+/// A time of day from its parts.
+fn clock(h: i64, m: i64, s: f64) -> i64 fails { Err } {
+    // The second after the last one of a minute is let through, part of it too.
+    let whole = s.floor()
+    if !(m >= 0 && m < 60 && whole >= 0.0 && whole <= 60.0 && h >= 0 && h <= 24) { fail conv_err("Time out of range: $h:$m:$s") }
+    let us = whole.to_i64() * SEC_US + ((s - whole) * 1000000.0).round().to_i64()
+    if h == 24 && (m != 0 || us != 0) || h * HOUR_US + m * MIN_US + us > DAY_US { fail conv_err("Time out of range: $h:$m:$s") }
+    h * HOUR_US + m * MIN_US + us
+}
+
+/// A timestamp from its parts as the calendar of time zones takes them: month 13 is the first one of the next year, day 0 the one
+/// before the first, and so on.
+fn lenient_us(v: Vec<i64>, s: f64) -> i64 fails { Err } {
+    for k in 0..5u64 {
+        let less: i64 = if k == 1 { 1 } else { 0 }
+        if v[k] > 2147483647 + less || v[k] < -2147483648 + less { fail Err { kind: "Invalid Input", msg: "Type INT64 with value ${v[k]} can't be cast because the value is out of range for the destination type INT32" } }
+    }
+    let whole = s.round_ties_even()
+    if !(whole >= -2147483648.0 && whole <= 2147483647.0) { fail Err { kind: "Invalid Input", msg: "Type DOUBLE with value $s can't be cast because the value is out of range for the destination type INT32" } }
+    // Milliseconds first, then what is left of them.
+    let rest = (s - whole) * 1000.0
+    let ms = rest.trunc()
+    let us = v[3] * HOUR_US + v[4] * MIN_US + whole.to_i64() * SEC_US + ms.to_i64() * 1000 + ((rest - ms) * 1000.0).round().to_i64()
+    let days = days_of(v[0] + div_floor(v[1] - 1, 12), mod_floor(v[1] - 1, 12) + 1, 1) + v[2] - 1
+    past_ends(days + div_floor(us, DAY_US), mod_floor(us, DAY_US))?
+}
+/// Whether a value of a type that has them is an infinity.
+fn endless(k: K, v: i64) -> bool {
+    match k {
+        .Date => v >= INF_DAY || v == 0 - INF_DAY,
+        .Ts | .TsTz => v == INF_US || v == 0 - INF_US,
+        _ => false,
+    }
+}
+fn has_endless(x: Col) -> bool {
+    if x.ty.k != .Date && x.ty.k != .Ts && x.ty.k != .TsTz { return false }
+    let far: u8 = 0
+    // The most negative number is not an infinity.
+    if x.ty.k == .Date { for v in x.i { far = far | bit(v >= INF_DAY) | bit(v == 0 - INF_DAY) } } else { for v in x.i { far = far | bit(v == INF_US) | bit(v == 0 - INF_US) } }
+    far != 0
+}
+/// What a date function makes of an infinity: itself when it gives a date, `infinity` for text, and otherwise nothing.
+fn call_endless(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Option<Col> fails { Err } {
+    // The same call without the infinite values, which are put back after.
+    let d = Chunk { n: c.n, cols: [] }
+    let plain: Vec<Val> = []
+    let sign: Vec<i8> = Vec.filled(c.n, 0)
+    // Buckets counted from an infinity are nowhere.
+    let lost: Vec<bool> = Vec.filled(c.n, false)
+    let moves = e.name == "date_plus" || e.name == "date_minus" || e.name == "ts_add" || e.name == "ts_sub"
+    for v in vals {
+        let x = v.col(c).to_owned()
+        if has_endless(x) {
+            if e.name == "time_bucket" && plain.len() == 2 { for i in 0..c.n { if x.is_ok(i) && endless(x.ty.k, x.i[x.at(i)]) { lost[i] = true } } }
+            for i in 0..c.n { if x.is_ok(i) && endless(x.ty.k, x.i[x.at(i)]) { sign[i] = if x.i[x.at(i)] > 0 { 1 } else { -1 } } }
+            // Whatever moves an infinity leaves it there, even what would be too far for a day, and nothing is counted from one.
+            let blank = moves || e.name == "date_diff" || e.name == "date_sub"
+            if blank && x.ok.len() == 0 { x.ok = Vec.filled(x.stored(), 1) }
+            for k in 0..x.i.len() { if endless(x.ty.k, x.i[k]) {
+                // Any time will do that has a bucket of any width.
+                x.i[k] = if e.name != "time_bucket" { 0 } else if x.ty.k == .Date { 10959 } else { 946857600000000 }
+                if blank { x.ok[k] = 0 }
+            } }
+        }
+        plain.push(Val { at: d.cols.len() })
+        d.cols.push(move x)
+    }
+    if e.name == "time_bucket" && plain.len() == 3 && !d.cols[2].ty.is_text() {
+        // Where the time is endless its bucket is, wherever they are counted from.
+        let from = d.cols[2].clone()
+        let near = Col.new(from.ty)
+        for i in 0..c.n {
+            if sign[i] == 0 || lost[i] || !from.is_ok(i) { near.push_from(from, i) } else if from.ty.k == .Interval { near.push_iv(Iv { mo: 0, d: 0, us: 0 }) } else { near.push_i(if from.ty.k == .Date { 10959 } else { 946857600000000 }) }
+        }
+        d.cols[2] = move near
+    }
+    let .Some(got) = call_date(e, plain, d, env)? else { return .None }
+    let keeps = match e.name { "last_day" | "make_date" => false, _ => e.ty.k == .Date || e.ty.k == .Ts || e.ty.k == .TsTz }
+    let out = Col.new(e.ty)
+    for i in 0..c.n {
+        if lost[i] {
+            out.push_null()
+            continue
+        }
+        if sign[i] != 0 && moves {
+            if e.name == "ts_sub" && vals[1].col(c).is_ok(i) {
+                let v = vals[1].col(c).iv(i)
+                if v.no_minus() { fail Err { kind: "Out of Range", msg: "Interval ${if v.mo == std.i32.MIN { "months" } else if v.d == std.i32.MIN { "days" } else { "micros" }} value out of range" } }
+            }
+            if vals.all({ v => v.col(c).is_ok(i) }) { out.push_i((if e.ty.k == .Date { INF_DAY } else { INF_US }) * sign[i].to_i64()) } else { out.push_null() }
+            continue
+        }
+        if sign[i] == 0 || !got.is_ok(i) {
+            out.push_from(got, i)
+            continue
+        }
+        if e.name == "ts_diff" { fail Err { kind: "Invalid Input", msg: "Cannot subtract infinite timestamps" } }
+        if keeps { out.push_i((if e.ty.k == .Date { INF_DAY } else { INF_US }) * sign[i].to_i64()) } else if e.name == "strftime" { out.push_s(if sign[i] > 0 { "infinity" } else { "-infinity" }) } else { out.push_null() }
+    }
+    .Some(move out)
+}
+
+fn unit_arg(c: Col, i: u64) -> U fails { Err } {
+    let t = c.text(i)
+    let .Some(u) = u_named(t) else { fail conv_err("extract specifier \"$t\" not recognized") }
+    u
+}
+
+/// Applies `f` to each stored word of a column, keeping its nulls.
+@inline(always)
+fn map_i(x: Col, ty: Type, f: |i64| -> i64) -> Col {
+    let r = Col { ty: ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: Vec.with_capacity(x.i.len()) }
+    for v in x.i { r.i.push(f(v)) }
+    r
+}
+
+/// Fields and truncations that need the calendar repeat for nearby rows, so the last day is remembered.
+fn part_col(x: Col, u: U, ty: Type, env: Env) -> Col fails { Err } {
+    if x.ty.k == .TsTz && u == .Decade { return map_i(part_col(x, .Year, ty, env)?, ty, { y => y / 10 }) }
+    if x.ty.k == .TsTz && u == .Year {
+        let y = local_part(x, u, ty, env)?
+        // Years before the first count backwards, like the calendar DuckDB asks for these.
+        return if y.i.find_index({ v => v <= 0 }) is .Some(_) { map_i(y, ty, { v => if v > 0 { v } else { 1 - v } }) } else { y }
+    }
+    local_part(x, u, ty, env)?
+}
+fn local_part(x: Col, u: U, ty: Type, env: Env) -> Col fails { Err } {
+    if x.ty.k == .TsTz {
+        if (try zone_col(x, t_k(.Ts), env.tz, false)) is .Ok(l) { return local_part(l, u, ty, env)? }
+        // Clocks there show a time past the last timestamp.
+        let r = Col { ty: ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone() }
+        for i in 0..x.i.len() {
+            let (d, t) = local_day(x, i, env)
+            r.i.push(day_part(u, d, t)?)
+        }
+        return r
+    }
+    if quick_part(x, u, ty) is .Some(r) { return r }
+    let r = Col { ty: ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: Vec.with_capacity(x.i.len()) }
+    let daily = match u { .Year | .Month | .Day | .Quarter | .Dow | .Isodow | .Doy | .Week | .Isoyear | .Yearweek | .Decade | .Century => true, _ => false }
+    let last: i64 = std.i64.MIN
+    let val: i64 = 0
+    let day = x.ty.k == .Date
+    let clock = x.ty.k == .Time
+    for v in x.i {
+        let d = if day { v } else if clock { 0 } else { div_floor(v, DAY_US) }
+        if daily {
+            if d != last {
+                val = day_part(u, d, 0)?
+                last = d
+            }
+            r.i.push(val)
+        } else { r.i.push(day_part(u, d, if day { 0 } else { time_in(v) })?) }
+    }
+    r
+}
+fn trunc_col(x: Col, u: U, ty: Type, env: Env) -> Col fails { Err } {
+    if x.ty.k == .TsTz {
+        let steps: Vec<U> = match u { .Micro | .Milli | .Second | .Epoch | .Minute => [], .Quarter => [U.Month, u], .Decade => [U.Year, u], .Century => [U.Year, u], .Millennium => [U.Year, u], _ => [u] }
+        // Such steps go another way before the first year.
+        if steps.len() > 0 && !(steps[0] == .Year && steps.len() > 1 && x.i.find_index({ v => v < -62135510400000000 }) is .Some(_)) { if (try zone_col(x, t_k(.Ts), env.tz, false)) is .Ok(l) {
+            let odd = false
+            let at = l.clone()
+            for s in steps {
+                if odd { break }
+                at = trunc_col(l, s, t_k(.Ts), env)?
+                odd = steps.len() > 1 && odd_clocks(at.i, at.ok, env.tz)
+            }
+            if !odd { return zone_col(at, ty, env.tz, true)? }
+        } }
+        let r = Col { ty: ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: Vec.with_capacity(x.i.len()) }
+        for i in 0..x.i.len() { r.i.push(if x.ok.len() > 0 && x.ok[i] == 0 { 0 } else { zoned_trunc(u, x.i[i], env.tz)? }) }
+        return r
+    }
+    if quick_trunc(x, u, ty) is .Some(r) { return r }
+    let r = Col { ty: ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: Vec.with_capacity(x.i.len()) }
+    let daily = match u { .Hour | .Minute | .Second | .Epoch | .Milli | .Micro => false, _ => true }
+    let last: i64 = std.i64.MIN
+    let val: i64 = 0
+    for i in 0..x.i.len() {
+        let us = x.i[i]
+        // Under a null may lie anything, like the smallest number for the NaT of pandas.
+        if x.ok.len() > 0 && x.ok[i] == 0 { r.i.push(0) } else if daily {
+            let d = day_of(us)
+            if d != last {
+                val = trunc_ts(u, us)?
+                last = d
+            }
+            r.i.push(val)
+        } else { r.i.push(trunc_ts(u, us)?) }
+    }
+    r
+}
+
+fn call_date(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Option<Col> fails { Err } {
+    let name = e.name
+    // `age` of instants takes an infinity for the instant its number stands for.
+    let plain = name == "isfinite_t" || name == "isinf_t" || name == "age" && vals[0].col(c).ty.k == .TsTz
+    for v in vals { if !plain && has_endless(v.col(c)) && !(name == "date_minus" && e.ty.k != .Date) { return call_endless(e, vals, c, env)? } }
+    let out: Col = Col.new(t_null())
+    match name {
+        "now" | "today" | "utc_today" | "localtimestamp" | "current_time" => {
+            out = Col.new(e.ty)
+            let l = to_local(env.now_us, env.tz)?
+            out.push_i(match name { "now" => env.now_us, "utc_today" => div_floor(env.now_us, DAY_US), "today" => div_floor(l, DAY_US), "localtimestamp" => l, _ => if e.ty.k == .TimeTz { zoned_time(mod_floor(l, DAY_US), env.off_now()) } else { mod_floor(l, DAY_US) } })
+            out.konst = true
+            out.n = c.n
+        }
+        "iv_mul" | "iv_div" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            if name == "iv_div" && env.zero_fails { no_zeros(e, a, b)? }
+            let r = Col.new(e.ty)
+            let (m, konst) = span(vals, c)
+            for i in 0..m {
+                if !a.is_ok(i) || !b.is_ok(i) || (name == "iv_div" && b.f[b.at(i)] == 0.0) {
+                    r.push_null()
+                    continue
+                }
+                let x = b.f[b.at(i)]
+                r.push_iv(scale_iv(a.iv(i), if name == "iv_mul" { x } else { 1.0 / x }, if name == "iv_mul" { "multiplication of INTERVAL." } else { "INTERVAL division" })?)
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "iv_times" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let x = a.iv(i)
+                let n = b.i[b.at(i)]
+                if n > 2147483647 || n < -2147483648 { fail Err { kind: "Invalid Input", msg: "Type INT64 with value $n can't be cast because the value is out of range for the destination type INT32" } }
+                r.push_iv(Iv { mo: small(x.mo.to_i64() * n)?, d: small(x.d.to_i64() * n)?, us: many(x.us, n)? })
+            })?
+        }
+        "iv_add" | "iv_sub" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            let s: i32 = if name == "iv_add" { 1 } else { -1 }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let x = a.iv(i)
+                let y = b.iv(i)
+                r.push_iv(add_ivs(x, y, s.to_i64())?)
+            })?
+        }
+        "ts_add" | "ts_sub" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            let s: i64 = if name == "ts_add" { 1 } else { -1 }
+            let k = a.ty.k
+            if a.ty.is_ns() {
+                // Intervals move whole microseconds; what is below them stays.
+                let zoned = a.ty.in_us().k == .TsTz
+                out = each(env, vals, c, e.ty, { i, mut r =>
+                    let x = a.i[a.at(i)]
+                    let v = b.iv(i)
+                    if endless(.Ts, x) {
+                        r.push_i(x)
+                        return
+                    }
+                    let us = div_floor(x, 1000)
+                    let sum = if zoned { zoned_add(us, v.mo.to_i64() * s, v.d.to_i64() * s, many(v.us, s)?, env.tz)? } else { add_iv(us, v, s)? }
+                    let far = sum > INF_US / 1000 || sum < 0 - INF_US / 1000 - 1
+                    let .Ok(w) = (try I128.of(if far { INF_US } else { sum }).mul(I128.of(1000))) else { fail late() }
+                    w = w.add(I128.of(mod_floor(x, 1000)))
+                    if !w.fits_i64() || endless(.Ts, w.lo.to_i64()) { fail Err { kind: "Out of Range", msg: "Cannot add interval to timestamp_ns" } }
+                    r.push_i(w.lo.to_i64())
+                })?
+                return .Some(move out)
+            }
+            if b.konst && b.is_ok(0) && !a.ty.is_clock() { if shift_col(a, b.iv(0), s, e.ty, env)? is .Some(r) { return .Some(r) } }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let x = a.i[a.at(i)]
+                let v = b.iv(i)
+                r.push_i(if k == .TimeTz { zoned_time(mod_floor(time_of(x) + v.us % DAY_US * s, DAY_US), off_of(x)) } else if k == .TsTz { zoned_add(x, v.mo.to_i64() * s, v.d.to_i64() * s, many(v.us, s)?, env.tz)? } else if k == .Time { mod_floor(x + v.us % DAY_US * s, DAY_US) } else { add_iv(x, v, s)? })
+            })?
+        }
+        "date_plus" | "date_minus" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            let s: i64 = if name == "date_plus" { 1 } else { -1 }
+            let days = e.ty.k == .Date
+            if !days && !a.dict && !b.dict { return .Some(if s > 0 { pair_i(a, b, c.n, e.ty, { x, y => x + y }) } else { pair_i(a, b, c.n, e.ty, { x, y => x - y }) }) }
+            if !a.dict && !b.dict {
+                let (al, ah) = mm(a.i)
+                let (bl, bh) = mm(b.i)
+                let far = INF_DAY / 4
+                if al > 0 - far && ah < far && bl > 0 - far && bh < far { return .Some(if s > 0 { pair_i(a, b, c.n, e.ty, { x, y => x + y }) } else { pair_i(a, b, c.n, e.ty, { x, y => x - y }) }) }
+            }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let x = a.i[a.at(i)]
+                let y = b.i[b.at(i)]
+                if days && endless(.Date, x) {
+                    r.push_i(x)
+                    return
+                }
+                if days && (y > 4294967296 || y < -4294967296) { fail Err { kind: "Out of Range", msg: "Date out of range" } }
+                if days && (x + y * s >= INF_DAY || x + y * s <= 0 - INF_DAY) { fail Err { kind: "Out of Range", msg: "Date out of range" } }
+                r.push_i(x + y * s)
+            })?
+        }
+        "ts_time" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_i(a.i[a.at(i)] + b.i[b.at(i)]) })
+        }
+        "ts_diff" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            let (al, ah) = mm(a.i)
+            let (bl, bh) = mm(b.i)
+            if a.ty.k == .Ts && i_min(al, bl) > 0 - NEAR_US && i_max(ah, bh) < NEAR_US {
+                out = pair_i(a, b, c.n, e.ty, { x, y => (x - y) % DAY_US })
+                out.hi = pair_i(a, b, c.n, e.ty, { x, y => Iv { mo: 0, d: ((x - y) / DAY_US).to_i32(), us: 0 }.pack() }).i
+                return .Some(move out)
+            }
+            out = each(env, vals, c, e.ty, { i, mut r => 
+                // By days and what is left of one, since the whole difference may not fit.
+                let x = a.i[a.at(i)]
+                let y = b.i[b.at(i)]
+                let d = div_floor(x, DAY_US) - div_floor(y, DAY_US)
+                let us = mod_floor(x, DAY_US) - mod_floor(y, DAY_US)
+                if d > 0 && us < 0 {
+                    d -= 1
+                    us += DAY_US
+                } else if d < 0 && us > 0 {
+                    d += 1
+                    us -= DAY_US
+                }
+                r.push_iv(if a.ty.k == .TsTz { zoned_gap(y, x, env.tz)? } else { Iv { mo: 0, d: small(d)?, us } })
+            })?
+        }
+        "ms_to_ts" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.i[x.at(i)]
+                if v > INF_US / 1000 || v < 0 - INF_US / 1000 { fail conv_err("Could not convert Timestamp(MS) to Timestamp(US)") }
+                r.push_i(v * 1000)
+            })?
+        }
+        "us_to_ts" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.i[x.at(i)]
+                if v == INF_US || v == 0 - INF_US { fail conv_err("Timestamp microseconds out of range: $v") }
+                r.push_i(v)
+            })?
+        }
+        "to_timestamp" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => 
+                let us = (x.f[x.at(i)] * 1000000.0).round_ties_even()
+                if !(us >= -9223372036854775808.0 && us < 9223372036854775808.0) { fail conv_err("Epoch seconds out of range for TIMESTAMP WITH TIME ZONE") }
+                r.push_i(us.to_i64())
+            })?
+        }
+        "no_part" => {
+            let u = vals[0].col(c)
+            for i in 0..c.n { if u.is_ok(u.at(i)) { fail no_such_part(u.text(i), vals[1].col(c).ty) } }
+            out = Col.nulls(e.ty, c.n)
+        }
+        "date_part" => {
+            let u = vals[0].col(c)
+            let x = vals[1].col(c)
+            if x.ty.k == .Interval {
+                out = each(env, vals, c, e.ty, { i, mut r =>
+                    let p = unit_arg(u, i)?
+                    if e.ty.k == .Float { r.push_f(iv_secs(x.iv(i))) } else { r.push_i(iv_part(p, x.iv(i))?) }
+                })?
+            } else if e.ty.k == .Float && u.konst && u.is_ok(0) && unit_arg(u, 0)? == .Epoch {
+                out = Col { ty: e.ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), f: Vec.with_capacity(x.i.len()) }
+                match x.ty.k {
+                    .Date => { for v in x.i { out.f.push(v.to_f64() * 86400.0) } }
+                    .TsTz => { for v in x.i { out.f.push(zoned_secs(v)) } }
+                    _ => { for v in x.i { out.f.push(v.to_f64() / 1000000.0) } }
+                }
+            } else if e.ty.k == .Float {
+                out = each(env, vals, c, e.ty, { i, mut r =>
+                    let v = x.i[x.at(i)]
+                    r.push_f(if unit_arg(u, i)? == .Julian {
+                        let (d, t) = local_day(x, i, env)
+                        (d + 2440588).to_f64() + t.to_f64() / DAY_US.to_f64()
+                    } else if x.ty.k == .TsTz { zoned_secs(v) } else if x.ty.k == .Date { v.to_f64() * 86400.0 } else { v.to_f64() / 1000000.0 })
+                })?
+            } else if u.konst && u.is_ok(0) {
+                let p = unit_arg(u, 0)?
+                if p == .Zone || p == .ZoneHour || p == .ZoneMinute { out = each(env, vals, c, e.ty, { i, mut r =>
+                    let off = if x.ty.k == .TsTz { env.tz.offset_at(div_floor(x.i[x.at(i)], SEC_US)).offset_secs.to_i64() } else if x.ty.k == .TimeTz { off_of(x.i[x.at(i)]) } else { 0 }
+                    r.push_i(match p { .Zone => off, .ZoneHour => off / 3600, _ => off % 3600 / 60 })
+                }) } else if p == .EpochMs || p == .EpochUs || p == .EpochNs {
+                    out = each(env, vals, c, e.ty, { i, mut r =>
+                        let v = x.i[x.at(i)]
+                        r.push_i(if x.ty.k == .Date { day_part(p, v, 0)? } else if x.ty.k == .Time { day_part(p, 0, v)? } else { ts_part(p, v)? })
+                    })?
+                } else { out = part_col(x, p, e.ty, env)? }
+            } else { out = each(env, vals, c, e.ty, { i, mut r =>
+                let (d, t) = local_day(x, i, env)
+                let p = unit_arg(u, i)?
+                let y = if x.ty.k == .TsTz && (p == .Year || p == .Decade) { civil(d).y } else { 1 }
+                r.push_i(if y < 1 { (1 - y) / (if p == .Year { 1i64 } else { 10 }) } else { day_part(p, d, t)? })
+            })? }
+        }
+        "date_trunc" => {
+            let u = vals[0].col(c)
+            let x = vals[1].col(c)
+            if x.ty.k == .Interval { out = each(env, vals, c, e.ty, { i, mut r => r.push_iv(trunc_iv(unit_arg(u, i)?, x.iv(i))?) })? } else if u.konst && u.is_ok(0) { out = trunc_col(x, unit_arg(u, 0)?, e.ty, env)? } else {
+                out = each(env, vals, c, e.ty, { i, mut r =>
+                    r.push_i(if x.ty.k == .TsTz { zoned_trunc(unit_arg(u, i)?, x.i[x.at(i)], env.tz)? } else { trunc_ts(unit_arg(u, i)?, local_us(x, i, env)?)? })
+                })?
+            }
+        }
+        "date_diff" | "date_sub" => {
+            let u = vals[0].col(c)
+            let a = vals[1].col(c)
+            let b = vals[2].col(c)
+            let known: Option<U> = if u.konst && u.is_ok(0) { .Some(unit_arg(u, 0)?) } else { .None }
+            if known is .Some(k) { if name == "date_diff" { if (if a.ty.k == .TsTz { quick_zoned(a, b, c.n, k, e.ty, env)? } else { quick_diff(a, b, c.n, k, e.ty) }) is .Some(r) { return .Some(r) } } }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let p = if known is .Some(k) { k } else { unit_arg(u, i)? }
+                if a.ty.k == .TsTz {
+                    let x = a.i[a.at(i)]
+                    let y = b.i[b.at(i)]
+                    r.push_i(if name == "date_diff" { zoned_diff(p, x, y, env.tz)? } else { zoned_sub(p, x, y, env.tz)? })
+                } else if name == "date_diff" {
+                    let (x, s) = local_day(a, i, env)
+                    let (y, t) = local_day(b, i, env)
+                    // So short a unit is counted between times, which some days are too far off for.
+                    if a.ty.k == .Date && (p == .Milli || p == .Micro) {
+                        day_us(x)?
+                        day_us(y)?
+                    }
+                    r.push_i(diff_days(p, x, s, y, t)?)
+                } else { r.push_i(sub_ts(p, local_us(a, i, env)?, local_us(b, i, env)?)?) }
+            })?
+        }
+        "last_day" => {
+            let x = vals[0].col(c)
+            if last_days(x, e.ty) is .Some(r) { return .Some(r) }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let d = civil(x.i[x.at(i)])
+                r.push_i(in_dates(days_of(d.y, d.m, month_len(d.y, d.m)), d.y, d.m, month_len(d.y, d.m))?)
+            })?
+        }
+        "dayname" | "monthname" => {
+            let x = vals[0].col(c)
+            if day_words(x, e.ty, { mut b, d => b.push_str(if name == "dayname" { day_name(d) } else { month_name(civil(d).m) }) }) is .Some(r) { return .Some(r) }
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_s(if name == "dayname" { day_name(x.i[x.at(i)]) } else { month_name(civil(x.i[x.at(i)]).m) }) })
+        }
+        "strftime" => {
+            let x = vals[0].col(c)
+            let f = vals[1].col(c)
+            if strftime_days(x, f, e.ty, env)? is .Some(r) { return .Some(r) }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.i[x.at(i)]
+                if x.ty.is_ns() {
+                    if endless(.Ts, v) { r.b.push_str(if v > 0 { "infinity" } else { "-infinity" }) } else { push_strftime(mut r.b, f.str_at(i), div_floor(v, 1000), x.ty.in_us().k, env, mod_floor(v, 1000))? }
+                } else { push_strftime(mut r.b, f.str_at(i), v, x.ty.k, env)? }
+                r.end_s()
+            })?
+        }
+        "strptime" | "try_strptime" => {
+            let x = vals[0].col(c)
+            let f = vals[1].col(c)
+            // One format, or a list of them to try in turn.
+            let forms: Vec<Form> = []
+            if f.is_ok(0) { if f.ty.k == .List { for j in f.off[0].to_u64()..f.off[1].to_u64() { if f.kids[0].is_ok(j) { forms.push(Form.read(f.kids[0].str_at(j))?) } } } else { forms.push(Form.read(f.str_at(0))?) } }
+            if has_zone(e.ty) { for k in 0..forms.len() {
+                forms[k].mind = forms[k].fields.contains('Z')
+                forms[k].here = !forms[k].fields.contains('z') && !forms[k].mind
+            } }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let miss = Miss {}
+                let first = Miss {}
+                let hit: Option<Moment> = .None
+                for k in 0..forms.len() {
+                    if forms[k].plain && !forms[k].here && !e.ty.is_ns() { if forms[k].quick(x.str_at(i)) is .Some(us) {
+                        r.push_i(us)
+                        return
+                    } }
+                    hit = forms[k].parse(x.str_at(i), env, mut miss)?
+                    if hit is .Some(v) {
+                        if name == "strptime" || !e.ty.is_ns() || v.us == INF_US || v.us == 0 - INF_US || in_ns(v.us, v.ns) is .Some(_) { break }
+                        // One that nanoseconds do not reach may be meant for the next format.
+                        hit = .None
+                        continue
+                    }
+                    if k == 0 || miss.at == NO_ZONE { first = miss.clone() }
+                    // One with a zone nobody knows is the right format all the same.
+                    if miss.at == NO_ZONE { break }
+                }
+                if hit is .Some(v) { if e.ty.is_ns() && v.us != INF_US && v.us != 0 - INF_US {
+                    if in_ns(v.us, v.ns) is .Some(x) { r.push_i(x) } else { fail conv_err("Could not convert TIMESTAMP to ${e.ty.show()}: the value is out of range") }
+                } else { r.push_i(v.us) } } else if name == "try_strptime" || forms.len() == 0 { r.push_null() } else { fail first.say(x.text(i), forms[0]) }
+            })?
+        }
+        "make_timestamp_ns" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.i[x.at(i)]
+                if endless(.Ts, v) { fail conv_err("Timestamp microseconds out of range: $v") }
+                r.push_i(v)
+            })?
+        }
+        "make_date" => {
+            let y = vals[0].col(c)
+            if vals.len() == 1 {
+                out = y.to_owned().as_type(e.ty)
+            } else {
+                let m = vals[1].col(c)
+                let d = vals[2].col(c)
+                out = each(env, vals, c, e.ty, { i, mut r =>
+                    let a = y.i[y.at(i)]
+                    let b = m.i[m.at(i)]
+                    let g = d.i[d.at(i)]
+                    if !valid_date(a, b, g) { fail conv_err("Date out of range: $a-$b-$g") }
+                    r.push_i(in_dates(days_of(a, b, g), a, b, g)?)
+                })?
+            }
+        }
+        "make_time" => {
+            let h = vals[0].col(c)
+            let m = vals[1].col(c)
+            let s = vals[2].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_i(clock(h.i[h.at(i)], m.i[m.at(i)], s.f[s.at(i)])?) })?
+        }
+        "make_timestamp" => {
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v: Vec<i64> = []
+                for k in 0..5u64 {
+                    let x = vals[k].col(c)
+                    v.push(x.i[x.at(i)])
+                }
+                let s = vals[5].col(c)
+                if vals.len() > 6 {
+                    r.push_i(lenient_us(v, s.f[s.at(i)])?)
+                    return
+                }
+                if !valid_date(v[0], v[1], v[2]) { fail conv_err("Date out of range: ${v[0]}-${v[1]}-${v[2]}") }
+                let t = plus(day_us(in_dates(days_of(v[0], v[1], v[2]), v[0], v[1], v[2])?)?, clock(v[3], v[4], s.f[s.at(i)])?)?
+                if endless(.Ts, t) { fail conv_err("Date and time not in timestamp range") }
+                r.push_i(t)
+            })?
+        }
+        "time_in_utc" | "time_far_east" | "day_in_utc" | "timetz_byte_comparable" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.i[x.at(i)]
+                r.push_i(match name { "time_in_utc" => utc_of(v), "time_far_east" => v >> 24, "day_in_utc" => mod_floor(utc_of(v), DAY_US), _ => v })
+            })
+        }
+        "timezone" if e.ty.k == .TimeTz => {
+            let z = vals[0].col(c)
+            let x = vals[1].col(c)
+            let met = Met {}
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                // The clocks of a zone as they are now, or so far from UTC as the interval says.
+                let by = if z.ty.k == .Interval { z.iv(i).us } else {
+                    let k = met.find(env, z.text(i))?
+                    met.zones[k].offset_at(div_floor(env.now_us, SEC_US)).offset_secs.to_i64() * SEC_US
+                }
+                let off = by / SEC_US
+                if off > FAR_OFF || off < 0 - FAR_OFF { fail Err { kind: "Out of Range", msg: "Timezone offset out of range: ${iv_text(Iv { mo: 0, d: 0, us: by })}" } }
+                r.push_i(zoned_time(mod_floor(utc_of(x.i[x.at(i)]) + by, DAY_US), off))
+            })?
+        }
+        "timezone" => {
+            let z = vals[0].col(c)
+            let x = vals[1].col(c)
+            if x.ty.is_ns() {
+                // Zones move whole microseconds; what is below them stays.
+                let part: Vec<i64> = []
+                let whole: Vec<i64> = []
+                for v in x.i {
+                    let least = v == INF_US || v == 0 - INF_US
+                    part.push(if least { 0 } else { mod_floor(v, 1000) })
+                    whole.push(if least { v } else { div_floor(v, 1000) })
+                }
+                let us = Col { ty: x.ty.in_us(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: move whole }
+                let as_us = e.clone()
+                as_us.ty = e.ty.in_us()
+                let t = Col.new(e.ty)
+                if call_date(as_us, [own(z.to_owned()), own(move us)], c, env)? is .Some(r) {
+                    t.konst = r.konst
+                    t.n = r.n
+                    t.ok = r.ok.clone()
+                    for i in 0..r.i.len() {
+                        let v = r.i[i]
+                        t.i.push(if v == INF_US || v == 0 - INF_US || !r.is_ok(i) { v } else { in_ns(v, part[if x.konst { 0 } else { i }]) ?? fail conv_err("ICU date overflows timestamp_ns range") })
+                    }
+                }
+                return .Some(move t)
+            }
+            if z.konst && z.is_ok(0) { return .Some(zone_col(x, e.ty, env.zone(z.text(0))?.1, x.ty.k != .TsTz)?) }
+            let met = Met {}
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = x.i[x.at(i)]
+                let name = z.text(i)
+                let k = met.find(env, name)?
+                let tz = met.zones[k]
+                r.push_i(if x.ty.k == .TsTz { to_local(v, tz)? } else { from_local(v, tz)? })
+            })?
+        }
+        "age" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_iv(if a.ty.k == .TsTz { zoned_age(a.i[a.at(i)], b.i[b.at(i)], env.tz) } else { age_iv(a.i[a.at(i)], b.i[b.at(i)]) }) })
+        }
+        "time_bucket" => {
+            let w = vals[0].col(c)
+            let x = vals[1].col(c)
+            let k = x.ty.k
+            let met = Met {}
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let v = if k == .Date { day_us(x.i[x.at(i)])? } else { x.i[x.at(i)] }
+                let b: i64 = 0
+                if vals.len() < 3 { b = bucket_ts(w.iv(i), v, .None, k == .TsTz)? } else {
+                    let o = vals[2].col(c)
+                    if o.ty.k == .Interval {
+                        let by = o.iv(i)
+                        b = add_iv(bucket_ts(w.iv(i), add_iv(v, by, -1)?, .None, k == .TsTz)?, by, 1)?
+                    } else if o.ty.phys() == .S {
+                        let at = met.find(env, o.text(i))?
+                        b = zoned_bucket(w.iv(i), v, met.zones[at])?
+                    } else { b = bucket_ts(w.iv(i), v, .Some(if k == .Date { day_us(o.i[o.at(i)])? } else { o.i[o.at(i)] }), k == .TsTz)? }
+                }
+                r.push_i(if k == .Date { div_floor(b, DAY_US) } else if k == .Time { mod_floor(b, DAY_US) } else { b })
+            })?
+        }
+        _ => {
+            if !name.starts_with("to_") || e.ty.k != .Interval { return .None }
+            let x = vals[0].col(c)
+            let .Some(u) = u_named(name[3..name.len()]) else { return .None }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                if x.ty.k == .Float {
+                    let us = (x.f[x.at(i)] * (if u == .Second { 1000000.0 } else { 1000.0 })).round_ties_even()
+                    if !(us >= -9223372036854775808.0 && us < 9223372036854775808.0) { fail Err { kind: "Out of Range", msg: "Interval value out of range" } }
+                    r.push_iv(Iv { mo: 0, d: 0, us: us.to_i64() })
+                } else if iv_of(u, x.i[x.at(i)])? is .Some(v) { r.push_iv(v) } else { r.push_null() }
+            })?
+        }
+    }
+    .Some(move out)
+}

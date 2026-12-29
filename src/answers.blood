@@ -1,0 +1,176 @@
+namespace monodons
+
+// The rows of an outer query, each beside those that its subquery has for it.
+
+/// How many rows of both are put side by side at a time, and how many bytes of texts and lists they may bring along.
+const SIDE_ROWS: u64 = 122880
+const SIDE_BYTES: u64 = 33554432
+/// From how many pieces on they get longer instead of more: each has a place in a list.
+const PIECES: u64 = 65536
+
+/// Row `i` of `c` has the set `ids[i]`, and that the rows of `s` from `first` of it to `first` of the next, by `order` unless that is empty. There may be
+/// many times as many as both have, so they are made a piece at a time: a piece begins at the row of `c`, and after as many of that one's own, as `cuts` says.
+/// Where there are many pieces they are long, and a thread makes `most` rows of one, or `heavy` bytes, before it hands them on: all threads together
+/// would hold gigabytes otherwise before one of them hears that the query is over. `mine` is what texts and lists of each row of `c` take, and `sets`
+/// what those of each set do; both are empty where there are none.
+struct Answers { c: Chunk, s: Chunk, ids: Vec<u32>, first: Vec<u32>, order: Vec<u32>, outer: bool, cuts: Vec<(u64, u64)> = [], most: u64 = 0, heavy: u64 = 0, mine: Vec<u64> = [], sets: Vec<u64> = [] }
+
+fn Answers.many(a: Answers, i: u64) -> (u64, u64) {
+    let g = a.ids[i].to_u64()
+    (a.first[g].to_u64(), a.first[g + 1].to_u64())
+}
+/// What each of the `n` rows that row `i` of `c` has brings along, about.
+fn Answers.each(a: Answers, i: u64, n: u64) -> u64 { (if a.mine.len() > 0 { a.mine[i] } else { 0 }) + (if a.sets.len() > 0 { a.sets[a.ids[i].to_u64()] / n } else { 0 }) }
+/// Which row of `s` the `k`th of all sets is.
+@inline
+fn Answers.at(a: Answers, k: u64) -> u32 { if a.order.len() > 0 { a.order[k] } else { k.to_u32() } }
+
+/// The pipes that give these rows.
+fn Run.beside_outer(mut r: Run, p: Plan, move a: Answers) -> Vec<Pipe> needs { Store } fails { Err } {
+    let flag = r.g.env.flag
+    let load = a.s.loads()
+    // The same for all rows of a set.
+    if load.len() > 0 { for g in 0..a.first.len() - 1 {
+        let n: u64 = 0
+        for k in a.first[g].to_u64()..a.first[g + 1].to_u64() { n += load[a.at(k).to_u64()] }
+        a.sets.push(n)
+    } }
+    let one = true
+    let copied: u64 = 0
+    let all: u64 = 0
+    for i in 0..a.c.n {
+        let (from, to) = a.many(i)
+        if !p.all && to - from > 1 { fail Err { kind: "Invalid Input", msg: ONE_ROW } }
+        one = one && (to - from == 1 || to == from && a.outer)
+        all += (to - from).max_with(if a.outer { 1 } else { 0 })
+        if load.len() > 0 { copied += a.sets[a.ids[i].to_u64()] }
+    }
+    // Then `c` can stay as it is. Positions in a column's text end at 4 GB.
+    if one && copied <= 0xFFFFFFFF {
+        let sel: Vec<u32> = Vec.with_capacity(a.c.n)
+        let gaps = false
+        for i in 0..a.c.n {
+            let (from, to) = a.many(i)
+            gaps = gaps || from == to
+            sel.push(if from == to { SKIP } else { a.at(from) })
+        }
+        let c = std.mem.replace(mut a.c, Chunk { n: 0, cols: [] })
+        for x in a.s.cols { c.cols.push(take_or_null(x, sel, gaps, flag)) }
+        r.g.env.check(0)?
+        return r.table_pipe(table_of(p.types(), move c))
+    }
+    // Every piece has words that repeat, and values which all rows share, for itself, so it has to be large beside these.
+    let words = a.c.words() + a.s.words()
+    a.most = SIDE_ROWS.max_with(words / 4)
+    let most = a.most.max_with(all / PIECES)
+    a.heavy = SIDE_BYTES.max_with(words * 4)
+    a.mine = a.c.loads()
+    let long = copied.to_f64()
+    for i in 0..a.mine.len() {
+        let (from, to) = a.many(i)
+        long += a.mine[i].to_f64() * (to - from).to_f64()
+    }
+    let heavy = a.heavy.max_with((long / PIECES.to_f64()).to_u64())
+    let (rows, bytes) = (0u64, 0u64)
+    a.cuts.push((0, 0))
+    for i in 0..a.c.n {
+        let (from, to) = a.many(i)
+        let n = (to - from).max_with(if a.outer { 1 } else { 0 })
+        if n == 0 { continue }
+        let each = a.each(i, n)
+        let k: u64 = 0
+        while k < n {
+            let now = (n - k).min_with(most - rows)
+            if each > 0 { now = now.min_with((heavy - bytes) / each + 1) }
+            k += now
+            rows += now
+            bytes += now * each
+            if rows >= most || bytes >= heavy {
+                a.cuts.push((i, k))
+                rows = 0
+                bytes = 0
+            }
+        }
+    }
+    if rows == 0 { let _ = a.cuts.try_pop() }
+    let types = p.types()
+    if a.cuts.len() == 0 { return r.table_pipe(empty_table(types)) }
+    if a.cuts.len() == 1 { 
+        let (i, done) = a.cuts[0]
+        return r.table_pipe(table_of(types, a.piece(0, mut i, mut done, r.g.env)?))
+    }
+    r.kept += r.grown(0, a.bytes())?
+    // The number of each piece, one at a time, so that every thread takes some.
+    let ps: Vec<Pipe> = []
+    ps.push(Pipe { src: Src.Count { from: 0, step: 1, n: a.cuts.len(), each: 1 }, ops: [], morsels: a.cuts.len() })
+    r.add_op(mut ps, p.pid, Op.Answers(move a))
+    ps
+}
+/// The next rows of piece `k`, from the row `i` of `c` on, of whose own `done` are out. Both go along, and it is through at the next cut.
+fn Answers.piece(a: Answers, k: u64, mut i: u64, mut done: u64, env: Env) -> Chunk fails { Err } {
+    let li: Vec<u32> = []
+    let ri: Vec<u32> = []
+    let gaps = false
+    let (last, rest) = a.ends(k)
+    let bytes: u64 = 0
+    while (i < last || i == last && done < rest) && li.len() < a.most && bytes < a.heavy {
+        let (from, to) = a.many(i)
+        if from == to {
+            if a.outer && done == 0 {
+                li.push(i.to_u32())
+                ri.push(SKIP)
+                gaps = true
+                bytes += a.each(i, 1)
+            }
+        } else {
+            let whole = if i == last { from + rest } else { to }
+            let each = a.each(i, to - from)
+            let end = whole.min_with(from + done + a.most - li.len())
+            if each > 0 { end = end.min_with(from + done + (a.heavy - bytes) / each + 1) }
+            bytes += (end - from - done) * each
+            push_same(i.to_u32(), end - from - done, mut li)
+            for q in from + done..end { ri.push(a.at(q)) }
+            if end < whole {
+                done = end - from
+                break
+            }
+        }
+        i += 1
+        done = 0
+    }
+    let x = Chunk { n: li.len(), cols: Vec.with_capacity(a.c.cols.len() + a.s.cols.len()) }
+    for y in a.c.cols { x.cols.push(y.take(li, env.flag)) }
+    for y in a.s.cols { x.cols.push(take_or_null(y, ri, gaps, env.flag)) }
+    env.check(0)?
+    x
+}
+fn Answers.ends(a: Answers, k: u64) -> (u64, u64) { if k + 1 < a.cuts.len() { a.cuts[k + 1] } else { (a.c.n, 0u64) } }
+fn Answers.bytes(a: Answers) -> u64 { a.c.bytes() + a.s.bytes() + (a.ids.len() + a.first.len() + a.order.len()) * 4 + a.cuts.len() * 16 + (a.mine.len() + a.sets.len()) * 8 }
+/// How many bytes of texts and lists each row brings along when it is copied, or nothing where there are none of these.
+fn Chunk.loads(c: Chunk) -> Vec<u64> {
+    let to: Vec<u64> = []
+    for x in c.cols { x.add_loads(c.n, mut to) }
+    to
+}
+fn Col.add_loads(x: Col, n: u64, mut to: Vec<u64>) {
+    if x.konst || x.dict { return }
+    let p = x.ty.phys()
+    if p == .T { for k in x.kids { k.add_loads(n, mut to) } }
+    if p != .S && p != .L { return }
+    if to.len() == 0 { to = Vec.filled(n, 0) }
+    let each: u64 = if p == .S { 1 } else { 4 + (x.kids[0].bytes() - x.kids[0].words()) / x.kids[0].n.max_with(1) }
+    for i in 0..n { if x.is_ok(i) { to[i] += each * (if p == .S { x.str_at(i).len } else { (x.off[i + 1] - x.off[i]).to_u64() }) } }
+}
+/// The bytes of a chunk that `take` copies whole however few rows it takes: words that repeat, and values which all rows share.
+fn Chunk.words(c: Chunk) -> u64 {
+    let n: u64 = 0
+    for x in c.cols { n += x.words() }
+    n
+}
+fn Col.words(x: Col) -> u64 {
+    if x.konst { return x.bytes() }
+    if x.dict { return x.b.len() + x.off.len() * 4 }
+    let n: u64 = 0
+    for k in x.kids { n += k.words() }
+    n
+}

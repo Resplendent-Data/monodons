@@ -1,0 +1,2012 @@
+namespace monodons
+
+// Aggregates. A state holds every group's running value in parallel vectors, so one update touches one cache line.
+
+/// Marks (in `idx`) an `avg` over the whole input or beside the `sum` or `count` of the same values, which DuckDB works out as
+/// `sum / count`: a decimal's digits are divided by its scale first and then by the count. Everywhere else it divides once,
+/// which can end in another last digit.
+const TWO_STEPS: u64 = 13
+/// Bins up to this many are counted per group in a dense table; larger or non-constant lists keep their rows when grouped.
+const BINS_FEW: u64 = 64
+
+@derive(Copy, Eq)
+enum AK { CountStar, Count, CountIf, Sum, SumF, SumIv, Avg, AvgF, AvgT, AvgIv, Min, Max, First, Last, ArgMin, ArgMax, Var, BitOr, BitAnd, BitXor, Bits, Product, Regr, SumK, Moments, Bins, Rows, Nothing }
+
+pub struct Agg {
+    a: Expr
+    k: AK
+    n: u64 = 0
+    /// `cnt` stays empty, since every row counts and the table knows how many each group has.
+    bare: bool = false
+    cnt: Vec<i64> = []
+    i: Vec<i64> = []
+    hi: Vec<i64> = []
+    f: Vec<f64> = []
+    f2: Vec<f64> = []
+    f3: Vec<f64> = []
+    f4: Vec<f64> = []
+    /// Integer sums stay in 64 bits while `bound` proves they fit.
+    bound: f64 = 0.0
+    wide: bool = false
+    /// Lengths of time added up to more than fits.
+    too_long: bool = false
+    /// The rows a group keeps have more text than a column can hold. No more of them are taken, and the result is an error.
+    heavy: bool = false
+    /// Below zero once a sum went past 128 bits.
+    over: i64 = 0
+    /// Kept values: the best one per group at `slot - 1`, or every row for the aggregates that need them all. `i` has the
+    /// first eight bytes of the least or greatest text, which mostly decide.
+    rows: Vec<Col> = []
+    /// The bits a group has so far, or nothing where it has none yet.
+    bufs: Vec<Vec<u8>> = []
+    /// Two groups that are one had bits of different sizes, which is an error.
+    odd: bool = false
+    slot: Vec<u32> = []
+    gid: Vec<u32> = []
+    seq: Vec<u64> = []
+    /// `max(x, n)` and its like keep a group's best rows by argument `by`, so many. Zero keeps all.
+    most: u64 = 0
+    by: u64 = 0
+    /// Where rows that are kept come.
+    places: Seqs = Seqs {}
+    /// Whether kept rows need their places, by which they are ordered.
+    timed: bool = true
+    distinct: bool = false
+    /// Whether only the number of times a value comes matters. `cnt` has it for each one in `set`.
+    counted: bool = false
+    /// Different values are kept once, in a table by the number of their group and themselves. It becomes `gid` and `rows` at the end.
+    set: Vec<Groups> = []
+    /// The same for numbers that are only counted.
+    pairs: Vec<Pairs> = []
+    /// Quantiles keep values by group.
+    piles: Vec<Piles> = []
+    /// Different values that are only counted can go to piles, on their way to which they are in `queue`. `known` has how many
+    /// were there at the end.
+    pairing: bool = false
+    queue: Vec<Queue> = []
+    known: Vec<i64> = []
+}
+
+/// Whether a histogram's bins are an actual constant list of at most BINS_FEW values.
+fn bins_const_small(a: Expr) -> bool {
+    if a.kids.len() < 2 { return false }
+    let bins: view Expr = a.kids[1]
+    if bins.k != .Const || bins.ty.k != .List || bins.lit[0].n == 0 || !bins.lit[0].is_ok(0) { return false }
+    let g = elems(bins.lit[0], 0)
+    g.end - g.start <= BINS_FEW
+}
+fn agg_kind(a: Expr) -> AK {
+    let t = if a.kids.len() > 0 { a.kids[0].ty.k } else { K.Null }
+    let p = if a.kids.len() > 0 { a.kids[0].ty.phys() } else { P.I }
+    match a.name {
+        "count_star" => .CountStar,
+        "count" => .Count,
+        "grouping" | "first_place" => .Nothing,
+        "count_if" => .CountIf,
+        "sum" => if t == .Interval { .SumIv } else if p == .F { .SumF } else { .Sum },
+        "avg" => if t == .Interval { .AvgIv } else if p == .F { .AvgF } else if t == .Ts || t == .TsTz || t == .Date || t == .Time || t == .TimeNs || t == .TsNs || t == .TzNs { .AvgT } else { .Avg },
+        "decimal_average" => .Avg,
+        "min" => if a.kids.len() > 1 { .Rows } else { .Min },
+        "max" => if a.kids.len() > 1 { .Rows } else { .Max },
+        "first" | "any_value" => .First,
+        "last" => .Last,
+        "arg_min" | "arg_min_null" => .ArgMin,
+        "arg_max" | "arg_max_null" => .ArgMax,
+        "fsum" | "favg" => .SumK,
+        "kurtosis" | "kurtosis_pop" | "skewness" => .Moments,
+        "stddev_samp" | "stddev_pop" | "var_samp" | "var_pop" | "sem" => .Var,
+        // Of booleans, the greatest and the least.
+        "bool_or" => .Max,
+        "bool_and" => .Min,
+        "bit_or" | "bit_and" | "bit_xor" if a.ty.k == .Bit => .Bits,
+        "bitstring_agg" => .Bits,
+        "bit_or" => .BitOr,
+        "bit_and" => .BitAnd,
+        "bit_xor" => .BitXor,
+        "product" => .Product,
+        "histogram" | "histogram_exact" if a.idx == SAME_BINS && !a.distinct && agg_sorts(a) == 0 => .Bins,
+        "regr_slope" | "regr_intercept" | "regr_r2" | "regr_count" | "regr_avgx" | "regr_avgy" | "regr_sxx" | "regr_syy" | "regr_sxy" | "corr" | "covar_pop" | "covar_samp" => .Regr,
+        _ => .Rows,
+    }
+}
+
+/// How many leading arguments are the aggregate's own; the rest are its ORDER BY keys.
+fn own_args(a: Expr) -> u64 { a.kids.len() - agg_sorts(a) }
+fn agg_sorts(a: Expr) -> u64 { if a.x.len() > 0 { a.x[0].order.len() } else { 0 } }
+
+pub fn Agg.new(a: Expr) -> Agg {
+    let k = agg_kind(a)
+    let distinct = a.distinct && k != .Min && k != .Max && k != .First && k != .Last && k != .CountStar && a.name != "kept_histogram" || a.name == "approx_count_distinct"
+    let st = Agg { a: a.clone(), k, distinct }
+    // Those that take the first of several rows have to see them in the order asked for.
+    if agg_sorts(a) > 0 && (k == .First || k == .Last || k == .ArgMin || k == .ArgMax) { st.k = .Rows }
+    if k == .Sum || k == .Avg || k == .AvgT { st.wide = a.kids[0].ty.phys() == .H || (a.kids[0].ty.k == .Int && a.kids[0].ty.s == 0 && a.kids[0].ty.p == 64) }
+    if st.keeps_rows() {
+        for x in a.kids { st.rows.push(Col.new(x.ty)) }
+        st.timed = in_order(a)
+        st.counted = by_count(a) && agg_sorts(a) == 0
+        if piles_up(a) { st.piles.push(Piles {}) }
+        if few_best(a) is .Some((by, most)) {
+            st.by = by
+            st.most = most
+        }
+        if st.may_pair() && !st.pairs_texts() { st.pairs.push(Pairs {}) } else if distinct || st.counted {
+            let ts: Vec<Type> = [t_big()]
+            for k in st.set_args() { ts.push(a.kids[k].ty.clone()) }
+            let s = Groups.new(ts, [])
+            s.placed = st.timed
+            st.set.push(move s)
+        }
+    } else {
+        match k {
+            .Min | .Max | .First | .Last => { st.rows.push(Col.new(a.kids[0].ty)) }
+            .ArgMin | .ArgMax => { for x in a.kids { st.rows.push(Col.new(x.ty)) } }
+            _ => {}
+        }
+    }
+    st
+}
+/// A histogram in a window or of a list, where DuckDB goes by how it keeps values rather than by how it compares them: a month is not 30 days.
+fn told_apart(move a: Expr) -> Expr {
+    if a.name == "histogram" && own_args(a) == 1 && (has_iv(a.kids[0].ty) || has_bit(a.kids[0].ty)) { a.name = "kept_histogram" }
+    if a.idx == SAME_BINS { a.idx = 0 }
+    a
+}
+/// Whether it takes no more than how often each value comes.
+fn by_count(a: Expr) -> bool { a.name == "mode" || a.name == "entropy" || a.name == "approx_top_k" || a.name == "histogram" && own_args(a) == 1 }
+/// Of `max(x, n)` and its like, the argument that decides and how many rows of a group count, where all groups have the same `n`.
+fn few_best(a: Expr) -> Option<(u64, u64)> {
+    let by: u64 = match a.name { "min" | "max" => 0, "arg_min_n" | "arg_max_n" => 1, _ => { return .None } }
+    if a.distinct || agg_sorts(a) > 0 || a.kids.len() != by + 2 || a.kids[by + 1].k != .Const { return .None }
+    match a.kids[by].ty.phys() { .V | .L | .T => { return .None }, _ => {} }
+    match (try how_many(a.kids[by + 1].lit[0], 0, "")) { .Ok(n) => .Some((by, n)), .Err(_) => .None }
+}
+/// The arguments that tell one value from another.
+fn Agg.set_args(st: Agg) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..own_args(st.a) { if st.a.kids[k].k != .Const { out.push(k) } }
+    out
+}
+/// How many rows are kept, and the group of one.
+fn Agg.kept(st: Agg) -> u64 { if st.pairs.len() > 0 { st.pairs[0].xs.len() } else if st.set.len() > 0 { st.set[0].n } else { st.gid.len() } }
+fn Agg.kept_by(st: Agg, r: u64) -> u32 { if st.pairs.len() > 0 { st.pairs[0].gs[r] } else if st.set.len() > 0 { st.set[0].keys[0].i[r].to_u32() } else { st.gid[r] } }
+/// Whether the order of its rows can change what an aggregate that keeps them says, past the last digits of a float.
+fn in_order(a: Expr) -> bool {
+    match a.name {
+        "quantile_cont" | "quantile_disc" | "approx_quantile" | "mad" | "count" | "approx_count_distinct" | "sum" | "avg" => false,
+        _ => true,
+    }
+}
+/// Makes sure that arguments which are constants are there. They are kept once and not for every row.
+fn Agg.put_constants(mut st: Agg, vals: Vec<Val>, c: Chunk) {
+    for k in 0..st.rows.len() { if st.a.kids[k].k == .Const && st.rows[k].n == 0 {
+        st.rows[k] = vals[k].col(c).take([0u32])
+        st.rows[k].konst = true
+    } }
+}
+/// Keeps an argument's values unless it is a constant.
+fn Agg.put(mut st: Agg, k: u64, x: Col) {
+    if st.a.kids[k].k == .Const || k == 1 && st.a.name.starts_with("histogram") && x.ty.k == .List && st.put_bins(x) { return }
+    Col.append(mut st.rows[k], x)
+}
+/// Keeps the bins of a histogram once while they are the same beside every row, as those are that a subquery worked out.
+fn Agg.put_bins(mut st: Agg, x: Col) -> bool {
+    let held = st.rows[1].konst
+    if x.n == 0 || !held && st.rows[1].n > 0 { return false }
+    if !held {
+        st.rows[1] = x.take([0u32])
+        st.rows[1].konst = true
+    }
+    let same = true
+    for i in 0..(if x.konst { 1 } else { x.n }) { if !same_val(st.rows[1], 0, x, i) {
+        same = false
+        break
+    } }
+    if same { return true }
+    // The rows before get theirs after all.
+    let one = std.mem.replace(mut st.rows[1], Col.new(x.ty))
+    one.konst = false
+    one.n = 1
+    if held { st.rows[1] = one.take(Vec.filled(st.gid.len(), 0u32)) }
+    false
+}
+fn Agg.keeps_rows(st: Agg) -> bool { st.distinct || st.k == .Rows }
+/// Whether the state of an aggregate has every row's values.
+fn keeps_all(a: Expr) -> bool { Agg.new(a).keeps_rows() }
+
+/// Whether the best value is kept as a plain word in `i` or `f`.
+fn Agg.fixed(st: Agg) -> bool {
+    if st.k != .Min && st.k != .Max { return false }
+    let t = st.a.kids[0].ty
+    (t.phys() == .I && !(t.k == .Int && t.s == 0 && t.p == 64)) || t.phys() == .F || t.phys() == .B
+}
+
+/// Fills up to `n` values. What is empty gets just the room it takes.
+fn fill_i(mut v: Vec<i64>, n: u64, x: i64) { if v.cap() == 0 && n > 0 { v = Vec.filled(n, x) } else { while v.len() < n { v.push(x) } } }
+fn fill_f(mut v: Vec<f64>, n: u64, x: f64) { if v.cap() == 0 && n > 0 { v = Vec.filled(n, x) } else { while v.len() < n { v.push(x) } } }
+
+/// Makes room for groups `0..n`.
+pub fn Agg.grow(mut st: Agg, n: u64) {
+    if n <= st.n { return }
+    st.n = n
+    if st.piles.len() > 0 { Piles.grow(mut st.piles[0], n) }
+    if st.keeps_rows() { return }
+    if st.bare {
+        match st.k {
+            .Sum | .Avg => {
+                fill_i(mut st.i, n, 0)
+                if st.wide { fill_i(mut st.hi, n, 0) }
+            }
+            .SumF | .AvgF => { fill_f(mut st.f, n, 0.0) }
+            .Min | .Max => { if st.a.kids[0].ty.phys() == .F { fill_f(mut st.f, n, st.least_f()) } else { fill_i(mut st.i, n, st.least()) } }
+            _ => {}
+        }
+        return
+    }
+    match st.k {
+        .CountStar | .Count | .CountIf => { fill_i(mut st.cnt, n, 0) }
+        .Sum | .Avg | .AvgT => {
+            fill_i(mut st.cnt, n, 0)
+            fill_i(mut st.i, n, 0)
+            if st.wide { fill_i(mut st.hi, n, 0) }
+            // Infinite times add up here: to an infinity, or to no number where both kinds meet.
+            if st.k == .AvgT { fill_f(mut st.f, n, 0.0) }
+        }
+        .SumIv | .AvgIv => {
+            fill_i(mut st.cnt, n, 0)
+            fill_i(mut st.i, n, 0)
+            fill_i(mut st.hi, n, 0)
+            fill_f(mut st.f, n, 0.0)
+        }
+        .SumF | .AvgF => {
+            fill_i(mut st.cnt, n, 0)
+            fill_f(mut st.f, n, 0.0)
+        }
+        .Min | .Max => {
+            if st.fixed() {
+                fill_i(mut st.cnt, n, 0)
+                if st.a.kids[0].ty.phys() == .F { fill_f(mut st.f, n, 0.0) } else { fill_i(mut st.i, n, 0) }
+            } else {
+                while st.slot.len() < n { st.slot.push(0) }
+                if st.a.kids[0].ty.phys() == .S { fill_i(mut st.i, n, 0) }
+            }
+        }
+        .First | .Last | .ArgMin | .ArgMax => {
+            while st.slot.len() < n { st.slot.push(0) }
+            while st.seq.len() < n { st.seq.push(0) }
+            if st.k == .ArgMin || st.k == .ArgMax { fill_i(mut st.i, n, 0) }
+        }
+        .Var => {
+            fill_i(mut st.cnt, n, 0)
+            fill_f(mut st.f, n, 0.0)
+            fill_f(mut st.f2, n, 0.0)
+        }
+        .BitOr | .BitAnd | .BitXor => {
+            fill_i(mut st.cnt, n, 0)
+            fill_i(mut st.i, n, 0)
+            fill_i(mut st.hi, n, 0)
+        }
+        .Bits => { while st.bufs.len() < n { st.bufs.push([]) } }
+        .Product => {
+            fill_i(mut st.cnt, n, 0)
+            fill_f(mut st.f, n, 1.0)
+        }
+        .Regr => { if st.a.name.starts_with("regr_avg") {
+            fill_i(mut st.cnt, n, 0)
+            fill_f(mut st.f, n, 0.0)
+            fill_f(mut st.f2, n, 0.0)
+        } else { fill_f(mut st.f, n * TWO, 0.0) } }
+        .SumK => {
+            fill_i(mut st.cnt, n, 0)
+            fill_f(mut st.f, n, 0.0)
+            fill_f(mut st.f2, n, 0.0)
+        }
+        .Moments => {
+            fill_i(mut st.cnt, n, 0)
+            fill_f(mut st.f, n, 0.0)
+            fill_f(mut st.f2, n, 0.0)
+            fill_f(mut st.f3, n, 0.0)
+            fill_f(mut st.f4, n, 0.0)
+        }
+        .Bins => {
+            if st.rows.len() > 0 { fill_i(mut st.i, n * (st.rows[0].n + 1), 0) }
+        }
+        .Rows | .Nothing => {}
+    }
+}
+
+@inline(always)
+fn grp(g: [u32], i: u64) -> u64 { if g.len == 0 { 0 } else { g[i].to_u64() } }
+
+fn Agg.widen(mut st: Agg) {
+    if st.wide { return }
+    st.wide = true
+    st.hi = Vec.with_capacity(st.n)
+    for x in st.i { st.hi.push(x >> 63) }
+}
+@inline
+fn Agg.add_wide(mut st: Agg, g: u64, v: I128) {
+    let s = I128 { lo: st.i[g].to_u64(), hi: st.hi[g] }.add(v)
+    st.over = st.over | past(st.hi[g], v.hi, s.hi)
+    st.i[g] = s.lo.to_i64()
+    st.hi[g] = s.hi
+}
+
+/// Adds a chunk's rows. `g` names each row's group and is empty when there is only one. `seq0` orders chunks.
+pub fn Agg.update(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32], seq0: u64) fails { Err } { st.update_at(vals, c, g, seq0, [])? }
+@inline(always)
+fn seq_of(seqs: [i64], seq0: u64, i: u64) -> u64 { if seqs.len > 0 { seqs[i].to_u64() } else { seq0 + i } }
+/// The same for rows that do not follow each other: `seqs` has the place of each.
+fn Agg.update_at(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32], seq0: u64, seqs: [i64]) fails { Err } {
+    let n = c.n
+    if n == 0 { return }
+    if st.keeps_rows() {
+        st.keep(vals, c, g, seq0, seqs)
+        return
+    }
+    if st.k == .CountStar {
+        if g.len == 0 { st.cnt[0] += n.to_i64() } else { for x in g { st.cnt[x.to_u64()] += 1 } }
+        return
+    }
+    if st.k == .Bins {
+        st.count_bins(vals, c, g)?
+        return
+    }
+    let x = vals[0].col(c)
+    if x.ty.phys() == .B && st.fixed() {
+        st.update_at([Val { own: [x.as_numbers()] }], c, g, seq0, seqs)?
+        return
+    }
+    if if g.len == 0 { st.whole(x, n) } else { st.alone(x, g, n) || st.few(x, g, n) } { return }
+    let nulls = x.has_nulls()
+    match st.k {
+        .Count => {
+            if !nulls { if g.len == 0 { st.cnt[0] += n.to_i64() } else { for k in g { st.cnt[k.to_u64()] += 1 } } } else { for i in 0..n { if x.is_ok(i) { st.cnt[grp(g, i)] += 1 } } }
+        }
+        .CountIf => { for i in 0..n { if x.is_ok(i) && x.b[x.at(i)] != 0 { st.cnt[grp(g, i)] += 1 } } }
+        .Sum | .Avg | .AvgT => {
+            if !st.wide {
+                let (lo, hi) = mm(x.i)
+                st.bound += lo.to_f64().abs().max(hi.to_f64()) * n.to_f64()
+                if st.bound > 9.0e18 { st.widen() }
+            }
+            if st.wide {
+                let uns = x.ty.k == .Int && x.ty.s == 0
+                for i in 0..n { if x.is_ok(i) {
+                    let k = grp(g, i)
+                    st.cnt[k] += 1
+                    if st.k == .AvgT && (x.i[x.at(i)] == INF_US || x.i[x.at(i)] == 0 - INF_US) { st.f[k] += if x.i[x.at(i)] > 0 { std.f64.INFINITY } else { 0.0 - std.f64.INFINITY } }
+                    st.add_wide(k, if uns { I128.of_u(x.i[x.at(i)].to_u64()) } else { x.big(i) })
+                } }
+            } else if !nulls && !x.konst {
+                let xs: [i64] = x.i
+                for i in 0..n {
+                    let k = grp(g, i)
+                    st.i[k] = st.i[k].wrapping_add(xs[i])
+                    st.cnt[k] += 1
+                }
+            } else if x.konst || g.len > 0 {
+                if x.konst && !x.is_ok(0) { return }
+                let m = st.cnt.len()
+                if x.konst { add_same(x.i[0], g, n, mut st.i.slice_mut(0, m), mut st.cnt.slice_mut(0, m)) } else { add_some(x.i[0..n], x.ok[0..n], g[0..n], mut st.i.slice_mut(0, m), mut st.cnt.slice_mut(0, m)) }
+            } else {
+                for i in 0..n { if x.is_ok(i) {
+                    let k = grp(g, i)
+                    st.i[k] += x.i[x.at(i)]
+                    st.cnt[k] += 1
+                } }
+            }
+        }
+        .SumF | .AvgF => {
+            if !nulls && !x.konst {
+                let xs: [f64] = x.f
+                if g.len == 0 {
+                    // Row after row, as DuckDB does: where a chunk ends must not show in the last digits.
+                    let s = st.f[0]
+                    for v in xs { s += v }
+                    st.f[0] = s
+                    st.cnt[0] += n.to_i64()
+                } else {
+                    for i in 0..n {
+                        let k = g[i].to_u64()
+                        st.f[k] += xs[i]
+                        st.cnt[k] += 1
+                    }
+                }
+            } else if !x.konst && g.len > 0 {
+                let m = st.cnt.len()
+                add_some_f(x.f[0..n], x.ok[0..n], g[0..n], mut st.f.slice_mut(0, m), mut st.cnt.slice_mut(0, m))
+            } else if !x.konst {
+                st.f[0] = add_ok_f(st.f[0], x.f[0..n], x.ok[0..n])
+                st.cnt[0] += count_ok(x.ok[0..n])
+            } else {
+                for i in 0..n { if x.is_ok(i) {
+                    let k = grp(g, i)
+                    st.f[k] += x.f[x.at(i)]
+                    st.cnt[k] += 1
+                } }
+            }
+        }
+        .SumIv | .AvgIv => {
+            for i in 0..n { if x.is_ok(i) {
+                let k = grp(g, i)
+                let v = x.iv(i)
+                st.add_us(k, v.us)
+                st.hi[k] += v.mo.to_i64()
+                st.f[k] += v.d.to_f64()
+                st.cnt[k] += 1
+            } }
+        }
+        .Min | .Max => { st.best(x, g, n) }
+        .First | .Last => {
+            let last = st.k == .Last
+            let some = st.a.name == "any_value" && x.has_nulls()
+            // From the end that wins, so that few rows are kept only to be replaced.
+            if g.len == 0 && seqs.len == 0 { for z in 0..n {
+                let i = if last { n - 1 - z } else { z }
+                if some && !x.is_ok(i) { continue }
+                st.outermost(x, i, 0, seq0 + i, last)
+                break
+            } } else if last { for z in 0..n {
+                let i = n - 1 - z
+                if some && !x.is_ok(i) { continue }
+                st.outermost(x, i, grp(g, i), seq_of(seqs, seq0, i), true)
+            } } else { for i in 0..n {
+                if some && !x.is_ok(i) { continue }
+                st.outermost(x, i, grp(g, i), seq_of(seqs, seq0, i), false)
+            } }
+            st.drop_lost()
+        }
+        .ArgMin | .ArgMax => { st.best_row(x, vals[1].col(c), g, n, seq0, seqs) }
+        .Var => {
+            let m = st.cnt.len()
+            vary(x, g, n, mut st.cnt.slice_mut(0, m), mut st.f.slice_mut(0, m), mut st.f2.slice_mut(0, m))
+        }
+        .SumK => {
+            let m = st.cnt.len()
+            add_exactly(x, g, n, mut st.cnt.slice_mut(0, m), mut st.f.slice_mut(0, m), mut st.f2.slice_mut(0, m))
+        }
+        .Moments => {
+            let m = st.cnt.len()
+            moments(x, g, n, st.a.name != "skewness", mut st.cnt.slice_mut(0, m), mut st.f.slice_mut(0, m), mut st.f2.slice_mut(0, m), mut st.f3.slice_mut(0, m), mut st.f4.slice_mut(0, m))
+        }
+        .Product => {
+            let m = st.cnt.len()
+            multiply(x, g, n, mut st.cnt.slice_mut(0, m), mut st.f.slice_mut(0, m))
+        }
+        .BitOr | .BitAnd | .BitXor if x.ty.phys() == .I => {
+            let m = st.cnt.len()
+            let cnt = st.cnt.slice_mut(0, m)
+            let to = st.i.slice_mut(0, m)
+            match st.k { .BitOr => bits_by(x, g, n, 0, mut to, mut cnt, { v, w => v | w }), .BitAnd => bits_by(x, g, n, -1, mut to, mut cnt, { v, w => v & w }), _ => bits_by(x, g, n, 0, mut to, mut cnt, { v, w => v ^ w }) }
+        }
+        .BitOr | .BitAnd | .BitXor => { for i in 0..n { if x.is_ok(i) {
+            let v = if x.ty.k == .UHuge { flipped(x.big(i)) } else { x.big(i) }
+            st.bits(grp(g, i), v.lo.to_i64(), v.hi)
+        } } }
+        .Bits => { st.add_bits(vals, c, g)? }
+        .Regr => {
+            let y = vals[1].col(c)
+            if !st.a.name.starts_with("regr_avg") {
+                let m = st.f.len()
+                covary(x, y, g, n, mut st.f.slice_mut(0, m))
+                return
+            }
+            for i in 0..n { if x.is_ok(i) && y.is_ok(i) {
+                let k = grp(g, i)
+                // Written regr_x(y, x): the first argument is the dependent one.
+                let b = x.f[x.at(i)]
+                let a = y.f[y.at(i)]
+                st.cnt[k] += 1
+                st.f[k] += a
+                st.f2[k] += b
+            } }
+        }
+        _ => {}
+    }
+}
+/// Welford's means and squares, of one value and of two. What a row needs is read once and written once: reading back what was just
+/// written stalls whenever the arrays lie so that one's place looks like another's.
+@overflow(wrap)
+fn vary(x: Col, g: [u32], n: u64, mut cnt: [i64], mut mean: [f64], mut sq: [f64]) {
+    if g.len == 0 {
+        let c = cnt[0]
+        let m = mean[0]
+        let s = sq[0]
+        for i in 0..n { if x.is_ok(i) {
+            let v = x.f[x.at(i)]
+            c += 1
+            let d = v - m
+            m += d / c.to_f64()
+            s += d * (v - m)
+        } }
+        cnt[0] = c
+        mean[0] = m
+        sq[0] = s
+        return
+    }
+    for i in 0..n { if x.is_ok(i) {
+        let k = g[i].to_u64()
+        let v = x.f[x.at(i)]
+        let c = cnt[k] + 1
+        let m0 = mean[k]
+        let s = sq[k]
+        let d = v - m0
+        let m = m0 + d / c.to_f64()
+        cnt[k] = c
+        mean[k] = m
+        sq[k] = s + d * (v - m)
+    } }
+}
+/// Numbers of up to 64 bits, `none` being what changes nothing.
+@inline(always)
+fn bits_by(x: Col, g: [u32], n: u64, none: i64, mut to: [i64], mut cnt: [i64], mix: |i64, i64| -> i64) {
+    for i in 0..n { if x.is_ok(i) {
+        let k = grp(g, i)
+        to[k] = mix(if cnt[k] == 0 { none } else { to[k] }, x.i[x.at(i)])
+        cnt[k] = 1
+    } }
+}
+@overflow(wrap)
+fn multiply(x: Col, g: [u32], n: u64, mut cnt: [i64], mut to: [f64]) {
+    if g.len == 0 {
+        let (v, c) = (to[0], cnt[0])
+        for i in 0..n { if x.is_ok(i) {
+            v = v * x.f[x.at(i)]
+            c += 1
+        } }
+        to[0] = v
+        cnt[0] = c
+        return
+    }
+    for i in 0..n { if x.is_ok(i) {
+        let k = g[i].to_u64()
+        to[k] = to[k] * x.f[x.at(i)]
+        cnt[k] += 1
+    } }
+}
+/// Neumaier's sums: what each step loses is kept apart and added at the end.
+@overflow(wrap)
+fn add_exactly(x: Col, g: [u32], n: u64, mut cnt: [i64], mut sum: [f64], mut lost: [f64]) {
+    if g.len == 0 {
+        let (s, l, c) = (sum[0], lost[0], cnt[0])
+        for i in 0..n { if x.is_ok(i) {
+            let v = x.f[x.at(i)]
+            l += lost_by(s, v)
+            s += v
+            c += 1
+        } }
+        sum[0] = s
+        lost[0] = l
+        cnt[0] = c
+        return
+    }
+    for i in 0..n { if x.is_ok(i) {
+        let k = g[i].to_u64()
+        let v = x.f[x.at(i)]
+        let s = sum[k]
+        lost[k] += lost_by(s, v)
+        sum[k] = s + v
+        cnt[k] += 1
+    } }
+}
+@inline(always)
+fn lost_by(s: f64, v: f64) -> f64 {
+    let t = s + v
+    if s.abs() >= v.abs() { (s - t) + v } else { (v - t) + s }
+}
+/// Sums of powers of the distance from the mean so far: those of the values themselves cancel out to nothing but errors.
+@overflow(wrap)
+fn moments(x: Col, g: [u32], n: u64, four: bool, mut cnt: [i64], mut mean: [f64], mut two: [f64], mut three: [f64], mut fourth: [f64]) {
+    if g.len == 0 {
+        let c = cnt[0]
+        let a = (mean[0], two[0], three[0], fourth[0])
+        for i in 0..n { if x.is_ok(i) {
+            c += 1
+            a = with_one(a, x.f[x.at(i)], c.to_f64(), four)
+        } }
+        cnt[0] = c
+        mean[0] = a.0
+        two[0] = a.1
+        three[0] = a.2
+        fourth[0] = a.3
+        return
+    }
+    for i in 0..n { if x.is_ok(i) {
+        let k = g[i].to_u64()
+        cnt[k] += 1
+        let a = with_one((mean[k], two[k], three[k], if four { fourth[k] } else { 0.0 }), x.f[x.at(i)], cnt[k].to_f64(), four)
+        mean[k] = a.0
+        two[k] = a.1
+        three[k] = a.2
+        if four { fourth[k] = a.3 }
+    } }
+}
+@inline(always)
+fn with_one(a: (f64, f64, f64, f64), v: f64, m: f64, four: bool) -> (f64, f64, f64, f64) {
+    let d = v - a.0
+    let dn = d / m
+    let dn2 = dn * dn
+    let t = d * dn * (m - 1.0)
+    (a.0 + dn, a.1 + t, a.2 + (t * dn * (m - 2.0) - 3.0 * dn * a.1), if four { a.3 + (t * dn2 * (m * m - 3.0 * m + 3.0) + 6.0 * dn2 * a.1 - 4.0 * dn * a.2) } else { 0.0 })
+}
+/// What a group has of two values, side by side in `f`: a row looks at all of it, and groups come in any order. The means of the
+/// second and of the first, the squares of both, their products and how many there are.
+const TWO: u64 = 6
+@overflow(wrap)
+fn covary(x: Col, y: Col, g: [u32], n: u64, mut f: [f64]) {
+    // The first argument is the dependent one.
+    if g.len == 0 {
+        let (p, q, c) = (f[0], f[1], f[5])
+        let (r, s, t) = (f[2], f[3], f[4])
+        for i in 0..n { if x.is_ok(i) && y.is_ok(i) {
+            let b = x.f[x.at(i)]
+            let a = y.f[y.at(i)]
+            c += 1.0
+            let da = a - p
+            let db = b - q
+            p += da / c
+            q += db / c
+            r += da * (a - p)
+            s += db * (b - q)
+            t = std.f64.fma(da, b - q, t)
+        } }
+        f[0] = p
+        f[1] = q
+        f[2] = r
+        f[3] = s
+        f[4] = t
+        f[5] = c
+        return
+    }
+    if !x.konst && !y.konst && x.ok.len() + y.ok.len() == 0 {
+        // Nothing to ask of a row.
+        let (xs, ys, gs): ([f64], [f64], [u32]) = (x.f[0..n], y.f[0..n], g[0..n])
+        for i in 0..n { covary_one(mut f, gs[i].to_u64() * TWO, ys[i], xs[i]) }
+        return
+    }
+    for i in 0..n { if x.is_ok(i) && y.is_ok(i) { covary_one(mut f, g[i].to_u64() * TWO, y.f[y.at(i)], x.f[x.at(i)]) } }
+}
+@inline(always) @overflow(wrap)
+fn covary_one(mut f: [f64], at: u64, a: f64, b: f64) {
+    // Looked at once, not at each of the places.
+    if at + TWO > f.len { return }
+    let (p0, q0) = (f[at], f[at + 1])
+    let c = f[at + 5] + 1.0
+    let da = a - p0
+    let db = b - q0
+    let p = p0 + da / c
+    let q = q0 + db / c
+    f[at] = p
+    f[at + 1] = q
+    f[at + 2] = f[at + 2] + da * (a - p)
+    f[at + 3] = f[at + 3] + db * (b - q)
+    f[at + 4] = std.f64.fma(da, b - q, f[at + 4])
+    f[at + 5] = c
+}
+
+fn Agg.add_us(mut st: Agg, k: u64, us: i64) { match (try std.i64.checked_add(st.i[k], us)) { .Ok(x) => { st.i[k] = x }, .Err(_) => { st.too_long = true } } }
+fn Agg.bits(mut st: Agg, k: u64, lo: i64, hi: i64) {
+    if st.cnt[k] == 0 {
+        st.i[k] = lo
+        st.hi[k] = hi
+    } else {
+        match st.k {
+            .BitOr => {
+                st.i[k] = st.i[k] | lo
+                st.hi[k] = st.hi[k] | hi
+            }
+            .BitAnd => {
+                st.i[k] = st.i[k] & lo
+                st.hi[k] = st.hi[k] & hi
+            }
+            _ => {
+                st.i[k] = st.i[k] ^ lo
+                st.hi[k] = st.hi[k] ^ hi
+            }
+        }
+    }
+    st.cnt[k] += 1
+}
+
+@inline(always)
+fn best_by<T: Copy>(xs: [T], ok: [u8], g: [u32], mut to: [T], mut cnt: [i64], better: |T, T| -> bool) {
+    for i in 0..xs.len {
+        let k = g[i].to_u64()
+        let o = ok[i].to_i64()
+        let take = o != 0 && (cnt[k] == 0 || better(xs[i], to[k]))
+        to[k] = if take { xs[i] } else { to[k] }
+        cnt[k] = cnt[k] | o
+    }
+}
+/// Adds the values that are there. The caller knows that no sum gets too large.
+@overflow(wrap)
+fn add_some(xs: [i64], ok: [u8], g: [u32], mut to: [i64], mut cnt: [i64]) {
+    for i in 0..xs.len {
+        let k = g[i].to_u64()
+        let o = ok[i].to_i64()
+        to[k] = to[k] + (xs[i] & (0 - o))
+        cnt[k] = cnt[k] + o
+    }
+}
+/// The same for floats, where a sum is never -0.0, so that adding 0.0 leaves it as it is.
+fn add_some_f(xs: [f64], ok: [u8], g: [u32], mut to: [f64], mut cnt: [i64]) {
+    for i in 0..xs.len {
+        let k = g[i].to_u64()
+        to[k] = to[k] + (if ok[i] != 0 { xs[i] } else { 0.0 })
+        cnt[k] = cnt[k] + ok[i].to_i64()
+    }
+}
+/// Adds the numbers that are there to `s`, one after the other.
+fn add_ok_f(s: f64, xs: [f64], ok: [u8]) -> f64 {
+    let t = s
+    for i in 0..xs.len { t = if ok[i] != 0 { t + xs[i] } else { t } }
+    t
+}
+/// Adds one value for every row.
+@overflow(wrap)
+fn add_same(v: i64, g: [u32], n: u64, mut to: [i64], mut cnt: [i64]) {
+    if g.len == 0 {
+        to[0] = to[0] + v * n.to_i64()
+        cnt[0] = cnt[0] + n.to_i64()
+        return
+    }
+    if v == 0 { for k in g { cnt[k.to_u64()] = cnt[k.to_u64()] + 1 } } else { for k in g {
+        to[k.to_u64()] = to[k.to_u64()] + v
+        cnt[k.to_u64()] = cnt[k.to_u64()] + 1
+    } }
+}
+fn Agg.best(mut st: Agg, x: Col, g: [u32], n: u64) {
+    let max = st.k == .Max
+    let p = x.ty.phys()
+    if st.fixed() && g.len > 0 && (p == .I || p == .F) {
+        if x.konst && !x.is_ok(0) { return }
+        let one = x.konst
+        let m = st.cnt.len()
+        let gs = g[0..n]
+        // A constant, or values that are all there, as if there were a byte for each.
+        let all: Vec<u8> = if one || x.ok.len() == 0 { Vec.filled(n, 1) } else { [] }
+        let ok: [u8] = if all.len() > 0 { all } else { x.ok[0..n] }
+        let cnt = st.cnt.slice_mut(0, m)
+        if p == .I {
+            let same: Vec<i64> = if one { Vec.filled(n, x.i[0]) } else { [] }
+            let xs: [i64] = if one { same } else { x.i[0..n] }
+            let to = st.i.slice_mut(0, m)
+            if max { best_by(xs, ok, gs, mut to, mut cnt, { v, w => v > w }) } else { best_by(xs, ok, gs, mut to, mut cnt, { v, w => v < w }) }
+        } else {
+            let same: Vec<f64> = if one { Vec.filled(n, x.f[0]) } else { [] }
+            let xs: [f64] = if one { same } else { x.f[0..n] }
+            let to = st.f.slice_mut(0, m)
+            // NaN is the largest.
+            if max { best_by(xs, ok, gs, mut to, mut cnt, { v, w => v > w || v != v && w == w }) } else { best_by(xs, ok, gs, mut to, mut cnt, { v, w => v < w || w != w && v == v }) }
+        }
+        return
+    }
+    if st.fixed() && p == .I {
+        for i in 0..n {
+            if !x.is_ok(i) { continue }
+            let k = grp(g, i)
+            let v = x.i[x.at(i)]
+            if st.cnt[k] == 0 || (if max { v > st.i[k] } else { v < st.i[k] }) { st.i[k] = v }
+            st.cnt[k] = 1
+        }
+        return
+    }
+    if st.fixed() {
+        for i in 0..n {
+            if !x.is_ok(i) { continue }
+            let k = grp(g, i)
+            let v = x.f[x.at(i)]
+            if st.cnt[k] == 0 || cmp_f(v, st.f[k]) == (if max { Ordering.Greater } else { Ordering.Less }) { st.f[k] = v }
+            st.cnt[k] = 1
+        }
+        return
+    }
+    let want: Ordering = if max { .Greater } else { .Less }
+    if p == .S {
+        let heads: Vec<u64> = []
+        if x.dict && lift_worth(x) { for q in 0..x.off.len() - 1 { heads.push(head8(x.b, x.off[q].to_u64(), x.off[q + 1].to_u64())) } }
+        for i in 0..n {
+            if !x.is_ok(i) { continue }
+            let k = grp(g, i)
+            let q = if x.dict { x.codes[i].to_u64() } else { x.at(i) }
+            let h = if heads.len() > 0 { heads[q] } else { head8(x.b, x.off[q].to_u64(), x.off[q + 1].to_u64()) }
+            if st.slot[k] != 0 {
+                let best = st.i[k].to_u64()
+                if if max { h < best } else { h > best } { continue }
+                if h == best && std.bytes.cmp(x.str_at(i), Col.str_at(st.rows[0], st.slot[k].to_u64() - 1)) != want { continue }
+            }
+            Col.push_from(mut st.rows[0], x, i)
+            st.slot[k] = place(st.rows[0].n)
+            st.i[k] = h.to_i64()
+        }
+    } else { for i in 0..n {
+        if !x.is_ok(i) { continue }
+        let k = grp(g, i)
+        if st.slot[k] == 0 || cmp_val(x, i, st.rows[0], st.slot[k].to_u64() - 1) == want {
+            Col.push_from(mut st.rows[0], x, i)
+            st.slot[k] = place(st.rows[0].n)
+        }
+    } }
+    st.drop_lost()
+}
+/// Takes row `i`, which came at `s`, if none of group `k` came before it, or after.
+@inline(always)
+fn Agg.outermost(mut st: Agg, x: Col, i: u64, k: u64, s: u64, last: bool) {
+    if st.slot[k] != 0 && (if last { s <= st.seq[k] } else { s >= st.seq[k] }) { return }
+    Col.push_from(mut st.rows[0], x, i)
+    st.slot[k] = place(st.rows[0].n)
+    st.seq[k] = s
+}
+/// Drops values that lost once they outnumber the ones in use.
+fn Agg.drop_lost(mut st: Agg) {
+    if st.rows[0].n <= st.n * 2 + 1024 { return }
+    let live: Vec<u32> = []
+    for k in 0..st.slot.len() {
+        if st.slot[k] == 0 { continue }
+        live.push(st.slot[k] - 1)
+        st.slot[k] = live.len().to_u32()
+    }
+    for x in mut st.rows { x = Col.take(x, live) }
+}
+/// Keeps `x` of the row with the greatest or the least `y`, the earliest of several. `i` has a word of that `y`, of which the
+/// least wins.
+fn Agg.best_row(mut st: Agg, x: Col, y: Col, g: [u32], n: u64, seq0: u64, seqs: [i64]) {
+    let keep_null = st.a.name.ends_with("_null")
+    let want: Ordering = if st.k == .ArgMax { .Greater } else { .Less }
+    let words = y.sort_words(n, st.k == .ArgMax)
+    let same = y.ty.phys() == .I || y.ty.phys() == .F
+    // Values that go up or down are gone through from the end that wins: otherwise each row is the best so far.
+    let back = words[n - 1] < words[0]
+    for z in 0..n {
+        let i = if back { n - 1 - z } else { z }
+        let k = grp(g, i)
+        let w = words[i]
+        if st.slot[k] != 0 && w > st.i[k].to_u64() || !y.is_ok(i) || !keep_null && !x.is_ok(i) { continue }
+        let s = seq_of(seqs, seq0, i)
+        if st.slot[k] != 0 && w == st.i[k].to_u64() {
+            let o: Ordering = if same { .Equal } else { cmp_val(y, i, st.rows[1], st.slot[k].to_u64() - 1) }
+            if o != want && (o != .Equal || s > st.seq[k]) { continue }
+        }
+        Col.push_from(mut st.rows[0], x, i)
+        Col.push_from(mut st.rows[1], y, i)
+        st.slot[k] = place(st.rows[0].n)
+        st.seq[k] = s
+        st.i[k] = w.to_i64()
+    }
+    st.drop_lost()
+}
+
+/// Keeps rows whole, or each group's different ones.
+fn Agg.keep(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32], seq0: u64, seqs: [i64]) {
+    if st.most > 0 && (st.i.len() > 0 || st.gid.len() + c.n > st.room_for_best()) {
+        st.keep_best(vals, c, g, seq0, seqs)
+        return
+    }
+    let skip = st.a.name != "list" && st.a.name != "first" && st.a.name != "last" && st.a.name != "json_group_array" && st.a.name != "json_group_object" && !st.a.name.ends_with("nulls_last") && !st.a.name.ends_with("_null")
+    // Which words a dictionary's rows use takes no copy of those that are not NULL.
+    if !skip || st.by_word(vals[0].col(c), g) || !vals[0].col(c).has_nulls() {
+        st.keep_all(vals, c, g, seq0, seqs)
+        return
+    }
+    let x = vals[0].col(c)
+    let sel: Vec<u32> = []
+    for i in 0..c.n { if x.is_ok(i) { sel.push(i.to_u32()) } }
+    st.keep_some(vals, c, g, sel, seq0, seqs)
+}
+/// Keeps the rows `sel`.
+fn Agg.keep_some(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32], sel: [u32], seq0: u64, seqs: [i64]) {
+    if sel.len == 0 { return }
+    let to: Vec<u32> = if g.len > 0 { take_u(g, sel) } else { [] }
+    let at: Vec<i64> = []
+    if st.timed { for i in sel { at.push(seq_of(seqs, seq0, i.to_u64()).to_i64()) } }
+    let some = Chunk { n: sel.len, cols: [] }
+    let refs: Vec<Val> = []
+    for k in 0..vals.len() {
+        some.cols.push(vals[k].col(c).take(sel))
+        refs.push(Val { at: k })
+    }
+    st.keep_all(refs, some, to, seq0, at)
+}
+/// How many rows are kept before the worse ones go.
+fn Agg.room_for_best(st: Agg) -> u64 { st.n * st.most * 2 + 1024 }
+/// Keeps the rows that may be among the best ones of their groups. When there are too many the worse ones go, and from then on
+/// each group has a limit: `i` has the word of the last value it keeps, `seq` where that came. What is behind it is not kept.
+fn Agg.keep_best(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32], seq0: u64, seqs: [i64]) {
+    let (x, y) = (vals[0].col(c), vals[st.by].col(c))
+    let words = y.sort_words(c.n, st.a.name.ends_with("max") || st.a.name == "arg_max_n")
+    fill_i(mut st.i, st.n, -1)
+    while st.seq.len() < st.n { st.seq.push(0xFFFFFFFFFFFFFFFF) }
+    // In strips, after each of which the limits can get closer. Values that go up or down are gone through from the end that wins.
+    let back = words[c.n - 1] < words[0]
+    let done: u64 = 0
+    while done < c.n {
+        let to = if back { c.n - done } else { (done + BEST_STRIP).min_with(c.n) }
+        let from = if back { to - to.min_with(BEST_STRIP) } else { done }
+        done += to - from
+        let sel: Vec<u32> = []
+        for i in from..to {
+            let k = grp(g, i)
+            let (w, last) = (words[i], st.i[k].to_u64())
+            if w > last || w == last && seq_of(seqs, seq0, i) > st.seq[k] || !y.is_ok(i) || !x.is_ok(i) { continue }
+            sel.push(i.to_u32())
+        }
+        st.keep_some(vals, c, g, sel, seq0, seqs)
+        if st.gid.len() > st.room_for_best() { st.drop_worse() }
+    }
+}
+/// Leaves each group its best rows only, of equal ones the earliest.
+fn Agg.drop_worse(mut st: Agg) {
+    let max = st.a.name.ends_with("max") || st.a.name == "arg_max_n"
+    let m = st.gid.len()
+    let start: Vec<u32> = Vec.filled(st.n + 1, 0)
+    for k in st.gid { start[k.to_u64() + 1] += 1 }
+    for k in 0..st.n { start[k + 1] += start[k] }
+    let rows = rows_of_groups(st.gid, start, st.places)
+    let came = st.places.all()
+    let words = Col.sort_words(st.rows[st.by], m, max)
+    let same = st.a.kids[st.by].ty.phys() == .I || st.a.kids[st.by].ty.phys() == .F || st.a.kids[st.by].ty.phys() == .B
+    let stays: Vec<u8> = Vec.filled(m, 0)
+    for k in 0..st.n {
+        // A row without that value does not count.
+        let part = rows.slice(start[k].to_u64(), start[k + 1].to_u64()).filter({ p => Col.is_ok(st.rows[st.by], p.to_u64()) })
+        if part.len() <= st.most {
+            for p in part { stays[p.to_u64()] = 1 }
+            continue
+        }
+        let ws: Vec<u64> = Vec.with_capacity(part.len())
+        for p in part { ws.push(words[p.to_u64()]) }
+        nth_word(mut ws, st.most - 1)
+        let last = ws[st.most - 1]
+        let left = st.most
+        let equal: Vec<u32> = []
+        for p in part {
+            if words[p.to_u64()] == last { equal.push(p) }
+            if words[p.to_u64()] < last {
+                stays[p.to_u64()] = 1
+                left -= 1
+            }
+        }
+        // Of those the word does not tell apart, the whole value decides, then the place.
+        if !same {
+            let y = st.rows[st.by]
+            std.slice.sort_by(mut equal, { p, q => if max { cmp_val(y, q.to_u64(), y, p.to_u64()) } else { cmp_val(y, p.to_u64(), y, q.to_u64()) } })
+        }
+        for z in 0..left { stays[equal[z].to_u64()] = 1 }
+        st.i[k] = last.to_i64()
+        if same { st.seq[k] = came[equal[left - 1].to_u64()] }
+    }
+    let sel: Vec<u32> = []
+    for i in 0..m { if stays[i] != 0 { sel.push(i.to_u32()) } }
+    for k in 0..st.rows.len() { if st.a.kids[k].k != .Const { st.rows[k] = Col.take(st.rows[k], sel) } }
+    st.gid = take_u(st.gid, sel)
+    let places = Seqs {}
+    places.join(st.places, sel, false)
+    st.places = move places
+    st.count_constants()
+}
+/// Whether each word of `x` is looked up once instead of each row.
+fn Agg.by_word(st: Agg, x: Col, g: [u32]) -> bool { st.pairing && g.len == 0 && x.has_words() && lift_worth(x) }
+fn Agg.keep_all(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32], seq0: u64, seqs: [i64]) {
+    if st.heavy { return }
+    st.put_constants(vals, c)
+    if st.piles.len() > 0 {
+        Piles.add(mut st.piles[0], vals[0].col(c), c.n, g)
+        return
+    }
+    if st.pairs.len() > 0 {
+        let x = vals[0].col(c)
+        if st.pairing && st.queue.len() == 0 && st.kept() > (st.n * 4).max_with(FEW_PAIRS) { st.line_up(g.len == 0) }
+        if st.queue.len() > 0 {
+            Queue.add(mut st.queue[0], x, c.n, g)
+            return
+        }
+        let own = x.own_words(c.n)
+        let xs: [i64] = if own.len() > 0 { own } else { x.i[0..c.n] }
+        Pairs.add_all(mut st.pairs[0], xs, g)
+        return
+    }
+    if st.set.len() == 0 {
+        for k in 0..vals.len() { if st.a.kids[k].k != .Const && !st.rows[k].takes(vals[k].col(c)) {
+            st.heavy = true
+            return
+        } }
+        for k in 0..vals.len() { st.put(k, vals[k].col(c)) }
+        if g.len == 0 { for _ in 0..c.n { st.gid.push(0) } } else { for x in g { st.gid.push(x) } }
+        if st.timed { Seqs.add(mut st.places, seqs, seq0, c.n) }
+        st.count_constants()
+        return
+    }
+    // Where groups are many with few values each, those will soon be in many tables.
+    let words = if st.pairing && g.len == 0 && vals[0].col(c).has_words() { vals[0].col(c).off.len() - 1 } else { 0 }
+    if st.pairing && st.queue.len() == 0 && st.set[0].n.max_with(words) > (st.n * 4).max_with(FEW_PAIRS) { st.line_up(g.len == 0) }
+    if st.queue.len() > 0 {
+        Queue.add_texts(mut st.queue[0], vals[0].col(c), c.n, g)
+        return
+    }
+    if st.by_word(vals[0].col(c), g) {
+        // Each word is looked up once, not once a row.
+        let x = vals[0].col(c).words_used()
+        let n = x.n
+        st.add_values([Val { at: 0 }], Chunk { n, cols: [move x] }, Col { ty: t_big(), n, i: Vec.filled(n, 0) }, seq0, [], [])
+        return
+    }
+    let of = Col { ty: t_big(), n: c.n, i: Vec.with_capacity(c.n) }
+    if g.len == 0 { for _ in 0..c.n { of.i.push(0) } } else { for x in g { of.i.push(x.to_i64()) } }
+    st.add_values(vals, c, move of, seq0, seqs, [])
+}
+/// Adds rows to the different values, `of` naming their groups. `times` says how often each came, or once.
+fn Agg.add_values(mut st: Agg, vals: Vec<Val>, c: Chunk, move of: Col, seq0: u64, seqs: [i64], times: [i64]) {
+    if st.heavy { return }
+    let z: u64 = 0
+    for k in st.set_args() {
+        z += 1
+        if st.set[0].keys[z].takes(vals[k].col(c)) { continue }
+        // Most of them may be there already, so they are tried in halves.
+        if c.n < 2 {
+            st.heavy = true
+            return
+        }
+        let refs: Vec<Val> = []
+        for i in 0..vals.len() { refs.push(Val { at: i }) }
+        for (a, b) in [(0u64, c.n / 2), (c.n / 2, c.n)] {
+            let half = Chunk { n: b - a, cols: [] }
+            for v in vals { half.cols.push(v.col(c).slice(a, b)) }
+            st.add_values(refs, half, of.slice(a, b), seq0 + a, if seqs.len > 0 { seqs[a..b] } else { seqs }, if times.len > 0 { times[a..b] } else { times })
+        }
+        return
+    }
+    let keys: Vec<Val> = []
+    keys.push(Val { own: [move of] })
+    for k in st.set_args() { keys.push(vals[k].clone()) }
+    let ids: Vec<u32> = []
+    let before = st.set[0].n
+    if st.timed && seqs.len > 0 { Groups.assign_at(mut st.set[0], keys, c, seqs, mut ids) } else { Groups.assign(mut st.set[0], keys, c, seq0, mut ids) }
+    let n = st.set[0].n
+    let own = own_args(st.a)
+    if own < vals.len() && n > before {
+        let new = firsts(ids, before, n)
+        for k in own..vals.len() { st.put(k, vals[k].col(c).take(new)) }
+    }
+    if !st.counted { return }
+    fill_i(mut st.cnt, n, 0)
+    if st.distinct { for j in before..n { st.cnt[j] = 1 } } else if times.len > 0 { for i in 0..c.n { st.cnt[ids[i].to_u64()] += times[i] } } else { for k in ids { st.cnt[k.to_u64()] += 1 } }
+}
+fn Agg.count_constants(mut st: Agg) { for k in 0..st.rows.len() { if st.a.kids[k].k == .Const || st.rows[k].konst { st.rows[k].n = st.gid.len().max_with(1) } } }
+/// Turns the table of different values into plain rows.
+fn Agg.list_values(mut st: Agg) {
+    let .Some(s) = st.set.try_pop() else { return }
+    for x in s.keys[0].i { st.gid.push(x.to_u32()) }
+    let at: u64 = 1
+    for k in st.set_args() {
+        st.rows[k] = std.mem.replace(mut s.keys[at], Col { ty: t_null() })
+        at += 1
+    }
+    if st.counted || !st.timed { st.seq = move s.first } else { for x in s.first { Seqs.push(mut st.places, x) } }
+    st.count_constants()
+}
+
+/// How many rows are gone through before the limits of `max(x, n)` get closer.
+const BEST_STRIP: u64 = 2048
+/// So many values go from one table of them to another without asking whether the query was told to stop.
+const SET_STEP: u64 = 65536
+/// Folds groups `js` of another state in: `js[k]` goes to group `m[k]`, which `to` has by the group's number too. `rows` are
+/// the kept rows of these groups, or all of them if `whole`.
+pub fn Agg.merge(mut st: Agg, o: Agg, js: [u32], m: [u32], rows: [u32], whole: bool, to: [u32], env: Env) {
+    st.over = st.over | o.over
+    st.too_long = st.too_long || o.too_long
+    st.heavy = st.heavy || o.heavy
+    if st.heavy { return }
+    if st.piles.len() > 0 {
+        if o.rows.len() > 1 && o.rows[1].n > 0 && st.rows[1].n == 0 { st.rows[1] = o.rows[1].clone() }
+        for z in 0..js.len { Piles.join(mut st.piles[0], o.piles[0], js[z].to_u64(), m[z].to_u64()) }
+        return
+    }
+    if o.known.len() > 0 {
+        fill_i(mut st.known, st.n, 0)
+        for z in 0..js.len { st.known[m[z].to_u64()] += o.known[js[z].to_u64()] }
+    }
+    if st.keeps_rows() {
+        let n = if whole { o.kept() } else { rows.len }
+        if n == 0 { return }
+        if st.pairs.len() > 0 {
+            let last: u64 = 0
+            Pairs.expect(mut st.pairs[0], st.pairs[0].xs.len().max_with(n))
+            for i in 0..n {
+                if i % SET_STEP == 0 && env.quits(mut last) { return }
+                let j = if whole { i } else { rows[i].to_u64() }
+                Pairs.add(mut st.pairs[0], o.pairs[0].xs[j], to[o.pairs[0].gs[j].to_u64()])
+            }
+            return
+        }
+        if env.room > 0 && env.disk == 0 {
+            // All of a group's texts and what is made of them are there at once. Without a disk it is known here whether they can be,
+            // and copying them first would take more memory than there may be.
+            let bytes: u64 = 0
+            for k in 0..o.rows.len() { bytes += st.rows[k].b.len() + o.rows[k].b.len() * n / o.kept().max_with(1) }
+            if bytes > 16777216 && bytes * 2 > env.room / 8 * 7 {
+                flag_put(env.flag, OVERFULL)
+                return
+            }
+        }
+        let c = Chunk { n, cols: [] }
+        let args = if st.set.len() > 0 { st.set_args() } else { [] }
+        for k in 0..o.rows.len() {
+            // Values that are kept once are in the table.
+            if (try args.index_of(k)).ok() is .Some(z) { c.cols.push(if whole { o.set[0].keys[z + 1].clone() } else { o.set[0].keys[z + 1].take(rows) }) } else { c.cols.push(if whole || st.a.kids[k].k == .Const { o.rows[k].clone() } else { o.rows[k].take(rows) }) }
+        }
+        let vals: Vec<Val> = []
+        for k in 0..c.cols.len() { vals.push(Val { at: k }) }
+        st.put_constants(vals, c)
+        if st.set.len() > 0 {
+            let s = o.set[0]
+            let of = Col { ty: t_big(), n, i: Vec.with_capacity(n) }
+            let seqs: Vec<i64> = []
+            let times: Vec<i64> = []
+            for i in 0..n {
+                let j = if whole { i } else { rows[i].to_u64() }
+                of.i.push(to[s.keys[0].i[j].to_u64()].to_i64())
+                if st.timed { seqs.push(s.first[j].to_i64()) }
+                if st.counted { times.push(o.cnt[j]) }
+            }
+            if n <= SET_STEP || env.flag == 0 {
+                st.add_values(vals, c, move of, 0, seqs, times)
+                return
+            }
+            // In pieces, between which it stops when the query is told to. Whoever finishes the groups asks again.
+            st.set[0].flag = env.flag
+            let last: u64 = 0
+            for z in 0..up_to(n, SET_STEP) {
+                if env.quits(mut last) { return }
+                let a = z * SET_STEP
+                let b = (a + SET_STEP).min_with(n)
+                let d = Chunk { n: b - a, cols: [] }
+                for x in c.cols { d.cols.push(x.slice(a, b)) }
+                st.add_values(vals, d, of.slice(a, b), a, seqs[a.min_with(seqs.len())..b.min_with(seqs.len())], times[a.min_with(times.len())..b.min_with(times.len())])
+            }
+            return
+        }
+        for k in 0..c.cols.len() { if st.a.kids[k].k != .Const && !st.rows[k].takes(c.cols[k]) {
+            st.heavy = true
+            return
+        } }
+        // Whoever finishes the groups asks again.
+        if env.flag != 0 && flag_up(env.flag, false) { return }
+        for k in 0..c.cols.len() {
+            // The first values are taken over instead of being copied once more.
+            if st.a.kids[k].k != .Const && st.rows[k].n == 0 && !c.cols[k].konst && !c.cols[k].dict { st.rows[k] = std.mem.replace(mut c.cols[k], Col.new(t_null())) } else { st.put(k, c.cols[k]) }
+        }
+        for i in 0..n {
+            let j = if whole { i } else { rows[i].to_u64() }
+            st.gid.push(to[o.gid[j].to_u64()])
+        }
+        if st.timed { Seqs.join(mut st.places, o.places, rows, whole) }
+        st.count_constants()
+        return
+    }
+    if st.k == .Sum || st.k == .Avg || st.k == .AvgT {
+        st.bound += o.bound
+        if o.wide || st.bound > 9.0e18 { st.widen() }
+    }
+    for z0 in 0..js.len {
+        let j = js[z0].to_u64()
+        let k = m[z0].to_u64()
+        match st.k {
+            .CountStar | .Count | .CountIf => { st.cnt[k] += o.cnt[j] }
+            .Sum | .Avg | .AvgT => {
+                st.cnt[k] += o.cnt[j]
+                if st.k == .AvgT { st.f[k] += o.f[j] }
+                if st.wide { st.add_wide(k, if o.wide { I128 { lo: o.i[j].to_u64(), hi: o.hi[j] } } else { I128.of(o.i[j]) }) } else { st.i[k] += o.i[j] }
+            }
+            .SumF | .AvgF => {
+                st.cnt[k] += o.cnt[j]
+                st.f[k] += o.f[j]
+            }
+            .SumIv | .AvgIv => {
+                st.cnt[k] += o.cnt[j]
+                st.add_us(k, o.i[j])
+                st.hi[k] += o.hi[j]
+                st.f[k] += o.f[j]
+            }
+            .Min | .Max => {
+                let max = st.k == .Max
+                if st.fixed() {
+                    if o.cnt[j] == 0 { continue }
+                    if o.i.len() > 0 {
+                        if st.cnt[k] == 0 || (if max { o.i[j] > st.i[k] } else { o.i[j] < st.i[k] }) { st.i[k] = o.i[j] }
+                    } else if st.cnt[k] == 0 || cmp_f(o.f[j], st.f[k]) == (if max { Ordering.Greater } else { Ordering.Less }) { st.f[k] = o.f[j] }
+                    st.cnt[k] = 1
+                } else if o.slot[j] != 0 {
+                    let r = o.slot[j].to_u64() - 1
+                    let texts = o.i.len() > 0
+                    let better = if st.slot[k] == 0 { true } else if texts && o.i[j] != st.i[k] { (o.i[j].to_u64() > st.i[k].to_u64()) == max } else {
+                        cmp_val(o.rows[0], r, st.rows[0], st.slot[k].to_u64() - 1) == (if max { Ordering.Greater } else { Ordering.Less })
+                    }
+                    if better {
+                        Col.push_from(mut st.rows[0], o.rows[0], r)
+                        st.slot[k] = place(st.rows[0].n)
+                        if texts { st.i[k] = o.i[j] }
+                    }
+                }
+            }
+            .First | .Last | .ArgMin | .ArgMax => {
+                if o.slot[j] == 0 { continue }
+                let r = o.slot[j].to_u64() - 1
+                let take = st.slot[k] == 0
+                if !take {
+                    let q = st.slot[k].to_u64() - 1
+                    let early = o.seq[j] < st.seq[k]
+                    take = match st.k {
+                        .First => early,
+                        .Last => !early,
+                        _ => {
+                            let w = cmp_val(o.rows[1], r, st.rows[1], q)
+                            w == (if st.k == .ArgMax { Ordering.Greater } else { Ordering.Less }) || (w == .Equal && early)
+                        }
+                    }
+                }
+                if take {
+                    for z in 0..o.rows.len() { Col.push_from(mut st.rows[z], o.rows[z], r) }
+                    st.slot[k] = place(st.rows[0].n)
+                    st.seq[k] = o.seq[j]
+                    if o.i.len() > 0 { st.i[k] = o.i[j] }
+                }
+            }
+            .Var => {
+                if o.cnt[j] == 0 { continue }
+                let a = st.cnt[k].to_f64()
+                let b = o.cnt[j].to_f64()
+                let d = o.f[j] - st.f[k]
+                // In DuckDB's steps, which the last digits go by.
+                st.f2[k] = if a == 0.0 { o.f2[j] } else { o.f2[j] + st.f2[k] + d * d * b * a / (a + b) }
+                st.f[k] = if a == 0.0 { o.f[j] } else { std.f64.fma(d, b / (a + b), st.f[k]) }
+                st.cnt[k] += o.cnt[j]
+            }
+            .SumK => {
+                st.cnt[k] += o.cnt[j]
+                st.f2[k] += lost_by(st.f[k], o.f[j])
+                st.f[k] += o.f[j]
+                st.f2[k] += o.f2[j]
+            }
+            .Moments => {
+                if o.cnt[j] == 0 { continue }
+                let a = st.cnt[k].to_f64()
+                let b = o.cnt[j].to_f64()
+                let n = a + b
+                // Taken as it is: a mean that went through a division is not quite that of equal values any more, and then they vary.
+                if a == 0.0 {
+                    st.cnt[k] = o.cnt[j]
+                    st.f[k] = o.f[j]
+                    st.f2[k] = o.f2[j]
+                    st.f3[k] = o.f3[j]
+                    st.f4[k] = o.f4[j]
+                    continue
+                }
+                let d = (o.f[j] - st.f[k]) / n
+                let (a2, a3, b2, b3) = (st.f2[k], st.f3[k], o.f2[j], o.f3[j])
+                st.f4[k] += o.f4[j] + d * d * d * d * a * b * (a * a - a * b + b * b) * n + 6.0 * d * d * (a * a * b2 + b * b * a2) + 4.0 * d * (a * b3 - b * a3)
+                st.f3[k] += b3 + d * d * d * a * b * (a - b) * n + 3.0 * d * (a * b2 - b * a2)
+                st.f2[k] += b2 + d * d * a * b * n
+                st.f[k] += d * b
+                st.cnt[k] += o.cnt[j]
+            }
+            .Bins => {
+                if o.rows.len() == 0 { continue }
+                let w = o.rows[0].n + 1
+                if st.rows.len() == 0 {
+                    st.rows.push(o.rows[0].clone())
+                    fill_i(mut st.i, st.n * w, 0)
+                }
+                for b in 0..w { st.i[k * w + b] += o.i[j * w + b] }
+            }
+            .Product => {
+                st.cnt[k] += o.cnt[j]
+                st.f[k] = st.f[k] * o.f[j]
+            }
+            .BitOr | .BitAnd | .BitXor => { if o.cnt[j] > 0 { st.bits(k, o.i[j], o.hi[j]) } }
+            .Bits => { if o.bufs[j].len() > 0 { if (try mix_bits(mut st.bufs[k], o.bufs[j], st.a.name)) is .Err(_) { st.odd = true } } }
+            .Regr => {
+                if st.a.name.starts_with("regr_avg") {
+                    if o.cnt[j] == 0 { continue }
+                    st.cnt[k] += o.cnt[j]
+                    st.f[k] += o.f[j]
+                    st.f2[k] += o.f2[j]
+                    continue
+                }
+                let (z, v) = (k * TWO, j * TWO)
+                let a = st.f[z + 5]
+                let b = o.f[v + 5]
+                if b == 0.0 { continue }
+                let dx = o.f[v] - st.f[z]
+                let dy = o.f[v + 1] - st.f[z + 1]
+                if a == 0.0 { for m in 0..TWO { st.f[z + m] = o.f[v + m] } } else {
+                    st.f[z + 2] = o.f[v + 2] + st.f[z + 2] + dx * dx * b * a / (a + b)
+                    st.f[z + 3] = o.f[v + 3] + st.f[z + 3] + dy * dy * b * a / (a + b)
+                    st.f[z + 4] = o.f[v + 4] + st.f[z + 4] + dx * dy * b * a / (a + b)
+                    // A mean that both have stays exactly that, so that equal values do not vary.
+                    if dx != 0.0 { st.f[z] = std.f64.fma(b, o.f[v], a * st.f[z]) / (a + b) }
+                    if dy != 0.0 { st.f[z + 1] = std.f64.fma(b, o.f[v + 1], a * st.f[z + 1]) / (a + b) }
+                    st.f[z + 5] = a + b
+                }
+            }
+            .Rows | .Nothing => {}
+        }
+    }
+}
+
+/// One value per group.
+pub fn Agg.finish(mut st: Agg, n: u64, env: Env) -> Col fails { Err } {
+    st.grow(n)
+    let ty = st.a.ty.clone()
+    let r = Col.new(ty)
+    if st.piles.len() > 0 { return st.finish_piles(n)? }
+    if st.heavy || st.a.name == "string_agg" && st.rows[0].b.len() + (if st.rows.len() < 2 { 0 } else if st.rows[1].konst { st.rows[1].b.len() * st.kept() } else { st.rows[1].b.len() }) > 0xFFFFFFFF { fail Err { kind: "Out of Range", msg: "${st.a.name} keeps more than 4 GB of text in one group" } }
+    if st.keeps_rows() {
+        let all = quantile_bits(st.finish_rows(n, env)?, st.a)
+        text_held(all)?
+        return all
+    }
+    let exact = st.a.name == "decimal_average"
+    if st.over < 0 { fail if exact { out_of("decimal_average: intermediate sum overflowed HUGEINT range") } else { out_of_range("HUGEINT addition") } }
+    if st.odd { fail uneven_bits(st.a.name) }
+    for k in 0..n {
+        match st.k {
+            .CountStar | .Count => { r.push_i(st.cnt[k]) }
+            .CountIf => { r.push_big(I128.of(st.cnt[k])) }
+            .Sum => {
+                if st.cnt[k] == 0 { r.push_null() } else {
+                    let v = if st.wide { I128 { lo: st.i[k].to_u64(), hi: st.hi[k] } } else { I128.of(st.i[k]) }
+                    if ty.k == .Dec && !big_fits(v, ty) { fail out_of_range("DECIMAL addition") }
+                    r.push_big(v)
+                }
+            }
+            .Avg => {
+                if st.cnt[k] == 0 { r.push_null() } else {
+                    let v = if st.wide { I128 { lo: st.i[k].to_u64(), hi: st.hi[k] } } else { I128.of(st.i[k]) }
+                    if exact {
+                        r.push_big(div_even(v, I128.of(st.cnt[k])))
+                        continue
+                    }
+                    let t = st.a.kids[0].ty
+                    let s = if t.k == .Dec { t.s.to_u64() } else { 0 }
+                    r.push_f(if st.a.idx == TWO_STEPS { dec_f(v, s) / st.cnt[k].to_f64() } else { mean_of(v, st.cnt[k], s, mean_bits(t, env.long)) })
+                }
+            }
+            .AvgT => {
+                if st.cnt[k] == 0 || st.f[k].is_nan() { r.push_null() } else if st.f[k] != 0.0 { r.push_i(if st.f[k] > 0.0 { INF_US } else { 0 - INF_US }) } else {
+                    let v = if st.wide { I128 { lo: st.i[k].to_u64(), hi: st.hi[k] } } else { I128.of(st.i[k]) }
+                    // Up when more than half is left over, and never down.
+                    let (q, rest) = v.divrem(I128.of(st.cnt[k]))
+                    let us = q.lo.to_i64() + (if rest.lo.to_i64() * 2 > st.cnt[k] { 1 } else { 0 })
+                    r.push_i(if r.ty.k == .TimeTz { zoned_time(us, 0) } else { us })
+                }
+            }
+            .SumF => { if st.cnt[k] == 0 { r.push_null() } else { r.push_f(st.f[k]) } }
+            .AvgF => { if st.cnt[k] == 0 { r.push_null() } else { r.push_f(st.f[k] / st.cnt[k].to_f64()) } }
+            .SumIv => { if st.cnt[k] == 0 { r.push_null() } else { r.push_iv(Iv { mo: st.hi[k].to_i32(), d: st.f[k].to_i32(), us: st.i[k] }) } }
+            .AvgIv => {
+                if st.too_long { fail Err { kind: "Out of Range", msg: "Overflow in addition of INT64" } }
+                if st.cnt[k] == 0 { r.push_null() } else {
+                    let m = st.cnt[k]
+                    // DuckDB divides months, days and the rest each by themselves, and what is left of the last is added to it as it is.
+                    let (days, more) = (st.f[k].to_i64(), st.hi[k] % m * 30)
+                    let rest = days % m + more % m
+                    let us = ((try I128.of(rest).mul(I128.of(DAY_US))).ok() ?? I128.of(0)).divrem(I128.of(m)).0.lo.to_i64()
+                    r.push_iv(Iv { mo: (st.hi[k] / m).to_i32(), d: (days / m + more / m).to_i32(), us: us + st.i[k] / m + st.i[k] % m })
+                }
+            }
+            .Min | .Max => {
+                if st.fixed() { if st.cnt[k] == 0 { r.push_null() } else if st.a.kids[0].ty.phys() == .F { r.push_f(st.f[k]) } else if ty.phys() == .B { r.push_b(st.i[k] != 0) } else { r.push_i(st.i[k]) } } else if st.slot[k] == 0 { r.push_null() } else { r.push_from(st.rows[0], st.slot[k].to_u64() - 1) }
+            }
+            .First | .Last | .ArgMin | .ArgMax => { if st.slot[k] == 0 { r.push_null() } else { r.push_from(st.rows[0], st.slot[k].to_u64() - 1) } }
+            .Var => {
+                let m = st.cnt[k]
+                let samp = st.a.name.ends_with("samp")
+                // One value alone does not vary, whatever it is.
+                if m == 0 || (samp && m == 1) { r.push_null() } else if m == 1 && st.a.name.ends_with("pop") { r.push_f(0.0) } else {
+                    let v = st.f2[k] / (if samp { m - 1 } else { m }).to_f64()
+                    r.push_f(if st.a.name == "sem" { v.sqrt() / m.to_f64().sqrt() } else if st.a.name.starts_with("stddev") { v.sqrt() } else { v })
+                }
+            }
+            .Product => { if st.cnt[k] == 0 { r.push_null() } else { r.push_f(st.f[k]) } }
+            .BitOr | .BitAnd | .BitXor => { if st.cnt[k] == 0 { r.push_null() } else {
+                let v = I128 { lo: st.i[k].to_u64(), hi: st.hi[k] }
+                r.push_big(if r.ty.k == .UHuge { flipped(v) } else { v })
+            } }
+            .Bits => { if st.bufs[k].len() == 0 { r.push_null() } else { r.push_s(st.bufs[k]) } }
+            .Regr => { st.push_regr(mut r, k) }
+            .SumK => { if st.cnt[k] == 0 { r.push_null() } else {
+                let v = if st.f[k].is_infinite() { st.f[k] } else { st.f[k] + st.f2[k] }
+                r.push_f(if st.a.name == "favg" { v / st.cnt[k].to_f64() } else { v })
+            } }
+            .Moments => { st.push_moment(mut r, k)? }
+            .Bins => {
+                let w = if st.rows.len() > 0 { st.rows[0].n + 1 } else { 0 }
+                if st.i[k * w..(k + 1) * w].all({ x => x == 0 }) { r.push_null() } else { push_counts(mut r, st.a.kids[0].ty, st.rows[0], st.i[k * w..(k + 1) * w])? }
+            }
+            .Rows | .Nothing => {}
+        }
+    }
+    r
+}
+
+fn Agg.push_moment(st: Agg, mut r: Col, k: u64) fails { Err } {
+    let n = st.cnt[k].to_f64()
+    let (m2, m3, m4) = (st.f2[k], st.f3[k], st.f4[k])
+    let skew = st.a.name == "skewness"
+    if n <= (if skew { 2.0 } else if st.a.name == "kurtosis" { 3.0 } else { 1.0 }) || m2 == 0.0 {
+        r.push_null()
+        return
+    }
+    // Divided one after the other, since powers of far numbers have no room in a float.
+    let k4 = n * (m4 / m2) / m2
+    let v = if skew { (n * (n - 1.0)).sqrt() / (n - 2.0) * (n.sqrt() * (m3 / m2) / m2.sqrt()) } else if st.a.name == "kurtosis" { (n - 1.0) * ((n + 1.0) * k4 - 3.0 * (n - 1.0)) / ((n - 2.0) * (n - 3.0)) } else { k4 - 3.0 }
+    if !v.is_finite() { fail Err { kind: "Out of Range", msg: "${if skew { "SKEW" } else { "Kurtosis" }} is out of range!" } }
+    r.push_f(v)
+}
+fn Agg.push_regr(st: Agg, mut r: Col, k: u64) {
+    if st.a.name.starts_with("regr_avg") {
+        if st.cnt[k] == 0 { r.push_null() } else { r.push_f(if st.a.name == "regr_avgx" { st.f[k] } else { st.f2[k] } / st.cnt[k].to_f64()) }
+        return
+    }
+    let at = k * TWO
+    let m = st.f[at + 5]
+    let sxx = if m == 1.0 { 0.0 } else { st.f[at + 2] }
+    let syy = if m == 1.0 { 0.0 } else { st.f[at + 3] }
+    let sxy = st.f[at + 4]
+    if st.a.name == "regr_count" {
+        r.push_i(m.to_i64())
+        return
+    }
+    let none = m == 0.0
+    let v: f64 = 0.0
+    match st.a.name {
+        // Divided by the count and multiplied again, as DuckDB does.
+        "regr_sxx" => { v = sxx / m * m }
+        "regr_syy" => { v = syy / m * m }
+        "regr_sxy" => { v = sxy / m * m }
+        "regr_slope" => { v = sxy / m / (sxx / m) }
+        "regr_intercept" => {
+            none = none || sxx == 0.0
+            v = st.f[at + 1] - sxy / sxx * st.f[at]
+            none = none || v.is_nan()
+        }
+        "regr_r2" => {
+            none = none || sxx == 0.0
+            let c = sxy / m / ((sxx / m).sqrt() * (syy / m).sqrt())
+            v = if syy == 0.0 { 1.0 } else { c * c }
+        }
+        "corr" => {
+            let d = (sxx / m).sqrt() * (syy / m).sqrt()
+            v = if d == 0.0 { std.f64.NAN } else { sxy / m / d }
+        }
+        "covar_pop" => { v = sxy / m }
+        _ => {
+            none = none || m < 2.0
+            v = sxy / (m - 1.0)
+        }
+    }
+    if none { r.push_null() } else { r.push_f(v) }
+}
+
+fn Agg.finish_rows(mut st: Agg, n: u64, env: Env) -> Col fails { Err } {
+    let ty = st.a.ty.clone()
+    let name = st.a.name.clone()
+    if name == "count" || name == "approx_count_distinct" {
+        if st.known.len() > 0 {
+            fill_i(mut st.known, n, 0)
+            return Col { ty, n, i: std.mem.take(mut st.known) }
+        }
+        let cs: Vec<i64> = Vec.filled(n, 0)
+        for r in 0..st.kept() { cs[st.kept_by(r).to_u64()] += 1 }
+        return Col { ty, n, i: cs }
+    }
+    st.list_values()
+    env.check(0)?
+    let m = st.gid.len()
+    // Group the rows, keeping input order inside each group.
+    let start: Vec<u32> = Vec.filled(n + 1, 0)
+    for g in st.gid { start[g.to_u64() + 1] += 1 }
+    for k in 0..n { start[k + 1] += start[k] }
+    let own = own_args(st.a)
+    let sorts = if st.timed { agg_sorts(st.a) } else { 0 }
+    let seq = std.mem.take(mut st.seq)
+    env.check(0)?
+    let rows = rows_of_groups(st.gid, start, st.places)
+    if sorts > 0 { sort_within(mut rows, start, st.rows[own..own + sorts], st.a.x[0].order, env)? }
+    if sorts > 0 && by_count(st.a) {
+        // Now that the rows are in order, their number is their place.
+        let plain = st.a.clone()
+        plain.kids.truncate(own)
+        plain.x[0].order = []
+        let two = Agg.new(plain)
+        two.grow(n)
+        let c = Chunk { n: m, cols: [] }
+        let vals: Vec<Val> = []
+        for k in 0..own {
+            c.cols.push(st.rows[k].take(rows))
+            vals.push(Val { at: k })
+        }
+        two.update(vals, c, take_u(st.gid, rows), 0)?
+        return two.finish(n, env)?
+    }
+    if st.distinct && st.k != .Rows {
+        // DISTINCT over an ordinary aggregate: feed it the rows that survived.
+        let plain = st.a.clone()
+        plain.distinct = false
+        let two = Agg.new(plain)
+        two.grow(n)
+        let c = Chunk { n: m, cols: std.mem.take(mut st.rows) }
+        let vals: Vec<Val> = []
+        for k in 0..c.cols.len() { vals.push(Val { at: k }) }
+        two.update(vals, c, st.gid, 0)?
+        return two.finish(n, env)?
+    }
+    env.check(0)?
+    let r = Col.new(ty)
+    let x = st.rows[0]
+    // Numbers that sort the way the values do.
+    let words: Vec<u64> = if name.starts_with("quantile") && exact_key(x) { prefixes(x, false, false) } else { [] }
+    if name == "list" {
+        r.kids[0] = x.take(rows)
+        for k in 0..n {
+            r.off.push(start[k + 1])
+            r.mark(start[k + 1] > start[k])
+        }
+        return r
+    }
+    if name == "string_agg" && st.rows[1].konst { return join_texts(ty, x, st.rows[1].str_at(0), rows, start, env)? }
+    let last: u64 = 0
+    for k in 0..n {
+        if k % 16 == 0 { env.hear(mut last)? }
+        let a = start[k].to_u64()
+        let b = start[k + 1].to_u64()
+        if a == b {
+            if name == "entropy" { r.push_f(0.0) } else { r.push_null() }
+            continue
+        }
+        let part = rows.slice(a, b)
+        match name {
+            "first" | "any_value" => { r.push_from(x, part[0].to_u64()) }
+            "last" => { r.push_from(x, part[part.len() - 1].to_u64()) }
+            "arg_max" | "arg_min" | "arg_max_null" | "arg_min_null" => {
+                let y = st.rows[1]
+                let want: Ordering = if name.starts_with("arg_max") { .Greater } else { .Less }
+                let best: i64 = -1
+                for p in part {
+                    if !y.is_ok(p.to_u64()) || !x.is_ok(p.to_u64()) && !name.ends_with("_null") { continue }
+                    if best < 0 || cmp_val(y, p.to_u64(), y, best.to_u64()) == want { best = p.to_i64() }
+                }
+                if best < 0 { r.push_null() } else { r.push_from(x, best.to_u64()) }
+            }
+            "string_agg" => {
+                for j in 0..part.len() {
+                    if j > 0 { r.b.push_bytes(st.rows[1].str_at(part[j].to_u64())) }
+                    r.b.push_bytes(x.str_at(part[j].to_u64()))
+                }
+                r.end_s()
+            }
+            "json_group_array" => {
+                r.b.push('[')
+                for j in 0..part.len() {
+                    if j % 65536 == 65535 { env.hear(mut last)? }
+                    if j > 0 { r.b.push(',') }
+                    push_json(mut r.b, x, part[j].to_u64(), env)
+                }
+                r.b.push(']')
+                r.end_s()
+            }
+            "json_group_object" => {
+                r.b.push('{')
+                for j in 0..part.len() {
+                    if j % 65536 == 65535 { env.hear(mut last)? }
+                    if j > 0 { r.b.push(',') }
+                    let t: Vec<u8> = []
+                    if !x.is_ok(part[j].to_u64()) { fail bad_input("json_group_object key cannot be NULL") }
+                    push_val(mut t, x, part[j].to_u64(), env)
+                    json_quote(mut r.b, t)
+                    r.b.push(':')
+                    push_json(mut r.b, st.rows[1], part[j].to_u64(), env)
+                }
+                r.b.push('}')
+                r.end_s()
+            }
+            "arg_max_n" | "arg_min_n" | "arg_max_nulls_last" | "arg_min_nulls_last" => {
+                let y = st.rows[1]
+                let last = name.ends_with("last")
+                let ix = part.clone()
+                if !last { ix.retain({ p => x.is_ok(p.to_u64()) && y.is_ok(p.to_u64()) }) }
+                let ear = hearing(env.flag, ix.len())
+                std.slice.sort_by(mut ix, { p, q => if ear.over() { cmp_i(p.to_i64(), q.to_i64()) } else { cmp_sort(y, p.to_u64(), y, q.to_u64(), name.starts_with("arg_max"), false) } })
+                ear.end(env)?
+                if own == 2 {
+                    r.push_from(x, ix[0].to_u64())
+                    continue
+                }
+                if ix.len() == 0 {
+                    r.push_null()
+                    continue
+                }
+                // The first row that counts says how many.
+                let from: u32 = 0xFFFFFFFF
+                for p in part { if last || x.is_ok(p.to_u64()) && y.is_ok(p.to_u64()) {
+                    from = p
+                    break
+                } }
+                let lim = how_many(st.rows[2], from.to_u64(), "arg_min/arg_max")?
+                for j in 0..ix.len().min_with(lim) { Col.push_from(mut r.kids[0], x, ix[j].to_u64()) }
+                r.end_list()
+            }
+            "lttb" => {
+                let y = st.rows[1]
+                let some = part.clone()
+                some.retain({ p => x.is_ok(p.to_u64()) && y.is_ok(p.to_u64()) })
+                if some.len() == 0 {
+                    r.push_null()
+                    continue
+                }
+                for p in few_points(x, y, some, st.rows[2].i[0].to_u64()) {
+                    Col.push_from(mut r.kids[0].kids[0], x, p.to_u64())
+                    Col.push_from(mut r.kids[0].kids[1], y, p.to_u64())
+                    Col.end_struct(mut r.kids[0])
+                }
+                r.end_list()
+            }
+            "entropy" => {
+                let sum: f64 = 0.0
+                let all: i64 = 0
+                for p in by_value(x, part, env)? {
+                    let c = st.cnt[p.to_u64()]
+                    all += c
+                    sum += c.to_f64() * std.f64.log2(c.to_f64())
+                }
+                r.push_f(if all == 0 { 0.0 } else { std.f64.log2(all.to_f64()) - sum / all.to_f64() })
+            }
+            "approx_top_k" => {
+                let lim = st.rows[1].i[st.rows[1].at(part[0].to_u64())]
+                if lim <= 0 { fail bad_input("Invalid input for approx_top_k: k value must be > 0") }
+                let ix = part.clone()
+                std.slice.sort_by(mut ix, { p, q => if st.cnt[p.to_u64()] > st.cnt[q.to_u64()] || (st.cnt[p.to_u64()] == st.cnt[q.to_u64()] && seq[p.to_u64()] < seq[q.to_u64()]) { .Less } else { .Greater } })
+                for j in 0..ix.len().min_with(lim.to_u64()) { Col.push_from(mut r.kids[0], x, ix[j].to_u64()) }
+                r.end_list()
+            }
+            "mad" => {
+                let ix = part.clone()
+                ix.retain({ p => x.is_ok(p.to_u64()) })
+                if ix.len() == 0 {
+                    r.push_null()
+                    continue
+                }
+                sort_values(mut ix, x, env)?
+                let mid = Col.new(x.ty)
+                push_quantile(mut mid, x, ix, 0.5, true)?
+                let far = Col.new(if x.ty.k == .Float || x.ty.k == .Dec { x.ty.clone() } else { t_big() })
+                for p in ix {
+                    if x.ty.phys() != .F {
+                        let d = x.big(p.to_u64()).sub(mid.big(0)).abs()
+                        if far.ty.k != .Dec && !d.fits_i64() { fail far_iv("timestamp subtraction") }
+                        far.push_big(d)
+                        continue
+                    }
+                    let d = (x.f[x.at(p.to_u64())] - mid.f[0]).abs()
+                    // Of a FLOAT, how far it is from the middle is one too.
+                    far.push_f(if x.ty.p == 32 { d.to_f32().to_f64() } else { d })
+                }
+                let fx = identity32(far.n)
+                sort_values(mut fx, far, env)?
+                let got = Col.new(far.ty)
+                push_quantile(mut got, far, fx, 0.5, true)?
+                if ty.k == .Interval { r.push_iv(split_days(got.i[0])) } else { r.push_from(got, 0) }
+            }
+            "histogram_exact" | "histogram" if own > 1 => {
+                let bins = bins_of(st.rows[1], part[0].to_u64())?
+                let counts: Vec<i64> = Vec.filled(bins.n + 1, 0)
+                for p in part { if x.is_ok(p.to_u64()) { counts[bin_at(bins, x, p.to_u64(), name == "histogram_exact")] += 1 } }
+                push_counts(mut r, x.ty, bins, counts)?
+            }
+            "mode" => {
+                // The one that comes most often, then the one that comes first.
+                let best = part[0].to_u64()
+                for p0 in part {
+                    let p = p0.to_u64()
+                    if st.cnt[p] > st.cnt[best] || (st.cnt[p] == st.cnt[best] && seq[p] < seq[best]) { best = p }
+                }
+                r.push_from(x, best)
+            }
+            "kept_histogram" => {
+                let ix = part.clone()
+                std.slice.sort_unstable_by(mut ix, { p, q => cmp_raw(x, p.to_u64(), x, q.to_u64(), true) })
+                let from: u64 = 0
+                while from < ix.len() {
+                    let to = from + 1
+                    // With DISTINCT DuckDB also takes neighbours for one that are as long, a day and 24 hours.
+                    while to < ix.len() && (cmp_raw(x, ix[from].to_u64(), x, ix[to].to_u64(), true) == .Equal || st.a.distinct && same_val(x, ix[to - 1].to_u64(), x, ix[to].to_u64())) { to += 1 }
+                    Col.push_from(mut r.kids[0].kids[0], x, ix[from].to_u64())
+                    Col.push_i(mut r.kids[0].kids[1], if st.a.distinct { 1 } else { (to - from).to_i64() })
+                    Col.end_struct(mut r.kids[0])
+                    from = to
+                }
+                r.end_list()
+            }
+            "histogram" => {
+                for p in by_value(x, part, env)? {
+                    Col.push_from(mut r.kids[0].kids[0], x, p.to_u64())
+                    Col.push_i(mut r.kids[0].kids[1], st.cnt[p.to_u64()])
+                    Col.end_struct(mut r.kids[0])
+                }
+                r.end_list()
+            }
+            "approx_quantile" => {
+                let q = st.rows[1]
+                let row = part[0].to_u64()
+                let ix = part.clone()
+                sort_values(mut ix, x, env)?
+                let many = q.ty.k == .List
+                let from = if many { elems(q, row).start } else { q.at(row) }
+                let to = if many { elems(q, row).end } else { from + 1 }
+                for j in from..to {
+                    let (at, w, rest) = near_at(ix.len(), if many { q.kids[0].f[j] } else { q.f[j] })
+                    let (a, b) = (ix[at].to_u64(), ix[if w == 0.0 { at } else { at + 1 }].to_u64())
+                    if many { push_near(mut r.kids[0], x, a, b, w, rest) } else { push_near(mut r, x, a, b, w, rest) }
+                }
+                if many { r.end_list() }
+            }
+            "reservoir_quantile" => {
+                let q = st.rows[1]
+                let row = part[0].to_u64()
+                let ix = part.clone()
+                sort_values(mut ix, x, env)?
+                if q.ty.k == .List {
+                    let g = elems(q, row)
+                    for j in g.start..g.end { Col.push_from(mut r.kids[0], x, ix[quantile_at(ix.len(), q.kids[0].f[j], true)].to_u64()) }
+                    r.end_list()
+                } else { r.push_from(x, ix[quantile_at(ix.len(), q.f[q.at(row)], true)].to_u64()) }
+            }
+            "quantile_cont" | "quantile_disc" => {
+                let q = st.rows[1]
+                let row = part[0].to_u64()
+                let cont = name == "quantile_cont"
+                if words.len() > 0 && q.ty.k != .List {
+                    // Only the rows around the one place have to be found.
+                    let ks: Vec<Key> = Vec.with_capacity(part.len())
+                    for p in part { ks.push(Key { k: words[p.to_u64()], i: p }) }
+                    let v = q.f[q.at(row)]
+                    let at = quantile_at(ks.len(), v, cont)
+                    nth_key(mut ks, at)
+                    if at + 1 < ks.len() {
+                        let least = at + 1
+                        for j in at + 2..ks.len() { if ks[j].k < ks[least].k { least = j } }
+                        let t = ks[least]
+                        ks[least] = ks[at + 1]
+                        ks[at + 1] = t
+                    }
+                    let ix: Vec<u32> = Vec.with_capacity(ks.len())
+                    for k in ks { ix.push(k.i) }
+                    push_quantile(mut r, x, ix, v, cont)?
+                    continue
+                }
+                let ix = part.clone()
+                sort_values(mut ix, x, env)?
+                if q.ty.k == .List {
+                    let g = elems(q, row)
+                    for j in g.start..g.end { push_quantile(mut r.kids[0], x, ix, q.kids[0].f[j], cont)? }
+                    r.end_list()
+                } else { push_quantile(mut r, x, ix, q.f[q.at(row)], cont)? }
+            }
+            "min" | "max" => {
+                let ix = part.clone()
+                let max = name == "max"
+                let ear = hearing(env.flag, ix.len())
+                std.slice.sort_by(mut ix, { p, q => if ear.over() { cmp_i(p.to_i64(), q.to_i64()) } else if max { cmp_raw(x, q.to_u64(), x, p.to_u64(), false) } else { cmp_raw(x, p.to_u64(), x, q.to_u64(), false) } })
+                ear.end(env)?
+                let lim = how_many(st.rows[1], part[0].to_u64(), "MIN/MAX")?
+                for j in 0..ix.len().min_with(lim) { Col.push_from(mut r.kids[0], x, ix[j].to_u64()) }
+                r.end_list()
+            }
+            _ => fail unsupported("aggregate $name"),
+        }
+    }
+    r
+}
+
+/// The `n` of `max(x, n)` and its like, which a row gives.
+fn how_many(c: Col, row: u64, what: str) -> u64 fails { Err } {
+    if !c.is_ok(row) { fail bad_input("Invalid input for $what: n value cannot be NULL") }
+    let v = c.big(row)
+    if v.is_neg() || v.lo == 0 && v.hi == 0 { fail bad_input("Invalid input for $what: n value must be > 0") }
+    if v.hi != 0 || v.lo >= 1000000 { fail bad_input("Invalid input for $what: n value must be < 1000000") }
+    v.lo
+}
+
+fn identity32(n: u64) -> Vec<u32> {
+    let r: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { r.push(i.to_u32()) }
+    r
+}
+/// Puts rows in the order of their values.
+fn sort_values(mut ix: Vec<u32>, x: Col, env: Env) fails { Err } {
+    let ear = hearing(env.flag, ix.len())
+    std.slice.sort_unstable_by(mut ix, { p, q => if ear.over() { cmp_i(p.to_i64(), q.to_i64()) } else { cmp_val(x, p.to_u64(), x, q.to_u64()) } })
+    ear.end(env)?
+}
+/// Rows in the order of their values, which all differ.
+fn by_value(x: Col, part: [u32], env: Env) -> Vec<u32> fails { Err } {
+    let ix = part.to_vec()
+    sort_values(mut ix, x, env)?
+    ix
+}
+
+/// Puts the key that sorting would leave at place `at` there, smaller ones before it and larger ones after.
+fn nth_key(mut ks: Vec<Key>, at: u64) {
+    let from: u64 = 0
+    let to = ks.len()
+    while to - from > 1 {
+        let a = ks[from].k
+        let b = ks[from + (to - from) / 2].k
+        let c = ks[to - 1].k
+        let mid = if a < b { if b < c { b } else if a < c { c } else { a } } else if a < c { a } else if b < c { c } else { b }
+        // Smaller keys go to `i` and below, larger ones from `j` up, equal ones between.
+        let i = from
+        let j = to
+        let k = from
+        while k < j {
+            let x = ks[k]
+            if x.k < mid {
+                ks[k] = ks[i]
+                ks[i] = x
+                i += 1
+                k += 1
+            } else if x.k > mid {
+                j -= 1
+                ks[k] = ks[j]
+                ks[j] = x
+            } else { k += 1 }
+        }
+        if at < i { to = i } else if at >= j { from = j } else { return }
+    }
+}
+/// The place among `n` sorted values where a quantile is, or the lower of two.
+fn quantile_at(n: u64, q: f64, cont: bool) -> u64 {
+    // Below zero it counts from the top.
+    if cont { return if q < 0.0 { n - 1 - ((n - 1).to_f64() * (0.0 - q)).ceil().to_u64() } else { ((n - 1).to_f64() * q).floor().to_u64() } }
+    if q < 0.0 { return n - 1 - quantile_at(n, 0.0 - q, false) }
+    // As if 0.55 were exact: the 1650th of 3000, though the product comes out a little above it.
+    let at = n.to_f64() * q
+    let near = at.round()
+    let up = if (at - near).abs() <= n.to_f64() * 8.881784197001252e-16 { near } else { at.ceil() }
+    up.to_u64().max_with(1) - 1
+}
+/// Where `approx_quantile` looks among `n` sorted values: a place, the share of the way to the next one, and the rest. DuckDB does the
+/// same as long as it still has all the values, and takes values that lie close together as one after that.
+fn near_at(n: u64, q: f64) -> (u64, f64, f64) {
+    let pos = q.to_f32().to_f64() * n.to_f64()
+    if pos <= 0.5 { return (0, 0.0, 1.0) }
+    if pos >= n.to_f64() - 0.5 { return (n - 1, 0.0, 1.0) }
+    let at = (pos - 0.5).floor()
+    (at.to_u64(), pos - (at + 0.5), at + 1.5 - pos)
+}
+/// The value a share `w` of the way from row `a` to row `b`, `rest` being what is left of it, reckoned in floats whatever the type is.
+fn push_near(mut r: Col, x: Col, a: u64, b: u64, w: f64, rest: f64) {
+    if x.ty.k == .Dec {
+        let wide = x.ty.phys() == .H
+        let (u, v) = if wide { (x.big(a).to_f(), x.big(b).to_f()) } else { (x.i[x.at(a)].to_f64(), x.i[x.at(b)].to_f64()) }
+        let y = if w == 0.0 { u } else { (std.f64.fma(u, rest, v * w) / (w + rest)).round_ties_even() }
+        // No further than the type goes, which a float can be.
+        let big = I128.from_f(y)
+        let end = pow10(x.ty.p.to_u64())
+        if (if y < 0.0 { big.neg() } else { big }).cmp(end) != .Less {
+            let most = end.sub(I128.of(1))
+            big = if y < 0.0 { most.neg() } else { most }
+        }
+        r.push_big(big)
+        return
+    }
+    if x.ty.phys() == .F {
+        let u = x.f[x.at(a)]
+        let v = if w == 0.0 { u } else { std.f64.fma(u, rest, x.f[x.at(b)] * w) / (w + rest) }
+        match r.ty.phys() {
+            .F => { r.push_f(if r.ty.p == 32 { v.to_f32().to_f64() } else { v }) }
+            .H if r.ty.k == .Huge => { r.push_big(if v >= 1.7014118346046923e38 { I128 { lo: 0xFFFFFFFFFFFFFFFF, hi: std.i64.MAX } } else { I128.from_f(v.round_ties_even()) }) }
+            .H => { r.push_big(I128.from_f(v.round_ties_even())) }
+            _ => { r.push_i(if v >= 9223372036854775808.0 { std.i64.MAX } else { v.round_ties_even().to_i64() }) }
+        }
+        return
+    }
+    let u = x.i[x.at(a)]
+    if (w == 0.0 || x.i[x.at(b)] == u) && (!x.ty.is_ns() || endless(x.ty.k, u)) {
+        r.push_i(if r.ty.k == .TimeTz { zoned_time(mod_floor(u - FAR_OFF * SEC_US, DAY_US), 0) } else { u })
+        return
+    }
+    let v = std.f64.fma(u.to_f64(), rest, x.i[x.at(b)].to_f64() * w) / (w + rest)
+    r.push_i(if r.ty.k == .TimeTz { zoned_time(mod_floor(v.to_i64() - FAR_OFF * SEC_US, DAY_US), 0) } else { v.round_ties_even().to_i64() })
+}
+/// The `q` quantile of the rows `ix` lists in order.
+fn push_quantile(mut r: Col, x: Col, ix: [u32], q: f64, cont: bool) fails { Err } {
+    let n = ix.len
+    if !cont {
+        r.push_from(x, ix[quantile_at(n, q, false)].to_u64())
+        return
+    }
+    let pos = (n - 1).to_f64() * q.abs()
+    let lo = pos.floor()
+    let (near, next) = (lo.to_u64(), pos.ceil().to_u64())
+    let a = ix[if q < 0.0 { n - 1 - near } else { near }].to_u64()
+    let b = ix[if q < 0.0 { n - 1 - next } else { next }].to_u64()
+    push_between(mut r, x, a, b, pos - lo)?
+}
+/// The way DuckDB weighs the two, with one rounding fewer.
+@inline(always)
+fn weigh(u: f64, v: f64, w: f64, ty: Type) -> f64 {
+    let x = std.f64.fma(u, 1.0 - w, v * w)
+    if ty.p == 32 { x.to_f32().to_f64() } else { x }
+}
+/// How long an interval is, if 64 bits hold that.
+fn in_us(v: Iv) -> I128 fails { Err } {
+    let us = v.key()
+    if !us.fits_i64() { fail conv_err("Could not convert ${if v.mo != 0 { "Month" } else { "Day" }} to Microseconds") }
+    us
+}
+/// The value a share `w` of the way from row `a` to row `b`.
+fn push_between(mut r: Col, x: Col, a: u64, b: u64, w: f64) fails { Err } {
+    match x.ty.phys() {
+        .F => {
+            let u = x.f[x.at(a)]
+            r.push_f(if w == 0.0 { u } else { weigh(u, x.f[x.at(b)], w, x.ty) })
+        }
+        .I => {
+            let u = x.i[x.at(a)]
+            let v = x.i[x.at(b)]
+            if x.ty.k == .TimeTz {
+                // Between two of them lies a time in UTC.
+                let from = utc_of(u)
+                r.push_i(if w == 0.0 || u == v { u } else { zoned_time(mod_floor(from + (w * (utc_of(v) - from).to_f64()).round().to_i64(), DAY_US), 0) })
+                return
+            }
+            if x.ty.coarse() {
+                let by: i64 = if x.ty.p == 3 { 1000 } else { SEC_US }
+                if w == 0.0 || u == v { r.push_i(u) } else {
+                    // Times without an end are the greatest number there is, whatever the unit.
+                    let (p, q) = (if u.abs() == INF_US { u } else { u / by }, if v.abs() == INF_US { v } else { v / by })
+                    let far = I128.of(q).sub(I128.of(p))
+                    let t = if far.hi != (far.lo.to_i64() >> 63) { std.f64.fma(p.to_f64(), 1.0 - w, q.to_f64() * w).round().to_i64() } else { p + (w * far.to_f()).round().to_i64() }
+                    if t.abs() > std.i64.MAX / by { fail Err { kind: "Conversion", msg: "Could not convert Timestamp(${if by == 1000 { "MS" } else { "S" }}) to Timestamp(US)" } }
+                    r.push_i(t * by)
+                }
+                return
+            }
+            if (u < 0) != (v < 0) && x.ty.k != .Dec && w != 0.0 {
+                let far = I128.of(v).sub(I128.of(u))
+                // What is between two that lie further apart than 64 bits hold is weighed in floats.
+                if !far.fits_i64() {
+                    r.push_i(I128.from_f(std.f64.fma(u.to_f64(), 1.0 - w, v.to_f64() * w).round()).lo.to_i64())
+                    return
+                }
+                let d = I128.from_f((w * far.to_f()).round())
+                r.push_i(I128.of(u).add(d).lo.to_i64())
+                return
+            }
+            // Decimals are cut off, and wide ones before the lower value is added.
+            r.push_i(if w == 0.0 { u } else if x.ty.k == .Dec { std.f64.fma(v.to_f64() - u.to_f64(), w, u.to_f64()).trunc().to_i64() } else { u + (w * (v - u).to_f64()).round().to_i64() })
+        }
+        .H => {
+            let u = x.big(a)
+            let v = x.big(b)
+            let d = v.sub(u)
+            // Two that lie so far apart that their distance takes more than 128 bits are weighed as floats.
+            if (u.hi < 0) != (v.hi < 0) && (d.hi < 0) != (v.hi < 0) { r.push_big(I128.from_f(std.f64.fma(u.to_f(), 1.0 - w, v.to_f() * w).trunc())) }
+            else { r.push_big(u.add(I128.from_f((w * d.to_f()).trunc()))) }
+        }
+        .V => {
+            if w == 0.0 {
+                r.push_from(x, a)
+                return
+            }
+            // Months become 30 days on the way, and hours days.
+            let u = in_us(x.iv(a))?
+            let us = u.add(I128.from_f((in_us(x.iv(b))?.sub(u).to_f() * w).round()))
+            let (days, rest) = us.divrem(I128.of(86_400_000_000))
+            r.push_iv(Iv { mo: 0, d: days.lo.to_i32(), us: rest.lo.to_i64() })
+        }
+        _ => { r.push_from(x, a) }
+    }
+}

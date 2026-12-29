@@ -1,0 +1,11 @@
+// Puts site/ on https://monodons.com. Cloudflare runs `npx wrangler deploy` for each push to main.
+{
+  "name": "monodons",
+  "compatibility_date": "2026-12-29",
+  "assets": { "directory": "site" },
+  "routes": [
+    { "pattern": "monodons.com", "custom_domain": true },
+    { "pattern": "www.monodons.com", "custom_domain": true }
+  ],
+  "workers_dev": false
+}

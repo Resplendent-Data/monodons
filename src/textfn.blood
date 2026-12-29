@@ -1,0 +1,1362 @@
+namespace monodons
+
+// Text functions.
+
+/// Whether argument `k` is there and true.
+fn says_true_at(vals: Vec<Val>, k: u64, c: Chunk, row: u64) -> bool { vals.len() > k && vals[k].col(c).text(row) == "true" }
+/// Bytes taken by the first `k` characters.
+fn char_off(s: [u8], k: u64) -> u64 {
+    if k >= s.len { return s.len }
+    if std.bytes.is_ascii(s) { return k }
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < s.len {
+        if n == k { return i }
+        i += 1
+        while i < s.len && s[i] & 0xC0 == 0x80 { i += 1 }
+        n += 1
+    }
+    i
+}
+/// How many characters a text has: all its bytes but those that go on with one.
+pub fn char_len(s: [u8]) -> u64 { chars_in(s, 0, s.len) }
+@inline(always)
+@overflow(wrap)
+fn chars_in(b: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    let more: u64 = 0
+    let one = std.simd.u8x16.splat(1)
+    let none = std.simd.u8x16.splat(0)
+    while at + 16 <= to {
+        // So many at once that no lane, nor all of them together, count to more than 255.
+        let stop = to.min_with(at + 240)
+        let some = none
+        while at + 16 <= stop {
+            some = std.simd.u8x16.wrapping_add(some, std.simd.u8x16.select(std.simd.u8x16.in_range(std.simd.u8x16.load(b, at), 0x80, 0xBF), one, none))
+            at += 16
+        }
+        more += std.simd.u8x16.reduce_add(some).to_u64()
+    }
+    while at < to {
+        let k = (to - at).min_with(8)
+        if at + 8 <= b.len {
+            // What comes after the text is shifted out.
+            let x = std.bytes.load_u64_le(b, at) << (64 - 8 * k)
+            more += ((((x >> 7) & ~(x >> 6)) & 0x0101010101010101) * 0x0101010101010101) >> 56
+            at += k
+        } else {
+            more += if b[at] & 0xC0 == 0x80 { 1 } else { 0 }
+            at += 1
+        }
+    }
+    to - from - more
+}
+/// The same for every text of a column.
+@overflow(wrap)
+fn char_lens(b: [u8], off: [u32], mut to: [i64]) {
+    let n = to.len
+    let high: u8 = 0
+    for x in b[off[0].to_u64()..off[n].to_u64()] { high = high | x }
+    if high < 0x80 {
+        byte_lens(off, mut to)
+        return
+    }
+    for i in 0..n { to[i] = chars_in(b, off[i].to_u64(), off[i + 1].to_u64()).to_i64() }
+}
+@overflow(wrap)
+fn byte_lens(off: [u32], mut to: [i64]) {
+    let n = to.len
+    let a = off[0..n]
+    let z = off[1..n + 1]
+    for i in 0..n { to[i] = (z[i] - a[i]).to_i64() }
+}
+fn first_char(s: [u8]) -> (u32, u64) {
+    if s.len == 0 { return (0, 0) }
+    let b = s[0].to_u32()
+    if b < 0x80 { return (b, 1) }
+    let n: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+    if n > s.len { return (b, 1) }
+    let v = b & (if n == 4 { 7 } else if n == 3 { 15 } else { 31 })
+    for i in 1..n { v = (v << 6) | (s[i] & 63).to_u32() }
+    (v, n)
+}
+
+/// Characters `from..to`, both clipped to the text.
+fn char_range(s: [u8], from: i64, to: i64) -> [u8] {
+    let a = if from < 0 { 0 } else { from }
+    if to <= a { return s[0..0] }
+    let x = char_off(s, a.to_u64())
+    let rest = s[x..s.len]
+    let y = char_off(rest, (to - a).to_u64())
+    rest[0..y]
+}
+
+/// Refuses a place or a length in a text beyond what DuckDB counts to.
+fn text_reach(v: i64, what: str) fails { Err } {
+    if v > 0xFFFFFFFF { fail Err { kind: "Out of Range", msg: "Substring $what outside of supported range (> 4294967295)" } }
+    if v < -4294967296 { fail Err { kind: "Out of Range", msg: "Substring $what outside of supported range (< -4294967296)" } }
+}
+
+fn push_case(mut out: Vec<u8>, s: [u8], upper: bool) {
+    if std.bytes.is_ascii(s) {
+        if upper { for b in s { out.push(if b >= 'a' && b <= 'z' { b - 32 } else { b }) } } else { for b in s { out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) } }
+        return
+    }
+    let t = std.text.from_utf8_lossy(s)
+    // The capital of ß is one letter here, which Unicode's own table does not say.
+    let r: str = if upper { std.text.upper(t).replace("ß", "ẞ") } else { std.text.lower(t) }
+    // Capitals are three bytes long or more where DuckDB does not know them yet.
+    if s.find_index({ b => b >= 0xE1 || b == 0xC6 || b >= 0xC9 && b <= 0xCA }) is .None {
+        out.push_str(r)
+        return
+    }
+    let (rb, i, j) = (std.bytes.of_str(r), 0u64, 0u64)
+    while i < s.len {
+        let (a, n) = first_char(s[i..s.len])
+        let (b, m) = first_char(rb[j..r.len()])
+        if late_capital(if upper { b } else { a }) { out.push_bytes(s[i..i + n]) } else { out.push_bytes(rb[j..j + m]) }
+        i += n
+        j += m
+    }
+}
+/// Capitals that came into Unicode after the version DuckDB has.
+fn late_capital(c: u32) -> bool {
+    c == 0x1C89 || (c >= 0xA7CB && c <= 0xA7E2 && c != 0xA7D0 && c != 0xA7D6 && c != 0xA7D8) || c == 0xAB6C || c == 0xAB6D || (c >= 0x10D50 && c <= 0x10D65) || (c >= 0x16EA0 && c <= 0x16EB8) || (c >= 0x1DF40 && c <= 0x1DF7F)
+}
+/// Starts each run of letters with a capital and goes on in small ones, as Python's `str.title` does.
+fn push_title(mut out: Vec<u8>, s: [u8]) {
+    let inside = false
+    let at: u64 = 0
+    while at < s.len {
+        let (c, n) = first_char(s[at..s.len])
+        let ch = s[at..at + n]
+        let cased = if c < 128 { word_start(ch[0]) && c != '_' } else { in_runs(CASED, c) != 0 }
+        at += n
+        if inside {
+            let last = c == 0x3A3 && !(at < s.len && in_runs(CASED, first_char(s[at..s.len]).0) != 0)
+            if last { out.push_str("ς") } else if c == 0x130 { out.push_str("i̇") } else { push_case(mut out, ch, false) }
+        } else {
+            let lo: u64 = 0
+            let hi: u64 = if c < 128 { 0 } else { TITLES.len / 4 }
+            while lo < hi {
+                let m = (lo + hi) / 2
+                if TITLES[4 * m] < c { lo = m + 1 } else { hi = m }
+            }
+            if c >= 128 && lo < TITLES.len / 4 && TITLES[4 * lo] == c {
+                for k in 1..4 { if TITLES[4 * lo + k] != 0 { let _ = out.push_scalar(TITLES[4 * lo + k]) } }
+            } else { push_case(mut out, ch, true) }
+        }
+        inside = cased
+    }
+}
+pub fn lower_bytes(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len)
+    push_case(mut out, s, false)
+    out
+}
+
+/// Whether the character at `s` is one the plain `trim` removes: the Unicode space separators.
+fn is_zs(c: u32) -> bool { c == 32 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000 }
+fn trim_to(s: [u8], set: Option<Vec<u32>>, left: bool, right: bool) -> [u8] {
+    let a: u64 = 0
+    let b = s.len
+    while left && a < b {
+        let (c, n) = first_char(s[a..b])
+        if !(if set is .Some(cs) { cs.contains(c) } else { is_zs(c) }) { break }
+        a += n
+    }
+    while right && b > a {
+        let p = b - 1
+        while p > a && s[p] & 0xC0 == 0x80 { p -= 1 }
+        let (c, _) = first_char(s[p..b])
+        if !(if set is .Some(cs) { cs.contains(c) } else { is_zs(c) }) { break }
+        b = p
+    }
+    s[a..b]
+}
+fn chars_of(s: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len {
+        let (c, n) = first_char(s[i..s.len])
+        out.push(c)
+        i += n
+    }
+    out
+}
+
+/// SQL LIKE. `esc` is the escape byte, or `NO_ESCAPE`. A pattern may not end with it, which shows once matching gets that far.
+const NO_ESCAPE: u32 = 256;
+pub fn like(s: [u8], p: [u8], esc: u32) -> bool fails { Err } {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: i64 = -1
+    let mark: u64 = 0
+    while i < s.len {
+        if j < p.len && p[j] == '%' && esc != 37 {
+            star = j.to_i64()
+            mark = i
+            j += 1
+            continue
+        }
+        let hit = false
+        let step: u64 = 1
+        let adv: u64 = 1
+        if j < p.len {
+            if p[j].to_u32() == esc {
+                if j + 1 == p.len { fail end_escape() }
+                hit = p[j + 1] == s[i]
+                step = 2
+            } else if p[j] == '_' {
+                hit = true
+                while i + adv < s.len && s[i + adv] & 0xC0 == 0x80 { adv += 1 }
+            } else { hit = p[j] == s[i] }
+        }
+        if hit {
+            i += adv
+            j += step
+            continue
+        }
+        if star < 0 { return false }
+        j = star.to_u64() + 1
+        mark += 1
+        i = mark
+    }
+    while j < p.len && p[j] == '%' && esc != 37 { j += 1 }
+    if j + 1 == p.len && p[j].to_u32() == esc { fail end_escape() }
+    j == p.len
+}
+fn end_escape() -> Err { Err { kind: "Syntax", msg: "Like pattern must not end with escape character!" } }
+
+/// `GLOB`: `*` any run, `?` one character, `[a-c]` one of these, `[!a-c]` none of them, and a backslash before what stands for itself.
+fn glob(s: [u8], p: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: i64 = -1
+    let mark: u64 = 0
+    while i < s.len {
+        if j < p.len && p[j] == '*' {
+            star = j.to_i64()
+            mark = i
+            j += 1
+            continue
+        }
+        let n = if j < p.len { glob_one(s[i..s.len], p, mut j) } else { 0 }
+        if n > 0 {
+            i += n
+            continue
+        }
+        if star < 0 { return false }
+        j = star.to_u64() + 1
+        mark += first_char(s[mark..s.len]).1
+        i = mark
+    }
+    while j < p.len && p[j] == '*' { j += 1 }
+    j == p.len
+}
+/// How many bytes of `s` the next part of a pattern takes, or 0 when it does not match. Moves past that part.
+fn glob_one(s: [u8], p: [u8], mut j: u64) -> u64 {
+    let (c, n) = first_char(s)
+    if p[j] == '?' {
+        j += 1
+        return n
+    }
+    if p[j] != '[' {
+        if p[j] == '\\' { j += 1 }
+        if j >= p.len || p[j] != s[0] { return 0 }
+        j += 1
+        return 1
+    }
+    j += 1
+    let none = j < p.len && p[j] == '!'
+    if none { j += 1 }
+    let hit = false
+    let first = true
+    while j < p.len && (first || p[j] != ']') {
+        first = false
+        let (from, m) = first_char(p[j..p.len])
+        j += m
+        let to = from
+        if j + 1 < p.len && p[j] == '-' && p[j + 1] != ']' {
+            let (last, k) = first_char(p[j + 1..p.len])
+            to = last
+            j += 1 + k
+        }
+        if c >= from && c <= to { hit = true }
+    }
+    if j >= p.len { return 0 }
+    j += 1
+    if hit != none { n } else { 0 }
+}
+
+/// A LIKE pattern of nothing but text and `%`: the texts between, and whether anything may come before the first and after the last.
+struct Parts { all: Vec<Vec<u8>> = [], before: bool = false, after: bool = false }
+fn like_parts(p: [u8]) -> Option<Parts> {
+    let r = Parts { before: p.len > 0 && p[0] == '%', after: p.len > 0 && p[p.len - 1] == '%' }
+    let from: u64 = 0
+    for i in 0..p.len + 1 {
+        if i < p.len && p[i] == '_' { return .None }
+        if i == p.len || p[i] == '%' {
+            if i > from { r.all.push(p[from..i].to_vec()) }
+            from = i + 1
+        }
+    }
+    .Some(r)
+}
+fn Parts.fit(p: Parts, s: [u8]) -> bool {
+    let n = p.all.len()
+    if !p.before && !p.after && n < 2 { return if n == 0 { s.len == 0 } else { std.bytes.eq(s, p.all[0]) } }
+    let a: u64 = 0
+    let b = s.len
+    let i: u64 = 0
+    if !p.before {
+        if !std.bytes.starts_with(s, p.all[0]) { return false }
+        a = p.all[0].len()
+        i = 1
+    }
+    if !p.after {
+        n -= 1
+        let x = p.all[n]
+        if b - a < x.len() || !std.bytes.ends_with(s, x) { return false }
+        b -= x.len()
+    }
+    while i < n {
+        let x = p.all[i]
+        let at = if b - a < x.len() { b } else { std.bytes.find(s, a, b, x) }
+        if at >= b { return false }
+        a = at + x.len()
+        i += 1
+    }
+    true
+}
+/// Tells `hit` each row of a plain text column that has `t` in it, and where that starts first. Goes through all rows at once and looks
+/// for the first and the last byte together, which is seldom wrong.
+@inline(always)
+fn find_rows(off: [u32], b: [u8], t: [u8], hit: (u64, u64) -> ()) {
+    let x = std.simd.u8x32.splat(t[0])
+    let y = std.simd.u8x32.splat(t[t.len - 1])
+    let none = std.simd.u8x32.splat(0)
+    let at = off[0].to_u64()
+    let end = off[off.len - 1].to_u64()
+    let row: u64 = 0
+    while at + t.len <= end {
+        let bits: u32 = 0
+        if at + t.len + 31 <= end { bits = (((std.simd.u8x32.load(b, at) ^ x) | (std.simd.u8x32.load(b, at + t.len - 1) ^ y)) == none).bitmask() } else {
+            for k in 0..end - at - t.len + 1 { if b[at + k] == t[0] && b[at + k + t.len - 1] == t[t.len - 1] { bits = bits | (1u32 << k.to_u32()) } }
+        }
+        let next = at + 32
+        while bits != 0 {
+            let p = at + bits.trailing_zeros().to_u64()
+            bits = bits & (bits - 1)
+            if t.len > 2 && !std.bytes.eq(b[p + 1..p + t.len - 1], t[1..t.len - 1]) { continue }
+            while off[row + 1].to_u64() <= p { row += 1 }
+            let ends = off[row + 1].to_u64()
+            // It may start in one row and end in another.
+            if p + t.len > ends { continue }
+            hit(row, p)
+            // The rest of the row no longer matters.
+            if ends >= next {
+                next = ends
+                break
+            }
+            bits = bits & (0xFFFFFFFFu32 << (ends - at).to_u32())
+        }
+        at = next
+    }
+}
+/// Which rows of a plain text column a pattern fits. The longest text that may be anywhere is looked for in all rows at once.
+fn Parts.rows(p: Parts, off: [u32], b: [u8]) -> Vec<u8> {
+    let n = off.len - 1
+    let out: Vec<u8> = Vec.filled(n, 0)
+    let from: u64 = if p.before { 0 } else { 1 }
+    let to = if p.after { p.all.len() } else { p.all.len().saturating_sub(1) }
+    let far: u64 = 0
+    let len: u64 = 0
+    for i in from..to.max_with(from) { if p.all[i].len() > len {
+        far = i
+        len = p.all[i].len()
+    } }
+    if len == 0 {
+        for i in 0..n { if p.fit(b[off[i].to_u64()..off[i + 1].to_u64()]) { out[i] = 1 } }
+        return out
+    }
+    let t = p.all[far]
+    let sure = p.before && p.after && p.all.len() == 1
+    find_rows(off, b, t, { i, _ => if sure || p.fit(b[off[i].to_u64()..off[i + 1].to_u64()]) { out[i] = 1 } })
+    out
+}
+/// A whole column against a pattern, `neg` for the rows it does not fit. `fold` leaves case aside.
+fn like_col(a: Col, p: Parts, fold: bool, neg: bool) -> Col {
+    let low: Col = Col.new(t_null())
+    if fold {
+        if std.bytes.is_ascii(a.b) {
+            low = Col { ty: t_str(), off: a.off.clone(), b: ascii_case(a.b, false) }
+        } else {
+            low = Col { ty: t_str(), off: Vec.with_capacity(a.off.len()) }
+            low.off.push(0)
+            for i in 0..a.off.len() - 1 {
+                push_case(mut low.b, a.b.view_range(a.off[i].to_u64(), a.off[i + 1].to_u64()), false)
+                low.off.push(place(low.b.len()))
+            }
+        }
+    }
+    let hits = if fold { p.rows(low.off, low.b) } else { p.rows(a.off, a.b) }
+    let r = Col { ty: t_bool(), n: a.n, ok: a.ok.clone() }
+    r.b = if a.dict { take_b(hits, a.codes) } else { move hits }
+    if neg { for x in mut r.b { x = x ^ 1 } }
+    if r.ok.len() > 0 { for i in 0..r.n { r.b[i] = r.b[i] & r.ok[i] } }
+    r
+}
+/// Text of one-byte characters in upper or lower case.
+@overflow(wrap)
+fn ascii_case(b: [u8], up: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(b.len, 0)
+    let to = out.slice_mut(0, b.len)
+    let first: u8 = if up { 'a' } else { 'A' }
+    for i in 0..b.len { to[i] = if b[i] - first < 26 { b[i] ^ 32 } else { b[i] } }
+    out
+}
+
+fn has_bytes(s: [u8], t: [u8]) -> bool { t.len == 0 || (t.len <= s.len && std.bytes.find(s, 0, s.len, t) < s.len) }
+
+// ---------------------------------------------------------------- regular expressions
+
+fn rx_err(why: str) -> Err { Err { kind: "Invalid Input", msg: why.clone() } }
+
+/// Refuses letters that are no option of the function `of`.
+fn check_opts(of: str, opts: str) fails { Err } {
+    let os: [u8] = opts
+    for o in os {
+        match o {
+            'c' | 'i' | 'l' | 'm' | 'n' | 'p' | 's' | ' ' | '\t' | '\n' => {}
+            'g' => { if of != "regexp_replace" { fail bad_input("Option 'g' (global replace) is only valid for regexp_replace") } }
+            'k' => { if !of.starts_with("regexp_extract") || of == "regexp_extract_all" { fail bad_input("Option 'k' (keep input on no match) is only valid for regexp_extract") } }
+            _ => fail bad_input("Unrecognized Regex option ${std.text.from_utf8_lossy([o])}"),
+        }
+    }
+}
+/// A pattern as RE2 reads it, and what its options say. `full` means that all of a text has to match.
+struct Pattern { x: Reading, fold: bool = false, dot: bool = false, full: bool }
+fn rx_read(pattern: str, opts: str, full: bool) -> Pattern fails { Err } {
+    let fold = false
+    let dot = false
+    let os: [u8] = opts
+    for o in os {
+        match o {
+            'i' => { fold = true }
+            'c' => { fold = false }
+            's' => { dot = true }
+            'm' | 'n' | 'p' => { dot = false }
+            _ => {}
+        }
+    }
+    Pattern { x: re2(pattern, fold, dot, opts.contains("l"))?, fold, dot, full }
+}
+/// The pattern as `rx.blood` runs it, if it can.
+fn Pattern.own(p: Pattern) -> Option<Rx> {
+    if p.fold || p.full { return .None }
+    if rx_own(p.x.text, p.dot) is .Some(r) { if r.groups == p.x.groups { return .Some(r) } }
+    .None
+}
+/// The library's matcher for it, which takes much longer to make. `far` asks for the one that knows all characters.
+fn Pattern.matcher(p: Pattern, far: bool) -> regex.Matcher fails { Err } {
+    let wide = p.x.wide
+    let t = p.x.text.clone()
+    if far { if p.x.long is .Some(x) {
+        t = x.clone()
+        wide = true
+    } }
+    if p.full { t = "^(?:$t)$$" }
+    if p.dot { t = "(?s)$t" }
+    if p.fold { t = "(?i)$t" }
+    let o = regex.CompileOptions { budget: .Runtime }
+    try { if wide { regex.Matcher.compile(t, o)? } else { regex.Matcher.compile_with_unicode(t, regex.ascii(), o)? } } catch { regex.Refused { why, .. } => fail rx_err("regex: $why") }
+}
+
+/// How many patterns a call remembers when they come from rows.
+const PATTERNS: u64 = 64
+/// Compiled patterns for a call: one when the pattern is constant, else the last one used and in `past` those before. `w.caps` has the last match.
+struct RxCache { past: Vec<RxCache> = [], of: str = "", text: str = "", opts: str = "", read: Vec<Pattern> = [], m: Vec<regex.Matcher> = [], two: bool = false, far: u64 = 0, own: Vec<Rx> = [], w: RxWork = RxWork {}, groups: u64 = 0, loose: bool = false, all: bool = false, fixed: bool = false }
+/// Makes the pattern of row `i` ready, which is the second argument, with the options of argument `o`. A constant is looked at once.
+fn RxCache.of_row(mut r: RxCache, vals: Vec<Val>, c: Chunk, i: u64, o: u64, full: bool) fails { Err } {
+    if r.fixed { return }
+    let p = vals[1].col(c)
+    r.get(p.text(i), if vals.len() > o { vals[o].col(c).text(i) } else { "" }, full)?
+    r.fixed = p.konst && (vals.len() <= o || vals[o].col(c).konst)
+}
+fn RxCache.get(mut r: RxCache, pattern: str, opts: str, full: bool) fails { Err } {
+    if r.read.len() > 0 && r.text == pattern && r.opts == opts { return }
+    check_opts(r.of, opts)?
+    if r.read.len() > 0 {
+        let past = std.mem.take(mut r.past)
+        let was = std.mem.replace(mut r, RxCache { of: r.of.clone() })
+        if past.find_index({ x => x.text == pattern && x.opts == opts }) is .Some(k) {
+            r = std.mem.replace(mut past[k], move was)
+            r.past = move past
+            return
+        }
+        if past.len() < PATTERNS { past.push(move was) }
+        r.past = move past
+    }
+    let p = rx_read(pattern, opts, full)?
+    if p.own() is .Some(x) { r.own.push(x) }
+    r.groups = p.x.groups
+    r.two = p.x.long is .Some(_)
+    r.read.push(move p)
+    r.text = pattern.clone()
+    r.opts = opts.clone()
+    r.all = opts.contains("g")
+}
+/// Makes the library's matcher ready, unless it is, and has `far` say which one is for the text `s`. A search that goes on after `at` keeps the one it began with.
+@inline(always)
+fn RxCache.lib(mut r: RxCache, s: [u8], at: u64) fails { Err } {
+    if r.m.len() > 0 && (!r.two || at > 0) { return }
+    r.pick(s)?
+}
+fn RxCache.pick(mut r: RxCache, s: [u8]) fails { Err } {
+    let far: u64 = if r.two && !std.bytes.is_ascii(s) { 1 } else { 0 }
+    if far == r.far && r.m.len() > far { return }
+    while r.m.len() <= far { r.m.push(r.read[0].matcher(r.m.len() == 1)?) }
+    r.loose = r.read[0].x.loose && !r.m[far].uses_pike()
+    r.far = far
+}
+/// Looks for the next match, and for what its groups hold if `groups` says so.
+fn RxCache.next(mut r: RxCache, s: [u8], at: u64, groups: bool) -> bool fails { Err } {
+    if r.own.len() > 0 {
+        let got = r.own[0].find(s, at, mut r.w)
+        if got >= 0 { return got == 1 }
+    }
+    r.lib(s, at)?
+    let n = 2 * r.groups + 2
+    r.w.caps.clear()
+    for _ in 0..n { r.w.caps.push(NONE32) }
+    let .Some(sp) = r.m[r.far].find_bytes_at(s, at) else { return false }
+    r.w.caps[0] = sp.lo.to_u32()
+    r.w.caps[1] = sp.hi.to_u32()
+    // The engine finds the longest match at the first place that has any; RE2 wants the first way to match there.
+    let first = r.loose && sp.hi > sp.lo
+    if groups || first {
+        // It wants text to find groups.
+        if r.m[r.far].captures_at(std.text.from_utf8_lossy(s), sp.lo) is .Some(c) {
+            for k in (if first { 0u64 } else { 1u64 })..r.groups + 1 { if c.group(k) is .Some(g) {
+                r.w.caps[2 * k] = g.0.to_u32()
+                r.w.caps[2 * k + 1] = g.1.to_u32()
+            } }
+        }
+    }
+    true
+}
+fn RxCache.lo(r: RxCache) -> u64 { r.w.caps[0].to_u64() }
+fn RxCache.hi(r: RxCache) -> u64 { r.w.caps[1].to_u64() }
+/// Appends what a group of the last match holds, and says whether it took part.
+fn RxCache.push(r: RxCache, mut out: Vec<u8>, s: [u8], group: u64) -> bool {
+    if group > r.groups || r.w.caps[2 * group] == NONE32 || r.w.caps[2 * group + 1] == NONE32 { return false }
+    out.push_bytes(s[r.w.caps[2 * group].to_u64()..r.w.caps[2 * group + 1].to_u64()])
+    true
+}
+
+fn bad_rewrite(why: str) -> Err { rx_err("Invalid replacement string for regexp_replace: $why") }
+/// Whether what replaces a match names groups. A backslash has to come before a digit or another one.
+fn check_rewrite(to: [u8], groups: u64) -> bool fails { Err } {
+    let i: u64 = 0
+    let most: u64 = 0
+    while i < to.len {
+        if to[i] == '\\' {
+            i += 1
+            if i == to.len { fail bad_rewrite("Rewrite schema error: '\\' not allowed at end.") }
+            if dig(to[i]) { most = most.max_with((to[i] - '0').to_u64()) } else if to[i] != '\\' { fail bad_rewrite("Rewrite schema error: '\\' must be followed by a digit or '\\'.") }
+        }
+        i += 1
+    }
+    if most > groups { fail bad_rewrite("Rewrite schema requests $most matches, but the regexp only has $groups parenthesized subexpressions.") }
+    most > 0
+}
+fn push_rewrite(mut out: Vec<u8>, r: RxCache, s: [u8], to: [u8]) {
+    let i: u64 = 0
+    while i < to.len {
+        if to[i] == '\\' && i + 1 < to.len {
+            let c = to[i + 1]
+            if dig(c) { let _ = r.push(mut out, s, (c - '0').to_u64()) } else { out.push(c) }
+            i += 2
+        } else {
+            out.push(to[i])
+            i += 1
+        }
+    }
+}
+fn rx_replace(mut out: Vec<u8>, mut r: RxCache, s: [u8], to: [u8], named: bool, global: bool) fails { Err } {
+    let at: u64 = 0
+    let last: i64 = -1
+    while at <= s.len {
+        if !r.next(s, at, named)? { break }
+        let (lo, hi) = (r.lo(), r.hi())
+        if lo == hi && lo.to_i64() == last {
+            // An empty match right after the previous one: copy a character and move on.
+            if at >= s.len { break }
+            let (_, n) = first_char(s[at..s.len])
+            out.push_bytes(s[at..at + n])
+            at += n
+            last = -1
+            continue
+        }
+        out.push_bytes(s[at..lo])
+        push_rewrite(mut out, r, s, to)
+        at = hi
+        last = hi.to_i64()
+        if !global { break }
+    }
+    if at < s.len { out.push_bytes(s[at..s.len]) }
+}
+
+// ---------------------------------------------------------------- dispatch
+
+/// Ends a value whose bytes were pushed straight into `r.b`.
+@inline
+/// Ends a text that was pushed byte by byte. `text_held` has to look at the column before anybody reads it: past 4 GB no
+/// place can be told.
+fn Col.end_s(mut r: Col) {
+    r.off.push(if r.b.len() > MOST_TEXT { MOST_TEXT.to_u32() } else { r.b.len().to_u32() })
+    r.mark(true)
+}
+
+const MOST_TEXT: u64 = 4294967295
+fn text_held(c: Col) fails { Err } { if c.b.len() > MOST_TEXT { fail too_long(c.b.len().to_f64()) } }
+fn too_long(n: f64) -> Err { Err { kind: "Out of Range", msg: "Cannot create a string of size: '${n.to_i64()}', the maximum supported string size is: '4294967295'" } }
+/// Refuses a text that would end past what a column holds, or past the memory there is.
+fn Env.text_fits(env: Env, n: f64) fails { Err } {
+    if n > MOST_TEXT.to_f64() { fail too_long(n) }
+    env.fits(n)?
+    // It is there three times for a moment: as it was put together, as a column and as what is made of that. Whoever copies it looks at
+    // no flag meanwhile, so there has to be room for that in memory, or on disk for what has none.
+    let (room, all) = (env.room.to_f64(), 3.0 * n)
+    if n > 67108864.0 && room > 0.0 && all > room * 0.85 && all - room * 0.55 > env.disk.to_f64() { fail no_room_for(n) }
+}
+
+fn levenshtein(env: Env, a: [u32], b: [u32]) -> i64 {
+    let prev: Vec<u64> = []
+    let last: u64 = 0
+    for j in 0..b.len + 1 { prev.push(j) }
+    for i in 0..a.len {
+        if (i + 1) % 256 == 0 && env.quits(mut last) { return 0 }
+        let cur: Vec<u64> = Vec.with_capacity(b.len + 1)
+        cur.push(i + 1)
+        for j in 0..b.len {
+            let cost: u64 = if a[i] == b[j] { 0 } else { 1 }
+            cur.push((prev[j] + cost).min_with(prev[j + 1] + 1).min_with(cur[j] + 1))
+        }
+        prev = move cur
+    }
+    prev[b.len].to_i64()
+}
+fn jaro(env: Env, a: [u32], b: [u32]) -> f64 {
+    if a.len == 0 || b.len == 0 { return 0.0 }
+    let far = a.len.max_with(b.len) / 2
+    let w = if far > 0 { far - 1 } else { 0 }
+    let x: Vec<bool> = Vec.filled(a.len, false)
+    let y: Vec<bool> = Vec.filled(b.len, false)
+    let m: f64 = 0.0
+    let last: u64 = 0
+    for i in 0..a.len {
+        if (i + 1) % 256 == 0 && env.quits(mut last) { return 0.0 }
+        let lo = if i > w { i - w } else { 0 }
+        for j in lo..(i + w + 1).min_with(b.len) {
+            if !y[j] && a[i] == b[j] {
+                x[i] = true
+                y[j] = true
+                m += 1.0
+                break
+            }
+        }
+    }
+    if m == 0.0 { return 0.0 }
+    let t: f64 = 0.0
+    let j: u64 = 0
+    for i in 0..a.len {
+        if !x[i] { continue }
+        while !y[j] { j += 1 }
+        if a[i] != b[j] { t += 1.0 }
+        j += 1
+    }
+    (m / a.len.to_f64() + m / b.len.to_f64() + (m - (t / 2.0).floor()) / m) / 3.0
+}
+
+fn call_text(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Option<Col> fails { Err } {
+    let name = e.name
+    let out: Col = Col.new(t_null())
+    match name {
+        "lower" | "upper" => {
+            let x = vals[0].col(c)
+            let up = name == "upper"
+            if !x.konst && x.ty.phys() == .S && std.bytes.is_ascii(x.b) { return .Some(Col { ty: e.ty.clone(), n: x.n, ok: x.ok.clone(), off: x.off.clone(), codes: x.codes.clone(), dict: x.dict, b: ascii_case(x.b, up) }) }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                push_case(mut r.b, x.str_at(i), up)
+                r.end_s()
+            })
+        }
+        "html_escape" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let quotes = vals.len() == 1 || vals[1].col(c).b[vals[1].col(c).at(i)] != 0
+                for b in x.str_at(i) { match b {
+                    '&' => { r.b.push_str("&amp;") }
+                    '<' => { r.b.push_str("&lt;") }
+                    '>' => { r.b.push_str("&gt;") }
+                    '"' if quotes => { r.b.push_str("&quot;") }
+                    '\'' if quotes => { r.b.push_str("&#x27;") }
+                    _ => { r.b.push_byte(b) }
+                } }
+                r.end_s()
+            })
+        }
+        "initcap" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                push_title(mut r.b, x.str_at(i))
+                r.end_s()
+            })
+        }
+        "strip_accents" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                if std.bytes.is_ascii(s) { r.b.push_bytes(s) } else {
+                    let at: u64 = 0
+                    let from = r.b.len()
+                    let korean = false
+                    while at < s.len {
+                        let (ch, n) = first_char(s[at..s.len])
+                        let p = plain_char(ch)
+                        if p == ch { r.b.push_bytes(s[at..at + n]) } else if p != 0 { let _ = r.b.push_scalar(p) }
+                        if ch >= 0x1161 && ch <= 0x11C2 { korean = true }
+                        at += n
+                    }
+                    if korean {
+                        // Vowels and tails join the syllables they now stand beside.
+                        let t = r.b[from..r.b.len()].to_vec()
+                        r.b.truncate(from)
+                        push_nfc(mut r.b, t)
+                    }
+                }
+                r.end_s()
+            })
+        }
+        "trim" | "ltrim" | "rtrim" => {
+            let x = vals[0].col(c)
+            let l = name != "rtrim"
+            let rr = name != "ltrim"
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let set: Option<Vec<u32>> = .None
+                if vals.len() > 1 { set = .Some(chars_of(vals[1].col(c).str_at(i))) }
+                r.push_s(trim_to(x.str_at(i), set, l, rr))
+            })
+        }
+        "length" | "strlen" => {
+            let x = vals[0].col(c)
+            if !x.dict {
+                let m = x.stored()
+                let r = Col { ty: e.ty.clone(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: Vec.filled(m, 0) }
+                if name == "length" { char_lens(x.b, x.off, mut r.i.slice_mut(0, m)) } else { byte_lens(x.off, mut r.i.slice_mut(0, m)) }
+                return .Some(r)
+            }
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_i(if name == "length" { char_len(x.str_at(i)) } else { x.str_at(i).len }.to_i64()) })
+        }
+        "||" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                r.b.push_bytes(a.str_at(i))
+                r.b.push_bytes(b.str_at(i))
+                r.end_s()
+            })
+        }
+        "concat" => {
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            for i in 0..m {
+                for v in vals { if v.col(c).is_ok(i) { r.b.push_bytes(v.col(c).str_at(i)) } }
+                r.end_s()
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "concat_ws" => {
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            let sep = vals[0].col(c)
+            for i in 0..m {
+                if !sep.is_ok(i) {
+                    r.push_null()
+                    continue
+                }
+                let some = false
+                for k in 1..vals.len() {
+                    let x = vals[k].col(c)
+                    if !x.is_ok(i) { continue }
+                    if x.ty.k == .List {
+                        let g = elems(x, i)
+                        for q in g.start..g.end {
+                            if !Col.is_ok(x.kids[0], q) { continue }
+                            if some { r.b.push_bytes(sep.str_at(i)) }
+                            r.b.push_bytes(Col.str_at(x.kids[0], q))
+                            some = true
+                        }
+                        continue
+                    }
+                    if some { r.b.push_bytes(sep.str_at(i)) }
+                    r.b.push_bytes(x.str_at(i))
+                    some = true
+                }
+                r.end_s()
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "contains" | "starts_with" | "ends_with" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            if b.konst && b.is_ok(0) && !a.konst && a.ty.phys() == .S {
+                let t = b.str_at(0)
+                let p = Parts { before: t.len == 0 || name != "starts_with", after: t.len == 0 || name != "ends_with" }
+                if t.len > 0 { p.all.push(t.to_vec()) }
+                return .Some(like_col(a, p, false, false))
+            }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = a.str_at(i)
+                let t = b.str_at(i)
+                r.push_b(if name == "contains" { has_bytes(s, t) } else if name == "starts_with" { std.bytes.starts_with(s, t) } else { std.bytes.ends_with(s, t) })
+            })
+        }
+        "~~" | "!~~" | "~~*" | "!~~*" | "like_escape" | "ilike_escape" => {
+            let a = vals[0].col(c)
+            let p = vals[1].col(c)
+            let fold = name == "~~*" || name == "!~~*" || name == "ilike_escape"
+            let neg = name == "!~~" || name == "!~~*"
+            if p.konst && p.is_ok(0) && vals.len() == 2 && !a.konst && a.ty.phys() == .S {
+                let low: Vec<u8> = if fold { lower_bytes(p.str_at(0)) } else { [] }
+                if like_parts(if fold { low.view_of() } else { p.str_at(0) }) is .Some(x) { return .Some(like_col(a, x, fold, neg)) }
+            }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let low: Vec<u8> = if fold { lower_bytes(a.str_at(i)) } else { [] }
+                let s: [u8] = if fold { low.view_of() } else { a.str_at(i) }
+                let esc = NO_ESCAPE
+                if vals.len() > 2 {
+                    let q = vals[2].col(c).str_at(i)
+                    if q.len > 1 { fail Err { kind: "Syntax", msg: "Invalid escape string. Escape string must be empty or one character." } }
+                    // DuckDB folds the pattern with the escape in it.
+                    if q.len > 0 { esc = q[0].to_u32() + if fold && q[0] >= 'A' && q[0] <= 'Z' { 32u32 } else { 0 } }
+                }
+                let pl: Vec<u8> = if fold { lower_bytes(p.str_at(i)) } else { [] }
+                r.push_b(like(s, if fold { pl.view_of() } else { p.str_at(i) }, esc)? != neg)
+            })?
+        }
+        "glob" => {
+            let a = vals[0].col(c)
+            let p = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_b(glob(a.str_at(i), p.str_at(i))) })
+        }
+        "substr" => {
+            let x = vals[0].col(c)
+            let a = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let st = a.i[a.at(i)]
+                text_reach(st, "offset")?
+                let from = if st > 0 { st - 1 } else if st == 0 { -1 } else { char_len(s).to_i64() + st }
+                let to: i64 = 1 << 40
+                if vals.len() > 2 {
+                    let l = vals[2].col(c)
+                    let n = l.i[l.at(i)]
+                    text_reach(n, "length")?
+                    if n < 0 {
+                        to = from
+                        from = from + n
+                    } else if n < to { to = from + n }
+                }
+                r.push_s(char_range(s, from, to))
+            })?
+        }
+        "str_slice" => {
+            let x = vals[0].col(c)
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            for i in 0..m {
+                if !x.is_ok(i) {
+                    r.push_null()
+                    continue
+                }
+                let p = vals[1].col(c)
+                let q = vals[2].col(c)
+                if !p.is_ok(i) || !q.is_ok(i) {
+                    r.push_null()
+                    continue
+                }
+                let s = x.str_at(i)
+                let raw = x.ty.k == .Blob
+                let (from, to) = slice_of((if raw { s.len } else { char_len(s) }).to_i64(), p.i[p.at(i)], q.i[q.at(i)])
+                if raw { r.push_s(if to > from { s[from.to_u64()..to.to_u64()] } else { s[0..0] }) } else { r.push_s(char_range(s, from, to)) }
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "left" | "right" => {
+            let x = vals[0].col(c)
+            let a = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let first = a.i[a.at(i)]
+                if name == "left" && first >= 0 {
+                    // How long the text is does not matter.
+                    text_reach(first, "length")?
+                    r.push_s(char_range(s, 0, first))
+                    return
+                }
+                let n = char_len(s).to_i64()
+                let k = i_max(first, 0 - n)
+                if name == "left" { text_reach(k, "length")? }
+                k = i_min(k, n)
+                if name == "left" { r.push_s(char_range(s, 0, if k < 0 { n + k } else { k })) } else { r.push_s(char_range(s, if k < 0 { 0 - k } else { n - k }, n)) }
+            })?
+        }
+        "lpad" | "rpad" => {
+            let x = vals[0].col(c)
+            let a = vals[1].col(c)
+            let f = vals[2].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let k = a.i[a.at(i)]
+                let n = char_len(s).to_i64()
+                if k <= n { r.push_s(char_range(s, 0, k)) } else {
+                    let fill = f.str_at(i)
+                    if fill.len == 0 { fail Err { kind: "Invalid Input", msg: "Insufficient padding in ${name.upper()}." } }
+                    let fl = char_len(fill).to_i64()
+                    env.text_fits(r.b.len().to_f64() + s.len.to_f64() + (k - n).to_f64() * fill.len.to_f64() / fl.to_f64())?
+                    if name == "rpad" { r.b.push_bytes(s) }
+                    let need = k - n
+                    while need > 0 {
+                        r.b.push_bytes(char_range(fill, 0, if need < fl { need } else { fl }))
+                        need -= fl
+                    }
+                    if name == "lpad" { r.b.push_bytes(s) }
+                    r.end_s()
+                }
+            })?
+        }
+        "split_part" => {
+            let x = vals[0].col(c)
+            let d = vals[1].col(c)
+            let k = vals[2].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let parts = split_at(x.str_at(i), d.str_at(i))
+                let j = k.i[k.at(i)]
+                let n = parts.len().to_i64()
+                let p = if j > 0 { j - 1 } else if j < 0 { n + j } else { -1 }
+                if p >= 0 && p < n {
+                    let (lo, hi) = parts[p.to_u64()]
+                    r.push_s(x.str_at(i)[lo..hi])
+                } else { r.push_s("") }
+            })
+        }
+        "string_split" => {
+            let x = vals[0].col(c)
+            let d = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                for (lo, hi) in split_at(s, d.str_at(i)) { Col.push_s(mut r.kids[0], s[lo..hi]) }
+                r.end_list()
+            })
+        }
+        "replace" => {
+            let x = vals[0].col(c)
+            let f = vals[1].col(c)
+            let t = vals[2].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let from = f.str_at(i)
+                if from.len == 0 { r.push_s(s) } else {
+                    let at: u64 = 0
+                    loop {
+                        let p = std.bytes.find(s, at, s.len, from)
+                        if p >= s.len { break }
+                        r.b.push_bytes(s[at..p])
+                        r.b.push_bytes(t.str_at(i))
+                        at = p + from.len
+                        if r.b.len() > MOST_TEXT { break }
+                    }
+                    r.b.push_bytes(s[at..s.len])
+                    r.end_s()
+                    text_held(r)?
+                }
+            })?
+        }
+        "translate" => {
+            let x = vals[0].col(c)
+            let f = vals[1].col(c)
+            let t = vals[2].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let from = chars_of(f.str_at(i))
+                let to = chars_of(t.str_at(i))
+                let s = x.str_at(i)
+                let p: u64 = 0
+                while p < s.len {
+                    let (ch, n) = first_char(s[p..s.len])
+                    let hit: i64 = -1
+                    for j in 0..from.len() { if hit < 0 && from[j] == ch { hit = j.to_i64() } }
+                    if hit < 0 { r.b.push_bytes(s[p..p + n]) } else if hit.to_u64() < to.len() { let _ = r.b.push_scalar(to[hit.to_u64()]) }
+                    p += n
+                }
+                r.end_s()
+            })
+        }
+        "position" => {
+            let x = vals[0].col(c)
+            let y = vals[1].col(c)
+            if y.konst && y.is_ok(0) && y.str_at(0).len > 0 && !x.konst && x.ty.phys() == .S {
+                let at: Vec<i64> = Vec.filled(x.off.len() - 1, 0)
+                find_rows(x.off, x.b, y.str_at(0), { i, p => at[i] = chars_in(x.b, x.off[i].to_u64(), p).to_i64() + 1 })
+                return .Some(Col { ty: e.ty.clone(), n: x.n, ok: x.ok.clone(), i: if x.dict { take_i(at, x.codes) } else { move at } })
+            }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                let t = y.str_at(i)
+                let p = std.bytes.find(s, 0, s.len, t)
+                r.push_i(if t.len == 0 { 1 } else if p >= s.len { 0 } else { char_len(s[0..p]).to_i64() + 1 })
+            })
+        }
+        "reverse" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                // What people see as one character stays whole.
+                let s = x.str_at(i)
+                if std.bytes.is_ascii(s) { for k in 0..s.len { r.b.push_byte(s[s.len - 1 - k]) } } else {
+                    let g = graphemes(s)
+                    for k in 1..g.len() { r.b.push_bytes(s[g[g.len() - 1 - k]..g[g.len() - k]]) }
+                }
+                r.end_s()
+            })
+        }
+        "repeat" => {
+            let x = vals[0].col(c)
+            let k = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let n = k.i[k.at(i)]
+                env.text_fits(r.b.len().to_f64() + n.to_f64() * x.str_at(i).len.to_f64())?
+                for j in 0..(if n < 0 || x.str_at(i).len == 0 { 0 } else { n }).to_u64() {
+                    if j % 1048576 == 1048575 { env.check(0)? }
+                    r.b.push_bytes(x.str_at(i))
+                }
+                r.end_s()
+            })?
+        }
+        "ascii" | "unicode" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let (ch, n) = first_char(x.str_at(i))
+                r.push_i(if n == 0 { if name == "unicode" { -1 } else { 0 } } else { ch.to_i64() })
+            })
+        }
+        "chr" => {
+            let x = vals[0].col(c)
+            for i in 0..x.stored() { if x.is_ok(i) && (x.i[i] < 0 || x.i[i] > 0x10FFFF || (x.i[i] >= 0xD800 && x.i[i] < 0xE000)) { fail Err { kind: "Invalid Input", msg: "Invalid UTF8 Codepoint ${x.i[i]}" } } }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let _ = r.b.push_scalar(x.i[x.at(i)].to_u32())
+                r.end_s()
+            })
+        }
+        "md5" | "sha256" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                if name == "md5" { for b in std.crypto.md5(x.str_at(i)) { r.b.push_hex(b.to_u64(), 2, .Lower) } } else { for b in std.crypto.sha256(x.str_at(i)) { r.b.push_hex(b.to_u64(), 2, .Lower) } }
+                r.end_s()
+            })
+        }
+        "json_serialize_sql" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let told = serialize_sql(x.text(i), says_true_at(vals, 1, c, i), says_true_at(vals, 2, c, i), says_true_at(vals, 3, c, i))
+                if says_true_at(vals, 4, c, i) { j_pretty(mut r.b, j_read(told, 0), 0) } else { r.b.push_str(told) }
+                r.end_s()
+            })
+        }
+        "error" => {
+            let x = vals[0].col(c)
+            for i in 0..c.n { if x.is_ok(i) { fail Err { kind: if vals.len() > 1 { vals[1].col(c).text(i) } else { "Invalid Input" }, msg: x.text(i) } } }
+            out = Col.nulls(t_null(), c.n)
+        }
+        "decode" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                if std.bytes.is_valid_utf8(s) {
+                    r.push_s(s)
+                    return
+                }
+                let how = if vals.len() > 1 { vals[1].col(c).text(i) } else { "strict" }
+                match low(how) {
+                    "strict" => fail conv_err("Failure in decode: could not convert blob to UTF8 string, the blob contained invalid UTF8 characters"),
+                    "replace" | "ignore" => {}
+                    _ => fail conv_err("decode error behavior specifier \"$how\" not recognized"),
+                }
+                let at: u64 = 0
+                while at < s.len {
+                    // The shortest valid piece from here is one character.
+                    let n: u64 = 1
+                    while n <= 4 && at + n <= s.len && !std.bytes.is_valid_utf8(s[at..at + n]) { n += 1 }
+                    if n <= 4 && at + n <= s.len {
+                        r.b.push_bytes(s[at..at + n])
+                        at += n
+                    } else {
+                        if low(how) == "replace" { r.b.push('?') }
+                        at += 1
+                    }
+                }
+                r.end_s()
+            })?
+        }
+        "bytes" | "retype" => { out = vals[0].col(c).to_owned().as_type(e.ty) }
+        "hex" | "unhex" | "unbin" | "base64" | "from_base64" => {
+            let x = vals[0].col(c)
+            for i in 0..x.n { if x.is_ok(i) && (name == "unhex" || name == "from_base64") {
+                let t = x.text(i)
+                let bad = if name == "unhex" { (try std.enc.hex_decode_vec(if t.len() % 2 == 1 { "0$t" } else { t })) is .Err(_) } else { (try std.enc.base64_decode_vec(rounded_64(x.str_at(i)), .Standard)) is .Err(_) }
+                if bad { fail Err { kind: "Conversion", msg: "Could not decode string \"$t\" as ${if name == "unhex" { "hex" } else { "base64" }}" } }
+            } }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let s = x.str_at(i)
+                match name {
+                    "unbin" => {
+                        // Digits from the right make up the bytes.
+                        let v: u64 = 0
+                        for k in 0..s.len {
+                            if s[k] != '0' && s[k] != '1' { fail Err { kind: "Invalid Input", msg: "Invalid input for binary digit: ${std.text.from_utf8_lossy(s[k..k + 1])}" } }
+                            v = v * 2 + (s[k] - '0').to_u64()
+                            if (s.len - k - 1) % 8 == 0 {
+                                r.b.push(v.to_u8())
+                                v = 0
+                            }
+                        }
+                    }
+                    "hex" => { for b in s { r.b.push_hex(b.to_u64(), 2, .Upper) } }
+                    "base64" => { r.b.push_str(std.enc.base64_str(s, .Standard)) }
+                    "unhex" => {
+                        let t = x.text(i)
+                        if (try std.enc.hex_decode_vec(if t.len() % 2 == 1 { "0$t" } else { t })) is .Ok(v) { r.b.push_bytes(v) }
+                    }
+                    _ => { if (try std.enc.base64_decode_vec(rounded_64(s), .Standard)) is .Ok(v) { r.b.push_bytes(v) } }
+                }
+                r.end_s()
+            })?
+        }
+        "levenshtein" | "jaro_similarity" | "jaro_winkler_similarity" => {
+            let x = vals[0].col(c)
+            let y = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let a = chars_of(x.str_at(i))
+                let b = chars_of(y.str_at(i))
+                if name == "levenshtein" { r.push_i(levenshtein(env, a, b)) } else {
+                    let j = jaro(env, a, b)
+                    if name == "jaro_winkler_similarity" && j > 0.7 {
+                        let p: u64 = 0
+                        while p < 4 && p < a.len() && p < b.len() && a[p] == b[p] { p += 1 }
+                        j += p.to_f64() * 0.1 * (1.0 - j)
+                    }
+                    // Below the cutoff the answer is 0.
+                    if vals.len() > 2 && !(j >= vals[2].col(c).f[vals[2].col(c).at(i)]) { j = 0.0 }
+                    r.push_f(j)
+                }
+            })
+        }
+        "printf" | "format" => {
+            let f = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let from = r.b.len()
+                if name == "printf" { push_printf(mut r.b, f.str_at(i), vals, c, i)? } else { push_format(mut r.b, f.str_at(i), vals, c, i)? }
+                if !std.bytes.is_ascii(r.b[from..r.b.len()]) {
+                    let _ = try { std.text.from_utf8_slice(r.b[from..r.b.len()])? } catch { _ => fail bad_input("Invalid UTF8 produced by format string \"${f.text(i)}\" - note that %c writes a single byte, use chr(...) to write a Unicode code point") }
+                }
+                r.end_s()
+            })?
+        }
+        "regexp_matches" | "regexp_full_match" => {
+            let x = vals[0].col(c)
+            let p = vals[1].col(c)
+            let cache = RxCache { of: name.clone() }
+            let full = name == "regexp_full_match"
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                cache.of_row(vals, c, i, 2, full)?
+                let s = x.str_at(i)
+                cache.lib(s, 0)?
+                r.push_b(cache.m[cache.far].is_match_bytes_at(s, 0))
+            })?
+        }
+        "regexp_replace" => {
+            let x = vals[0].col(c)
+            let p = vals[1].col(c)
+            let t = vals[2].col(c)
+            let cache = RxCache { of: name.clone() }
+            let named: Option<bool> = .None
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                cache.of_row(vals, c, i, 3, false)?
+                if named is .None || !t.konst || !cache.fixed { named = .Some(check_rewrite(t.str_at(i), cache.groups)?) }
+                rx_replace(mut r.b, mut cache, x.str_at(i), t.str_at(i), named is .Some(true), cache.all)?
+                r.end_s()
+                text_held(r)?
+            })?
+        }
+        "regexp_extract" => {
+            let x = vals[0].col(c)
+            let p = vals[1].col(c)
+            let cache = RxCache { of: name.clone() }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                cache.of_row(vals, c, i, 3, false)?
+                let g = if vals.len() > 2 { vals[2].col(c).i[vals[2].col(c).at(i)].to_u64() } else { 0u64 }
+                let s = x.str_at(i)
+                // A group that the pattern does not have is as good as no match.
+                if g <= cache.groups && cache.next(s, 0, g > 0)? { let _ = cache.push(mut r.b, s, g) } else if cache.opts.contains("k") { r.b.push_bytes(s) }
+                r.end_s()
+            })?
+        }
+        "regexp_extract_struct" => {
+            let x = vals[0].col(c)
+            let p = vals[1].col(c)
+            let cache = RxCache { of: name.clone() }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                cache.of_row(vals, c, i, 2, false)?
+                let s = x.str_at(i)
+                let hit = cache.next(s, 0, true)?
+                for k in 0..r.kids.len() {
+                    let t: Vec<u8> = []
+                    if hit { let _ = cache.push(mut t, s, k + 1) }
+                    Col.push_s(mut r.kids[k], t)
+                }
+                r.end_struct()
+            })?
+        }
+        "regexp_extract_rows" => {
+            let x = vals[0].col(c)
+            let p = vals[1].col(c)
+            let cache = RxCache { of: "regexp_extract_all" }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                cache.of_row(vals, c, i, 2, false)?
+                let s = x.str_at(i)
+                let at: u64 = 0
+                while at <= s.len && cache.next(s, at, true)? {
+                    for k in 0..r.kids[0].kids.len() {
+                        let t: Vec<u8> = []
+                        if cache.push(mut t, s, k + 1) { Col.push_s(mut r.kids[0].kids[k], t) } else { Col.push_null(mut r.kids[0].kids[k]) }
+                    }
+                    Col.end_struct(mut r.kids[0])
+                    at = if cache.hi() > cache.lo() { cache.hi() } else { past_char(s, cache.hi()) }
+                }
+                r.end_list()
+            })?
+        }
+        "regexp_extract_all" => {
+            let x = vals[0].col(c)
+            let p = vals[1].col(c)
+            let cache = RxCache { of: name.clone() }
+            // A pattern is read beside a text or a group that is NULL too.
+            if !p.konst { for i in 0..c.n { if p.is_ok(i) && !(x.is_ok(i) && (vals.len() < 3 || vals[2].col(c).is_ok(i))) { cache.of_row(vals, c, i, 3, false)? } } }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                cache.of_row(vals, c, i, 3, false)?
+                let g: u64 = 0
+                if vals.len() > 2 {
+                    let k = vals[2].col(c).i[vals[2].col(c).at(i)]
+                    if k < 0 {
+                        r.end_list()
+                        return
+                    }
+                    g = k.to_u64()
+                }
+                let s = x.str_at(i)
+                let at: u64 = 0
+                while at <= s.len && cache.next(s, at, g > 0)? {
+                    if g > cache.groups { fail rx_err("Pattern has ${cache.groups} groups. Cannot access group $g") }
+                    let t: Vec<u8> = []
+                    if cache.push(mut t, s, g) { Col.push_s(mut r.kids[0], t) } else { Col.push_null(mut r.kids[0]) }
+                    at = if cache.hi() > cache.lo() { cache.hi() } else { past_char(s, cache.hi()) }
+                }
+                r.end_list()
+            })?
+        }
+        "regexp_split_to_array" => {
+            let x = vals[0].col(c)
+            let p = vals[1].col(c)
+            let cache = RxCache { of: name.clone() }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                cache.of_row(vals, c, i, 2, false)?
+                let s = x.str_at(i)
+                let at: u64 = 0
+                while at < s.len && cache.next(s, at, false)? {
+                    let to = cache.lo()
+                    let hi = cache.hi()
+                    if hi == at {
+                        to = at + first_char(s[at..s.len]).1
+                        if to >= s.len { break }
+                    }
+                    Col.push_s(mut r.kids[0], s[at..to])
+                    at = hi.max_with(to)
+                }
+                if s.len > 0 || p.str_at(i).len > 0 { Col.push_s(mut r.kids[0], s[at..s.len]) }
+                r.end_list()
+            })?
+        }
+        _ => return .None,
+    }
+    if e.name.starts_with("regexp_") && vals.len() > 1 && cuts_bytes(vals[1].col(c)) && !whole_strings(out) { fail bad_input("Regular expression result is not valid UTF-8 - \\C matched part of a character") }
+    .Some(move out)
+}
+
+/// Whether a pattern among these has `\C`, which takes one byte and so may cut a character.
+fn cuts_bytes(p: Col) -> bool {
+    if p.ty.phys() != .S { return false }
+    for i in 0..p.stored() { if p.is_ok(i) && has_bytes(p.str_at(i), "\\C") { return true } }
+    false
+}
+/// Whether all strings in a column are whole characters.
+fn whole_strings(c: Col) -> bool {
+    if c.ty.phys() == .S { for i in 0..c.stored() { if c.is_ok(i) && !std.bytes.is_valid_utf8(c.str_at(i)) { return false } } }
+    c.kids.all({ k => whole_strings(k) })
+}
+
+/// Where each piece of `s` between separators lies. An empty separator splits every character.
+fn split_at(s: [u8], sep: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    if sep.len == 0 {
+        while at < s.len {
+            let (_, n) = first_char(s[at..s.len])
+            out.push((at, at + n))
+            at += n
+        }
+        return out
+    }
+    loop {
+        let p = std.bytes.find(s, at, s.len, sep)
+        if p >= s.len {
+            out.push((at, s.len))
+            return out
+        }
+        out.push((at, p))
+        at = p + sep.len
+    }
+}
+
+/// Base64 without the bits that its last letter has over the last byte, which DuckDB takes for nothing.
+fn rounded_64(s: [u8]) -> Vec<u8> {
+    let t = s.to_vec()
+    let n = s.len
+    if n < 4 || s[n - 1] != '=' { return t }
+    let at = if s[n - 2] == '=' { n - 3 } else { n - 2 }
+    let abc: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    if std.bytes.find_byte_opt(abc, s[at]) is .Some(k) { t[at] = abc.byte(if at + 3 == n { k & 0x30 } else { k & 0x3C }) }
+    t
+}

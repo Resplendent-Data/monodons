@@ -1,0 +1,241 @@
+namespace monodons
+
+// Where hardly any two rows have the same keys, the rows are the answer nearly as they are. Their decks keep them in the order they
+// came in, and only their hashes are dealt out, which tell the few that are not alone. Those are grouped aside.
+
+/// The groups of some partitions that have several rows, and where those rows are: which deck, which of its rows, and which of the
+/// groups it is the first row of, or `SKIP`.
+struct Few { c: Chunk, rows: Vec<(u64, u32, u32)> = [] }
+
+/// Gives rows with the same hash the number of their group in `of`, from `n + 1` on, and those that are alone 0. Returns the last
+/// number, or nothing if more than `most` rows have a hash that one before them has. `room` is there to be used again.
+fn not_alone(hs: [u64], most: u64, n: u64, mut of: Vec<u32>, mut room: Vec<u64>) -> Option<u64> {
+    let cap: u64 = 256
+    while cap * 2 <= (hs.len + 1) * 3 { cap *= 2 }
+    let (mask, by) = (cap - 1, top_bits(cap))
+    if room.len() < cap { room = Vec.filled(cap, 0) }
+    if of.len() < hs.len { of = Vec.filled(hs.len + hs.len / 8, 0) }
+    // The upper half of a hash and the row it is from plus one.
+    let slots = room.slice_mut(0, cap)
+    let to = of.slice_mut(0, hs.len)
+    for x in mut slots { x = 0 }
+    for x in mut to { x = 0 }
+    let (left, last) = (most, n)
+    for j in 0..hs.len {
+        let h = hs[j]
+        let p = (h >> by) & mask
+        loop {
+            let s = slots[p]
+            if s == 0 {
+                slots[p] = (h & UPPER) | (j + 1)
+                break
+            }
+            if (s ^ h) & UPPER == 0 {
+                let i = (s & 0xFFFFFFFF) - 1
+                if hs[i] == h {
+                    if left == 0 { return .None }
+                    left -= 1
+                    if to[i] == 0 {
+                        last += 1
+                        to[i] = last.to_u32()
+                    }
+                    to[j] = to[i]
+                    break
+                }
+            }
+            p = (p + 1) & mask
+        }
+    }
+    .Some(last)
+}
+/// Groups the rows of the partitions `ms` that are not alone. Nothing if those are many, or if two keys share a hash.
+fn Run.few(r: Run, w: AggWork, ms: Vec<u64>) -> Option<Few> needs { Store } fails { Err } {
+    let by_deck: Vec<Vec<u64>> = Vec.filled(w.decks.len(), [])
+    let n: u64 = 0
+    let hs: Vec<u64> = []
+    let of: Vec<u32> = []
+    let room: Vec<u64> = []
+    for m in ms {
+        let all = deck_rows(w.decks, m)
+        let had = r.wait_in(all * 36)?
+        hs.clear()
+        hs.reserve(all)
+        for d in w.decks { push_all(d.hs[d.from[m]..d.from[m + 1]], mut hs) }
+        // An answer in any order can be made well enough partition by partition.
+        let now = not_alone(hs, all / (if w.p.any_order { 64 } else { 8 }) + 16, n, mut of, mut room)
+        r.leave(had)
+        let .Some(k) = now else { return .None }
+        if k == n { continue }
+        n = k
+        let j: u64 = 0
+        for i in 0..w.decks.len() { for q in w.decks[i].at[w.decks[i].from[m]..w.decks[i].from[m + 1]] {
+            if of[j] != 0 { by_deck[i].push(q.to_u64() << 32 | (of[j].to_u64() - 1)) }
+            j += 1
+        } }
+    }
+    let out = Few { c: Chunk { n: 0, cols: [] } }
+    if n == 0 { return .Some(out) }
+    let (_, types) = flat_aggs(w.aggs, w.p.exprs)
+    let c = Chunk { n: 0, cols: [] }
+    for t in types[0..types.len() - 1] { c.cols.push(Col.new(t)) }
+    let ids: Vec<u32> = []
+    let seqs: Vec<i64> = []
+    for i in 0..w.decks.len() {
+        if by_deck[i].len() == 0 { continue }
+        by_deck[i].sort()
+        let sel: Vec<u32> = Vec.with_capacity(by_deck[i].len())
+        for x in by_deck[i] {
+            sel.push((x >> 32).to_u32())
+            ids.push((x & 0xFFFFFFFF).to_u32())
+            out.rows.push((i, (x >> 32).to_u32(), SKIP))
+        }
+        for z in 0..c.cols.len() { Slim.put_sel(w.decks[i].cols[z], sel, mut c.cols[z]) }
+        w.decks[i].places(sel, mut seqs)
+        c.n += sel.len()
+    }
+    let held = r.grown(0, c.bytes() * 2)?
+    let first: Vec<u32> = Vec.filled(n, SKIP)
+    for j in 0..c.n {
+        let g = ids[j].to_u64()
+        if first[g] == SKIP || seqs[j] < seqs[first[g].to_u64()] { first[g] = j.to_u32() }
+    }
+    let of: Vec<u32> = Vec.with_capacity(c.n)
+    for g in ids { of.push(first[g.to_u64()]) }
+    let g = Groups.new(w.keys, w.flat)
+    g.placed = false
+    g.count_once()
+    g.n = n
+    for z in 0..w.set.len() {
+        let x = c.cols[w.set[z]]
+        if !pairs_same(x, [], true, x, of) {
+            r.give_back(held)
+            return .None
+        }
+        g.keys[z] = x.take(first)
+    }
+    let at: Vec<u64> = []
+    for j in first { at.push(seqs[j.to_u64()].to_u64()) }
+    if !w.timed { seqs = [] }
+    feed(mut g, w.flat, c, ids, 0, seqs, r.g.env)?
+    for g in 0..n { out.rows[first[g].to_u64()].2 = g.to_u32() }
+    out.c = finish_groups(move g, w.p, w.aggs, w.set, at, r.g.env)?
+    r.give_back(held)
+    .Some(out)
+}
+
+/// The answer where nearly every row of the decks is a group. Nothing if too many are not.
+fn Run.singles(mut r: Run, mut ws: Vec<AggWork>, types: Vec<Type>, pid: u64) -> Option<Vec<Pipe>> needs { Store, std.tasks.Tasks } fails { Err } {
+    let got = par_map(lanes(r.threads, SPLIT), { ms => at_work(); try r.few(ws[0], ms) })
+    let odd: Vec<Vec<(u32, u32)>> = Vec.filled(ws[0].decks.len(), [])
+    let few = Table { types: types.clone(), chunks: [], n: 0 }
+    for x in move got {
+        let .Some(f) = (move x)? else { return .None }
+        for (d, i, g) in f.rows { odd[d].push((i, if g == SKIP { SKIP } else { g + few.n.to_u32() })) }
+        few.n += f.c.n
+        if f.c.n > 0 { few.chunks.push(f.c.clone()) }
+    }
+    for x in mut odd { std.slice.sort_unstable_by(mut x, { a, b => cmp_i(a.0.to_i64(), b.0.to_i64()) }) }
+    let .Some(w) = ws.try_pop() else { return .None }
+    let runs = runs_of(w.decks)
+    // Short runs make a part together.
+    let cuts: Vec<u64> = [0]
+    let n: u64 = 0
+    for k in 0..runs.len() {
+        n += runs[k].2 - runs[k].1
+        if n < HAND && k + 1 < runs.len() { continue }
+        cuts.push(k + 1)
+        n = 0
+    }
+    let parts = cuts.len() - 1
+    let l = Lone { decks: std.mem.take(mut w.decks), parts: [], first: [], starts: [], set: [], types: types.clone(), keys: 0, each: 0, runs, cuts, odd, few: few.whole() }
+    l.work.push(move w)
+    let (rows, size) = (0u64, l.few.bytes())
+    for d in mut l.decks {
+        d.hs = []
+        d.at = []
+        rows += d.n
+        size += d.bytes()
+    }
+    l.each = size / rows.max_with(1) + 1
+    .Some(r.add_late(Late { lone: [move l] }, parts, size, pid))
+}
+/// The groups that began in part `q`, nearly all of which are rows of it. `took` is how many rows it has and how many groups of several.
+fn Lone.rows(l: Lone, q: u64, env: Env, mut took: Option<u64>) -> Chunk needs { Store } fails { Err } {
+    let w = l.work[0]
+    let (_, types) = flat_aggs(w.aggs, w.p.exprs)
+    let c = Chunk { n: 0, cols: [] }
+    for t in types[0..types.len() - 1] { c.cols.push(Col.new(t)) }
+    let seqs: Vec<i64> = []
+    let placed = w.aggs.any({ a => a.name == "first_place" })
+    // The rows that are not alone, and the groups they begin, if any.
+    let odd: Vec<(u64, u32)> = []
+    for (d, from, to) in l.runs[l.cuts[q]..l.cuts[q + 1]] {
+        let x = l.decks[d]
+        let all: [(u32, u32)] = l.odd[d]
+        for (i, g) in all[all.partition_point({ o => o.0.to_u64() < from })..all.partition_point({ o => o.0.to_u64() < to })] { odd.push((c.n + i.to_u64() - from, g)) }
+        for k in 0..c.cols.len() {
+            let y = x.cols[k].rows(from, to, types[k])
+            if c.n == 0 { c.cols[k] = move y } else { Col.append(mut c.cols[k], y) }
+        }
+        c.n += to - from
+        if placed { x.places(shifted32(to - from, from), mut seqs) }
+    }
+    // First as if all were alone.
+    let g = Groups.new(w.keys, w.flat)
+    g.placed = false
+    g.count_once()
+    g.n = c.n
+    g.rows = Vec.filled(c.n, 1)
+    g.tallied = true
+    for z in 0..w.set.len() { g.keys[z] = std.mem.replace(mut c.cols[w.set[z]], Col { ty: t_null() }) }
+    if w.flat.len() > 0 { feed(mut g, w.flat, c, identity32(c.n), 0, [], env)? }
+    let at: Vec<u64> = Vec.with_capacity(seqs.len())
+    for s in seqs { at.push(s.to_u64()) }
+    let out = finish_groups(move g, w.p, w.aggs, w.set, at, env)?
+    took = .Some(c.n)
+    if odd.len() == 0 { return out }
+    // Then groups with more rows get what belongs to them, in place of their first one. The keys are the same.
+    let more: Vec<u32> = []
+    let to: Vec<u32> = []
+    let keep: Vec<u32> = Vec.with_capacity(c.n)
+    let i: u64 = 0
+    for (j, g) in odd {
+        for k in i..j { keep.push(k.to_u32()) }
+        i = j + 1
+        if g == SKIP { continue }
+        to.push(keep.len().to_u32())
+        more.push(g)
+        keep.push(j.to_u32())
+    }
+    for k in i..c.n { keep.push(k.to_u32()) }
+    took = .Some(c.n + more.len())
+    let left = if keep.len() < c.n { out.take(keep) } else { move out }
+    for k in w.p.exprs.len()..left.cols.len() { Col.put_over(mut left.cols[k], to, l.few.cols[k].take(more)) }
+    left
+}
+/// Puts all of `x` in place of the rows `at`.
+fn Col.put_over(mut c: Col, at: [u32], x: Col) {
+    if c.konst && x.konst && same_val(c, 0, x, 0) { return }
+    let p = c.ty.phys()
+    if c.konst || x.konst || c.dict || x.dict || c.kids.len() > 0 || !(p == .B || p == .I || p == .F || p == .H) {
+        let from = identity32(c.n)
+        for j in 0..at.len { from[at[j].to_u64()] = (c.n + j).to_u32() }
+        let both = Col.new(c.ty)
+        Col.append(mut both, c)
+        Col.append(mut both, x)
+        c = both.take(from)
+        return
+    }
+    if x.ok.len() > 0 || c.ok.len() > 0 {
+        if c.ok.len() == 0 { c.ok = Vec.filled(c.n, 1) }
+        for j in 0..at.len { c.ok[at[j].to_u64()] = if x.ok.len() > 0 { x.ok[j] } else { 1 } }
+    }
+    match p {
+        .B => { for j in 0..at.len { c.b[at[j].to_u64()] = x.b[j] } }
+        .F => { for j in 0..at.len { c.f[at[j].to_u64()] = x.f[j] } }
+        _ => { for j in 0..at.len {
+            c.i[at[j].to_u64()] = x.i[j]
+            if p == .H { c.hi[at[j].to_u64()] = x.hi[j] }
+        } }
+    }
+}

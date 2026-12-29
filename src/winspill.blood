@@ -1,0 +1,969 @@
+namespace monodons
+
+// Windows whose partitions do not fit in memory. The rows come in order as stretches. Each stretch is worked out as if it were
+// alone and put in the temporary file; what the stretches before and after it add to its first and its last partition is put in
+// when it is read again.
+
+/// Windows with the same partitions and order, worked out together. `at` says which of the plan's each is.
+struct WinStep { exprs: Vec<Expr>, at: Vec<u64>, pieces: Vec<WinPiece>, add: Vec<Expr>, near: NearFrame }
+/// Windows whose frames end some rows, or some distance, before and after each row: they are worked out when a stretch is read
+/// again, with as many rows of its neighbours as those reach.
+struct NearFrame {
+    exprs: Vec<Expr> = []
+    /// Of frames that go by groups of ties: the added column that numbers those, and how many of them are in reach.
+    dense: Option<u64> = .None
+    gback: i64 = 0
+    gahead: i64 = 0
+    /// The columns they read.
+    cols: Vec<u64> = []
+    back: u64 = 0
+    ahead: u64 = 0
+    /// Of frames that go by value: the key, as the input has it, and how far the first row of each stretch looks back and its last one ahead, a column for each.
+    by: Vec<Sort> = []
+    low: Vec<Col> = []
+    high: Vec<Col> = []
+    /// For each of `exprs` what the rest of the partition adds to it.
+    open: Vec<OpenFrame> = []
+}
+/// A frame that goes on to the partition's start (`lo`) or end. The added column `a` runs over the partition, and with `how` it
+/// says what the rows out of reach come to. A `mean` is this sum divided by the count that comes next.
+@derive(Copy)
+struct OpenFrame { lo: bool = false, hi: bool = false, a: u64 = 0, how: How = .Same, mean: bool = false, short: bool = false }
+
+struct SpanWork {
+    pieces: Vec<WinPiece>
+    /// The input's columns and then the added ones, as they were put away.
+    types: Vec<Type>
+    width: u64
+    blocks: Vec<Away>
+    ss: Vec<WinSpan>
+    /// Rows of every partition that begins or ends a stretch, and for every added column what those add up to.
+    rows: Vec<i64>
+    total: Vec<Vec<Col>>
+    /// For every added column, what it comes to before each stretch in the partition that goes on there, null for none.
+    carry: Vec<Col>
+    /// For every window and stretch, the values just before it or just after it.
+    beside: Vec<Vec<Col>>
+    near: NearFrame
+    /// The first and the last ORDER BY value of each stretch, when frames go by value.
+    first: Vec<Col>
+    last: Vec<Col>
+    /// For every added column whether rows that tie have what the last of them adds, and what that is, when a stretch's last
+    /// rows tie with the next one's.
+    peers: Vec<bool>
+    close: Vec<Col>
+    /// For every added column that `runs_exact` what its first partition comes to before each stretch, and the ORDER BY keys.
+    adds: Vec<Vec<AddState>>
+    add: Vec<Expr>
+    by: Vec<Expr>
+    names: Vec<str>
+    /// For every added column that a frame open to the end of the partition needs, what it comes to after each stretch.
+    behind: Vec<Vec<Col>>
+}
+/// Where a stretch's first partition ends and its last one begins, which ones those are, and how many rows and groups of ties
+/// the first has before it and rows the last after it.
+/// Rows that tie may be in several stretches: `tied` says that the first `lead` rows go on from the one before, whose rank is
+/// `rank`, and `open` that the last `trail` go on in the next one. `low` and `high` number the first and the last group of ties.
+struct WinSpan { n: u64, head: u64, tail: u64, one: u64, other: u64, before: i64, groups: i64, after: i64, lead: u64, trail: u64, tied: bool, open: bool, rank: i64, low: i64, high: i64 }
+
+/// Whether a frame ends some rows or some distance from each row on both sides, the same for all.
+fn is_near(x: Ext) -> bool {
+    if x.worder.len() == 0 || x.lo == .Unbounded || x.hi == .Unbounded { return false }
+    for e in x.lo_e { if e.k != .Const { return false } }
+    for e in x.hi_e { if e.k != .Const { return false } }
+    x.rows || x.groups || (x.worder.len() == 1 && (x.leave == .Nothing || x.leave == .Current))
+}
+/// Whether a frame goes on to the start or the end of the partition, and on the other side ends as `is_near` says.
+fn is_ajar(x: Ext) -> bool {
+    if x.leave != .Nothing || x.worder.len() == 0 || (x.lo == .Unbounded) == (x.hi == .Unbounded) || x.hi == .Current { return false }
+    for e in x.lo_e { if e.k != .Const { return false } }
+    for e in x.hi_e { if e.k != .Const { return false } }
+    x.rows || x.groups || x.worder.len() == 1
+}
+/// Adds a window over such a frame, and to `add` what runs over the partition for it. Whether there is a way.
+fn NearFrame.add_open(mut r: NearFrame, e: Expr, mut add: Vec<Expr>) -> bool {
+    let x = e.x[0]
+    if e.distinct || x.ignore_nulls || x.order.len() > 0 { return false }
+    let lo = x.lo == .Unbounded
+    let how: How = match e.name {
+        "sum" | "count" | "count_star" | "avg" => .Sum,
+        "min" => .Least,
+        "max" => .Most,
+        // The one at the end that is near needs nothing from afar.
+        "first_value" => if lo { .First } else { .Same },
+        "last_value" => if lo { .Same } else { .Last },
+        _ => return false,
+    }
+    if (how is .Least || how is .Most) && e.kids.len() != 1 || x.filter.len() > 0 && e.name.ends_with("_value") { return false }
+    let some: Vec<Expr> = [e.clone()]
+    if e.name == "avg" {
+        let t = e.kids[0].ty
+        if e.kids.len() != 1 || e.ty.k != .Float || !(t.k == .Float || t.is_integral() || t.k == .Dec) { return false }
+        some = [renamed_as(e, "sum", if t.k == .Float { e.ty.clone() } else if t.k == .Dec { t_dec(38, t.s) } else { t_huge() }), renamed_as(e, "count", t_big())]
+    }
+    for q in 0..some.len() {
+        r.add(some[q])
+        r.open.push(OpenFrame { lo: lo && !(how is .Same), hi: !lo && !(how is .Same), a: add.len(), how, mean: some.len() == 2 && q == 0, short: e.name == "avg" && mean_bits(e.kids[0].ty, 64) == 53 })
+        if how is .Same { continue }
+        let w = some[q].clone()
+        w.x[0].frame(true, .Current)
+        add.push(move w)
+    }
+    true
+}
+fn NearFrame.add(mut r: NearFrame, e: Expr) {
+    let x = e.x[0]
+    if x.rows { for (b, k) in [(x.lo, whole_const_of(x.lo_e)), (x.hi, whole_const_of(x.hi_e))] {
+        if b == .Pre { r.back = r.back.max_with(k) }
+        if b == .Fol { r.ahead = r.ahead.max_with(k) }
+    } } else if x.groups {
+        // With one side open the other one may be on either side of the row.
+        for (b, k) in [(x.lo, whole_const_of(x.lo_e)), (x.hi, whole_const_of(x.hi_e))] {
+            if b == .Pre { r.gback = i_max(r.gback, k.to_i64()) }
+            if b == .Fol { r.gahead = i_max(r.gahead, k.to_i64()) }
+        }
+    } else { r.by = [x.worder[0].clone()] }
+    let one = e.clone()
+    // Frames of rows go by place alone, unless ties are left out.
+    if x.rows && x.leave != .Group && x.leave != .Ties { one.x[0].worder = [] }
+    r.exprs.push(move one)
+}
+fn whole_const_of(es: Vec<Expr>) -> u64 { if es.len() == 0 { 0 } else { i_max(whole_const(es[0]) ?? 0, 0).to_u64() } }
+
+/// The steps to work out windows by stretches. Nothing when one of them has no such way.
+fn steps_of(p: Plan) -> Option<Vec<WinStep>> {
+    let out: Vec<WinStep> = []
+    let left = identity(p.exprs.len())
+    while left.len() > 0 {
+        // A window without an order goes along with one that has the same partitions.
+        let lead = left[0]
+        for i in left { if p.exprs[lead].x[0].worder.len() == 0 && same_exprs(p.exprs[i].x[0].part, p.exprs[lead].x[0].part) { lead = i } }
+        let by = p.exprs[lead].x[0]
+        let some: Vec<Expr> = []
+        let at: Vec<u64> = []
+        let rest: Vec<u64> = []
+        for i in left {
+            let x = p.exprs[i].x[0]
+            if same_exprs(x.part, by.part) && (same_sorts(x.worder, by.worder) || (x.worder.len() == 0 && !x.rows && !x.groups && any_order(p.exprs[i]))) {
+                some.push(p.exprs[i].clone())
+                at.push(i)
+            } else { rest.push(i) }
+        }
+        let .Some((pieces, add, near)) = spans_of(some) else { return .None }
+        // The one with the order comes first, and says how the rows go.
+        out.push(WinStep { exprs: move some, at, pieces, add, near })
+        left = move rest
+    }
+    .Some(out)
+}
+/// Whether a window without an order is the same in any.
+fn any_order(e: Expr) -> bool { !counts_by_row(e) && match e.name { "sum" | "count" | "count_star" | "min" | "max" | "avg" => true, _ => false } }
+fn WinStep.sorts(s: WinStep) -> Vec<Sort> {
+    let best = win_sorts(s.exprs[0].x[0])
+    for e in s.exprs { if e.x[0].worder.len() > 0 { best = win_sorts(e.x[0]) } }
+    best
+}
+fn WinStep.types(s: WinStep) -> Vec<Type> {
+    let out: Vec<Type> = []
+    for e in s.exprs { out.push(e.ty.clone()) }
+    out
+}
+
+/// How to work out windows by stretches, and the ones to compute in each.
+fn spans_of(es: Vec<Expr>) -> Option<(Vec<WinPiece>, Vec<Expr>, NearFrame)> {
+    let out: Vec<WinPiece> = []
+    let add: Vec<Expr> = []
+    let near = NearFrame {}
+    for e0 in es {
+        if by_order(e0) { return .None }
+        let f = facts_in(e0.kids)
+        if f.volatile || f.unnest { return .None }
+        let by_place = match e0.name {
+            "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "ntile" | "lag" | "lead" => true,
+            _ => false,
+        }
+        let e = e0.clone()
+        let y = e0.x[0]
+        // Which rows tie is counted: by value only one key can say how far a frame reaches.
+        if !by_place && !y.rows && y.lo == .Current && y.lo_e.len() + y.hi_e.len() == 0 && y.worder.len() > 1 { e.x[0].groups = true }
+        let x = e.x[0]
+        let ajar = !by_place && is_ajar(x)
+        if ajar || !by_place && is_near(x) {
+            out.push(WinPiece { how: .Near(0, 0), a: 0 })
+            if ajar { if !near.add_open(e, mut add) { return .None } } else {
+                near.add(e)
+                near.open.push(OpenFrame {})
+            }
+            if x.groups && near.dense is .None {
+                near.dense = .Some(add.len())
+                let w = renamed_as(e, "dense_rank", t_big())
+                w.kids = []
+                w.distinct = false
+                w.x[0].filter = []
+                w.x[0].order = []
+                w.x[0].ignore_nulls = false
+                w.x[0].frame(false, .Current)
+                add.push(move w)
+            }
+            continue
+        }
+        if x.ignore_nulls || x.leave != .Nothing || x.groups || e.distinct || x.order.len() > 0 { return .None }
+        // Without an order all rows of a partition tie, so each has the same rank wherever it is cut.
+        if x.worder.len() == 0 && (e.name == "cume_dist" || e.name.ends_with("rank")) {
+            out.push(WinPiece { how: .Same, a: add.len() })
+            add.push(e.clone())
+            continue
+        }
+        let open = x.lo == .Unbounded && (x.hi == .Current || x.hi == .Unbounded)
+        let whole = whole_frame(x)
+        let a = add.len()
+        let n1: Option<i64> = if e.kids.len() > 1 { whole_const(e.kids[1]) } else { .Some(1) }
+        match e.name {
+            "row_number" => {
+                out.push(WinPiece { how: .Rows, a })
+                add.push(e.clone())
+            }
+            "rank" => {
+                out.push(WinPiece { how: .Rows, a })
+                add.push(e.clone())
+            }
+            "dense_rank" => {
+                out.push(WinPiece { how: .Groups, a })
+                add.push(e.clone())
+            }
+            "percent_rank" => {
+                out.push(WinPiece { how: .Percent, a })
+                add.push(renamed_as(e, "rank", t_big()))
+                add.push(part_rows(e))
+            }
+            "cume_dist" => {
+                out.push(WinPiece { how: .Cume, a })
+                let w = renamed_as(e, "count_star", t_big())
+                w.x[0].frame(false, .Current)
+                add.push(move w)
+                add.push(part_rows(e))
+            }
+            "ntile" => {
+                let .Some(k) = whole_const(e.kids[0]) else { return .None }
+                if k < 1 { return .None }
+                out.push(WinPiece { how: .Tiles(k), a })
+                let w = renamed_as(e, "row_number", t_big())
+                w.kids = []
+                add.push(move w)
+                add.push(part_rows(e))
+            }
+            "lag" | "lead" => {
+                let .Some(k) = n1 else { return .None }
+                if k < 0 || k > 1024 || (e.kids.len() > 2 && e.kids[2].k != .Const) { return .None }
+                out.push(WinPiece { how: if e.name == "lag" { .Back(k.to_u64()) } else { .Ahead(k.to_u64()) }, a })
+                add.push(e.clone())
+            }
+            "sum" | "count" | "count_star" | "min" | "max" | "first_value" | "last_value" => {
+                if !open || (x.filter.len() > 0 && e.name.ends_with("_value")) { return .None }
+                if (e.name == "min" || e.name == "max") && e.kids.len() != 1 { return .None }
+                let how: How = match e.name {
+                    "min" => .Least,
+                    "max" => .Most,
+                    "first_value" => .First,
+                    "last_value" => if whole { .Last } else { .Same },
+                    _ => .Sum,
+                }
+                out.push(WinPiece { how, a, whole })
+                add.push(e.clone())
+            }
+            "avg" => {
+                let t = e.kids[0].ty
+                if !open || e.kids.len() != 1 || e.ty.k != .Float { return .None }
+                out.push(WinPiece { how: .Mean, a, whole, short: mean_bits(t, 64) == 53 })
+                if t.k == .Float { add.push(renamed_as(e, "sum", e.ty)) } else if t.is_integral() || t.k == .Dec {
+                    add.push(renamed_as(e, "sum", if t.k == .Dec { t_dec(38, t.s) } else { t_huge() }))
+                } else { return .None }
+                add.push(renamed_as(e, "count", t_big()))
+            }
+            _ => return .None,
+        }
+    }
+    let need: Vec<bool> = []
+    for e in near.exprs { for k in facts(e).refs {
+        while need.len() <= k { need.push(false) }
+        need[k] = true
+    } }
+    let m: Vec<u64> = []
+    for k in 0..need.len() {
+        m.push(near.cols.len())
+        if need[k] { near.cols.push(k) }
+    }
+    remap_all(mut near.exprs, m)
+    .Some((out, add, near))
+}
+/// How many rows each row's partition has.
+fn part_rows(e: Expr) -> Expr {
+    let w = renamed_as(e, "count_star", t_big())
+    w.kids = []
+    w.x[0].frame(false, .Unbounded)
+    w.x[0].framed = true
+    w
+}
+/// What a stretch leaves in memory: its rows' place, the values at the ends of its first and its last partition, the keys of
+/// those, and what windows over its neighbours need of it.
+struct SpanPart { at: u64, a: Away, n: u64, head: u64, tail: u64, lead: u64, trail: u64, keys: Vec<Col>, ties: Vec<Col>, top: Vec<Col>, first: Vec<Col>, last: Vec<Col>, ends: Vec<Vec<Col>>, by: Vec<Col>, low: Vec<Col>, high: Vec<Col> }
+
+/// The first and the last value of a column.
+fn both_ends(c: Col) -> Col { c.take([0, c.n.to_u32() - 1]).flat() }
+/// How many rows from the first on have its keys, or from the last one back.
+fn same_keys(keys: Vec<Col>, n: u64, back: bool) -> u64 {
+    let lo: u64 = 1
+    let hi = n
+    while lo < hi {
+        let m = (lo + hi + 1) / 2
+        let same = true
+        for k in keys { if !same_val(k, if back { n - 1 } else { 0 }, k, if back { n - m } else { m - 1 }) { same = false } }
+        if same { lo = m } else { hi = m - 1 }
+    }
+    lo
+}
+
+/// Computes a step's windows from stretches in order, one to a morsel. `types` are the columns of those.
+fn Run.spans(mut r: Run, src: Vec<Pipe>, types: Vec<Type>, st: WinStep, pid: u64) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let width = types.len()
+    let add = st.add
+    let one = Plan { k: .Window, exprs: add.clone() }
+    let specs = win_specs(one)
+    let all = types.clone()
+    for e in add { all.push(e.ty.clone()) }
+    let part = st.exprs[0].x[0].part
+    let by: Vec<Expr> = []
+    for e in st.exprs { if by.len() == 0 { for y in e.x[0].worder { by.push(y.e.clone()) } } }
+    let env = r.g.env
+    let m = total(src)
+    let next = std.sync.Atomic.new(0u64)
+    let gave = std.sync.Atomic.new(0u64)
+    let got = par_map(r.workers(m), { _ =>
+        at_work()
+        let out: Vec<SpanPart> = []
+        let bad = try { loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= m { break }
+            r.check()?
+            let w = Walk.new()
+            w.quiet = true
+            let at = Feed.new(i)
+            let cs: Vec<Chunk> = []
+            loop {
+                let .Some(c) = r.pull(src, at, i + 1, mut w)? else { break }
+                cs.push(move c)
+            }
+            let _ = gave.fetch_add(at.gave.load(.Relaxed), .Relaxed)
+            let c = merge_chunks(move cs, types)
+            if c.n == 0 { continue }
+            let n = c.n
+            let size = c.bytes() * 2 + n * 9 * add.len()
+            r.hold(size)?
+            let ks: Vec<Col> = []
+            for e in part { ks.push(eval_col(e, c, env)?) }
+            let os = ks.clone()
+            for e in by { os.push(eval_col(e, c, env)?) }
+            let x = SpanPart { at: i, a: Away { n: 0, at: [], len: 0 }, n, head: same_keys(ks, n, false), tail: n - same_keys(ks, n, true), lead: same_keys(os, n, false), trail: same_keys(os, n, true), keys: [], ties: [], top: [], first: [], last: [], ends: [], by: [], low: [], high: [] }
+            for k in ks { x.keys.push(both_ends(k)) }
+            for k in ks.len()..os.len() { x.ties.push(both_ends(os[k])) }
+            for k in 0..st.pieces.len() {
+                let near: Vec<Col> = []
+                let far: u64 = match st.pieces[k].how {
+                    .Back(y) => y,
+                    .Ahead(y) => y,
+                    _ => 0,
+                }
+                if far > 0 {
+                    let v = eval_col(st.exprs[k].kids[0], c, env)?
+                    let some = far.min_with(n)
+                    near.push((if st.pieces[k].how is .Back(_) { v.slice(n - some, n) } else { v.slice(0, some) }).flat())
+                }
+                x.ends.push(move near)
+            }
+            for s in st.near.by {
+                let key = both_ends(eval_col(s.e, c, env)?)
+                for e in st.near.exprs { if !e.x[0].rows && !e.x[0].groups {
+                    let y = e.x[0]
+                    // Where one side is open the other says how far to look, but no less than to the row's own ties.
+                    let (l, h) = (y.lo != .Unbounded, y.hi != .Unbounded)
+                    let low = if l { far_key(y.lo_e, y.lo, key, s, env)? } else if y.hi == .Pre { far_key(y.hi_e, y.hi, key, s, env)? } else { key.clone() }
+                    let high = if h { far_key(y.hi_e, y.hi, key, s, env)? } else if y.lo == .Fol { far_key(y.lo_e, y.lo, key, s, env)? } else { key.clone() }
+                    x.low.push(low.slice(0, 1).flat())
+                    x.high.push(high.slice(1, 2).flat())
+                } }
+                x.by.push(move key)
+            }
+            let (c, _) = windows(move c, one, specs, Vec.filled(specs.len(), []), 0, env)?
+            for k in width..c.cols.len() {
+                x.top.push(c.cols[k].slice(0, 1).flat())
+                x.first.push(c.cols[k].slice(x.head - 1, x.head).flat())
+                x.last.push(c.cols[k].slice(n - 1, n).flat())
+            }
+            let kept = Store.keep(r.lim.temp, [move c.cols])?
+            let .Some(a) = (try kept.pop()).ok() else { break }
+            x.a = move a
+            out.push(move x)
+            r.give_back(size)
+        } }
+        (out, bad)
+    })
+    let ss: Vec<SpanPart> = []
+    for (out, bad) in move got {
+        if bad is .Err(e) { fail e.clone() }
+        for x in move out { ss.push(move x) }
+    }
+    std.slice.sort_by(mut ss, { a, b => cmp_i(a.at.to_i64(), b.at.to_i64()) })
+    let n = ss.len()
+    let w = SpanWork { pieces: st.pieces.clone(), types: move all, width, blocks: [], ss: [], rows: [], total: [], carry: [], beside: [], near: st.near.clone(), first: [], last: [], peers: [], close: [], names: [], behind: [], adds: [], add: add.clone(), by: by.clone() }
+    // Which way each added column adds up, and which one numbers groups of ties.
+    let ways: Vec<How> = Vec.filled(add.len(), .Rows)
+    let ties = st.near.dense
+    for x in st.pieces {
+        match x.how {
+            .Near(_, _) | .Percent | .Cume | .Tiles(_) => {}
+            .Mean => {
+                ways[x.a] = .Sum
+                ways[x.a + 1] = .Sum
+            }
+            _ => { ways[x.a] = x.how }
+        }
+        if x.how is .Groups { ties = .Some(x.a) }
+    }
+    for o in st.near.open { if o.lo || o.hi { ways[o.a] = o.how } }
+    if ties is .Some(k) { ways[k] = .Groups }
+    for e in add {
+        w.peers.push(by_peers(e))
+        w.names.push(e.name.clone())
+        w.close.push(Col.new(e.ty))
+    }
+    let so_far: Vec<Col> = []
+    for e in add {
+        so_far.push(Col.nulls(e.ty, 1).flat())
+        w.carry.push(Col.new(e.ty))
+        w.total.push([])
+    }
+    let rows: i64 = 0
+    let groups: i64 = 0
+    let rank: i64 = 0
+    for q in 0..n {
+        let s = ss[q]
+        let on = q > 0
+        for k in 0..s.keys.len() { if on && !same_val(s.keys[k], 0, ss[q - 1].keys[k], 1) { on = false } }
+        if !on {
+            rows = 0
+            groups = 0
+            w.rows.push(0)
+            for k in 0..add.len() {
+                so_far[k] = Col.nulls(add[k].ty, 1).flat()
+                w.total[k].push(so_far[k].clone())
+            }
+        }
+        // Without an order all rows of a partition tie, but then nothing goes by that.
+        let tied = on && by.len() > 0
+        for k in 0..s.ties.len() { if tied && !same_val(s.ties[k], 0, ss[q - 1].ties[k], 1) { tied = false } }
+        if tied {
+            groups -= 1
+            w.ss[q - 1].open = true
+        }
+        let x = WinSpan { n: s.n, head: s.head, tail: s.tail, one: w.rows.len() - 1, other: w.rows.len() - 1, before: rows, groups, after: 0, lead: s.lead, trail: s.trail, tied, open: false, rank, low: groups + 1, high: 0 }
+        if !tied || s.lead < s.n { rank = (s.n - s.trail - s.tail).to_i64() + 1 + (if s.tail == 0 { rows } else { 0 }) }
+        for k in 0..add.len() {
+            w.carry[k].push_from(so_far[k], 0)
+            let c = match ways[k] {
+                .Sum | .Least | .Most => both(ways[k], so_far[k], s.first[k], env)?,
+                .First => if on { so_far[k].clone() } else { s.first[k].clone() },
+                _ => s.first[k].clone(),
+            }
+            w.total[k][x.one] = c.clone()
+            so_far[k] = move c
+        }
+        rows += s.head.to_i64()
+        if ties is .Some(k) { groups += s.first[k].i[0] }
+        w.rows[x.one] = rows
+        if s.head < s.n {
+            rows = (s.n - s.tail).to_i64()
+            if ties is .Some(k) { groups = s.last[k].i[0] }
+            x.other = w.rows.len()
+            w.rows.push(rows)
+            for k in 0..add.len() {
+                so_far[k] = s.last[k].clone()
+                w.total[k].push(s.last[k].clone())
+            }
+        }
+        x.after = rows
+        x.high = groups
+        w.ss.push(x)
+    }
+    for x in mut w.ss { x.after = w.rows[x.other] - x.after }
+    let blocks: Vec<Away> = []
+    for s in mut ss { blocks.push(std.mem.replace(mut s.a, Away { n: 0, at: [], len: 0 })) }
+    let kept: u64 = 0
+    for a in blocks { kept += a.n }
+    balanced("a window", gave.load(.Relaxed), kept)?
+    w.blocks = move blocks
+    // What frames that go on to an end get from afar is added as it comes.
+    let far: Vec<bool> = Vec.filled(add.len(), false)
+    let rest: Vec<bool> = Vec.filled(add.len(), false)
+    for o in st.near.open { if o.lo || o.hi {
+        far[o.a] = true
+        rest[o.a] = o.hi && !(o.how is .Last)
+    } }
+    for k in 0..add.len() { w.adds.push(if runs_exact(add[k]) && !far[k] { r.adds_before(w, k)? } else { [] }) }
+    // What comes after each stretch in the partition that goes on there.
+    for k in 0..add.len() {
+        w.behind.push([])
+        if !rest[k] { continue }
+        let c = Col.nulls(add[k].ty, 1).flat()
+        for j in 0..n {
+            w.behind[k].push(c.clone())
+            let q = n - 1 - j
+            c = if w.ss[q].before == 0 { Col.nulls(add[k].ty, 1).flat() } else if ss[q].head < ss[q].n || w.ss[q].after == 0 { ss[q].first[k].clone() } else { both(ways[k], ss[q].first[k], c, env)? }
+        }
+        w.behind[k].reverse()
+    }
+    // Backwards, what the last of the rows has that a stretch's last ones tie with.
+    for k in 0..add.len() {
+        if !w.peers[k] { continue }
+        let c = Col.nulls(add[k].ty, 1).flat()
+        let back: Vec<Col> = []
+        for j in 0..n {
+            let q = n - 1 - j
+            if w.ss[q].open {
+                let z = w.ss[q + 1]
+                if w.adds[k].len() > 0 {
+                    // What came before the rows that tie, and then they.
+                    if !(z.open && z.lead == z.n) { c = r.adds_in(w, k, q + 1, 0, z.lead, w.adds[k][q + 1])?.value(add[k].ty) }
+                    back.push(c.clone())
+                    continue
+                }
+                if !(z.open && z.lead == z.n) {
+                    c = match ways[k] {
+                        .Sum | .Least | .Most => both(ways[k], w.carry[k].slice(q + 1, q + 2).flat(), ss[q + 1].top[k], env)?,
+                        .Rows => more_rows(ss[q + 1].top[k].clone(), 1, z.before),
+                        _ => ss[q + 1].top[k].clone(),
+                    }
+                }
+            }
+            back.push(c.clone())
+        }
+        for j in 0..n { w.close[k].push_from(back[n - 1 - j], 0) }
+    }
+    for k in 0..st.pieces.len() {
+        let near: Vec<Col> = []
+        let ty = if st.exprs[k].kids.len() > 0 { st.exprs[k].kids[0].ty.clone() } else { t_null() }
+        match st.pieces[k].how {
+            .Back(x) => if x > 0 {
+                let c = Col.new(ty)
+                for s in ss {
+                    near.push(c.clone())
+                    Col.append(mut c, s.ends[k][0])
+                    if c.n > x { c = c.slice(c.n - x, c.n) }
+                }
+            },
+            .Ahead(x) => if x > 0 {
+                let c = Col.new(ty)
+                for q in 0..n {
+                    let s = ss[n - 1 - q]
+                    near.push(c.clone())
+                    let d = s.ends[k][0].clone()
+                    Col.append(mut d, c)
+                    c = if d.n > x { d.slice(0, x) } else { move d }
+                }
+                near.reverse()
+            },
+            _ => {}
+        }
+        w.beside.push(move near)
+    }
+    if n > 0 {
+        for s in st.near.by {
+            w.first.push(Col.new(s.e.ty))
+            w.last.push(Col.new(s.e.ty))
+        }
+        for c in ss[0].low {
+            w.near.low.push(Col.new(c.ty))
+            w.near.high.push(Col.new(c.ty))
+        }
+    }
+    for s in ss {
+        for k in 0..s.by.len() {
+            w.first[k].push_from(s.by[k], 0)
+            w.last[k].push_from(s.by[k], 1)
+        }
+        for k in 0..s.low.len() {
+            w.near.low[k].push_from(s.low[k], 0)
+            w.near.high[k].push_from(s.high[k], 0)
+        }
+    }
+    r.add_late(Late { span: [move w] }, n, 0, pid)
+}
+/// The state `t` after rows `from` to before `to` of stretch `q`, which belong to one partition.
+fn Run.adds_in(r: Run, w: SpanWork, k: u64, q: u64, from: u64, to: u64, t0: AddState) -> AddState needs { Store } fails { Err } {
+    let t = t0.clone()
+    if from < to { t.go_on(r.adds_of(w, k, q, from, to, t.n)?) }
+    t
+}
+fn Run.adds_of(r: Run, w: SpanWork, k: u64, q: u64, from: u64, to: u64, at: u64) -> AddEnds needs { Store } fails { Err } {
+    // Only the columns the sum reads come from the file.
+    let need: Vec<bool> = Vec.filled(w.width, false)
+    mark_refs([w.add[k].clone()], mut need)
+    let cols: Vec<u64> = []
+    let types: Vec<Type> = []
+    let m: Vec<u64> = []
+    for z in 0..w.width {
+        m.push(cols.len())
+        if need[z] {
+            cols.push(z)
+            types.push(w.types[z].clone())
+        }
+    }
+    let e: Vec<Expr> = [w.add[k].clone()]
+    remap_all(mut e, m)
+    let c = if cols.len() == 0 { Chunk { n: w.ss[q].n, cols: [] } } else { r.fetch(some_cols(w.blocks[q], cols), types)? }
+    addends(e[0], c, r.g.env)?.ends(from, to, at)
+}
+/// The running sum `k` of each stretch's first partition before that stretch.
+fn Run.adds_before(r: Run, w: SpanWork, k: u64) -> Vec<AddState> needs { Store, std.tasks.Tasks } fails { Err } {
+    let n = w.ss.len()
+    // What each stretch adds to the partition that goes on in the next one.
+    let got = unlace(par_map(lanes(r.threads, n), { qs =>
+        at_work()
+        let out: Vec<Result<AddEnds, Err>> = []
+        for q in qs {
+            let s = w.ss[q]
+            let on = q + 1 < n && w.ss[q + 1].before > 0
+            out.push(if !on { .Ok(AddEnds {}) } else if s.head == s.n { try r.adds_of(w, k, q, 0, s.n, s.before.to_u64()) } else { try r.adds_of(w, k, q, s.tail, s.n, 0) })
+        }
+        out
+    }))
+    let out: Vec<AddState> = []
+    let t = AddState.new()
+    let q: u64 = 0
+    for g in move got {
+        if w.ss[q].before == 0 { t = AddState.new() }
+        out.push(t.clone())
+        if w.ss[q].head < w.ss[q].n { t = AddState.new() }
+        match g {
+            .Ok(x) => t.go_on(x),
+            .Err(e) => fail e.clone(),
+        }
+        q += 1
+    }
+    out
+}
+/// Whether rows that tie have the same of a window, which goes by the last one of them.
+fn by_peers(e: Expr) -> bool {
+    let x = e.x[0]
+    match e.name {
+        "row_number" | "ntile" | "lag" | "lead" | "rank" | "dense_rank" | "percent_rank" => false,
+        "first_value" => x.ignore_nulls && x.worder.len() > 0 && !x.rows && !whole_frame(x),
+        _ => x.worder.len() > 0 && !x.rows && !whole_frame(x),
+    }
+}
+/// The first or last ORDER BY value a frame reaches from each of `key`: that itself when it stops at the row's ties.
+fn far_key(by: Vec<Expr>, b: FrameB, key: Col, s: Sort, env: Env) -> Col needs { Store } fails { Err } {
+    if by.len() == 0 { return key.clone() }
+    let d = all_same(by[0].lit[0], 0, key.n)
+    Col.flat(edge(.Some(d), by, b == .Pre, key, s.desc, env)? ?? key.clone())
+}
+
+/// A column with the values of `a` for its first rows and of `z` for its last ones.
+fn patched(v: Col, a: Option<Col>, z: Option<Col>) -> Col {
+    let from: u64 = 0
+    let to = v.n
+    let o = Col.new(v.ty)
+    if a is .Some(x) {
+        from = x.n
+        Col.append(mut o, x)
+    }
+    if z is .Some(x) { to = v.n - x.n }
+    if from == 0 && to == v.n { return v.clone() }
+    if from < to { Col.append(mut o, v.slice(from, to)) }
+    if z is .Some(x) { Col.append(mut o, x) }
+    o
+}
+/// For each of the first `n` rows one past the last one with its keys.
+fn tie_ends(keys: Vec<Col>, n: u64) -> Col {
+    let o = Col.new(t_big())
+    o.i = Vec.filled(n, n.to_i64())
+    let e = n.to_i64()
+    for z in 1..n {
+        let i = n - 1 - z
+        for k in keys { if e != i.to_i64() + 1 && !same_val(k, i, k, i + 1) { e = i.to_i64() + 1 } }
+        o.i[i] = e
+    }
+    o.n = n
+    o
+}
+/// Added column `a` of stretch `m` with what the other stretches add.
+fn SpanWork.whole(w: SpanWork, c: Chunk, m: u64, a: u64, how: How, whole: bool, env: Env) -> Col needs { Store } fails { Err } {
+    let v = Col.flat(c.cols[w.width + a].clone())
+    let s = w.ss[m]
+    let n = s.n
+    if whole {
+        let one = s.head == n
+        let lead: Option<Col> = if s.before > 0 || (one && s.after > 0) { .Some(all_same(w.total[a][s.one], 0, s.head)) } else { .None }
+        let rest: Option<Col> = if s.after > 0 && !one { .Some(all_same(w.total[a][s.other], 0, n - s.tail)) } else { .None }
+        return patched(v, lead, rest)
+    }
+    if s.before == 0 { return v }
+    if w.adds[a].len() > 0 {
+        let ends: Option<Col> = .None
+        if w.peers[a] {
+            let keys: Vec<Col> = []
+            for e in w.by { keys.push(eval_col(e, c, env)?) }
+            ends = .Some(tie_ends(keys, s.head))
+        }
+        return patched(v, .Some(addends(w.add[a], c, env)?.run(w.adds[a][m], s.head, ends, v.ty)), .None)
+    }
+    let lead = match how {
+        .First => all_same(w.carry[a], m, s.head),
+        _ => both(how, if s.head == n { v.clone() } else { v.slice(0, s.head) }, all_same(w.carry[a], m, s.head), env)?,
+    }
+    patched(v, .Some(lead), .None)
+}
+/// Column `v`, which comes from the added one `a`, where the last rows of stretch `m` tie with the next one's.
+fn SpanWork.closed(w: SpanWork, move v: Col, m: u64, a: u64) -> Col {
+    if !w.ss[m].open || !w.peers[a] { return v }
+    patched(v.flat(), .None, .Some(all_same(w.close[a], m, w.ss[m].trail)))
+}
+/// Ranks among all rows from those in stretch `m`.
+fn SpanWork.ranks(w: SpanWork, v: Col, m: u64, tie: bool) -> Col {
+    let s = w.ss[m]
+    let o = more_rows(v, s.head, s.before)
+    if tie && s.tied { for i in 0..s.lead { o.i[i] = s.rank } }
+    o
+}
+/// How many rows the partition of each row has, from the column that says so for the stretch alone.
+fn SpanWork.part_rows(w: SpanWork, c: Chunk, m: u64, a: u64) -> Col {
+    let v = Col.flat(c.cols[w.width + a].clone())
+    let s = w.ss[m]
+    for i in 0..s.head { v.i[i] = w.rows[s.one] }
+    for i in s.tail..s.n { v.i[i] = w.rows[s.other] }
+    v
+}
+
+/// One stretch with its windows as they are among all rows.
+fn Run.span_part(r: Run, w: SpanWork, m: u64, got: u64) -> Chunk needs { Store } fails { Err } {
+    // That is what the others wait for. The rows themselves, without which it cannot work, are about half of it.
+    let held = r.grown(0, on_top(got, w.need(m) / 2))?
+    let c = r.fetch(w.blocks[m], w.types)?
+    let s = w.ss[m]
+    let n = c.n
+    let env = r.g.env
+    let made: Vec<Col> = []
+    let near: Vec<Col> = if w.near.exprs.len() > 0 { r.near_part(w, c, m)? } else { [] }
+    let used: u64 = 0
+    for k in 0..w.pieces.len() {
+        let x = w.pieces[k]
+        let a = x.a
+        let c2 = match x.how {
+            .Near(_, _) => {
+                used += 1
+                near[used - 1].clone()
+            }
+            .Rows => w.ranks(Col.flat(c.cols[w.width + a].clone()), m, w.names[a] == "rank"),
+            .Groups => more_rows(Col.flat(c.cols[w.width + a].clone()), s.head, s.groups),
+            .Percent | .Cume | .Tiles(_) => {
+                let v = w.closed(w.ranks(Col.flat(c.cols[w.width + a].clone()), m, w.names[a] == "rank"), m, a)
+                let all = w.part_rows(c, m, a + 1)
+                let o = Col.new(if x.how is .Tiles(_) { t_big() } else { t_f64() })
+                match x.how {
+                    .Percent => { for i in 0..n { o.push_f(if all.i[i] <= 1 { 0.0 } else { (v.i[i] - 1).to_f64() / (all.i[i] - 1).to_f64() }) } }
+                    .Tiles(k0) => { for i in 0..n {
+                        let k = i_min(k0, all.i[i])
+                        let small = all.i[i] / k
+                        let big = all.i[i] % k
+                        let at = v.i[i] - 1
+                        o.push_i(if at < big * (small + 1) { at / (small + 1) } else { big + (at - big * (small + 1)) / small } + 1)
+                    } }
+                    _ => { for i in 0..n { o.push_f(v.i[i].to_f64() / all.i[i].to_f64()) } }
+                }
+                o
+            }
+            .Mean => {
+                let s = w.closed(w.whole(c, m, a, .Sum, x.whole, env)?, m, a)
+                let q = w.closed(w.whole(c, m, a + 1, .Sum, x.whole, env)?, m, a + 1)
+                mean_col(s, q, if x.short { 53 } else { env.long })
+            }
+            .Sum | .Least | .Most | .First | .Last => w.closed(w.whole(c, m, a, x.how, x.whole, env)?, m, a),
+            .Same | .Number => w.closed(c.cols[w.width + a].clone(), m, a),
+            .Back(d) => {
+                let v = c.cols[w.width + a]
+                let some = if s.before == 0 { 0 } else { d.min_with(s.head) }
+                if some == 0 { v.clone() } else {
+                    let near = w.beside[k][m]
+                    let o = Col.new(v.ty)
+                    for i in 0..some { if d - i <= s.before.to_u64() && near.n + i >= d { o.push_from(near, near.n + i - d) } else { o.push_from(v, i) } }
+                    patched(Col.flat(v.clone()), .Some(o), .None)
+                }
+            }
+            .Ahead(d) => {
+                let v = c.cols[w.width + a]
+                let some = if s.after == 0 { 0 } else { d.min_with(n - s.tail) }
+                if some == 0 { v.clone() } else {
+                    let near = w.beside[k][m]
+                    let o = Col.new(v.ty)
+                    for i in n - some..n { if i + d - n < s.after.to_u64() && i + d - n < near.n { o.push_from(near, i + d - n) } else { o.push_from(v, i) } }
+                    patched(Col.flat(v.clone()), .None, .Some(o))
+                }
+            }
+            // `spans_of` makes none of these.
+            .Span | .Fill | .Keep => fail Err { kind: "INTERNAL", msg: "a window that only works in memory" },
+        }
+        made.push(move c2)
+    }
+    c.cols.truncate(w.width)
+    for x in move made { c.cols.push(move x) }
+    r.give_back(held)
+    c
+}
+/// Adds `by` to the first `n` rows.
+fn more_rows(v: Col, n: u64, by: i64) -> Col {
+    let o = v.clone()
+    if by != 0 { for i in 0..n { o.i[i] += by } }
+    o
+}
+
+/// The first and the last stretch whose rows the frames near those of stretch `m` reach.
+fn SpanWork.around(w: SpanWork, m: u64) -> (u64, u64) {
+    let e = w.near
+    let lead: u64 = 0
+    let from = m
+    while from > 0 && lead.to_i64() < w.ss[m].before {
+        let more = lead < e.back
+        // The rows just before this one may be out of reach of its first.
+        for q in 0..e.low.len() { if cmp_sort(w.last[0], from - 1, e.low[q], m, e.by[0].desc, e.by[0].nulls_first) != .Less { more = true } }
+        if e.dense is .Some(_) && w.ss[from - 1].high >= w.ss[m].low - e.gback { more = true }
+        if !more { break }
+        from -= 1
+        lead += w.ss[from].n
+    }
+    let rest: u64 = 0
+    let to = m
+    while to + 1 < w.ss.len() && rest.to_i64() < w.ss[m].after {
+        let more = rest < e.ahead
+        for q in 0..e.high.len() { if cmp_sort(w.first[0], to + 1, e.high[q], m, e.by[0].desc, e.by[0].nulls_first) != .Greater { more = true } }
+        if e.dense is .Some(_) && w.ss[to + 1].low <= w.ss[m].high + e.gahead { more = true }
+        if !more { break }
+        to += 1
+        rest += w.ss[to].n
+    }
+    (from, to)
+}
+/// What working out stretch `m` takes.
+fn SpanWork.need(w: SpanWork, m: u64) -> u64 {
+    let n = w.blocks[m].len * 3
+    if w.near.exprs.len() == 0 { return n }
+    let (from, to) = w.around(m)
+    for q in from..to + 1 { n += some_cols(w.blocks[q], w.near.cols).len * 2 + w.ss[q].n * (56 + 17 * w.near.exprs.len()) }
+    n
+}
+/// The windows over nearby rows, worked out with the rows of the stretches around this one that they reach.
+fn Run.near_part(r: Run, w: SpanWork, c: Chunk, m: u64) -> Vec<Col> needs { Store } fails { Err } {
+    let e = w.near
+    let env = r.g.env
+    let types: Vec<Type> = []
+    for k in e.cols { types.push(w.types[k].clone()) }
+    // Neighbours come whole when it is known what comes before them and after them.
+    let whole = e.by.len() > 0 || e.dense is .Some(_)
+    for o in e.open { if o.lo || o.hi { whole = true } }
+    let (from, to) = w.around(m)
+    let some: Vec<Chunk> = []
+    let lead: u64 = 0
+    let rest: u64 = 0
+    // Of rows that are counted only so many matter.
+    for z in 0..m - from {
+        let x = r.fetch(some_cols(w.blocks[m - 1 - z], e.cols), types)?
+        if !whole && lead + x.n > e.back { x = x.rows(lead + x.n - e.back, x.n) }
+        lead += x.n
+        some.push(move x)
+    }
+    some.reverse()
+    // Rows of the partition before go: no frame here reaches them, and the first row's place in its partition says how sums are put together.
+    let before = w.ss[m].before.to_u64()
+    if lead > before {
+        some[0] = some[0].rows(lead - before, some[0].n)
+        lead = before
+    }
+    let own = Chunk { n: c.n, cols: [] }
+    for k in e.cols { own.cols.push(c.cols[k].clone()) }
+    some.push(move own)
+    for q in m + 1..to + 1 {
+        let x = r.fetch(some_cols(w.blocks[q], e.cols), types)?
+        if !whole && rest + x.n > e.ahead { x = x.rows(0, e.ahead - rest) }
+        rest += x.n
+        some.push(move x)
+    }
+    let x = merge_chunks(move some, types)
+    let one = Plan { k: .Window, exprs: e.exprs.clone() }
+    let specs = win_specs(one)
+    let (x, _) = windows(move x, one, specs, Vec.filled(specs.len(), []), before - lead, r.g.env)?
+    let out: Vec<Col> = []
+    let s = w.ss[m]
+    let sum: Option<Col> = .None
+    for k in e.cols.len()..x.cols.len() {
+        let v = if lead == 0 && x.n == c.n { x.cols[k].clone() } else { x.cols[k].slice(lead, lead + c.n) }
+        let o = e.open[k - e.cols.len()]
+        // Rows out of reach on the side that is open are in every frame.
+        if o.lo && lead.to_i64() < s.before {
+            v = Col.flat(move v)
+            v = patched(v, .Some(if o.how is .First { all_same(w.total[o.a][s.one], 0, s.head) } else { both(o.how, all_same(w.carry[o.a], from, s.head), v.slice(0, s.head), env)? }), .None)
+        }
+        if o.hi && rest.to_i64() < s.after {
+            v = Col.flat(move v)
+            v = patched(v, .None, .Some(if o.how is .Last { all_same(w.total[o.a][s.other], 0, c.n - s.tail) } else { both(o.how, v.slice(s.tail, c.n), all_same(w.behind[o.a][to], 0, c.n - s.tail), env)? }))
+        }
+        if o.mean {
+            sum = .Some(move v)
+            continue
+        }
+        let was = std.mem.replace(mut sum, .None)
+        out.push(if move was is .Some(y) { mean_col(y, v, if o.short { 53 } else { env.long }) } else { move v })
+    }
+    out
+}
+/// Some of the columns that were put away.
+fn some_cols(a: Away, cols: Vec<u64>) -> Away {
+    let o = Away { n: a.n, at: [], len: 0 }
+    for k in cols { o.at.push(a.at[k]) }
+    if cols.len() > 0 {
+        let last = cols[cols.len() - 1]
+        o.len = (if last + 1 < a.at.len() { a.at[last + 1] } else { a.at[0] + a.len }) - a.at[cols[0]]
+    }
+    o
+}
+
+/// Works out windows step by step from rows in the temporary file. `sorted` says they come as the first step needs them.
+fn Run.win_steps(mut r: Run, move src: Vec<Pipe>, sorted: bool, types0: Vec<Type>, steps: Vec<WinStep>, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let types = types0.clone()
+    // Whether the place of each row is beside it, for those that tie.
+    let placed = types0.len() > p.kids[0].width()
+    let used = r.used.load(.Relaxed)
+    let from: Vec<u64> = Vec.filled(p.exprs.len(), 0)
+    for k in 0..steps.len() {
+        let st = steps[k]
+        let sorts = st.sorts()
+        if sorts.len() > 0 && placed { sorts.push(Sort { e: e_ref(types0.len() - 1, t_big()), desc: false, nulls_first: false }) }
+        if sorts.len() > 0 && (k > 0 || !sorted) {
+            let (parts, runs, bytes) = r.sort_runs(src, types, sorts, false)?
+            src = r.merge_runs(move parts, move runs, bytes, types, sorts, p.pid)?
+            r.used.store(used, .Relaxed)
+        }
+        src = r.spans(src, types, st, p.pid)?
+        for q in 0..st.at.len() { from[st.at[q]] = types.len() + q }
+        for t in st.types() { types.push(t.clone()) }
+        r.used.store(used, .Relaxed)
+    }
+    let out: Vec<Expr> = []
+    let same = types.len() == types0.len() + p.exprs.len()
+    for i in 0..types0.len() { out.push(e_ref(i, types0[i])) }
+    let w = p.kids[0].width()
+    out.truncate(w)
+    for i in 0..p.exprs.len() {
+        out.push(e_ref(from[i], p.exprs[i].ty))
+        if from[i] != w + i { same = false }
+    }
+    if !same { r.add_op(mut src, p.pid, Op.Project(move out)) }
+    src
+}

@@ -1,0 +1,769 @@
+namespace monodons
+
+// Windows that say the same for all rows of a partition: what GROUP BY would give. The rows stay where they are, and all a row
+// gets is the number of its group. With few partitions every worker groups what it comes by. With many the hash of its keys says
+// to which part a row belongs, and each part is grouped by itself.
+
+/// A partitioning of a plan's windows, what they compute over each partition, and which of the windows those are.
+struct WinParts { keys: Vec<Expr>, types: Vec<Type>, aggs: Vec<Expr>, at: Vec<u64> }
+fn parts_in(p: Plan) -> Vec<WinParts> {
+    let out: Vec<WinParts> = []
+    for j in 0..p.exprs.len() {
+        let e = p.exprs[j]
+        let k: u64 = 0
+        while k < out.len() && !same_exprs(out[k].keys, e.x[0].part) { k += 1 }
+        if k == out.len() {
+            let q = WinParts { keys: e.x[0].part.clone(), types: [], aggs: [], at: [] }
+            for x in q.keys { q.types.push(x.ty.clone()) }
+            out.push(move q)
+        }
+        let a = e.clone()
+        a.x[0].over = false
+        a.x[0].worder = []
+        a.x[0].part = []
+        out[k].aggs.push(agg_args(a))
+        out[k].at.push(j)
+    }
+    out
+}
+
+/// A chunk's keys, its rows part by part, and where each part begins.
+struct Parted { keys: Vec<Val>, rows: Vec<u32>, from: Vec<u32> }
+@overflow(wrap)
+fn parted(move keys: Vec<Val>, c: Chunk, parts: u64) -> Parted {
+    let hs = hashes(keys, c)
+    let from: Vec<u32> = Vec.filled(parts + 1, 0)
+    let mask = parts - 1
+    // Groups look for their place with the highest bits.
+    for h in hs { from[((h >> 26) & mask) + 1] += 1 }
+    for p in 0..parts { from[p + 1] += from[p] }
+    let to = from.clone()
+    let rows: Vec<u32> = Vec.filled(c.n, 0)
+    for i in 0..c.n {
+        let p = (hs[i] >> 26) & mask
+        rows[to[p].to_u64()] = i.to_u32()
+        to[p] += 1
+    }
+    Parted { keys: move keys, rows, from }
+}
+/// `hashes` of some rows. Doing that again for each part takes less than keeping them.
+@overflow(wrap)
+fn hashes_of(vals: Vec<Val>, c: Chunk, rows: [u32]) -> Vec<u64> {
+    let hs: Vec<u64> = Vec.filled(rows.len, 0)
+    for v in vals {
+        let x = v.col(c)
+        if x.ty.phys() == .I && x.ok.len() == 0 && !x.dict && !x.konst {
+            let xs: [i64] = x.i
+            for z in 0..rows.len { hs[z] = mix(hs[z], mix(1, xs[rows[z].to_u64()].to_u64())) }
+        } else { for z in 0..rows.len { hs[z] = mix(hs[z], hash_val(x, rows[z].to_u64())) } }
+    }
+    hs
+}
+
+/// The group of every row of each chunk, and what the windows over it are for every group. Of few groups the rows have small
+/// numbers, as worker `by` of the chunk gave them, which `to` turns into the places of `cols`.
+struct WinIds { many: Vec<Vec<u32>> = [], few: Vec<Vec<u16>> = [], by: Vec<u64> = [], to: Vec<Vec<u32>> = [], cols: Vec<Col> = [] }
+/// Rows with windows of whole partitions: the chunks, which columns are still needed, and of every window which of `ids` and
+/// which of its columns it is.
+struct WinGroups { rows: Vec<Ranged> = [], need: Vec<bool>, ids: Vec<WinIds> = [], of: Vec<(u64, u64)> }
+
+/// Whether all of a step's windows are such, and come out the same in whatever order their rows are added, or are sums of DOUBLE,
+/// whose digits go by that order: these are added up in the order of the rows, as one thread would.
+fn whole_parts(p: Plan) -> bool { p.exprs.find_index({ e => !whole_part(e) }) is .None }
+fn whole_part(e: Expr) -> bool {
+    let x = e.x[0]
+    if x.lo != .Unbounded || !whole_frame(x) || x.groups || x.leave != .Nothing || x.order.len() > 0 { return false }
+    let f = facts_in(e.kids)
+    let k = facts_in(x.part)
+    if f.volatile || f.unnest || e.kids.len() > 1 || k.volatile || k.unnest || k.sub || k.outers.len() > 0 { return false }
+    match e.name {
+        "count_star" | "count" | "count_if" | "min" | "max" | "bool_and" | "bool_or" => true,
+        "sum" | "avg" => e.kids[0].ty.is_integral() || e.kids[0].ty.k == .Dec || in_turn(e),
+        _ => false,
+    }
+}
+/// Whether it is a sum or average of DOUBLE.
+fn in_turn(e: Expr) -> bool { (e.name == "sum" || e.name == "avg") && !e.distinct && e.kids[0].ty.phys() == .F }
+/// Takes those out of a partitioning, with their numbers there. In their place it counts the rows.
+fn WinParts.ordered(mut q: WinParts) -> Vec<(u64, Expr)> {
+    let out: Vec<(u64, Expr)> = []
+    for z in 0..q.aggs.len() {
+        let e = q.aggs[z].clone()
+        if !in_turn(e) { continue }
+        let one = renamed_as(e, "count_star", t_big())
+        one.kids = []
+        one.x[0].filter = []
+        q.aggs[z] = move one
+        out.push((z, move e))
+    }
+    out
+}
+/// Such a sum or average for each partition, of which `count` has the rows. `vs` is what each chunk adds, and `w` says which partition its rows are of.
+fn WinIds.added(w: WinIds, e: Expr, vs: Vec<Addends>, count: Col) -> Col fails { Err } {
+    let n = count.n
+    let (rows, there) = (0i64, 0u64)
+    for k in 0..n { rows += count.i[count.at(k)] }
+    for x in vs { there += x.v.len() }
+    balanced("sums over whole partitions", rows.to_u64(), there)?
+    let s: Vec<f64> = Vec.filled(n, 0.0)
+    let less: Vec<i64> = Vec.filled(n, 0)
+    for i in 0..vs.len() {
+        let (v, out): ([f64], [u8]) = (vs[i].v, vs[i].out)
+        if w.few[i].len() == 0 {
+            if v.len == 0 { continue }
+            s[0] = sum_on(v, 0, v.len, s[0])
+            for x in out { less[0] += x.to_i64() }
+            continue
+        }
+        let ids: [u16] = w.few[i]
+        let to: [u32] = w.to[w.by[i]]
+        for j in 0..v.len { s[to[ids[j].to_u64()].to_u64()] += v[j] }
+        for j in 0..out.len { less[to[ids[j].to_u64()].to_u64()] += out[j].to_i64() }
+    }
+    let c = Col.new(e.ty)
+    for k in 0..n {
+        let m = count.i[count.at(k)] - less[k]
+        if m == 0 { c.push_null() } else { c.push_f(if e.name == "avg" { s[k] / m.to_f64() } else { s[k] }) }
+    }
+    c
+}
+/// What each of the chunks adds to it.
+fn Run.all_addends(r: Run, cs: Vec<Chunk>, e: Expr) -> Vec<Addends> needs { Store, std.tasks.Tasks } fails { Err } {
+    let next = std.sync.Atomic.new(0u64)
+    unlaced(par_map(r.workers(cs.len()), { _ =>
+        at_work()
+        let mine: Vec<(u64, Result<Addends, Err>)> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= cs.len() { break }
+            mine.push((i, try {
+                r.check()?
+                addends(e, cs[i], r.g.env)?
+            }))
+        }
+        mine
+    }), cs.len())?
+}
+/// Bytes that windows over `n` rows take for a while: the different values at most, for each that leaves out what it has seen, and what
+/// is added in turn. `size` is what the rows take.
+fn seen_bytes(p: Plan, n: u64, size: u64) -> u64 {
+    let k: u64 = 0
+    for e in p.exprs { if keeps_all(e) { k += n * 48 + (if e.kids[0].ty.phys() == .S { size } else { 0 }) } else if in_turn(e) { k += n * 9 } }
+    k
+}
+
+fn Run.by_partition(r: Run, x: Ranged, p: Plan, n: u64) -> WinGroups needs { Store, std.tasks.Tasks } fails { Err } {
+    let w = WinGroups { need: [], of: Vec.filled(p.exprs.len(), (0, 0)) }
+    for z in 0..x.width { w.need.push(p.passes(z)) }
+    for q in parts_in(p) {
+        for z in 0..q.at.len() { w.of[q.at[z]] = (w.ids.len(), z) }
+        w.ids.push(r.ids_of(x.chunks, q, n)?)
+    }
+    w
+}
+/// The groups of all rows by one partitioning. By hash one worker has all rows of a partition, in their order.
+fn Run.ids_of(r: Run, cs: Vec<Chunk>, q: WinParts, n: u64) -> WinIds needs { Store, std.tasks.Tasks } fails { Err } {
+    let plain = q.clone()
+    let sums = WinParts.ordered(mut plain)
+    let .Some(g) = r.by_few(cs, plain, n)? else { return r.by_hash(cs, q, n)? }
+    for (z, e) in sums { g.cols[z] = g.added(e, r.all_addends(cs, e)?, g.cols[z])? }
+    g
+}
+fn WinGroups.part(w: WinGroups, m: u64) -> Chunk {
+    let c = w.rows[0].rows(w.rows[0].pieces(m), [], [], w.need)
+    for x in w.values(m, 0, c.n) { c.cols.push(x.clone()) }
+    c
+}
+/// The windows for rows `a..b` of chunk `m`.
+fn WinGroups.values(w: WinGroups, m: u64, a: u64, b: u64) -> Vec<Col> {
+    let out: Vec<Col> = []
+    // The groups of the rows by each partitioning, once somebody asks.
+    let ids: Vec<Vec<u32>> = Vec.filled(w.ids.len(), [])
+    for (k, z) in w.of {
+        let g = w.ids[k]
+        if g.many.len() == 0 && g.few[m].len() == 0 {
+            out.push(all_same(g.cols[z], 0, b - a))
+            continue
+        }
+        if g.many.len() > 0 {
+            out.push(g.cols[z].take(g.many[m][a..b]))
+            continue
+        }
+        if ids[k].len() == 0 {
+            let to: [u32] = g.to[g.by[m]]
+            for x in g.few[m][a..b] { ids[k].push(to[x.to_u64()]) }
+        }
+        out.push(g.cols[z].take(ids[k]))
+    }
+    out
+}
+/// Bytes the numbers and values take.
+fn WinGroups.bytes(w: WinGroups) -> u64 {
+    let n: u64 = 0
+    for g in w.ids {
+        for x in g.many { n += x.len() * 4 }
+        for x in g.few { n += x.len() * 2 }
+        for x in g.cols { n += x.bytes() }
+    }
+    n
+}
+
+// ---------------------------------------------------------------- read twice
+
+/// What windows over whole partitions are for every partition, for rows that come by later: the columns of the plan each input
+/// column becomes, or none, and of every window which of `parts` and which of its columns it is.
+struct Known { to: Vec<Option<u64>>, types: Vec<Type>, parts: Vec<KnownPart>, of: Vec<(u64, u64)> }
+/// The keys of a partitioning, its partitions by them, and what the windows are for each. Where the only key is a whole number
+/// and they lie close together, `map` has the partition plus one of each from `low` on, and `none` that of null.
+struct KnownPart { keys: Vec<Expr>, look: Groups, cols: Vec<Col>, low: i64 = 0, map: Vec<u32> = [], none: u32 = 0 }
+/// The most partitions to do that with.
+const MOST_KNOWN: u64 = 16384
+
+/// Which group each row is of, plus one, or 0 for none.
+@overflow(wrap)
+fn KnownPart.find(q: KnownPart, vals: Vec<Val>, c: Chunk) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(c.n)
+    let g = q.look
+    if q.map.len() > 0 {
+        let x = vals[0].col(c)
+        let map: [u32] = q.map
+        if x.ok.len() == 0 && !x.konst && !x.dict {
+            let v: [i64] = x.i
+            for i in 0..c.n {
+                let d = (v[i] - q.low).to_u64()
+                out.push(if d < map.len { map[d] } else { 0 })
+            }
+            return out
+        }
+        for i in 0..c.n {
+            if !x.is_ok(i) {
+                out.push(q.none)
+                continue
+            }
+            let d = (x.i[x.at(i)] - q.low).to_u64()
+            out.push(if d < map.len { map[d] } else { 0 })
+        }
+        return out
+    }
+    if g.n == 0 { return Vec.filled(c.n, 0) }
+    let .Some((codes, size)) = small_codes(vals, c, c.n / 4) else { return g.known(vals, c, [], true, hashes(vals, c)) }
+    // One row for each code is enough.
+    let seen: Vec<u32> = Vec.filled(size, 0)
+    let rows: Vec<u32> = []
+    for i in 0..c.n {
+        let k = codes[i].to_u64()
+        if seen[k] == 0 {
+            seen[k] = 1
+            rows.push(i.to_u32())
+        }
+    }
+    let hs: Vec<u64> = Vec.filled(rows.len(), 0)
+    for v in vals { hash_col(v.col(c).take(rows), mut hs) }
+    let ids = g.known(vals, c, rows, false, hs)
+    for z in 0..rows.len() { seen[codes[rows[z].to_u64()].to_u64()] = ids[z] }
+    for k in codes { out.push(seen[k.to_u64()]) }
+    out
+}
+/// The group of each of `rows`, or of all if `whole`, plus one, or 0 for none. `hs` are their hashes.
+@overflow(wrap)
+fn Groups.known(g: Groups, vals: Vec<Val>, c: Chunk, rows: [u32], whole: bool, hs: [u64]) -> Vec<u32> {
+    let slots: [u64] = g.slots
+    let mask = slots.len - 1
+    let (by, tag) = (g.by, g.tag)
+    // The first match on the hash alone, then the keys are compared column by column.
+    let ids: Vec<u32> = Vec.with_capacity(hs.len)
+    let all = true
+    for h in hs {
+        let p = (h >> by) & mask
+        while slots[p] != 0 && (slots[p] ^ h) & tag != 0 { p = (p + 1) & mask }
+        if slots[p] == 0 { all = false }
+        ids.push(((slots[p] & ~tag) - 1).to_u32())
+    }
+    if all && vals.len() > 0 {
+        let same = true
+        for k in 0..vals.len() { if same && !pairs_same(vals[k].col(c), rows, whole, g.keys[k], ids) { same = false } }
+        if same {
+            for x in mut ids { x += 1 }
+            return ids
+        }
+    }
+    // Two keys share a hash.
+    for j in 0..hs.len {
+        let h = hs[j]
+        let p = (h >> by) & mask
+        ids[j] = 0
+        while slots[p] != 0 && ids[j] == 0 {
+            if (slots[p] ^ h) & tag == 0 {
+                let k = (slots[p] & ~tag) - 1
+                let same = true
+                for z in 0..vals.len() { if !same_val(g.keys[z], k, vals[z].col(c), if whole { j } else { rows[j].to_u64() }) { same = false } }
+                if same { ids[j] = k.to_u32() + 1 }
+            }
+            p = (p + 1) & mask
+        }
+    }
+    ids
+}
+/// Makes the `n` groups with these keys ready to be found.
+@overflow(wrap)
+fn KnownPart.index(mut q: KnownPart, keys: Vec<Col>, n: u64) {
+    if n == 0 || keys.len() == 0 { return }
+    let k = keys[0]
+    if keys.len() == 1 && k.ty.phys() == .I && !k.dict && !k.konst {
+        let some = false
+        let (lo, hi) = (0i64, 0i64)
+        for i in 0..n { if k.is_ok(i) {
+            let x = k.i[i]
+            if !some || x < lo { lo = x }
+            if !some || x > hi { hi = x }
+            some = true
+        } }
+        let wide = (hi - lo).to_u64()
+        if some && wide < (n * 16).max_with(65536) {
+            q.low = lo
+            q.map = Vec.filled(wide + 1, 0)
+            for i in 0..n { if k.is_ok(i) { q.map[(k.i[i] - lo).to_u64()] = i.to_u32() + 1 } else { q.none = i.to_u32() + 1 } }
+            return
+        }
+    }
+    q.look.placed = false
+    let ids: Vec<u32> = []
+    let vals: Vec<Val> = []
+    for z in 0..keys.len() { vals.push(Val { at: z }) }
+    Groups.assign(mut q.look, vals, Chunk { n, cols: keys.clone() }, 0, mut ids)
+    q.look.enter()
+}
+fn Known.add(k: Known, move c: Chunk, env: Env) -> Chunk needs { Store } fails { Err } {
+    let vals: Vec<Col> = []
+    let ids: Vec<Vec<u32>> = []
+    for q in k.parts {
+        let mine: Vec<u32> = []
+        if q.keys.len() > 0 {
+            let xs: Vec<Val> = []
+            for e in q.keys { xs.push(eval(e, c, env)?) }
+            mine = q.find(xs, c)
+            for x in mut mine {
+                if x == 0 { fail Err { kind: "IO", msg: "A file changed while it was read" } }
+                x -= 1
+            }
+        }
+        ids.push(move mine)
+    }
+    for (p, z) in k.of { vals.push(if ids[p].len() == 0 { all_same(k.parts[p].cols[z], 0, c.n) } else { k.parts[p].cols[z].take(ids[p]) }) }
+    let out = Chunk { n: c.n, cols: Vec.with_capacity(k.to.len() + vals.len()) }
+    for z in 0..k.to.len() { out.cols.push(if k.to[z] is .Some(i) { std.mem.replace(mut c.cols[i], Col.new(t_null())) } else { Col.nulls(k.types[z], c.n) }) }
+    for x in move vals { out.cols.push(move x) }
+    out
+}
+/// A plan whose rows are not counted for the profile, as they come once more.
+fn uncounted(p: Plan) -> Plan {
+    let q = p.clone()
+    q.pid = 0
+    q.kids = []
+    for x in p.kids { q.kids.push(uncounted(x)) }
+    q
+}
+/// Windows over whole partitions, of which there are few, of a file that is here or a table: read once for what the windows
+/// need, and then again with that known, so that no rows are ever stored.
+fn Run.read_twice(mut r: Run, p: Plan) -> Option<Vec<Pipe>> needs { Store, std.tasks.Tasks } fails { Err } {
+    let from = p.kids[0]
+    if p.fail != "" || !whole_parts(p) || !straight(from) || !near_by(from) || est(r.g, from) < MANY.to_f64() || r.part_left(from) < 0.5 { return .None }
+    let env = r.g.env
+    let qs = parts_in(p)
+    let first: Vec<bool> = Vec.filled(from.width(), false)
+    let then: Vec<bool> = []
+    for z in 0..from.width() { then.push(p.passes(z)) }
+    for q in qs {
+        mark_refs(q.keys, mut first)
+        mark_refs(q.keys, mut then)
+        for a in q.aggs {
+            mark_refs(a.kids, mut first)
+            mark_refs(a.x[0].filter, mut first)
+        }
+    }
+    let none: Vec<Vec<bool>> = []
+    let slim = uncounted(from)
+    let m = prune_tight(mut slim, first, mut none)
+    let own = qs.clone()
+    for q in mut own {
+        remap_all(mut q.keys, m)
+        remap_all(mut q.aggs, m)
+    }
+    // Sums whose rows are added in order: which partitioning and window.
+    let sums: Vec<(u64, u64, Expr)> = []
+    let plain = own.clone()
+    for k in 0..own.len() { for (z, e) in WinParts.ordered(mut plain[k]) { sums.push((k, z, e.clone())) } }
+    let used = r.used.load(.Relaxed)
+    let kept = r.kept
+    let ps = r.pipes(slim)?
+    ps = r.soon(ps, slim.types())?
+    let n = total(ps)
+    let next = r.feed(ps, 0, n)
+    let many = std.sync.Atomic.new(0u64)
+    let got = par_map(r.crew(ps, n, ENDLESS), { _ =>
+        at_work()
+        let gs: Vec<Groups> = []
+        for q in plain { gs.push(q.table()) }
+        // For those sums: where each chunk is, what it adds to each, and by partitioning the numbers of its rows.
+        let at: Vec<u64> = []
+        let adds: Vec<Vec<Addends>> = Vec.filled(sums.len(), [])
+        let marks: Vec<Vec<Vec<u16>>> = Vec.filled(own.len(), [])
+        let ids: Vec<u32> = []
+        let rows: u64 = 0
+        let w = Walk.new()
+        let bad = try { while many.load(.Relaxed) == 0 {
+            let .Some(c) = r.pull(ps, next, n, mut w)? else { break }
+            rows += c.n
+            if sums.len() > 0 {
+                if r.tight(c.n * (9 * sums.len() + 2 * own.len())) {
+                    many.store(1, .Relaxed)
+                    break
+                }
+                r.hold(c.n * (9 * sums.len() + 2 * own.len()))?
+                at.push(w.seq)
+                for k in 0..sums.len() { adds[k].push(addends(sums[k].2, c, env)?) }
+            }
+            for k in 0..own.len() {
+                ids.clear()
+                if own[k].keys.len() > 0 {
+                    let vals: Vec<Val> = []
+                    for e in own[k].keys { vals.push(eval(e, c, env)?) }
+                    Groups.assign(mut gs[k], vals, c, 0, mut ids)
+                    if gs[k].n > MOST_KNOWN || gs[k].n > 1024 && gs[k].n * 8 > rows { many.store(1, .Relaxed) }
+                } else { gs[k].n = 1 }
+                feed(mut gs[k], plain[k].aggs, c, ids, 0, [], env)?
+                if gs[k].values() > 0 { many.store(1, .Relaxed) }
+                if sums.len() > 0 && many.load(.Relaxed) == 0 {
+                    let few: Vec<u16> = Vec.with_capacity(ids.len())
+                    for z in ids { few.push(z.to_u16()) }
+                    marks[k].push(move few)
+                }
+            }
+        } }
+        r.let_go(mut w)
+        for g in mut gs { g.settle_rows() }
+        (gs, bad, at, adds, marks)
+    })
+    // What `soon` may have stored has been read.
+    if r.own_table(ps) is .Some(_) { let _ = r.finished(ps, slim.types())? }
+    r.settle_at(used, kept)
+    for (_, bad, _, _, _) in got { if bad is .Err(e) { fail e.clone() } }
+    if many.load(.Relaxed) > 0 { return r.read_aside(p, slim, first, m, own, qs)? }
+    for k in 0..own.len() {
+        let sum: u64 = 0
+        for (gs, _, _, _, _) in got { sum += gs[k].taken }
+        balanced("a window over whole partitions", next.gave.load(.Relaxed), sum)?
+    }
+    let rest = from.clone()
+    let to = prune_tight(mut rest, then, mut none)
+    // The chunks in the order of their rows: which worker had each, and as which of its own.
+    let places: Vec<(u64, u64, u64)> = []
+    for t in 0..got.len() { for i in 0..got[t].2.len() { places.push((got[t].2[i], t, i)) } }
+    std.slice.sort_by(mut places, { a, b => cmp_i(a.0.to_i64(), b.0.to_i64()) })
+    let turns: Vec<(u64, u64)> = []
+    for (_, t, i) in places { turns.push((t, i)) }
+    let known = Known { to: [], types: from.types(), parts: [], of: Vec.filled(p.exprs.len(), (0, 0)) }
+    for z in 0..from.width() { known.to.push(if p.passes(z) { .Some(to[z]) } else { .None }) }
+    for k in 0..qs.len() {
+        let q = plain[k]
+        let all = q.table()
+        if q.keys.len() == 0 { all.n = 1 }
+        let ids = WinIds {}
+        for (gs, _, _, _, _) in got { ids.to.push(join_groups(mut all, gs[k], env)) }
+        if all.counted() is .Some(x) { balanced("a window over whole partitions", next.gave.load(.Relaxed), x)? }
+        if all.n > MOST_KNOWN { return .None }
+        let one = KnownPart { keys: qs[k].keys.clone(), look: Groups.new(q.types, []), cols: [] }
+        remap_all(mut one.keys, to)
+        one.index(all.keys, all.n)
+        one.cols = q.finish(move all, env)?
+        if sums.find_index({ x => x.0 == k }) is .Some(_) {
+            for (t, i) in turns {
+                ids.by.push(t)
+                ids.few.push(std.mem.take(mut got[t].4[k][i]))
+            }
+            for x in 0..sums.len() {
+                if sums[x].0 != k { continue }
+                let vs: Vec<Addends> = []
+                for (t, i) in turns { vs.push(std.mem.replace(mut got[t].3[x][i], Addends { v: [], out: [] })) }
+                one.cols[sums[x].1] = ids.added(sums[x].2, vs, one.cols[sums[x].1])?
+            }
+        }
+        for z in 0..qs[k].at.len() { known.of[qs[k].at[z]] = (k, z) }
+        known.parts.push(move one)
+    }
+    let out = r.pipes(rest)?
+    r.add_op(mut out, p.pid, Op.Known(move known))
+    .Some(out)
+}
+/// The same where partitions are many and the whole file is read: only what the windows need is held, to find the partition of
+/// every row, and the other columns are read as they are asked for. `slim` has the columns `first` of the input, as `m` says.
+fn Run.read_aside(mut r: Run, p: Plan, slim: Plan, first: Vec<bool>, m: Vec<u64>, own: Vec<WinParts>, qs: Vec<WinParts>) -> Option<Vec<Pipe>> needs { Store, std.tasks.Tasks } fails { Err } {
+    let from = p.kids[0]
+    let w = from.width()
+    let .Some(n) = r.all_rows(from) else { return .None }
+    let rest: Vec<bool> = []
+    let some = false
+    for z in 0..w {
+        rest.push(!first[z] && p.passes(z))
+        if rest[z] { some = true }
+    }
+    if !some || n >= 0xFFFFFFFF || r.lim.memory > 0 && r.used.load(.Relaxed).to_f64() + r.est_bytes(slim) * 2.0 + n.to_f64() * 24.0 + seen_bytes(p, n, r.est_bytes(slim).to_u64()).to_f64() > r.room().to_f64() / 2.0 { return .None }
+    let used = r.used.load(.Relaxed)
+    let kept = r.kept
+    let ps = r.pipes(slim)?
+    let t = r.finished(ps, slim.types())?
+    if t.n != n {
+        r.settle_at(used, kept)
+        return .None
+    }
+    let cs = morsels_of(move t)
+    let g = WinGroups { need: [], of: Vec.filled(p.exprs.len(), (0, 0)) }
+    r.hold(n * 12)?
+    for k in 0..own.len() {
+        for z in 0..qs[k].at.len() { g.of[qs[k].at[z]] = (k, z) }
+        g.ids.push(r.ids_of(cs, own[k], n)?)
+    }
+    let none: Vec<Vec<bool>> = []
+    let left = r.with_places(from)
+    let at = prune_tight(mut left, and_place(rest), mut none)
+    let b = Beside { places: [], place: at[w], here: [], starts: [], cols: [], win: [] }
+    for z in 0..w { b.cols.push(if rest[z] { .Late(at[z]) } else if p.passes(z) { .Here(m[z]) } else { .Nothing(from.fields[z].ty.clone()) }) }
+    let sum: u64 = 0
+    let bytes = g.bytes()
+    for c in move cs {
+        for z in 0..w { if first[z] && !p.passes(z) { c.cols[m[z]] = Col.nulls(t_null(), c.n) } }
+        b.starts.push(sum)
+        sum += c.n
+        bytes += c.bytes()
+        b.here.push(move c)
+    }
+    b.win.push(move g)
+    let out = r.pipes(left)?
+    r.add_op(mut out, p.pid, Op.Beside(move b))
+    r.kept += bytes
+    r.settle_at(used, kept)
+    .Some(out)
+}
+/// How many rows a plan has that keeps all rows of a file, or nothing if it does not.
+fn Run.all_rows(r: Run, p: Plan) -> Option<u64> {
+    if p.k == .Project { return r.all_rows(p.kids[0]) }
+    if p.k != .Scan || p.exprs.len() > 0 || p.skip.len() > 0 { return .None }
+    for i in 0..r.g.paths.len() { if r.g.paths[i] == p.path {
+        let n: u64 = 0
+        for g in 0..r.g.metas[i].groups() { n += r.g.metas[i].group_rows(g) }
+        return .Some(n)
+    } }
+    .None
+}
+/// A table's rows in chunks of a morsel at most, none of them empty.
+fn morsels_of(move t: Table) -> Vec<Chunk> {
+    let cs: Vec<Chunk> = []
+    for c in move t.chunks {
+        if c.n == 0 { continue }
+        if c.n <= MORSEL {
+            cs.push(move c)
+            continue
+        }
+        for k in 0..up_to(c.n, MORSEL) {
+            let (a, b) = (k * MORSEL, ((k + 1) * MORSEL).min_with(c.n))
+            let d = Chunk { n: b - a, cols: [] }
+            for y in c.cols { d.cols.push(y.slice(a, b)) }
+            cs.push(move d)
+        }
+    }
+    cs
+}
+/// An empty table of partitions.
+fn WinParts.table(q: WinParts) -> Groups {
+    let g = Groups.new(q.types, q.aggs)
+    g.placed = false
+    g.count_once()
+    g
+}
+/// Adds one worker's partitions, whose rows are settled, to those of all, and says which each became.
+fn join_groups(mut all: Groups, g: Groups, env: Env) -> Vec<u32> {
+    let to: Vec<u32> = Vec.filled(g.n, 0)
+    all.absorb(g, identity32(g.n), Scatter {}, env, mut to)
+    to
+}
+/// What the windows are for each partition.
+fn WinParts.finish(q: WinParts, move g: Groups, env: Env) -> Vec<Col> fails { Err } {
+    for a in mut g.aggs { Agg.grow(mut a, g.n) }
+    let c = finish_groups(move g, Plan { k: .Agg }, q.aggs, [], [], env)?
+    c.cols
+}
+
+// ---------------------------------------------------------------- in memory
+
+/// Nothing when there turn out to be many partitions.
+fn Run.by_few(r: Run, cs: Vec<Chunk>, q: WinParts, n: u64) -> Option<WinIds> needs { Store, std.tasks.Tasks } fails { Err } {
+    let env = r.g.env
+    let m = cs.len()
+    let next = std.sync.Atomic.new(0u64)
+    let many = std.sync.Atomic.new(0u64)
+    let got = par_map(r.workers(m), { _ =>
+        at_work()
+        let g = q.table()
+        let out: Vec<(u64, Vec<u16>)> = []
+        let ids: Vec<u32> = []
+        let bad = try { loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= m || many.load(.Relaxed) > 0 { break }
+            r.check()?
+            let c = cs[i]
+            if q.keys.len() == 0 {
+                g.n = 1
+                feed(mut g, q.aggs, c, [], 0, [], env)?
+                out.push((i, []))
+                continue
+            }
+            let vals: Vec<Val> = []
+            for e in q.keys { vals.push(eval(e, c, env)?) }
+            Groups.assign(mut g, vals, c, 0, mut ids)
+            if g.n > 65536 || g.n > 1024 && g.n * 8 > c.n {
+                many.store(1, .Relaxed)
+                break
+            }
+            feed(mut g, q.aggs, c, ids, 0, [], env)?
+            if g.values() > 0 {
+                many.store(1, .Relaxed)
+                break
+            }
+            let few: Vec<u16> = Vec.with_capacity(c.n)
+            for z in ids { few.push(z.to_u16()) }
+            out.push((i, move few))
+        } }
+        g.settle_rows()
+        (g, out, bad)
+    })
+    for (_, _, bad) in got { if bad is .Err(e) { fail e.clone() } }
+    if many.load(.Relaxed) > 0 { return .None }
+    // A chunk nobody had would pass for rows of the first partition.
+    let took: u64 = 0
+    for (g, _, _) in got { took += g.taken }
+    balanced("a window over whole partitions", n, took)?
+    let w = WinIds { few: Vec.filled(m, []), by: Vec.filled(m, 0) }
+    let all = q.table()
+    for (g, out, _) in move got {
+        for (i, ids) in move out {
+            w.few[i] = move ids
+            w.by[i] = w.to.len()
+        }
+        w.to.push(join_groups(mut all, g, env))
+    }
+    if all.counted() is .Some(k) { balanced("a window over whole partitions", n, k)? }
+    w.cols = q.finish(move all, env)?
+    .Some(w)
+}
+
+fn Run.by_hash(r: Run, cs: Vec<Chunk>, q: WinParts, n: u64) -> WinIds needs { Store, std.tasks.Tasks } fails { Err } {
+    let env = r.g.env
+    let m = cs.len()
+    // Parts of a size that caches like, but not so many that a chunk has next to nothing for each.
+    let parts: u64 = 16
+    while parts < 512 && parts * 16384 < n && parts * 64 * m < n { parts *= 2 }
+    let next = std.sync.Atomic.new(0u64)
+    let ps: Vec<Parted> = unlaced(par_map(r.workers(m), { _ =>
+        at_work()
+        let out: Vec<(u64, Result<Parted, Err>)> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= m { break }
+            out.push((i, try {
+                r.check()?
+                let vals: Vec<Val> = []
+                for e in q.keys { vals.push(eval(e, cs[i], env)?) }
+                parted(move vals, cs[i], parts)
+            }))
+        }
+        out
+    }), m)?
+    // Which columns the aggregates read.
+    let need: Vec<bool> = if m > 0 { Vec.filled(cs[0].cols.len(), false) } else { [] }
+    let reads = false
+    for a in q.aggs {
+        mark_refs(a.kids, mut need)
+        mark_refs(a.x[0].filter, mut need)
+        if a.kids.len() > 0 || a.x[0].filter.len() > 0 { reads = true }
+    }
+    next.store(0, .Relaxed)
+    let done: Vec<PartIds> = unlaced(par_map(r.workers(parts), { _ =>
+        at_work()
+        let out: Vec<(u64, Result<PartIds, Err>)> = []
+        let ids: Vec<u32> = []
+        loop {
+            let p = next.fetch_add(1, .Relaxed)
+            if p >= parts { break }
+            out.push((p, try {
+                r.check()?
+                let g = q.table()
+                let all: Vec<u32> = []
+                for i in 0..m {
+                    let (a, b) = (ps[i].from[p].to_u64(), ps[i].from[p + 1].to_u64())
+                    if a == b { continue }
+                    let rows: [u32] = ps[i].rows[a..b]
+                    Groups.assign_rows(mut g, ps[i].keys, cs[i], rows, false, true, hashes_of(ps[i].keys, cs[i], rows), 0, [], mut ids)
+                    let c = Chunk { n: b - a, cols: [] }
+                    if reads { for z in 0..need.len() { c.cols.push(if need[z] { cs[i].cols[z].take(rows) } else { Col.nulls(t_null(), b - a) }) } }
+                    feed(mut g, q.aggs, c, ids, 0, [], env)?
+                    all.append_copy(ids)
+                }
+                let n = g.n
+                PartIds { ids: all, n, cols: q.finish(move g, env)? }
+            }))
+        }
+        out
+    }), parts)?
+    let took: u64 = 0
+    for x in done { took += x.ids.len() }
+    balanced("a window over whole partitions", n, took)?
+    // Where each part's groups begin among all, and its rows of each chunk among its own.
+    let base: Vec<u32> = []
+    let cols: Vec<Col> = []
+    let sum: u64 = 0
+    for p in 0..parts {
+        base.push(sum.to_u32())
+        sum += done[p].n
+        for k in 0..q.aggs.len() { if p == 0 { cols.push(done[p].cols[k].clone()) } else { Col.append(mut cols[k], done[p].cols[k]) } }
+    }
+    let at: Vec<Vec<u32>> = []
+    let had: Vec<u32> = Vec.filled(parts, 0)
+    for x in ps {
+        at.push(had.clone())
+        for p in 0..parts { had[p] += x.from[p + 1] - x.from[p] }
+    }
+    let ids = unlace(par_map(lanes(r.threads, m), { ks =>
+        at_work()
+        let out: Vec<Vec<u32>> = []
+        for i in ks {
+            let to: Vec<u32> = Vec.filled(cs[i].n, 0)
+            let rows: [u32] = ps[i].rows
+            for p in 0..parts {
+                let (a, b) = (ps[i].from[p].to_u64(), ps[i].from[p + 1].to_u64())
+                let mine: [u32] = done[p].ids
+                let k = at[i][p].to_u64()
+                let first = base[p]
+                for z in a..b { to[rows[z].to_u64()] = first + mine[k + z - a] }
+            }
+            out.push(move to)
+        }
+        out
+    }))
+    WinIds { many: ids, cols }
+}
+/// The group of each of a part's rows, chunk after chunk, how many groups there are, and what the windows are for each.
+struct PartIds { ids: Vec<u32>, n: u64, cols: Vec<Col> }
+
+/// What workers made, by number, or the first error.
+fn unlaced<T>(move got: Vec<Vec<(u64, Result<T, Err>)>>, n: u64) -> Vec<T> fails { Err } {
+    let slots: Vec<Option<T>> = []
+    for _ in 0..n { slots.push(.None) }
+    for l in move got { for (i, x) in move l { match move x {
+        .Ok(y) => { slots[i] = .Some(move y) }
+        .Err(e) => fail e.clone(),
+    } } }
+    let out: Vec<T> = Vec.with_capacity(n)
+    for x in move slots { if move x is .Some(y) { out.push(move y) } }
+    balanced("what workers made", n, out.len())?
+    out
+}

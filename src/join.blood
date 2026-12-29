@@ -1,0 +1,724 @@
+namespace monodons
+
+// Hash joins. The right input is always the one stored.
+
+pub struct Join {
+    p: Plan
+    rows: Chunk
+    keys: Vec<Val>
+    /// Where to find the rows of a key; empty without keys.
+    shares: Vec<Share> = []
+    /// Or how to find them by the key itself, if it is one whole number: at most one of these.
+    dense: Vec<Dense> = []
+    /// What an ASOF join comes close in, if it is one.
+    near: Vec<Near> = []
+    /// What a RIGHT or FULL join knows of its rows, unless `seen` has it: at most one of these.
+    track: Vec<Track> = []
+    /// Where to look for partners when there are no keys, if the condition tells: at most one of these.
+    ways: Vec<Ways> = []
+    /// Whether anything is stored, and a key of it null, which NOT IN has to know. Both are about all partitions.
+    some: bool = false
+    has_null: bool = false
+    /// How many different hashes are stored, which is as good as the number of keys.
+    distinct: u64 = 0
+}
+
+fn Join.tracks(j: Join) -> bool { j.p.jk == .Right || j.p.jk == .Full }
+/// Whether only the existence of a match matters.
+fn Join.exists_only(j: Join) -> bool { (j.p.jk == .Semi || j.p.jk == .Anti || j.p.mark) && j.p.cond.len() == 0 }
+
+/// A join on one thread. `p0` is the whole plan of it.
+pub fn Join.new(p0: Plan, move t: Table, env: Env) -> Join needs { Store } fails { Err } {
+    let p = join_plan(p0)
+    let rows = t.whole()
+    let near: Vec<Near> = []
+    if p.asof && rows.n > 0 {
+        let x = near_of(p, rows, env)?
+        if x.in_order() { near.push(move x) } else {
+            let ix = x.order(0)
+            near.push(x.sorted(ix))
+            rows = rows.take(ix)
+        }
+    }
+    let j = Join.begin(move p, move rows, move near, env)?
+    if j.p.rkeys.len() == 1 { if move Dense.of(j.keys[0].col(j.rows), j.exists_only()) is .Some(d) { j.dense.push(move d) } }
+    if j.p.rkeys.len() > 0 && j.dense.len() == 0 { j.shares.push(one_share(j.keys, j.rows, null_rows(j.keys, j.rows), j.exists_only())) }
+    j.counted()?
+    if j.two_of_each(j.p.limit.to_u64(), env) is .Some(few) { return Join.new(p0, chunk_table(move few), env)? }
+    j
+}
+/// What a join needs to know of its plan, whose inputs are elsewhere.
+fn join_plan(p: Plan) -> Plan { Plan { k: .Join, fields: p.fields.clone(), exprs: p.exprs.clone(), rkeys: p.rkeys.clone(), cond: p.cond.clone(), jk: p.jk, mark: p.mark, null_aware: p.null_aware, single: p.single, asof: p.asof, first_tie: p.first_tie, limit: p.kids[0].width().to_i64() } }
+
+/// Stores a join's right input on all threads. `p` describes the join; its children are not needed.
+fn Run.join_of(r: Run, move p: Plan, move t: Table) -> Join needs { Store, std.tasks.Tasks } fails { Err } {
+    let rows = r.whole(move t)?
+    let near: Vec<Near> = []
+    if p.asof && rows.n > 0 {
+        let x = near_of(p, rows, r.g.env)?
+        if x.in_order() { near.push(move x) } else {
+            let last: u64 = 0
+            r.g.env.hear(mut last)?
+            let ix = x.order(r.g.env.flag)
+            r.g.env.check(0)?
+            near.push(x.sorted(ix))
+            r.g.env.check(0)?
+            rows = r.take_all(move rows, ix)
+        }
+    }
+    let j = Join.begin(move p, move rows, move near, r.g.env)?
+    r.g.env.check(0)?
+    r.by_key(mut j)?
+    j
+}
+/// Makes the table that finds stored rows by their keys.
+fn Run.by_key(r: Run, mut j: Join) needs { Store, std.tasks.Tasks } fails { Err } {
+    if j.p.rkeys.len() == 1 { if move Dense.of_many(j.keys[0].col(j.rows), j.exists_only(), r.threads) is .Some(d) { j.dense.push(move d) } }
+    if j.p.rkeys.len() > 0 && j.dense.len() == 0 { j.shares = shares_of(j.keys, j.rows, j.exists_only(), r.threads) }
+    j.counted()?
+}
+fn Join.begin(move p: Plan, move rows: Chunk, move near: Vec<Near>, env: Env) -> Join needs { Store } fails { Err } {
+    let keys: Vec<Val> = []
+    for e in p.rkeys { keys.push(eval(e, rows, env)?) }
+    Join { p, rows, keys, near }
+}
+fn Join.counted(mut j: Join) fails { Err } {
+    j.some = j.rows.n > 0
+    let there: u64 = 0
+    for s in j.shares {
+        there += s.gone + if s.start.len() > 0 { s.order.len() } else { s.distinct }
+        j.distinct += s.distinct
+        if s.nulls { j.has_null = true }
+    }
+    if j.shares.len() > 0 { balanced("the stored rows of a join", j.rows.n, there)? }
+    for d in j.dense {
+        // One of each key is enough where nobody asks which.
+        if d.start.len() > 0 { balanced("the stored rows of a join", d.rows, d.start[d.distinct].to_u64())? } else if !j.exists_only() { balanced("the stored rows of a join", d.rows, d.distinct)? }
+        if d.order.len() > 0 { balanced("the stored rows of a join", d.rows, d.order.len())? }
+        j.distinct = d.distinct
+        j.has_null = d.nulls
+    }
+}
+/// Whether pairs found by the ways meet all conditions.
+fn Join.fits(j: Join) -> bool { j.p.cond.all({ e => j.ways[0].has_met(e) }) }
+/// Pairs left rows with stored rows by what the condition says of where they are, like `look`; `c` has the columns the ways
+/// read. Nothing when working that out fails, which may be no error of the query's.
+fn Join.search(j: Join, ks: Vec<Val>, c: Chunk, env: Env, most: u64, mut li: Vec<u32>, mut ri: Vec<u32>) -> Option<u64> needs { Store } {
+    let to = try j.ways[0].find(j, ks, c, env, most, j.p.mark || j.p.jk == .Semi || j.p.jk == .Anti, mut li, mut ri)
+    if to is .Ok(n) { return .Some(n) }
+    li.clear()
+    ri.clear()
+    .None
+}
+/// Pairs left rows with the stored rows that have the same keys, stopping between rows once `most` pairs are there. Returns
+/// how many left rows it covered. When only existence matters the right rows mean nothing.
+fn Join.look(j: Join, ks: Vec<Val>, c: Chunk, most: u64, mut li: Vec<u32>, mut ri: Vec<u32>) -> u64 {
+    if j.dense.len() > 0 {
+        if !j.exists_only() { return j.dense[0].pair(ks[0].col(c), c.n, most, mut li, mut ri) }
+        j.dense[0].hits(ks[0].col(c), c.n, mut li, mut ri)
+        return c.n
+    }
+    if ks.len() == 1 { if j.look_words(ks[0].col(c), c.n, most, mut li, mut ri) is .Some(n) { return n } }
+    if j.shares.len() > 0 && j.shares.find_index({ s => !s.alike }) is .None { return j.match_runs(ks, c, most, mut li, mut ri) }
+    let to = j.match_keys(ks, c, most, mut li, mut ri)
+    for k in 0..ks.len() { check_keys(ks[k].col(c), j.keys[k].col(j.rows), mut li, mut ri) }
+    to
+}
+
+/// The same for a key that has few words and says for each row which one it is: each word is looked up once.
+fn Join.look_words(j: Join, x: Col, n: u64, most: u64, mut li: Vec<u32>, mut ri: Vec<u32>) -> Option<u64> {
+    if !x.dict || x.konst || x.ty.k == .Enum || x.ty.phys() != .S || x.off.len() * 2 > n { return .None }
+    let w = x.off.len() - 1
+    let words = Chunk { n: w, cols: [Col { ty: x.ty.clone(), n: w, off: x.off.clone(), b: x.b.clone() }] }
+    let ks: Vec<Val> = [Val { at: 0 }]
+    let wi: Vec<u32> = []
+    let wr: Vec<u32> = []
+    let _ = j.match_keys(ks, words, 0xFFFFFFFFFFFFFFFF, mut wi, mut wr)
+    check_keys(words.cols[0], j.keys[0].col(j.rows), mut wi, mut wr)
+    let codes: [u32] = x.codes[0..n]
+    let ok: [u8] = x.ok
+    if strictly_up(wi) {
+        let row: Vec<u32> = Vec.filled(w, SKIP)
+        for k in 0..wi.len() { row[wi[k].to_u64()] = wr[k] }
+        li = Vec.filled(n, 0)
+        ri = Vec.filled(n, 0)
+        // Without a branch on whether a word is there, which nobody can foresee.
+        let m: u64 = 0
+        for i in 0..n {
+            let r = row[codes[i].to_u64()]
+            li[m] = i.to_u32()
+            ri[m] = r
+            m += if r == SKIP || (ok.len > 0 && ok[i] == 0) { 0 } else { 1 }
+        }
+        li.truncate(m)
+        ri.truncate(m)
+        return .Some(n)
+    }
+    let start: Vec<u32> = Vec.filled(w + 1, 0)
+    for k in wi { start[k.to_u64() + 1] += 1 }
+    for k in 0..w { start[k + 1] += start[k] }
+    // How many pairs there will be, up to which row: rows with many partners would let the lists grow again and again.
+    let all: u64 = 0
+    let to = n
+    for i in 0..n { if ok.len == 0 || ok[i] != 0 {
+        let k = codes[i].to_u64()
+        all += (start[k + 1] - start[k]).to_u64()
+        if all >= most {
+            to = i + 1
+            break
+        }
+    } }
+    li = Vec.filled(all, 0)
+    ri = Vec.filled(all, 0)
+    let at: u64 = 0
+    for i in 0..to { if ok.len == 0 || ok[i] != 0 {
+        let k = codes[i].to_u64()
+        let rows: [u32] = wr[start[k].to_u64()..start[k + 1].to_u64()]
+        put_run(mut li[at..at + rows.len], mut ri[at..at + rows.len], i.to_u32(), rows)
+        at += rows.len
+    } }
+    .Some(to)
+}
+fn strictly_up(xs: [u32]) -> bool {
+    for k in 1..xs.len { if xs[k] <= xs[k - 1] { return false } }
+    true
+}
+
+/// Marks rows with a null in any key; empty when there are none.
+fn null_rows(ks: Vec<Val>, c: Chunk) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in ks {
+        let x = v.col(c)
+        if x.ok.len() == 0 { continue }
+        if out.len() == 0 { out = Vec.filled(c.n, 0) }
+        if x.konst { if x.ok[0] == 0 { for y in mut out { y = 1 } } } else {
+            let ok: [u8] = x.ok
+            for i in 0..c.n { out[i] = out[i] | (1 - ok[i]) }
+        }
+    }
+    out
+}
+
+/// Pairs left rows with stored rows whose keys hash alike, stopping between rows once `most` pairs are there.
+/// Returns how many left rows it covered.
+fn Join.match_keys(j: Join, ks: Vec<Val>, c: Chunk, most: u64, mut li: Vec<u32>, mut ri: Vec<u32>) -> u64 {
+    let hs: Vec<u64> = Vec.filled(c.n, 0)
+    for v in ks { hash_col(v.col(c), mut hs) }
+    let null = null_rows(ks, c)
+    li.reserve(c.n)
+    ri.reserve(c.n)
+    let n = j.shares.len()
+    // Every row's first slot is read before any is looked at: the processor waits for many of them at a time that way.
+    let first: Vec<u64> = Vec.with_capacity(c.n)
+    if n == 1 {
+        let slots: [u64] = j.shares[0].slots
+        for h in hs { first.push(slots[slot_of(h, slots.len)]) }
+    } else { for h in hs {
+        let slots: [u64] = j.shares[share_of(h, n)].slots
+        first.push(slots[slot_of(h, slots.len)])
+    } }
+    for i in 0..c.n {
+        let s = first[i]
+        if s == 0 || (null.len() > 0 && null[i] != 0) { continue }
+        let h = hs[i]
+        let t = j.shares[share_of(h, n)]
+        let room = t.slots.len()
+        let p = slot_of(h, room)
+        while s != 0 {
+            if (s ^ h) >> 32 == 0 {
+                let k = (s & 0xFFFFFFFF) - 1
+                if t.start.len() == 0 {
+                    li.push(i.to_u32())
+                    ri.push(k.to_u32())
+                    break
+                }
+                if t.hs[k].to_u64() == h & 0xFFFFFFFF {
+                    for q in t.start[k].to_u64()..t.start[k + 1].to_u64() {
+                        li.push(i.to_u32())
+                        ri.push(t.order[q])
+                    }
+                    break
+                }
+            }
+            p += 1
+            if p == room { p = 0 }
+            s = t.slots[p]
+        }
+        if li.len() >= most && i + 1 < c.n { return i + 1 }
+    }
+    c.n
+}
+
+fn put_run(mut left: [u32], mut right: [u32], i: u32, rows: [u32]) {
+    for q in 0..rows.len {
+        left[q] = i
+        right[q] = rows[q]
+    }
+}
+/// `look` where the rows of a key are known to be alike: only the first of them is compared.
+fn Join.match_runs(j: Join, ks: Vec<Val>, c: Chunk, most: u64, mut li: Vec<u32>, mut ri: Vec<u32>) -> u64 {
+    let hs: Vec<u64> = Vec.filled(c.n, 0)
+    for v in ks { hash_col(v.col(c), mut hs) }
+    let null = null_rows(ks, c)
+    let n = j.shares.len()
+    let first: Vec<u64> = Vec.with_capacity(c.n)
+    for h in hs {
+        let slots: [u64] = j.shares[share_of(h, n)].slots
+        first.push(slots[slot_of(h, slots.len)])
+    }
+    // The left rows whose hash is there, the first stored row of it, and which run that is, or none.
+    let wi: Vec<u32> = Vec.with_capacity(c.n)
+    let wr: Vec<u32> = Vec.with_capacity(c.n)
+    let run: Vec<u32> = Vec.filled(c.n, SKIP)
+    for i in 0..c.n {
+        let s = first[i]
+        if s == 0 || (null.len() > 0 && null[i] != 0) { continue }
+        let h = hs[i]
+        let t = j.shares[share_of(h, n)]
+        let p = slot_of(h, t.slots.len())
+        while s != 0 {
+            if (s ^ h) >> 32 == 0 {
+                let k = (s & 0xFFFFFFFF) - 1
+                if t.hs[k].to_u64() == h & 0xFFFFFFFF {
+                    wi.push(i.to_u32())
+                    wr.push(t.order[t.start[k].to_u64()])
+                    run[i] = k.to_u32()
+                    break
+                }
+            }
+            p += 1
+            if p == t.slots.len() { p = 0 }
+            s = t.slots[p]
+        }
+    }
+    for k in 0..ks.len() { check_keys(ks[k].col(c), j.keys[k].col(j.rows), mut wi, mut wr) }
+    let all: u64 = 0
+    let to = c.n
+    let last = wi.len()
+    for x in 0..wi.len() {
+        let t = j.shares[share_of(hs[wi[x].to_u64()], n)]
+        let k = run[wi[x].to_u64()].to_u64()
+        all += (t.start[k + 1] - t.start[k]).to_u64()
+        if all >= most {
+            last = x + 1
+            to = wi[x].to_u64() + 1
+            break
+        }
+    }
+    li = Vec.filled(all, 0)
+    ri = Vec.filled(all, 0)
+    let at: u64 = 0
+    for x in 0..last {
+        let i = wi[x]
+        let t = j.shares[share_of(hs[i.to_u64()], n)]
+        let k = run[i.to_u64()].to_u64()
+        let rows: [u32] = t.order[t.start[k].to_u64()..t.start[k + 1].to_u64()]
+        put_run(mut li[at..at + rows.len], mut ri[at..at + rows.len], i, rows)
+        at += rows.len
+    }
+    to
+}
+
+/// Gathers rows where `SKIP` stands for a missing one.
+fn take_or_null(c: Col, sel: [u32], gaps: bool, flag: u64 = 0) -> Col {
+    if !gaps { return c.take(sel, flag) }
+    if c.n == 0 { return Col.nulls(c.ty, sel.len) }
+    let p = c.ty.phys()
+    if c.konst && !c.is_ok(0) { return Col.nulls(c.ty, sel.len) }
+    if c.konst && (p == .S || p == .L || p == .T) {
+        let one = c.clone()
+        one.konst = false
+        one.n = 1
+        let to: Vec<u32> = Vec.with_capacity(sel.len)
+        for s in sel { to.push(if s == SKIP { s } else { 0 }) }
+        return take_or_null(one, to, true, flag)
+    }
+    if p == .T || p == .L {
+        // The missing ones are not to take the elements of another row along, of which there may be many.
+        let r = Col { ty: c.ty.clone(), n: sel.len, ok: Vec.with_capacity(sel.len) }
+        for s in sel { r.ok.push(if s != SKIP && c.is_ok(s.to_u64()) { 1 } else { 0 }) }
+        if p == .L { take_lists(c, sel, mut r, flag) } else { for k in c.kids { r.kids.push(take_or_null(k, sel, true, flag)) } }
+        return r
+    }
+    if !c.konst && p == .S {
+        // Nor its text, which may be long.
+        let some: Vec<u32> = Vec.with_capacity(sel.len)
+        for s in sel { if s != SKIP { some.push(s) } }
+        let t = c.take(some, flag)
+        let r = Col { ty: c.ty.clone(), n: sel.len, ok: Vec.filled(sel.len, 0), dict: t.dict, b: std.mem.take(mut t.b) }
+        if t.dict { r.codes = Vec.filled(sel.len, 0) } else { r.off = Vec.filled(sel.len + 1, 0) }
+        let k: u64 = 0
+        for j in 0..sel.len {
+            if sel[j] != SKIP {
+                r.ok[j] = bit(t.is_ok(k))
+                if t.dict { r.codes[j] = t.codes[k] }
+                k += 1
+            }
+            if !t.dict { r.off[j + 1] = t.off[k] }
+        }
+        if t.dict { r.off = std.mem.take(mut t.off) }
+        return r
+    }
+    let at: Vec<u32> = Vec.with_capacity(sel.len)
+    for s in sel { at.push(if s == SKIP { 0 } else { s }) }
+    let r = c.take(at, flag)
+    if r.konst { r = r.flat() }
+    if r.ok.len() == 0 { r.ok = Vec.filled(sel.len, 1) }
+    for i in 0..sel.len { if sel[i] == SKIP { r.ok[i] = 0 } }
+    r
+}
+
+fn is_identity(sel: [u32], n: u64) -> bool {
+    if sel.len != n { return false }
+    for i in 0..n { if sel[i].to_u64() != i { return false } }
+    true
+}
+
+/// Joins a chunk of left rows. `seen` marks the stored rows that matched, when the join needs to know.
+/// Rows of `c` and stored rows that belong together, by the keys and the condition.
+/// Stops between rows of `c` once there are `most`, and says how many it covered.
+fn Join.pairs(j: Join, c: Chunk, env: Env, most: u64) -> (Vec<u32>, Vec<u32>, u64) needs { Store } fails { Err } {
+    let p = j.p
+    let li: Vec<u32> = []
+    let ri: Vec<u32> = []
+    if j.rows.n == 0 || c.n == 0 { return (li, ri, c.n) }
+    for e in p.cond { if truth(e) == 0 || truth(e) == 2 { return (li, ri, c.n) } }
+    if p.rkeys.len() > 0 {
+        let ks: Vec<Val> = []
+        for e in p.exprs { ks.push(eval(e, c, env)?) }
+        if j.near.len() > 0 {
+            let (a, b) = j.nearest(move ks, c, env)?
+            return (move a, move b, c.n)
+        }
+        let found: Option<u64> = if j.ways.len() > 0 { j.search(ks, c, env, most, mut li, mut ri) } else { .None }
+        let n = found ?? j.look(ks, c, most, mut li, mut ri)
+        if p.cond.len() > 0 && li.len() > 0 && (found is .None || !j.fits()) { j.check_cond(c, mut li, mut ri, env)? }
+        return (li, ri, n)
+    }
+    if j.near.len() > 0 {
+        let (a, b) = j.nearest([], c, env)?
+        return (move a, move b, c.n)
+    }
+    if j.ways.len() > 0 {
+        if j.search([], c, env, most, mut li, mut ri) is .Some(n) {
+            if li.len() > 0 && !j.fits() { j.check_cond(c, mut li, mut ri, env)? }
+            return (li, ri, n)
+        }
+    }
+    // No keys: every pair, in blocks when a condition can thin them out.
+    let step = ((if p.cond.len() == 0 { most.min_with(0xFFFFFFFF) } else { 1000000 }) / j.rows.n).max_with(1)
+    let from: u64 = 0
+    let s: Vec<Strips> = []
+    let cols: Vec<Col> = []
+    if p.cond.len() > 0 && c.n * j.rows.n >= STRIP_FROM {
+        let (cond, slots) = compact(p.cond, p.limit.to_u64() + j.rows.cols.len())
+        s.push(Strips.new(cond, slots, p.limit.to_u64(), j.rows.cols.len()))
+        for (_, x) in s[0].left { cols.push(c.cols[x].clone()) }
+        s[0].one = (p.mark || p.jk == .Semi || p.jk == .Anti) && !s[0].may_fail(j.rows, cols)
+    }
+    while from < c.n {
+        let to = (from + step).min_with(c.n)
+        if s.len() > 0 { s[0].pairs(j.rows, cols, from, to, env, mut li, mut ri)? } else {
+            let a: Vec<u32> = []
+            let b: Vec<u32> = []
+            for i in from..to { for k in 0..j.rows.n {
+                a.push(i.to_u32())
+                b.push(k.to_u32())
+            } }
+            if p.cond.len() > 0 { j.check_cond(c, mut a, mut b, env)? }
+            li.append_copy(a)
+            ri.append_copy(b)
+        }
+        from = to
+        if li.len() >= most { break }
+    }
+    (li, ri, from)
+}
+/// From so many pairs on they are looked at one row against a strip of rows of the other side, `STRIP` at most. That row's columns are constants then.
+const STRIP_FROM: u64 = 16384
+const STRIP: u64 = 2048
+/// The strips of more stored rows than this are cut again for each row, instead of every worker having a copy of them.
+const STRIPS_KEPT: u64 = 1048576
+/// The conditions of a join over just the columns they read, `left` of the stream, each with its place among them, and `right` of the stored rows,
+/// which `cut` has in strips. `one` says that a row's first match is all that anybody wants to know.
+struct Strips { cond: Vec<Expr>, left: Vec<(u64, u64)> = [], right: Vec<(u64, u64)> = [], cut: Vec<Chunk> = [], one: bool = false, heard: u64 = 0 }
+/// `slots` are the columns that `cond` reads; those of the stored rows begin at `lw`.
+fn Strips.new(cond: Vec<Expr>, slots: Vec<u64>, lw: u64, width: u64) -> Strips {
+    let s = Strips { cond: cond.clone() }
+    for i in 0..slots.len() { if slots[i] >= lw && slots[i] < lw + width { s.right.push((i, slots[i] - lw)) } else { s.left.push((i, slots[i])) } }
+    s
+}
+fn Strips.blank(s: Strips, n: u64) -> Chunk {
+    let c = Chunk { n, cols: [] }
+    for _ in 0..s.left.len() + s.right.len() { c.cols.push(Col { ty: t_null() }) }
+    c
+}
+/// Adds the stored rows that fit one row of the stream, whose columns are in `own`.
+fn Strips.row(mut s: Strips, rows: Chunk, own: Vec<Col>, env: Env, mut ri: Vec<u32>) needs { Store } fails { Err } {
+    let n = (rows.n + STRIP - 1) / STRIP
+    let keep = rows.n <= STRIPS_KEPT
+    if keep && s.cut.len() == 0 { for k in 0..n { s.cut.push(s.strip(rows, k)) } }
+    let at: u64 = 0
+    let was = ri.len()
+    for q in 0..n {
+        env.hear(mut s.heard)?
+        let x = if keep { std.mem.replace(mut s.cut[q], Chunk { n: 0, cols: [] }) } else { s.strip(rows, q) }
+        for k in 0..own.len() { x.cols[s.left[k].0] = own[k].clone().repeated(x.n) }
+        if select_rows(s.cond, x, env)? is .Some(sel) { for k in sel { ri.push((at + k.to_u64()).to_u32()) } } else { for k in at..at + x.n { ri.push(k.to_u32()) } }
+        at += x.n
+        if keep { s.cut[q] = move x }
+        if s.one && ri.len() > was { return }
+    }
+}
+/// The `k`th strip of the stored rows.
+fn Strips.strip(s: Strips, rows: Chunk, k: u64) -> Chunk {
+    let end = ((k + 1) * STRIP).min_with(rows.n)
+    let x = s.blank(end - k * STRIP)
+    for (i, y) in s.right { x.cols[i] = rows.cols[y].slice(k * STRIP, end) }
+    x
+}
+/// Adds the pairs of rows `from..to` of the stream that fit, in its order and then in that of the stored rows. `cols` are the columns of `left`.
+fn Strips.pairs(mut s: Strips, rows: Chunk, cols: Vec<Col>, from: u64, to: u64, env: Env, mut li: Vec<u32>, mut ri: Vec<u32>) needs { Store } fails { Err } {
+    if to - from < rows.n {
+        for i in from..to {
+            let own: Vec<Col> = []
+            for c in cols { own.push(c.take([i.to_u32()])) }
+            s.row(rows, own, env, mut ri)?
+            while li.len() < ri.len() { li.push(i.to_u32()) }
+        }
+        return
+    }
+    // Few stored rows: each of them against all of the stream's, and the pairs in their order afterwards.
+    let x = s.blank(to - from)
+    for k in 0..cols.len() { x.cols[s.left[k].0] = cols[k].slice(from, to) }
+    if s.one {
+        // The rows of the stream that have no match yet.
+        let open: Vec<u32> = []
+        let hit: Vec<u8> = Vec.filled(x.n, 0)
+        let left = x.n
+        for k in 0..rows.n {
+            env.hear(mut s.heard)?
+            for (i, y) in s.right { x.cols[i] = rows.cols[y].take([k.to_u32()]).repeated(x.n) }
+            if select_rows(s.cond, x, env)? is .Some(sel) { for i in sel {
+                left -= if hit[i.to_u64()] == 0 { 1 } else { 0 }
+                hit[i.to_u64()] = 1
+            } } else { left = 0 }
+            if left == 0 {
+                hit = Vec.filled(x.n, 1)
+                break
+            }
+            if left * 2 > x.n { continue }
+            let stay: Vec<u32> = Vec.with_capacity(left)
+            for i in 0..x.n { if hit[i] == 0 { stay.push(i.to_u32()) } }
+            for i in 0..x.n { if hit[i] != 0 { li.push(from.to_u32() + (if open.len() > 0 { open[i] } else { i.to_u32() })) } }
+            open = if open.len() > 0 { take_u(open, stay) } else { stay.clone() }
+            for (i, _) in s.left { x.cols[i] = x.cols[i].take(stay) }
+            x.n = left
+            hit = Vec.filled(left, 0)
+        }
+        for i in 0..hit.len() { if hit[i] != 0 { li.push(from.to_u32() + (if open.len() > 0 { open[i] } else { i.to_u32() })) } }
+        ri.append_copy(Vec.filled(li.len() - ri.len(), 0u32))
+        return
+    }
+    let found: Vec<Vec<u32>> = []
+    let start: Vec<u64> = Vec.filled(x.n + 1, 0)
+    for k in 0..rows.n {
+        env.hear(mut s.heard)?
+        for (i, y) in s.right { x.cols[i] = rows.cols[y].take([k.to_u32()]).repeated(x.n) }
+        let sel = select_rows(s.cond, x, env)? ?? first_n(x.n)
+        for i in sel { start[i.to_u64() + 1] += 1 }
+        found.push(move sel)
+    }
+    for i in 0..x.n { start[i + 1] += start[i] }
+    let was = li.len()
+    li.append_copy(Vec.filled(start[x.n], 0u32))
+    ri.append_copy(Vec.filled(start[x.n], 0u32))
+    for k in 0..found.len() { for i in found[k] {
+        let at = was + start[i.to_u64()]
+        start[i.to_u64()] += 1
+        li[at] = from.to_u32() + i
+        ri[at] = k.to_u32()
+    } }
+}
+/// Whether the conditions may fail for some pair of these rows.
+fn Strips.may_fail(s: Strips, rows: Chunk, cols: Vec<Col>) -> bool {
+    let risk: u8 = 0
+    let lw = s.left.len()
+    // Those of the stream first, as `risk_of` wants them.
+    let to: Vec<u64> = Vec.filled(lw + s.right.len(), 0)
+    let most: Vec<f64> = []
+    for k in 0..lw {
+        to[s.left[k].0] = k
+        most.push(largest(cols[k]))
+    }
+    for k in 0..s.right.len() {
+        to[s.right[k].0] = lw + k
+        most.push(largest(rows.cols[s.right[k].1]))
+    }
+    let cond = s.cond.clone()
+    remap_all(mut cond, to)
+    for e in cond {
+        let q = if facts(e).volatile { 2 } else { risk_of(e, lw, false) }
+        if q > risk { risk = q }
+    }
+    risk == 2 || risk == 1 && cond.find_index({ e => at_most(e, most) > 1e300 }) is .Some(_)
+}
+/// Marks the stored rows that belong to a row of `c`. `done` has the first rows of keys whose rows are all marked.
+fn Join.touch(j: Join, c: Chunk, env: Env, mut seen: Vec<u8>, mut done: Vec<u8>) needs { Store } fails { Err } {
+    let p = j.p
+    if j.rows.n == 0 { return }
+    if p.rkeys.len() == 0 || p.cond.len() > 0 {
+        let from: u64 = 0
+        let step = j.step()
+        let last: u64 = 0
+        while from < c.n {
+            env.hear(mut last)?
+            let to = (from + step).min_with(c.n)
+            let (_, ri, n) = j.pairs(c.rows(from, to), env, AT_ONCE)?
+            for i in ri { seen[i.to_u64()] = 1 }
+            step = j.next_step(step, to - from, n, ri.len())
+            from += n
+        }
+        return
+    }
+    let ks: Vec<Val> = []
+    for e in p.exprs { ks.push(eval(e, c, env)?) }
+    if j.dense.len() > 0 {
+        let d = j.dense[0]
+        let li: Vec<u32> = []
+        let no: Vec<u32> = []
+        d.hits(ks[0].col(c), c.n, mut li, mut no)
+        for k32 in no {
+            let k = k32.to_u64()
+            if done[k] != 0 { continue }
+            done[k] = 1
+            let from: u64 = if d.start.len() == 0 { k } else { d.start[k].to_u64() }
+            let to: u64 = if d.start.len() == 0 { k + 1 } else { d.start[k + 1].to_u64() }
+            for q in from..to { seen[if d.order.len() > 0 { d.order[q].to_u64() } else { q }] = 1 }
+        }
+        return
+    }
+    let hs = hashes(ks, c)
+    let null = null_rows(ks, c)
+    for i in 0..c.n {
+        if null.len() > 0 && null[i] != 0 { continue }
+        let h = hs[i]
+        let t = j.shares[share_of(h, j.shares.len())]
+        let room = t.slots.len()
+        let at = slot_of(h, room)
+        while t.slots[at] != 0 {
+            let s = t.slots[at]
+            let k = (s & 0xFFFFFFFF) - 1
+            at += 1
+            if at == room { at = 0 }
+            let few = t.start.len() == 0
+            if (s ^ h) >> 32 != 0 || (!few && t.hs[k].to_u64() != h & 0xFFFFFFFF) { continue }
+            let from: u64 = if few { 0 } else { t.start[k].to_u64() }
+            let to: u64 = if few { 1 } else { t.start[k + 1].to_u64() }
+            // A key goes by its first row.
+            let head = if few { k } else { t.order[from].to_u64() }
+            if done[head] != 0 { break }
+            let all = true
+            for q in from..to {
+                let row = if few { k } else { t.order[q].to_u64() }
+                let same = true
+                for x in 0..ks.len() { if !same_val(ks[x].col(c), i, j.keys[x].col(j.rows), row) { same = false } }
+                if same { seen[row] = 1 } else { all = false }
+            }
+            if all { done[head] = 1 }
+            break
+        }
+    }
+}
+
+fn Join.probe(j: Join, c: Chunk, env: Env, mut seen: Vec<u8>) -> Chunk needs { Store } fails { Err } { j.probe_some(c, env, mut seen, 0xFFFFFFFFFFFF)?.0 }
+/// The same for the first rows of `c`, as many as it takes to find `most` pairs, and how many those are.
+fn Join.probe_some(j: Join, c: Chunk, env: Env, mut seen: Vec<u8>, most: u64) -> (Chunk, u64) needs { Store } fails { Err } {
+    let p = j.p
+    let jk = p.jk
+    if j.rows.n == 1 && p.rkeys.len() == 0 && p.cond.len() == 0 && !p.mark && jk != .Semi && jk != .Anti && !j.tracks() {
+        // One stored row, as from a scalar subquery: its columns are constants.
+        let out = c.clone()
+        for x in j.rows.cols {
+            out.cols.push(x.clone().repeated(c.n))
+        }
+        return (out, c.n)
+    }
+    let (li, ri, n) = j.pairs(c, env, most)?
+    (if n < c.n { j.joined(c.rows(0, n), move li, move ri, env, mut seen)? } else { j.joined(c, move li, move ri, env, mut seen)? }, n)
+}
+/// What becomes of the rows of `c`, given which pairs of them and stored rows belong together.
+fn Join.joined(j: Join, c: Chunk, move li: Vec<u32>, move ri: Vec<u32>, env: Env, mut seen: Vec<u8>) -> Chunk needs { Store } fails { Err } {
+    let p = j.p
+    let jk = p.jk
+    let null_key: Vec<u8> = []
+    if p.rkeys.len() > 0 && p.null_aware && j.some {
+        let k = eval(p.exprs[0], c, env)?
+        null_key = Vec.filled(c.n, 0)
+        for i in 0..c.n { if !k.col(c).is_ok(i) { null_key[i] = 1 } }
+    }
+    if p.mark || jk == .Semi || jk == .Anti {
+        let hit: Vec<u8> = Vec.filled(c.n, 0)
+        for i in li { hit[i.to_u64()] = 1 }
+        if p.mark {
+            let m = Col { ty: t_bool(), n: c.n, b: hit }
+            if p.null_aware && j.some {
+                m.ok = Vec.filled(c.n, 1)
+                for i in 0..c.n { if m.b[i] == 0 && (j.has_null || null_key[i] != 0) { m.ok[i] = 0 } }
+            }
+            let out = c.clone()
+            out.cols.push(move m)
+            return out
+        }
+        let want: u8 = if jk == .Semi { 1 } else { 0 }
+        let sel: Vec<u32> = []
+        for i in 0..c.n {
+            if hit[i] != want { continue }
+            if p.null_aware && j.some && (j.has_null || null_key[i] != 0) { continue }
+            sel.push(i.to_u32())
+        }
+        return if sel.len() == c.n { c.clone() } else { c.take(sel) }
+    }
+    if p.single { for i in 1..li.len() { if li[i] == li[i - 1] { fail Err { kind: "Invalid Input", msg: "More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row." } } } }
+    if j.track.len() > 0 { j.track[0].mark(ri) } else if j.tracks() { for i in ri { seen[i.to_u64()] = 1 } }
+    let gaps = false
+    if jk == .Left || jk == .Full {
+        // Rows without a match go in where they belong.
+        gaps = fill_gaps(c.n, mut li, mut ri)?
+    }
+    let out = if is_identity(li, c.n) { c.clone() } else { c.take(li) }
+    for x in j.rows.cols { out.cols.push(take_or_null(x, ri, gaps)) }
+    out
+}
+
+/// Drops candidate pairs whose keys only share a hash.
+fn check_keys(a: Col, b: Col, mut li: Vec<u32>, mut ri: Vec<u32>) {
+    let n = li.len()
+    if pairs_same(a, li, false, b, ri) { return }
+    let x: Vec<u32> = []
+    let y: Vec<u32> = []
+    for k in 0..n { if same_val(a, li[k].to_u64(), b, ri[k].to_u64()) {
+        x.push(li[k])
+        y.push(ri[k])
+    } }
+    li = move x
+    ri = move y
+}
+
+fn Join.check_cond(j: Join, c: Chunk, mut li: Vec<u32>, mut ri: Vec<u32>, env: Env) needs { Store } fails { Err } {
+    let f = facts_in(j.p.cond)
+    let lw = j.p.limit.to_u64()
+    let cols: Vec<Col> = []
+    for i in 0..lw { cols.push(if f.refs.contains(i) { c.cols[i].take(li) } else { Col.nulls(t_null(), li.len()) }) }
+    for i in 0..j.rows.cols.len() { cols.push(if f.refs.contains(lw + i) { j.rows.cols[i].take(ri) } else { Col.nulls(t_null(), li.len()) }) }
+    let pair = Chunk { n: li.len(), cols }
+    if select_rows(j.p.cond, pair, env)? is .Some(sel) {
+        li = take_u(li, sel)
+        ri = take_u(ri, sel)
+    }
+}
+fn take_u(xs: [u32], sel: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(sel.len)
+    for s in sel { out.push(xs[s.to_u64()]) }
+    out
+}

@@ -1,0 +1,392 @@
+namespace monodons
+
+// Joined rows that are alike, counted and not made. `SELECT a.x, count(*), sum(a.v) FROM a JOIN b ON b.k = a.k GROUP BY a.x` asks
+// nothing of `b` but how many rows a key has. So one of them stays, with their number for a weight, and so it is with any
+// stored rows that are alike in all that is read of them, and with the stream's own rows where the inputs make many of each. A sum
+// adds up its values times the weights, a count the weights; `min` and the like take each row once. The row that stays is the
+// first, so groups come in the order they would have come in.
+
+/// How many joined rows there have to be for this, and how many where floats are summed: `x` times 3 is not `x + x + x` to the last
+/// digit, and only that many rows are summed by several threads, where the last digits are nobody's.
+const WEIGH_ROWS: f64 = 65536.0
+const WEIGH_FLOATS: f64 = 1000000.0
+/// How many times as many rows as an input has must be found in it for its rows to be told apart, and how many keys show
+/// whether many are alike.
+const WEIGH_FOUND: f64 = 4.0
+const WEIGH_LOOK: u64 = 64
+
+/// Of rows that are alike, which one stays and how many there are.
+struct Alike { stays: Vec<u8>, many: Vec<i64>, left: u64 }
+/// How to group weighted rows, and where to find what was asked for in what that gives.
+struct Weighed { p: Plan, outs: Vec<Expr> }
+
+/// The rows of some keys, `most` at most, and nothing where each key has one. A key with many rows is the likelier to be one of them.
+fn Join.some_runs(j: Join, most: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let left = most
+    for d in j.dense { runs_among(d.start, d.order, mut left, mut out) }
+    for s in j.shares { runs_among(s.start, s.order, mut left, mut out) }
+    out
+}
+fn runs_among(start: Vec<u32>, order: Vec<u32>, mut left: u64, mut out: Vec<u32>) {
+    if start.len() < 2 { return }
+    let step = (start[start.len() - 1].to_u64() / WEIGH_LOOK).max_with(1)
+    let next: u64 = step / 2
+    let k: u64 = 0
+    while k + 1 < start.len() && left > 0 && out.len() < 16384 {
+        let (from, to) = (start[k].to_u64(), start[k + 1].to_u64().min_with(start[k].to_u64() + 512))
+        k += 1
+        if start[k].to_u64() <= next { continue }
+        next = start[k].to_u64() + step - 1
+        for q in from..to { out.push(if order.len() > 0 { order[q] } else { q.to_u32() }) }
+        left -= 1
+    }
+}
+/// Rows that are alike when nothing but the key is read: all of a key.
+fn Join.alike_keys(j: Join) -> Alike {
+    let n = j.rows.n
+    let a = Alike { stays: Vec.filled(n, 1), many: Vec.filled(n, 1), left: n }
+    for d in j.dense { alike_runs(d.start, d.order, mut a) }
+    for s in j.shares { alike_runs(s.start, s.order, mut a) }
+    a
+}
+fn alike_runs(start: Vec<u32>, order: Vec<u32>, mut a: Alike) {
+    if start.len() < 2 { return }
+    for k in 0..start.len() - 1 {
+        let (from, to) = (start[k].to_u64(), start[k + 1].to_u64())
+        if to - from < 2 { continue }
+        let one = if order.len() > 0 { order[from].to_u64() } else { from }
+        a.many[one] = (to - from).to_i64()
+        a.left -= to - from - 1
+        for q in from + 1..to { a.stays[if order.len() > 0 { order[q].to_u64() } else { q }] = 0 }
+    }
+}
+/// Whether the rows of a key are found together.
+fn Join.has_runs(j: Join) -> bool { if j.dense.len() > 0 { j.dense[0].start.len() > 0 } else { j.shares.len() > 0 && j.shares.find_index({ s => s.start.len() > 0 }) is .Some(_) } }
+/// Whether each key has one row.
+fn Join.one_each(j: Join) -> bool {
+    for d in j.dense { if d.start.len() == 0 || !ones(d.start) { return false } }
+    for s in j.shares { if s.start.len() > 0 && !ones(s.start) { return false } }
+    true
+}
+fn ones(start: Vec<u32>) -> bool {
+    for k in 1..start.len() { if start[k] - start[k - 1] > 1 { return false } }
+    true
+}
+/// The first of `n` rows stays for all of them.
+fn one_stays(n: u64, many: i64) -> Alike {
+    let a = Alike { stays: Vec.filled(n, 0), many: Vec.filled(n, 0), left: 1 }
+    a.stays[0] = 1
+    a.many[0] = many
+    a
+}
+/// Which of the rows that step `i` stores are alike in the columns `read` of them and in their keys, if a third of them could go.
+fn Run.alike_rows(r: Run, t: StarStep, read: Vec<bool>) -> Option<Alike> needs { Store } fails { Err } {
+    let n = t.j.rows.n
+    let w = t.j.rows.cols.len()
+    let es: Vec<Expr> = []
+    for k in 0..w { if read[t.at + k] { es.push(e_ref(k, t.j.rows.cols[k].ty)) } }
+    let keyed = t.j.p.rkeys.len() > 0
+    if es.len() == 0 && keyed && t.j.in_runs() {
+        let a = t.j.alike_keys()
+        return if a.left * 3 > n * 2 { .None } else { .Some(a) }
+    }
+    if !keyed && es.len() == 0 { return .Some(one_stays(n, n.to_i64())) }
+    for e in t.j.p.rkeys { es.push(e.clone()) }
+    if keyed {
+        let some = t.j.some_runs(WEIGH_LOOK)
+        if some.len() == 0 { return .None }
+        let c = t.j.rows.take(some)
+        let few = Teller.new(es, w, false)
+        if few.number(c.cols, 0, c.n, 1, r.g.env)? is .None { return .None }
+        if few.g.n * 3 > c.n * 2 { return .None }
+    }
+    let tell = Teller.new(es, w, false)
+    let .Some(ids) = tell.number(t.j.rows.cols, 0, n, 1, r.g.env)? else { return .None }
+    let a = Alike { stays: Vec.filled(n, 0), many: Vec.filled(n, 0), left: tell.g.n }
+    if a.left * 3 > n * 2 { return .None }
+    let first: Vec<u64> = []
+    for k in 0..n {
+        let id = ids.i[k].to_u64()
+        if id == first.len() {
+            first.push(k)
+            a.stays[k] = 1
+        }
+        a.many[first[id]] += 1
+    }
+    .Some(a)
+}
+/// Whether the rows of a step can be told apart at all.
+fn StarStep.tellable(t: StarStep) -> bool {
+    let q = t.j.p
+    let n = t.j.rows.n
+    if n < 2 || n > THIN_MOST || q.mark || q.single || q.null_aware || t.j.near.len() > 0 || t.j.ways.len() > 0 || t.out is .Some(_) || t.weight.len() > 0 { return false }
+    if q.jk != .Inner && q.jk != .Left && q.jk != .Cross { return false }
+    q.rkeys.len() == 0 || !t.uniq && t.fan >= 2.0 && t.j.has_runs()
+}
+/// Leaves only the rows that stay, with what they weigh if somebody asks.
+fn StarStep.keep(mut t: StarStep, a: Alike, weigh: bool) {
+    let n = t.j.rows.n
+    if t.j.p.rkeys.len() > 0 {
+        let _ = t.j.thin(a.stays)
+        t.uniq = t.j.one_each()
+        t.fan = if t.uniq { 1.0 } else { t.fan * a.left.to_f64() / n.to_f64() }
+        if t.j.p.jk == .Left { t.fan = t.fan.max(1.0) }
+        if weigh { t.weight.push(Col { ty: t_big(), n, i: a.many.clone() }) }
+        return
+    }
+    let sel: Vec<u32> = []
+    let many = Col.new(t_big())
+    for k in 0..n { if a.stays[k] != 0 {
+        sel.push(k.to_u32())
+        many.push_i(a.many[k])
+    } }
+    let rows = t.j.rows.take(sel)
+    t.j.rows = move rows
+    t.uniq = sel.len() <= 1
+    t.fan = sel.len().to_f64()
+    if weigh { t.weight.push(move many) }
+}
+
+/// How many rows are made of so many, as far as known.
+fn Star.rows_made(s: Star, left: f64) -> f64 {
+    let made = left
+    for t in s.steps { made = made * t.fan }
+    made
+}
+/// Whether an aggregate can be had from values and how often they come.
+fn weighs(a: Expr) -> bool {
+    if a.distinct || a.over() || !all_steady(a.kids) { return false }
+    if a.x.len() > 0 { if !all_steady(a.x[0].filter) || a.x[0].order.len() > 0 { return false } }
+    match a.name {
+        "count_star" => true,
+        "count" => a.kids.len() == 1,
+        "sum" => a.kids.len() == 1 && (a.kids[0].ty.phys() == .F || (a.kids[0].ty.k == .Int && a.kids[0].ty.s == 1 || a.kids[0].ty.k == .Dec) && (a.ty.k == .Huge || a.ty.k == .Dec)),
+        _ => false,
+    }
+}
+
+/// The star below steps that work out columns or drop rows.
+fn star_below(p: Plan) -> Option<Plan> {
+    if p.k == .Star { return .Some(p.clone()) }
+    if (p.k == .Project || p.k == .Filter) && p.kids.len() == 1 { star_below(p.kids[0]) } else { .None }
+}
+/// Whether a grouping could do with weights, going by what it asks for.
+fn may_weigh(p: Plan) -> bool {
+    if p.aggs.len() == 0 || !all_steady(p.exprs) || !all_steady(p.cond) || p.aggs.find_index({ a => !deaf(a) }) is .None { return false }
+    p.aggs.find_index({ a => !deaf(a) && !weighs(a) }) is .None && star_below(p.kids[0]) is .Some(_)
+}
+/// Does ahead of the last joins of star `p` what can be done there, as `layers` would have, had it not been held back.
+fn Run.work_late(mut r: Run, mut ps: Vec<Pipe>, p: Plan) needs { Store, std.tasks.Tasks } fails { Err } {
+    if ps.len() == 0 { return }
+    let ids = ps[0].ops.clone()
+    let from = ids.len()
+    while from > 0 && !(r.ops[ids[from - 1]] is .Star(_)) { from -= 1 }
+    if from == 0 { return }
+    let tail = ids[from - 1..ids.len()].to_vec()
+    for q in ps { if q.ops.len() < tail.len() || q.ops[q.ops.len() - tail.len()..q.ops.len()].to_vec() != tail { return } }
+    // The lowest projection is the last.
+    let tops: Vec<Vec<Expr>> = []
+    let up: u64 = 1
+    while up < tail.len() && r.ops[tail[up]] is .Project(_) { up += 1 }
+    for k in 1..up { if r.ops[tail[up - k]] is .Project(es) { tops.push(es.clone()) } }
+    let .Star(s) = move std.mem.replace(mut r.ops[tail[0]], Op.Filter([])) else { return }
+    for q in mut ps { q.ops.truncate(q.ops.len() - tail.len()) }
+    r.work_ahead(mut ps, mut s, p, mut tops, 0)?
+    r.ops[tail[0]] = Op.Star(move s)
+    for k in 1..up { if (try tops.pop()).ok() is .Some(es) { r.ops[tail[k]] = Op.Project(es) } }
+    for q in mut ps { for id in tail { q.ops.push(id) } }
+}
+/// Grouping by `p` the rows of these pipes, which end in a star and steps that work out columns or drop rows, with weights where
+/// many of the rows it would make are alike.
+fn Run.weighed(mut r: Run, mut ps: Vec<Pipe>, p: Plan) -> Option<Weighed> needs { Store, std.tasks.Tasks } fails { Err } {
+    if ps.len() == 0 || !may_weigh(p) { return .None }
+    let floats = p.aggs.find_index({ a => a.name == "sum" && !deaf(a) && a.kids[0].ty.phys() == .F }) is .Some(_)
+    let .Some(below) = star_below(p.kids[0]) else { return .None }
+    let at: Option<u64> = .None
+    for k in 0..ps[0].ops.len() { if r.ops[ps[0].ops[k]] is .Star(_) { at = .Some(k) } }
+    let .Some(from) = at else { return .None }
+    let tail = ps[0].ops[from..ps[0].ops.len()].to_vec()
+    for k in 1..tail.len() { match r.ops[tail[k]] {
+        .Project(es) | .Filter(es) => { if !all_steady(es) { return .None } }
+        _ => { return .None }
+    } }
+    for q in ps { if q.tells.len() > 0 || q.ops.len() < tail.len() || q.ops[q.ops.len() - tail.len()..q.ops.len()].to_vec() != tail { return .None } }
+    let left = r.rows_into(ps, tail.len(), est(r.g, below.kids[0]).max(1.0))
+    let most_made = if floats { WEIGH_FLOATS } else { WEIGH_ROWS }
+    // A calendar goes along with one row where the aggregates can do with that.
+    let parts: Vec<DayPart> = []
+    let day = NOWHERE
+    let days: Option<(u64, u64, Chunk)> = .None
+    if tail.len() == 1 { if r.ops[tail[0]] is .Star(z) { if z.rows_made(left) >= most_made { days = z.calendar(p) } } }
+    if days is .Some(x) { if r.parts_of(p, x.1, x.2)? is .Some(all) {
+        parts = all
+        day = x.0
+    } }
+    let .Star(s) = r.ops[tail[0]] else { return .None }
+    let w = s.types.len()
+    if below.width() != w || below.steps.len() != s.steps.len() { return .None }
+    if s.rows_made(left) < most_made { return .None }
+    let read = s.read_slots()
+    let flat: i64 = 1
+    if day != NOWHERE { flat = s.steps[day].j.rows.n.to_i64() }
+    let kept: Vec<(u64, Alike)> = []
+    let most: f64 = 1.0
+    let each: f64 = 1.0
+    for i in 0..s.steps.len() {
+        let t = s.steps[i]
+        let n = t.j.rows.n.to_f64()
+        let fan = t.fan
+        // The calendar goes along with one row however few find it, since `parts` is made for that. The number of days is no row's weight, as
+        // some aggregates count them otherwise.
+        let alike: Option<Alike> = if i == day { .Some(one_stays(t.j.rows.n, 1)) } else if t.tellable() && left * fan >= n * WEIGH_FOUND { r.alike_rows(t, read)? } else { .None }
+        if alike is .Some(a) {
+            most = most * n
+            fan = fan * a.left.to_f64() / n
+            kept.push((i, a.clone()))
+        }
+        each = each * fan.max(1.0)
+    }
+    // The stream's own rows, if each still finds many.
+    let own: Vec<Expr> = []
+    let kid = below.kids[0]
+    let once = each >= OFTEN && each * left >= OFTEN_ROWS && kid.k != .Agg && kid.k != .Distinct && kid.width() == s.w
+    let sure = true
+    if once { for k in 0..s.w { if read[s.at + k] {
+        own.push(e_ref(k, kid.fields[k].ty))
+        if loose(kid.fields[k].ty) { once = false } else if !many_of(r.g, kid, own[own.len() - 1], left).sure { sure = false }
+    } } }
+    if once && own.len() > 0 && sure && groups_of(r.g, kid, own, left) * 1.5 > left { once = false }
+    if once { most = most * left * 4.0 }
+    if kept.len() == 0 && !once || most > TOPMOST { return .None }
+
+    if once {
+        let used = r.used.load(.Relaxed)
+        let was = r.kept
+        let q = Plan { k: .Agg, exprs: own.clone(), pid: kid.pid }
+        for e in own { q.fields.push(kid.fields[e.idx].clone()) }
+        q.aggs.push(count_star())
+        q.fields.push(anon(t_big()))
+        q.kids.push(kid.clone())
+        // The parts of a UNION ALL get here by steps of their own, more or fewer.
+        for x in mut ps { x.ops.truncate(x.ops.len() - tail.len()) }
+        let out = r.aggregate(ps, q)?
+        r.settle_at(used, was)
+        // No rows at all are none, and not one that comes no times.
+        if own.len() == 0 && out.len() > 0 { r.add_op(mut out, 0, Op.Filter([typed(e_2(">", e_ref(0, t_big()), e_const_big(0)), t_bool())])) }
+        let cols: Vec<Expr> = []
+        for k in 0..kid.width() { cols.push(if own.find_index({ e => e.idx == k }) is .Some(z) { e_ref(z, kid.fields[k].ty) } else { typed_null(kid.fields[k].ty) }) }
+        cols.push(e_ref(own.len(), t_big()))
+        if out.len() > 0 { r.add_op(mut out, 0, Op.Project(move cols)) }
+        ps = move out
+        for x in mut ps { for id in tail { x.ops.push(id) } }
+    }
+    let gaps: Vec<bool> = []
+    if move std.mem.replace(mut r.ops[tail[0]], Op.Filter([])) is .Star(z) {
+        let was = z.bytes()
+        for (i, a) in kept {
+            z.steps[i].keep(a, true)
+            z.types.push(t_big())
+            z.outs.push(true)
+            z.from.push(i + 1)
+            gaps.push(z.steps[i].j.p.jk == .Left)
+        }
+        if once {
+            z.types.push(t_big())
+            z.outs.push(true)
+            z.from.push(0)
+            gaps.push(false)
+        }
+        z.more = gaps.len()
+        z.settle()
+        r.star_back(tail[0], was, move z)?
+    }
+    // The weights go along to the end.
+    let m = w
+    for k in 1..tail.len() { if r.ops[tail[k]] is .Project(_) { if move std.mem.replace(mut r.ops[tail[k]], Op.Filter([])) is .Project(es) {
+        let own = es.len()
+        for z in 0..gaps.len() { es.push(e_ref(m + z, t_big())) }
+        m = own
+        r.ops[tail[k]] = Op.Project(move es)
+    } } }
+    .Some(r.weigh_by(mut ps, p, m, gaps, parts, flat))
+}
+/// The grouping whose rows have weights from column `m` on, with `gaps` those that a row can be without. Aggregates that `parts` says
+/// nothing of see each row `flat` times.
+fn Run.weigh_by(mut r: Run, mut ps: Vec<Pipe>, p: Plan, m: u64, gaps: Vec<bool>, parts: Vec<DayPart>, flat: i64) -> Weighed {
+    let q = p.clone()
+    let one = e_ref(m, t_big())
+    if gaps.len() > 1 || gaps[0] {
+        let es: Vec<Expr> = []
+        for k in 0..m { es.push(e_ref(k, p.kids[0].fields[k].ty)) }
+        for z in 0..gaps.len() {
+            let x = e_ref(m + z, t_big())
+            if gaps[z] { x = typed(e_2("coalesce", move x, e_const_big(1)), t_big()) }
+            one = if z == 0 { move x } else { typed(e_2("*", move one, move x), t_big()) }
+        }
+        es.push(std.mem.replace(mut one, e_ref(m, t_big())))
+        if ps.len() > 0 { r.add_op(mut ps, 0, Op.Project(move es)) }
+    }
+    q.kids[0].fields.push(anon(t_big()))
+    if q.kids[0].k == .Project { q.kids[0].exprs.push(e_const_big(1)) }
+    let outs: Vec<Expr> = []
+    let nk = p.exprs.len()
+    for i in 0..nk { outs.push(e_ref(i, p.fields[i].ty)) }
+    let huge = Type { k: .Huge, s: 1 }
+    for i in 0..p.aggs.len() {
+        let a = p.aggs[i].clone()
+        let ty = p.fields[nk + i].ty.clone()
+        let out = e_ref(nk + i, ty)
+        let one = if flat > 1 { typed(e_2("*", one.clone(), e_const_big(flat)), t_big()) } else { one.clone() }
+        let days: Option<(Expr, bool)> = .None
+        if i < parts.len() { match parts[i] {
+            .Same => {}
+            .Fixed(e) => {
+                a.kids[0] = e.clone()
+                q.aggs[i] = a.clone()
+            }
+            .Among { often, what, rest } => {
+                let any = typed(e_2(">", often.clone(), e_const_big(0)), t_bool())
+                if a.x.len() > 0 { a.x[0].filter = [] }
+                if what is .Some(v) { a.kids[0] = if_else(move any, v.clone(), typed_null(v.ty)) }
+                one = typed(e_2("*", e_ref(m, t_big()), often.clone()), t_big())
+                q.aggs[i] = a.clone()
+                days = .Some((often.clone(), rest))
+            }
+        } }
+        if !deaf(a) {
+            let x = a.clone()
+            if a.name == "sum" {
+                let to = if ty.k == .Dec { ty.clone() } else if ty.phys() == .F { ty.clone() } else { huge.clone() }
+                let by = if ty.k == .Dec { Type { k: .Dec, p: ty.p, s: 0 } } else { to.clone() }
+                x.kids[0] = typed(e_2("*", widened(a.kids[0].clone(), to), widened(one.clone(), by)), to)
+                // Days out of range add a zero, and all of them when there is no day in it.
+                if days is .Some(d) { if d.1 {
+                    let some = typed(e_2("<", d.0.clone(), e_const_big(flat)), t_bool())
+                    let zero = widened(e_const_big(0), to)
+                    let full = x.kids[0].clone()
+                    x.kids[0] = if_else(move some, typed(e_2("coalesce", full.clone(), move zero), to), move full)
+                } }
+            } else {
+                let each = one.clone()
+                if a.name == "count" {
+                    let c = e_of(.Case)
+                    c.ty = t_big()
+                    c.kids.push(typed(e_1("isnotnull", a.kids[0].clone()), t_bool()))
+                    c.kids.push(move each)
+                    c.kids.push(e_const_big(0))
+                    each = move c
+                }
+                x.name = "sum"
+                x.kids = [move each]
+                x.ty = huge.clone()
+                q.fields[nk + i].ty = huge.clone()
+                out.ty = huge.clone()
+                out = typed(e_2("coalesce", widened(move out, ty), typed(e_const_big(0), ty)), ty)
+            }
+            q.aggs[i] = move x
+        }
+        outs.push(move out)
+    }
+    Weighed { p: q, outs }
+}

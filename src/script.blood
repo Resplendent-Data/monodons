@@ -1,0 +1,93 @@
+namespace monodons
+
+// Looking at SQL without running it.
+
+/// A value written as SQL, such as `'x'` or `CAST('2024-01-01' AS DATE)`.
+pub fn value_of_text(s: str) -> Expr fails { Err } {
+    let p = parser(s, [])?
+    let e = parse_expr(mut p)?
+    // A number that is handed over has a type of its own, and does not take the one of what it stands beside.
+    if e.ty.k == .Int || e.ty.k == .Huge || e.ty.k == .UHuge { e.literal = false }
+    e
+}
+
+fn change_kind(c: Change) -> str {
+    if c.merge { return "MERGE_INTO" }
+    match c.act {
+        .Insert => "INSERT",
+        .Update => "UPDATE",
+        _ => "DELETE",
+    }
+}
+fn stmt_kind(st: Stmt) -> str {
+    match st {
+        // One that changes something on its way is no mere query.
+        .Select { q } => if q.ctes.find_index({ c => c.change.len() > 0 }) is .Some(i) { change_kind(q.ctes[i].change[0]) } else if q.writes { "DELETE" } else { "SELECT" },
+        .View { .. } | .Macro { .. } | .Type { .. } | .Table { .. } | .Sequence { .. } | .Index { .. } => "CREATE",
+        .Set { .. } | .Reset { .. } | .Let { .. } | .Unlet { .. } => "SET",
+        .Prepare { .. } => "PREPARE",
+        .Execute { .. } => "EXECUTE",
+        .Copy { .. } | .Load { .. } => "COPY",
+        .Change { c } => change_kind(c),
+        .Alter { .. } | .Note { .. } => "ALTER",
+        .Drop { .. } | .Deallocate { .. } => "DROP",
+        .Attach { .. } => "ATTACH",
+        .Detach { .. } => "DETACH",
+        .Call { .. } => "CALL",
+        .Explain { .. } | .Explained { .. } => "EXPLAIN",
+        .Begin { .. } | .End { .. } => "TRANSACTION",
+        .Schema { .. } => "CREATE",
+        .Skip => "PRAGMA",
+        .Elsewhere { what, .. } => match what { "EXPORT" => "EXPORT", "IMPORT" => "PRAGMA", _ => "LOAD" },
+        .Checkpoint { .. } => "CALL",
+        .Tidy { .. } => "VACUUM",
+    }
+}
+
+/// Whether no semicolon stands where it could end a statement, which costs far less than reading it all. Only yes is certain.
+pub fn alone(s: [u8]) -> bool {
+    let n = s.len
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        let next: u8 = if i + 1 < n { s[i + 1] } else { 0 }
+        i += 1
+        if c == ';' || c == '$' || (c == '/' && next == '*') { return false }
+        if c == '-' && next == '-' { while i < n && s[i] != '\n' && s[i] != '\r' { i += 1 } }
+        if c != '\'' && c != '"' { continue }
+        // An e before the quotes may give a backslash a meaning.
+        let esc = c == '\'' && i > 1 && (s[i - 2] == 'e' || s[i - 2] == 'E')
+        while i < n && s[i] != c {
+            if esc && s[i] == '\\' { return false }
+            i += 1
+        }
+        i += 1
+    }
+    true
+}
+/// After parsing, since only then is a quoted name after a dollar sign a parameter.
+fn Parser.parameters(s: Parser, first: u64) -> Vec<str> {
+    let seen: Vec<str> = []
+    for i in first..s.p { if s.toks[i].k == .Param && !seen.contains(s.toks[i].text) { seen.push(s.toks[i].text.clone()) } }
+    seen
+}
+/// Each statement's kind, start, end and parameter names, in the form `monodons_statements` describes.
+pub fn split_script(sql: str) -> str fails { Err } {
+    let s = parser(sql, [])?
+    let out = ""
+    while s.op(";") {}
+    let from: u64 = 0
+    while s.kind() != .End {
+        let first = s.p
+        let st = parse_stmt(mut s)?
+        if s.kind() != .End && !s.is_op(";") { fail s.error() }
+        let kind = if s.toks[first].low == "pragma" && st is .Call { .. } { "PRAGMA" } else { stmt_kind(st) }
+        out.push("$kind\x1f$from\x1f${s.toks[s.p].at}")
+        from = s.toks[s.p].at + 1
+        // EXECUTE gives the parameters of a prepared statement their values.
+        if !(st is .Prepare { .. }) { for n in s.parameters(first) { out.push("\x1f$n") } }
+        out.push("\x1e")
+        while s.op(";") { from = s.toks[s.p - 1].at + 1 }
+    }
+    out
+}

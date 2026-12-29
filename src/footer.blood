@@ -1,0 +1,561 @@
+namespace monodons
+
+// A Parquet file's footer: what columns it has, nested ones too, and where their values are.
+
+/// Stands for a number that a file does not give.
+const NOT_SAID: i64 = 0 - (1 << 62)
+/// One entry of the schema, which lists the tree of columns from the root down.
+pub struct Elem {
+    name: str = ""
+    /// The physical type's code, or -1 for a group.
+    phys: i64 = -1
+    len: u64 = 0
+    sized: bool = false
+    /// 0 required, 1 optional, 2 repeated, -1 not said.
+    rep: i64 = -1
+    kids: u64 = 0
+    /// Whether it says how many there are.
+    group: bool = false
+    conv: i64 = -1
+    scale: i64 = -1
+    prec: i64 = -1
+    field: i64 = NOT_SAID
+    /// Which logical type the file names, by its number in Thrift's union, or 0.
+    logical: i64 = 0
+    /// What a logical decimal says of itself.
+    of_scale: i64 = -1
+    of_prec: i64 = -1
+    /// 1 milliseconds, 2 microseconds, 3 nanoseconds.
+    unit: i64 = 0
+    utc: bool = false
+    bits: i64 = 0
+    signed: bool = false
+}
+/// One column of a row group.
+pub struct Stored {
+    phys: i64 = 0
+    codec: i64 = 0
+    encodings: Vec<i64> = []
+    path: Vec<str> = []
+    values: u64 = 0
+    plain: i64 = 0
+    packed: i64 = 0
+    /// How many pages its values are in, or 0 when that is not said.
+    pages: u64 = 0
+    data_at: i64 = 0
+    dict_at: i64 = -1
+    nulls: i64 = -1
+    /// Where its description and its index pages are said to be.
+    said_at: i64 = NOT_SAID
+    index_at: i64 = -1
+    /// How many different values there are, if the writer said.
+    distinct: i64 = -1
+    /// Whether `lo` and `hi` are said to be values of the column.
+    exact: bool = false
+    /// Why its values are not to be had, if so.
+    shut: str = ""
+    lo: Vec<u8> = []
+    hi: Vec<u8> = []
+    bounds: bool = false
+    has_lo: bool = false
+    has_hi: bool = false
+    /// The bounds in the places older files have them, which do not say how they were compared. Only kept to be shown.
+    old_lo: Option<Vec<u8>> = .None
+    old_hi: Option<Vec<u8>> = .None
+}
+/// `said` is whether it states where it begins.
+pub struct RowGroup { parts: Vec<Stored> = [], bytes: i64 = 0, rows: u64 = 0, said: bool = false }
+/// A column or a part of one. `def` and `rep` are the levels its values are written with, and `leaf` its place among the
+/// file's parts when it holds values itself. A list's own level is `def`, and its elements exist from `each`. `odd` names a
+/// type that values below it have and that there is none like here: they are not read. `up` is the outermost group that
+/// stands for nothing but this column.
+pub struct Node { el: u64, name: str, ty: Type, kids: Vec<Node> = [], leaf: i64 = -1, def: u64 = 0, rep: u64 = 0, each: u64 = 0, odd: str = "", up: u64 = 0 }
+pub struct Footer {
+    version: i64 = 1
+    schema: Vec<Elem> = []
+    rows: u64 = 0
+    groups: Vec<RowGroup> = []
+    keys: Vec<(Vec<u8>, Vec<u8>)> = []
+    by: str = ""
+    nodes: Vec<Node> = []
+}
+
+// ---------------------------------------------------------------- Thrift's compact encoding
+
+fn rd_u8(b: [u8], mut at: u64) -> u8 fails { parquet.Error } {
+    if at >= b.len { fail .Truncated }
+    at += 1
+    b[at - 1]
+}
+fn rd_var(b: [u8], mut at: u64) -> u64 fails { parquet.Error } {
+    let v: u64 = 0
+    for k in 0..10u64 {
+        let x = rd_u8(b, mut at)?
+        v = v | ((x & 127).to_u64() << (k * 7))
+        if x < 128 { return v }
+    }
+    fail .InvalidThrift
+}
+fn rd_int(b: [u8], mut at: u64) -> i64 fails { parquet.Error } {
+    let v = rd_var(b, mut at)?
+    (v >> 1).to_i64() ^ (0 - (v & 1).to_i64())
+}
+/// A number that cannot be negative.
+fn rd_size(b: [u8], mut at: u64) -> u64 fails { parquet.Error } {
+    let v = rd_int(b, mut at)?
+    if v < 0 { fail .InvalidThrift }
+    v.to_u64()
+}
+fn rd_bytes(b: [u8], mut at: u64) -> Vec<u8> fails { parquet.Error } {
+    let n = rd_var(b, mut at)?
+    if n > b.len - at { fail .Truncated }
+    at += n
+    b[at - n..at].to_vec()
+}
+fn rd_text(b: [u8], mut at: u64) -> str fails { parquet.Error } {
+    let n = rd_var(b, mut at)?
+    if n > b.len - at { fail .Truncated }
+    at += n
+    std.text.from_utf8_lossy(b[at - n..at])
+}
+/// The next field's type and number; type 0 ends the struct. True is type 1 and false type 2.
+fn rd_field(b: [u8], mut at: u64, mut last: i64) -> u8 fails { parquet.Error } {
+    let h = rd_u8(b, mut at)?
+    if h & 15 == 0 { return 0 }
+    last = if h >> 4 == 0 { rd_int(b, mut at)? } else { last + (h >> 4).to_i64() }
+    h & 15
+}
+fn rd_list(b: [u8], mut at: u64) -> (u64, u8) fails { parquet.Error } {
+    let h = rd_u8(b, mut at)?
+    let n = (h >> 4).to_u64()
+    if n == 15 { n = rd_var(b, mut at)? }
+    // Every element takes at least a byte.
+    if n > b.len - at { fail .Truncated }
+    (n, h & 15)
+}
+fn rd_skip(b: [u8], mut at: u64, ty: u8, depth: u64) fails { parquet.Error } {
+    if depth > 32 { fail .DepthLimit }
+    match ty {
+        1 | 2 => {}
+        3 => { let _ = rd_u8(b, mut at)? }
+        4 | 5 | 6 => { let _ = rd_var(b, mut at)? }
+        7 => { at += 8 }
+        8 => {
+            let n = rd_var(b, mut at)?
+            if n > b.len - at { fail .Truncated }
+            at += n
+        }
+        9 | 10 => {
+            let (n, of) = rd_list(b, mut at)?
+            for _ in 0..n { if of <= 2 { at += 1 } else { rd_skip(b, mut at, of, depth + 1)? } }
+        }
+        11 => {
+            let n = rd_var(b, mut at)?
+            if n > b.len { fail .Truncated }
+            if n > 0 {
+                let kv = rd_u8(b, mut at)?
+                for _ in 0..n {
+                    if kv >> 4 <= 2 { at += 1 } else { rd_skip(b, mut at, kv >> 4, depth + 1)? }
+                    if kv & 15 <= 2 { at += 1 } else { rd_skip(b, mut at, kv & 15, depth + 1)? }
+                }
+            }
+        }
+        12 => {
+            let id: i64 = 0
+            loop {
+                let t = rd_field(b, mut at, mut id)?
+                if t == 0 { break }
+                rd_skip(b, mut at, t, depth + 1)?
+            }
+        }
+        _ => fail .InvalidThrift,
+    }
+    if at > b.len { fail .Truncated }
+}
+
+fn rd_logical(b: [u8], mut at: u64, mut e: Elem) fails { parquet.Error } {
+    let id: i64 = 0
+    loop {
+        let t = rd_field(b, mut at, mut id)?
+        if t == 0 { return }
+        e.logical = id
+        if t != 12 { fail .InvalidThrift }
+        let k: i64 = 0
+        loop {
+            let u = rd_field(b, mut at, mut k)?
+            if u == 0 { break }
+            if e.logical == 5 && u == 5 {
+                let v = rd_int(b, mut at)?
+                if k == 1 { e.of_scale = v } else { e.of_prec = v }
+            } else if (e.logical == 7 || e.logical == 8) && k == 1 { e.utc = u == 1 } else if (e.logical == 7 || e.logical == 8) && k == 2 && u == 12 {
+                let w: i64 = 0
+                loop {
+                    let v = rd_field(b, mut at, mut w)?
+                    if v == 0 { break }
+                    e.unit = w
+                    rd_skip(b, mut at, v, 0)?
+                }
+            } else if e.logical == 10 && k == 1 && u == 3 { e.bits = rd_u8(b, mut at)?.to_i64() } else if e.logical == 10 && k == 2 { e.signed = u == 1 } else { rd_skip(b, mut at, u, 0)? }
+        }
+    }
+}
+fn rd_elem(b: [u8], mut at: u64) -> Elem fails { parquet.Error } {
+    let e = Elem {}
+    let id: i64 = 0
+    loop {
+        let t = rd_field(b, mut at, mut id)?
+        match id {
+            _ if t == 0 => return e,
+            1 => { e.phys = rd_int(b, mut at)? }
+            2 => {
+                e.len = rd_size(b, mut at)?
+                e.sized = true
+            }
+            3 => { e.rep = rd_int(b, mut at)? }
+            4 => { e.name = rd_text(b, mut at)? }
+            5 => {
+                e.kids = rd_size(b, mut at)?
+                e.group = true
+            }
+            6 => { e.conv = rd_int(b, mut at)? }
+            7 => { e.scale = rd_int(b, mut at)? }
+            8 => { e.prec = rd_int(b, mut at)? }
+            9 => { e.field = rd_int(b, mut at)? }
+            10 if t == 12 => { rd_logical(b, mut at, mut e)? }
+            _ => { rd_skip(b, mut at, t, 0)? }
+        }
+    }
+}
+fn rd_stats(b: [u8], mut at: u64, mut p: Stored, all: bool) fails { parquet.Error } {
+    let id: i64 = 0
+    let real: u64 = 0
+    loop {
+        let t = rd_field(b, mut at, mut id)?
+        match id {
+            _ if t == 0 => {
+                p.bounds = p.has_lo && p.has_hi
+                p.exact = real == 2
+                return
+            }
+            1 if all => { p.old_hi = .Some(rd_bytes(b, mut at)?) }
+            2 if all => { p.old_lo = .Some(rd_bytes(b, mut at)?) }
+            3 => { p.nulls = rd_int(b, mut at)? }
+            4 => { p.distinct = rd_int(b, mut at)? }
+            5 => {
+                p.hi = rd_bytes(b, mut at)?
+                p.has_hi = true
+            }
+            6 => {
+                p.lo = rd_bytes(b, mut at)?
+                p.has_lo = true
+            }
+            // A flag has its value in its type.
+            7 | 8 if t <= 2 => { if t == 1 { real += 1 } }
+            _ => { rd_skip(b, mut at, t, 0)? }
+        }
+    }
+}
+/// How many pages with values one entry of the list of a column's kinds of pages is about.
+fn rd_pages(b: [u8], mut at: u64) -> u64 fails { parquet.Error } {
+    let id: i64 = 0
+    let kind: i64 = 0
+    let n: i64 = 0
+    loop {
+        let t = rd_field(b, mut at, mut id)?
+        match id {
+            _ if t == 0 => return if n > 0 && (kind == 0 || kind == 3) { n.to_u64() } else { 0 },
+            1 => { kind = rd_int(b, mut at)? }
+            3 => { n = rd_int(b, mut at)? }
+            _ => { rd_skip(b, mut at, t, 0)? }
+        }
+    }
+}
+fn rd_part(b: [u8], mut at: u64, all: bool) -> Stored fails { parquet.Error } {
+    let p = Stored {}
+    let id: i64 = 0
+    loop {
+        let t = rd_field(b, mut at, mut id)?
+        match id {
+            _ if t == 0 => return p,
+            1 => { p.phys = rd_int(b, mut at)? }
+            2 if all => {
+                let (n, _) = rd_list(b, mut at)?
+                for _ in 0..n { p.encodings.push(rd_int(b, mut at)?) }
+            }
+            3 if all => {
+                let (n, _) = rd_list(b, mut at)?
+                for _ in 0..n { p.path.push(rd_text(b, mut at)?) }
+            }
+            4 => { p.codec = rd_int(b, mut at)? }
+            5 => { p.values = rd_size(b, mut at)? }
+            // Only a guess is made from it, so a damaged one need not be right, but sums of it must fit.
+            6 => {
+                let v = rd_int(b, mut at)?
+                p.plain = if v < 0 { 0 } else if v > 1 << 40 { 1 << 40 } else { v }
+            }
+            7 => { p.packed = rd_int(b, mut at)? }
+            9 => { p.data_at = rd_int(b, mut at)? }
+            10 => { p.index_at = rd_int(b, mut at)? }
+            11 => { p.dict_at = rd_int(b, mut at)? }
+            12 if t == 12 => { rd_stats(b, mut at, mut p, all)? }
+            13 if t == 9 => {
+                let (n, _) = rd_list(b, mut at)?
+                for _ in 0..n { p.pages = p.pages.saturating_add(rd_pages(b, mut at)?) }
+            }
+            _ => { rd_skip(b, mut at, t, 0)? }
+        }
+    }
+}
+fn rd_group(b: [u8], mut at: u64, all: bool) -> RowGroup fails { parquet.Error } {
+    let g = RowGroup {}
+    let id: i64 = 0
+    loop {
+        let t = rd_field(b, mut at, mut id)?
+        match id {
+            _ if t == 0 => return g,
+            1 => {
+                let (n, _) = rd_list(b, mut at)?
+                g.parts.reserve(n.min_with(BELIEVED))
+                for _ in 0..n {
+                    let k: i64 = 0
+                    let part = Stored {}
+                    let found = false
+                    let shut = ""
+                    let said: i64 = 0
+                    loop {
+                        let u = rd_field(b, mut at, mut k)?
+                        if u == 0 { break }
+                        if k == 1 { shut = "only data in the file itself is supported, not references" }
+                        if k == 8 { shut = "it is encrypted" }
+                        if k == 3 && u == 12 {
+                            part = rd_part(b, mut at, all)?
+                            found = true
+                        } else if k == 2 { said = rd_int(b, mut at)? } else { rd_skip(b, mut at, u, 0)? }
+                    }
+                    if !found { shut = "a column chunk is missing its metadata" }
+                    part.shut = move shut
+                    part.said_at = said
+                    g.parts.push(move part)
+                }
+            }
+            2 => { g.bytes = rd_int(b, mut at)? }
+            3 => {
+                g.rows = rd_size(b, mut at)?
+                // Sums over the groups of many files have to fit.
+                if g.rows > 1 << 48 { fail .InvalidThrift }
+            }
+            5 => {
+                rd_skip(b, mut at, t, 0)?
+                g.said = true
+            }
+            _ => { rd_skip(b, mut at, t, 0)? }
+        }
+    }
+}
+
+/// For how many of anything room is made because a file says that there are so many.
+const BELIEVED: u64 = 1024
+/// What a footer says; with `all`, also what is only there to be shown.
+pub fn read_footer(b: [u8], all: bool) -> Footer fails { parquet.Error } {
+    let f = Footer {}
+    let at: u64 = 0
+    let id: i64 = 0
+    loop {
+        let t = rd_field(b, mut at, mut id)?
+        if t == 0 { break }
+        match id {
+            1 => { f.version = rd_int(b, mut at)? }
+            2 => {
+                let (n, _) = rd_list(b, mut at)?
+                f.schema.reserve(n.min_with(BELIEVED))
+                for _ in 0..n { f.schema.push(rd_elem(b, mut at)?) }
+            }
+            3 => { f.rows = rd_size(b, mut at)? }
+            4 => {
+                let (n, _) = rd_list(b, mut at)?
+                f.groups.reserve(n.min_with(BELIEVED))
+                for _ in 0..n { f.groups.push(rd_group(b, mut at, all)?) }
+            }
+            5 if all => {
+                let (n, _) = rd_list(b, mut at)?
+                for _ in 0..n {
+                    let k: Vec<u8> = []
+                    let v: Vec<u8> = []
+                    let w: i64 = 0
+                    loop {
+                        let u = rd_field(b, mut at, mut w)?
+                        if u == 0 { break }
+                        if w == 1 { k = rd_bytes(b, mut at)? } else if w == 2 { v = rd_bytes(b, mut at)? } else { rd_skip(b, mut at, u, 0)? }
+                    }
+                    f.keys.push((move k, move v))
+                }
+            }
+            6 => { f.by = rd_text(b, mut at)? }
+            _ => { rd_skip(b, mut at, t, 0)? }
+        }
+    }
+    if f.schema.len() == 0 { fail .InvalidThrift }
+    f
+}
+
+// ---------------------------------------------------------------- the tree of columns
+
+/// Reads the column at `at` of the schema and what is below it. `def` and `rep` are its parent's levels. This goes by what
+/// DuckDB goes by: a group of one column that is said to be a list or a map, or is repeated, is that column.
+fn node_of(f: Footer, mut at: u64, mut leaf: u64, def: u64, rep: u64, depth: u64) -> Node fails { Err } {
+    if at >= f.schema.len() || depth > 64 { fail Err { kind: "IO", msg: "the Parquet schema is damaged" } }
+    let el = at
+    let e = f.schema[at]
+    at += 1
+    let many = e.rep == 2 && el > 0
+    let d = def + (if el > 0 && e.rep > 0 { 1 } else { 0 })
+    let r = rep + (if many { 1 } else { 0 })
+    let one = Node { el, name: e.name.clone(), ty: t_null(), def: d, rep: r }
+    if e.phys >= 0 && e.kids == 0 {
+        let (ty, odd) = leaf_type(e)?
+        one.ty = move ty
+        one.odd = move odd
+        one.leaf = leaf.to_i64()
+        leaf += 1
+    } else {
+        let kids: Vec<Node> = []
+        for _ in 0..e.kids { kids.push(node_of(f, mut at, mut leaf, d, r, depth + 1)?) }
+        names_apart(mut kids)
+        if e.conv == 2 || el > 0 && f.schema[el - 1].conv == 1 && f.schema[el - 1].kids == 1 {
+            if kids.len() != 2 { fail Err { kind: "IO", msg: "MAP_KEY_VALUE requires two children" } }
+            if !many { fail Err { kind: "IO", msg: "MAP_KEY_VALUE needs to be repeated" } }
+            let ty = Type { k: .Map, kids: [kids[0].ty.clone(), kids[1].ty.clone()] }
+            let pair = Node { el, name: e.name.clone(), ty: child_type(ty), kids, def: d, rep: r }
+            return Node { el, name: e.name.clone(), ty, kids: [pair], def, rep, each: d }
+        }
+        if kids.len() > 1 || e.conv != 3 && e.conv != 1 && !many {
+            let ty = Type { k: .Struct }
+            for k in kids {
+                ty.names.push(k.name.clone())
+                ty.kids.push(k.ty.clone())
+            }
+            one.ty = move ty
+            one.kids = move kids
+            if e.logical == 16 { one.odd = "VARIANT" }
+        } else {
+            if kids.len() == 0 { fail Err { kind: "Invalid Input", msg: "schema element has no children" } }
+            one = kids[0].clone()
+            one.name = e.name.clone()
+            if !many { one.up = el }
+        }
+    }
+    if !many { return one }
+    let ty = t_list(one.ty.clone())
+    let kids: Vec<Node> = []
+    kids.push(move one)
+    Node { el, name: e.name.clone(), ty, kids, def, rep, each: d, up: el }
+}
+/// Gives columns of one group that share a name, in whatever case, names of their own.
+fn names_apart(mut kids: Vec<Node>) {
+    let seen: Map<str, u64> = Map.new()
+    for k in mut kids {
+        loop {
+            let own = low(k.name)
+            let .Ok(n) = (try seen.get(own)) else {
+                seen.insert(own, 0)
+                break
+            }
+            let next = n + 1
+            seen.insert(own, next)
+            k.name = "${k.name}_$next"
+        }
+    }
+}
+
+/// Works out the file's columns from its schema.
+fn Footer.shape(mut f: Footer) fails { Err } {
+    let at: u64 = 1
+    let leaf: u64 = 0
+    let nodes: Vec<Node> = []
+    if f.schema[0].kids == 0 { fail Err { kind: "IO", msg: "root schema element has no children" } }
+    for _ in 0..f.schema[0].kids { nodes.push(node_of(f, mut at, mut leaf, 0, 0, 0)?) }
+    names_apart(mut nodes)
+    if at != f.schema.len() { fail Err { kind: "Invalid Input", msg: "schema has elements that are not part of the schema tree" } }
+    for g in f.groups { if g.parts.len() != leaf { fail Err { kind: "IO", msg: "a row group has ${g.parts.len()} columns where the schema has $leaf" } } }
+    f.nodes = move nodes
+}
+/// The parts a column's values are in.
+fn Node.leaves(n: Node, mut out: Vec<u64>) {
+    if n.leaf >= 0 { out.push(n.leaf.to_u64()) }
+    for k in n.kids { k.leaves(mut out) }
+}
+fn Stored.span(p: Stored, size: u64) -> Stretch fails { parquet.Error } {
+    if p.shut != "" { fail .UnsupportedSchema { msg: p.shut.clone() } }
+    let at = if p.dict_at > 0 && p.dict_at < p.data_at { p.dict_at } else { p.data_at }
+    if at < 0 || p.packed < 0 || at.to_u64() + p.packed.to_u64() > size { fail .Truncated }
+    Stretch { at: at.to_u64(), len: p.packed.to_u64() }
+}
+
+/// A type that goes with one physical type only.
+fn Elem.whole(e: Elem, move t: Type, phys: i64) -> (Type, str) fails { Err } {
+    if e.phys != phys { fail Err { kind: "IO", msg: "${CONVERTED[e.conv.to_u64()]} converted type cannot be set for a value of Type::${PHYS[e.phys.to_u64()]}" } }
+    (t, "")
+}
+/// The type a column is read as, and what DuckDB calls it when that is another one. Of the logical types only a few count:
+/// for the rest it takes the older note that goes with them.
+fn leaf_type(e: Elem) -> (Type, str) fails { Err } {
+    if e.phys > 7 { fail Err { kind: "IO", msg: "there is no Parquet type ${e.phys}" } }
+    if e.phys == 7 && !e.sized { fail Err { kind: "IO", msg: "FIXED_LEN_BYTE_ARRAY requires length to be set" } }
+    match e.logical {
+        11 => return (t_null(), ""),
+        14 if e.phys == 7 => {
+            return (t_k(.Uuid), if e.len == 16 { "" } else { "UUID in ${e.len} bytes" })
+        }
+        15 if e.phys == 7 && e.len == 2 => return (Type { k: .Float, p: 32 }, ""),
+        7 | 8 => {
+            if e.unit == 0 { fail Err { kind: "Not implemented", msg: "a time without a unit" } }
+            let ty = Type { k: if e.logical == 7 { if e.utc { K.TimeTz } else if e.unit == 3 { K.TimeNs } else { K.Time } } else if e.unit == 3 { if e.utc { K.TzNs } else { K.TsNs } } else if e.utc { K.TsTz } else { K.Ts } }
+            let odd = if e.phys != (if e.logical == 7 && e.unit == 1 { 1 } else { 2 }) { "${ty.show()} in ${PHYS[e.phys.to_u64()]}" } else { "" }
+            return (ty, odd)
+        }
+        17 | 18 if e.phys == 6 => return (Type { k: .Blob }, "GEOMETRY"),
+        _ => {}
+    }
+    match e.conv {
+        -1 => match e.phys {
+            0 => (t_bool(), ""),
+            1 => (t_int(32), ""),
+            2 => (t_int(64), ""),
+            3 => (Type { k: .Ts }, ""),
+            4 => (Type { k: .Float, p: 32 }, ""),
+            5 => (t_f64(), ""),
+            _ => (Type { k: .Blob }, ""),
+        },
+        24 => (t_null(), ""),
+        0 | 4 => {
+            if e.phys < 6 { fail Err { kind: "IO", msg: "UTF8 converted type can only be set for Type::(FIXED_LEN_)BYTE_ARRAY" } }
+            (t_str(), "")
+        }
+        19 => {
+            (Type { k: .Json }, if e.phys < 6 { "JSON in ${PHYS[e.phys.to_u64()]}" } else { "" })
+        }
+        5 => {
+            if e.prec < 1 || e.scale < 0 || e.scale > e.prec { fail Err { kind: "IO", msg: "Invalid DECIMAL precision ${e.prec} and scale ${e.scale}" } }
+            if e.prec > 38 { return (t_f64(), if e.phys < 6 { "DECIMAL(${e.prec},${e.scale}) in ${PHYS[e.phys.to_u64()]}" } else { "" }) }
+            if e.phys == 0 || e.phys > 2 && e.phys < 6 { fail Err { kind: "IO", msg: "DECIMAL converted type can only be set for value of Type::(FIXED_LEN_)BYTE_ARRAY/INT32/INT64" } }
+            ({ t_dec(e.prec.to_u8(), e.scale.to_u8()) }, "")
+        }
+        6 => e.whole(Type { k: .Date }, 1)?,
+        7 => e.whole(Type { k: .Time }, 1)?,
+        8 => e.whole(Type { k: .Time }, 2)?,
+        9 | 10 => e.whole(Type { k: .Ts }, 2)?,
+        11 => e.whole(t_uint(8), 1)?,
+        12 => e.whole(t_uint(16), 1)?,
+        13 => e.whole(t_uint(32), 1)?,
+        14 => e.whole(t_uint(64), 2)?,
+        15 => e.whole(t_int(8), 1)?,
+        16 => e.whole(t_int(16), 1)?,
+        17 => e.whole(t_int(32), 1)?,
+        18 => e.whole(t_int(64), 2)?,
+        21 => {
+            if e.phys != 7 || e.len != 12 { fail Err { kind: "IO", msg: "INTERVAL converted type can only be set for value of Type::FIXED_LEN_BYTE_ARRAY of length 12" } }
+            (Type { k: .Interval }, "")
+        }
+        _ => fail Err { kind: "IO", msg: "Unsupported converted type (${e.conv})" },
+    }
+}

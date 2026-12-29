@@ -1,0 +1,154 @@
+namespace monodons
+
+// The rows of two sides next to each other by their number, which is what POSITIONAL JOIN asks for.
+
+/// Whether a FULL join does no more than that: its only key is the number of the row on both sides.
+fn in_step(p: Plan) -> bool {
+    if p.k != .Join || p.jk != .Full || p.fail != "" || p.asof || p.mark || p.single || p.exprs.len() + p.cond.len() != 1 { return false }
+    // Before the optimizer has looked at the join its key is still a condition.
+    if p.cond.len() == 0 { return is_number_of(p.kids[0], p.exprs[0], 0) && is_number_of(p.kids[1], p.rkeys[0], 0) }
+    p.cond[0].name == "=" && is_number_of(p.kids[0], p.cond[0].kids[0], 0) && is_number_of(p.kids[1], p.cond[0].kids[1], p.kids[0].width())
+}
+/// Whether `e`, which counts the columns of `p` from `from` on, is the number of its row.
+fn is_number_of(p: Plan, e: Expr, from: u64) -> bool { only_counts(p) && e.k == .Ref && e.idx >= from + p.kids[0].width() && e.idx < from + p.width() }
+/// Whether the rows of `p` come in the order of whichever of the columns `a` and `b`, the numbers of both sides, is there.
+fn comes_by(p: Plan, a: u64, b: u64) -> bool {
+    match p.k {
+        .Join => in_step(p) && a == p.exprs[0].idx && b == p.kids[0].width() + p.rkeys[0].idx,
+        .Filter => comes_by(p.kids[0], a, b),
+        .Project => p.exprs[a].k == .Ref && p.exprs[b].k == .Ref && comes_by(p.kids[0], p.exprs[a].idx, p.exprs[b].idx),
+        _ => false,
+    }
+}
+/// `p` without the sorts by those numbers.
+fn as_numbered(move p: Plan) -> Plan {
+    for i in 0..p.kids.len() { p.kids[i] = as_numbered(lifted(mut p.kids[i])) }
+    if p.k != .Sort || p.sorts.len() != 1 || p.sorts[0].desc || p.sorts[0].e.name != "coalesce" { return p }
+    let k = p.sorts[0].e.kids.clone()
+    if k.len() == 2 && k[0].k == .Ref && k[1].k == .Ref && comes_by(p.kids[0], k[0].idx, k[1].idx) { return lifted(mut p.kids[0]) }
+    p
+}
+
+/// Two sides of rows in the temporary file. Part `m` begins at row `cuts[m]`.
+struct InStep { l: AsIs, r: AsIs, cuts: Vec<u64> }
+fn AsIs.end(a: AsIs, i: u64) -> u64 { a.starts[i] + a.blocks[i].n }
+fn AsIs.rows(a: AsIs) -> u64 { if a.blocks.len() > 0 { a.end(a.blocks.len() - 1) } else { 0 } }
+fn AsIs.all_types(a: AsIs) -> Vec<Type> {
+    let out = a.types.clone()
+    for _ in 0..a.counts { out.push(t_big()) }
+    out
+}
+/// The block that has row `at`, or how many there are.
+fn AsIs.block_of(a: AsIs, at: u64) -> u64 {
+    let (lo, hi) = (0u64, a.blocks.len())
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if a.end(m) <= at { lo = m + 1 } else { hi = m }
+    }
+    lo
+}
+fn Run.block(r: Run, a: AsIs, i: u64) -> Chunk needs { Store } fails { Err } {
+    let c = r.fetch(a.blocks[i], a.types)?
+    for _ in 0..a.counts { c.cols.push(row_numbers(a.starts[i], c.n)) }
+    c
+}
+/// Rows `from` to `to` of one side, with nulls after its last one. Adds to `took` how many of them are no nulls of that kind.
+fn Run.stretch(r: Run, a: AsIs, from: u64, to: u64, mut took: u64) -> Vec<Col> needs { Store } fails { Err } {
+    let types = a.all_types()
+    let out: Vec<Chunk> = []
+    let at = from
+    for i in a.block_of(from)..a.blocks.len() {
+        if a.starts[i] >= to { break }
+        let end = a.end(i).min_with(to)
+        let c = r.block(a, i)?.piece(at - a.starts[i], end - a.starts[i])
+        took += c.n
+        out.push(move c)
+        at = end
+    }
+    if at < to { out.push(blank_rows(types, to - at)) }
+    merge_chunks(move out, types).cols
+}
+fn blank_rows(types: Vec<Type>, n: u64) -> Chunk {
+    let c = Chunk { n, cols: [] }
+    for t in types { c.cols.push(Col.nulls(t, n)) }
+    c
+}
+/// Rows `from` to `to`, without a copy if those are all.
+fn Chunk.piece(move c: Chunk, from: u64, to: u64) -> Chunk { if from == 0 && to == c.n { c } else { c.part(from, to) } }
+
+fn Run.beside(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let lt = p.kids[0].types()
+    let rt = p.kids[1].types()
+    let a = r.pipes(p.kids[0])?
+    let b = r.pipes(p.kids[1])?
+    if r.put_by(a) || r.put_by(b) {
+        let l = r.as_blocks(a, lt)?
+        let s = r.as_blocks(b, rt)?
+        // Each part takes at least one whole block of either side, so that none is read for more than two of them.
+        let cuts: Vec<u64> = [0]
+        let n = l.rows().max_with(s.rows())
+        let at: u64 = 0
+        while at < n {
+            let i = l.block_of(at)
+            let k = s.block_of(at)
+            at = (if i < l.blocks.len() { l.end(i) } else { 0 }).max_with(if k < s.blocks.len() { s.end(k) } else { 0 })
+            cuts.push(at)
+        }
+        let parts = cuts.len() - 1
+        return r.add_late(Late { beside: [InStep { l, r: s, cuts }] }, parts, 0, p.pid)
+    }
+    let t = r.finished(a, lt)?
+    let u = r.finished(b, rt)?
+    let (all, went) = (t.n + u.n, 0u64)
+    let l = move t.chunks
+    let s = move u.chunks
+    let out = empty_table(p.types())
+    // Which chunk either side is at, and how many of its rows are through.
+    let (i, k, x, y) = (0u64, 0u64, 0u64, 0u64)
+    let last: u64 = 0
+    loop {
+        r.g.env.hear(mut last)?
+        let more = i < l.len()
+        let less = k < s.len()
+        if !more && !less { break }
+        let n = (if more { l[i].n - x } else { std.u64.MAX }).min_with(if less { s[k].n - y } else { std.u64.MAX })
+        let c = if more { next_rows(mut l, mut i, mut x, n) } else { blank_rows(lt, n) }
+        let d = if less { next_rows(mut s, mut k, mut y, n) } else { blank_rows(rt, n) }
+        for q in move d.cols { c.cols.push(move q) }
+        went += (if more { n } else { 0 }) + if less { n } else { 0 }
+        if n > 0 {
+            out.n += n
+            out.chunks.push(move c)
+        }
+    }
+    balanced("POSITIONAL JOIN", all, went)?
+    r.tab(move out)
+}
+/// The next `n` rows of chunk `i`, of which `at` are through. It is gone after its last one.
+fn next_rows(mut cs: Vec<Chunk>, mut i: u64, mut at: u64, n: u64) -> Chunk {
+    let from = at
+    if at + n < cs[i].n {
+        at += n
+        return cs[i].part(from, from + n)
+    }
+    let c = std.mem.replace(mut cs[i], Chunk { n: 0, cols: [] })
+    i += 1
+    at = 0
+    c.piece(from, from + n)
+}
+/// Whether rows that somebody numbered are in the temporary file.
+fn Run.put_by(r: Run, ps: Vec<Pipe>) -> bool { if ps.len() == 1 && ps[0].src is .Late(id) { r.late[id].as_is.len() > 0 } else { false } }
+/// The blocks of such rows, or those of a table, which goes there.
+fn Run.as_blocks(mut r: Run, move ps: Vec<Pipe>, types: Vec<Type>) -> AsIs needs { Store, std.tasks.Tasks } fails { Err } {
+    if !r.put_by(ps) {
+        let t = r.finished(ps, types)?
+        let n = t.n
+        let gone: Vec<(u64, Away)> = []
+        for c in move t.chunks { r.put_parts([Part { at: gone.len(), c }], mut gone)? }
+        balanced("rows that are kept", n, gone_rows(gone))?
+        ps = r.laid_out(move gone, types, 0)
+    }
+    let none = AsIs { blocks: [], types: [] }
+    if ps[0].src is .Late(id) { return std.mem.replace(mut r.late[id].as_is[0], move none) }
+    none
+}

@@ -1,0 +1,793 @@
+namespace monodons
+
+// A query as JSON, byte for byte as DuckDB's `json_serialize_sql` has it. A program can inspect a query with it before it runs, so
+// it is written from what the parser that runs queries reads, with `Parser.tree`, and only of a statement that parser takes.
+// Whatever this file does not know makes an error of the whole answer, never a tree with less in it.
+
+/// `no_null`, `no_empty` and `no_default` leave out what DuckDB leaves out for `skip_null`, `skip_empty` and `skip_default`.
+struct TreeOut {
+    out: Vec<u8> = []
+    no_null: bool = false
+    no_empty: bool = false
+    no_default: bool = false
+    /// Without places and aliases and with names in lower case: what two expressions have in common that are the same.
+    bare: bool = false
+    /// Something that no tree of DuckDB's has.
+    lost: str = ""
+}
+
+fn TreeOut.key(mut j: TreeOut, key: str) {
+    if j.out.len() > 0 && j.out[j.out.len() - 1] != '{' { j.out.push_byte(',') }
+    j.out.push_byte('"')
+    j.out.push_str(key)
+    j.out.push_str("\":")
+}
+fn TreeOut.next(mut j: TreeOut) { if j.out[j.out.len() - 1] != '[' { j.out.push_byte(',') } }
+fn TreeOut.word(mut j: TreeOut, val: str) { if j.bare { json_quote(mut j.out, low(val)) } else { json_quote(mut j.out, val) } }
+/// A value that is always there.
+fn TreeOut.must(mut j: TreeOut, key: str, val: str) {
+    j.key(key)
+    json_quote(mut j.out, val)
+}
+fn TreeOut.raw(mut j: TreeOut, key: str, val: str) {
+    j.key(key)
+    j.out.push_str(val)
+}
+/// A name or a text, whose default is an empty one.
+fn TreeOut.text(mut j: TreeOut, key: str, val: str) {
+    if val == "" && (j.no_default || j.no_empty) { return }
+    j.key(key)
+    j.word(val)
+}
+/// One of several words, of which `usual` is the default.
+fn TreeOut.one_of(mut j: TreeOut, key: str, val: str, usual: str) { if val != usual || !j.no_default { j.must(key, val) } }
+fn TreeOut.flag(mut j: TreeOut, key: str, val: bool, usual: bool) { if val != usual || !j.no_default { j.raw(key, if val { "true" } else { "false" }) } }
+fn TreeOut.none(mut j: TreeOut, key: str) { if !j.no_null && !j.no_default { j.raw(key, "null") } }
+/// Starts a list of `n` things, if it is to be there.
+fn TreeOut.list(mut j: TreeOut, key: str, n: u64) -> bool {
+    if n == 0 && (j.no_default || j.no_empty) { return false }
+    j.raw(key, "[")
+    if n == 0 { j.out.push_byte(']') }
+    n > 0
+}
+fn TreeOut.names(mut j: TreeOut, key: str, names: Vec<str>) {
+    if !j.list(key, names.len()) { return }
+    for n in names {
+        j.next()
+        j.word(n)
+    }
+    j.out.push_byte(']')
+}
+fn TreeOut.exprs(mut j: TreeOut, key: str, es: Vec<Expr>) {
+    if !j.list(key, es.len()) { return }
+    for e in es {
+        j.next()
+        j.expr(e)
+    }
+    j.out.push_byte(']')
+}
+/// An expression that may be missing.
+fn TreeOut.maybe(mut j: TreeOut, key: str, es: Vec<Expr>) {
+    if es.len() == 0 { return j.none(key) }
+    if es.len() > 1 { j.lost = key.clone() }
+    j.key(key)
+    j.expr(es[0])
+}
+fn TreeOut.sorts(mut j: TreeOut, key: str, es: Vec<Sort>) {
+    if !j.list(key, es.len()) { return }
+    for s in es {
+        j.next()
+        j.out.push_byte('{')
+        j.must("type", if s.desc { "DESCENDING" } else if s.asc { "ASCENDING" } else { "ORDER_DEFAULT" })
+        j.must("null_order", if s.plain { "ORDER_DEFAULT" } else if s.nulls_first { "NULLS FIRST" } else { "NULLS LAST" })
+        j.key("expression")
+        j.expr(s.e)
+        j.out.push_byte('}')
+    }
+    j.out.push_byte(']')
+}
+fn TreeOut.place(mut j: TreeOut, at: i64, to: i64) {
+    if j.bare { return }
+    if at >= 0 { j.raw("query_location", "$at") } else if !j.no_default { j.raw("query_location", "18446744073709551615") }
+    if at >= 0 && to > at { j.raw("query_location_length", "${to - at}") } else if !j.no_default { j.raw("query_location_length", "0") }
+}
+/// A name by all its parts, the last of which is what it names.
+fn TreeOut.path(mut j: TreeOut, path: Vec<str>) {
+    j.raw("qualified_name", "{")
+    j.names("path", path)
+    j.out.push_byte('}')
+}
+fn schema_in(path: Vec<str>) -> str { if path.len() > 1 { path[path.len() - 2].clone() } else { "" } }
+fn catalog_in(path: Vec<str>) -> str { if path.len() > 2 { path[0].clone() } else { "" } }
+fn all_but_last(path: Vec<str>, last: str) -> Vec<str> {
+    let r = path.clone()
+    r.push(last.clone())
+    r
+}
+
+/// A SELECT statement inside of something.
+fn TreeOut.query(mut j: TreeOut, key: str, qs: Vec<Query>) {
+    if qs.len() != 1 {
+        j.lost = key.clone()
+        return
+    }
+    j.raw(key, "{")
+    j.key("node")
+    j.node(qs[0], [])
+    let _ = j.list("named_param_map", 0)
+    j.out.push_byte('}')
+}
+
+fn TreeOut.open(mut j: TreeOut, class: str, kind: str, e: Expr) {
+    j.out.push_byte('{')
+    j.must("class", class)
+    j.must("type", kind)
+    if !j.bare { j.text("alias", e.alias) }
+    j.place(e.at, e.to)
+}
+fn TreeOut.args(mut j: TreeOut, kids: Vec<Expr>) {
+    if !j.list("arguments", kids.len()) { return }
+    for k in kids {
+        j.next()
+        j.out.push_byte('{')
+        j.text("name", if k.k == .Named { k.name } else { "" })
+        j.key("expression")
+        j.expr(if k.k == .Named { given(k) } else { k })
+        j.out.push_byte('}')
+    }
+    j.out.push_byte(']')
+}
+fn TreeOut.call(mut j: TreeOut, e: Expr) {
+    let x = if e.x.len() > 0 { e.x[0].clone() } else { Ext {} }
+    if x.each.len() + x.sub.len() > 0 || x.ignore_nulls || x.minds_nulls { j.lost = "call" }
+    let path = all_but_last(e.path, e.name)
+    j.open("FUNCTION", "FUNCTION", e)
+    j.text("function_name", e.name)
+    j.text("schema", schema_in(path))
+    j.maybe("filter", x.filter)
+    j.raw("order_bys", "{")
+    j.must("type", "ORDER_MODIFIER")
+    j.sorts("orders", x.order)
+    j.out.push_byte('}')
+    j.flag("distinct", e.distinct, false)
+    j.flag("is_operator", e.idx == OPER, false)
+    j.flag("export_state", e.idx == EXPORTED, false)
+    j.text("catalog", catalog_in(path))
+    j.args(e.kids)
+    j.path(path)
+    j.flag("is_legacy_function_call", false, false)
+}
+fn frame_end(b: FrameB, way: str, none: str) -> str {
+    match b { .Unbounded => none.clone(), .Current => "CURRENT_ROW_$way", .Pre => "EXPR_PRECEDING_$way", .Fol => "EXPR_FOLLOWING_$way" }
+}
+/// A call with OVER. A window that has a name is written out wherever it is used, and one that nobody uses not at all.
+fn TreeOut.window(mut j: TreeOut, e: Expr) {
+    let x = e.x[0]
+    if x.wname != "" || x.each.len() + x.sub.len() > 0 { j.lost = "window" }
+    let kind = match e.name {
+        "row_number" | "rank" | "percent_rank" | "cume_dist" | "ntile" | "lag" | "lead" | "first_value" | "last_value" | "nth_value" | "fill" => std.text.upper(e.name),
+        "dense_rank" | "rank_dense" => "RANK_DENSE",
+        _ => "AGGREGATE",
+    }
+    let path = all_but_last(e.path, e.name)
+    j.open("WINDOW", "WINDOW_$kind", e)
+    j.text("function_name", e.name)
+    j.text("schema", schema_in(path))
+    j.text("catalog", catalog_in(path))
+    j.exprs("partitions", x.part)
+    j.sorts("orders", x.worder)
+    let way = if x.rows { "ROWS" } else if x.groups { "GROUPS" } else { "RANGE" }
+    j.must("start", frame_end(x.lo, way, "UNBOUNDED_PRECEDING"))
+    j.must("end", frame_end(x.hi, way, "UNBOUNDED_FOLLOWING"))
+    j.maybe("start_expr", x.lo_e)
+    j.maybe("end_expr", x.hi_e)
+    j.none("offset_expr")
+    j.none("default_expr")
+    j.flag("ignore_nulls", x.ignore_nulls, false)
+    j.maybe("filter_expr", x.filter)
+    j.one_of("exclude_clause", match x.leave { .Nothing => "NO_OTHER", .Current => "CURRENT_ROW", .Group => "GROUP", .Ties => "TIES" }, "NO_OTHER")
+    j.flag("distinct", e.distinct, false)
+    j.sorts("arg_orders", x.order)
+    j.flag("has_ignore_nulls", x.minds_nulls, false)
+    j.args(e.kids)
+    j.path(path)
+    j.flag("is_legacy_function_call", false, false)
+}
+/// The path of a column in what follows a star.
+fn TreeOut.column(mut j: TreeOut, path: Vec<str>) {
+    let n = path.len()
+    j.out.push_byte('{')
+    j.text("catalog", if n > 3 { path[n - 4] } else { "" })
+    j.text("schema", if n > 2 { path[n - 3] } else { "" })
+    j.text("table", if n > 1 { path[n - 2] } else { "" })
+    j.text("column", path[n - 1])
+    j.out.push_byte('}')
+}
+/// DuckDB keeps what a star leaves out, replaces or renames in no order. Here it is in that of the query.
+fn TreeOut.star(mut j: TreeOut, e: Expr) {
+    let x = if e.x.len() > 0 { e.x[0].clone() } else { Ext {} }
+    j.open("STAR", "STAR", e)
+    j.text("relation_name", if e.path.len() > 0 { e.path[0] } else { "" })
+    j.names("exclude_list", x.exclude.filter({ p => p.len() == 1 }).map({ p => p[0].clone() }))
+    if j.list("replace_list", x.replace.len()) {
+        for r in x.replace {
+            j.next()
+            j.out.push_byte('{')
+            j.key("key")
+            j.word(r.alias)
+            let one = r.clone()
+            one.alias = ""
+            j.key("value")
+            j.expr(one)
+            j.out.push_byte('}')
+        }
+        j.out.push_byte(']')
+    }
+    j.flag("columns", e.name == "columns", false)
+    j.maybe("expr", e.kids)
+    let far = x.exclude.filter({ p => p.len() > 1 })
+    if j.list("qualified_exclude_list", far.len()) {
+        for p in far {
+            j.next()
+            j.column(p)
+        }
+        j.out.push_byte(']')
+    }
+    if j.list("rename_list", x.rename.len()) {
+        for r in x.rename {
+            j.next()
+            j.out.push_byte('{')
+            j.key("key")
+            j.column(r.path)
+            j.key("value")
+            j.word(r.to)
+            j.out.push_byte('}')
+        }
+        j.out.push_byte(']')
+    }
+}
+fn TreeOut.two(mut j: TreeOut, a: str, b: str, kids: Vec<Expr>) {
+    if kids.len() != 2 {
+        j.lost = a.clone()
+        return
+    }
+    j.key(a)
+    j.expr(kids[0])
+    j.key(b)
+    j.expr(kids[1])
+}
+/// What only DuckDB has a node for.
+fn TreeOut.own(mut j: TreeOut, e: Expr) {
+    if e.name == "TYPE" {
+        j.open("TYPE", "TYPE", e)
+        j.text("catalog", catalog_in(e.path))
+        j.text("schema", schema_in(e.path))
+        j.text("type_name", e.path[e.path.len() - 1])
+        j.exprs("children", e.kids)
+        j.path(e.path)
+    } else if e.name == "POSITIONAL_REFERENCE" {
+        j.open("POSITIONAL_REFERENCE", e.name, e)
+        if e.idx > 0 || !j.no_default { j.raw("index", "${e.idx}") }
+    } else if e.name == "COLLATE" {
+        j.open("COLLATE", e.name, e)
+        j.maybe("child", e.kids)
+        j.text("collation", e.path[0])
+    } else if e.name == "VALUE_DEFAULT" { j.open("DEFAULT", e.name, e) } else if e.name == "COMPARE_BETWEEN" {
+        j.open("BETWEEN", e.name, e)
+        j.key("input")
+        j.expr(e.kids[0])
+        j.two("lower", "upper", e.kids[1..].to_vec())
+    } else if e.name.starts_with("CONJUNCTION") {
+        j.open("CONJUNCTION", e.name, e)
+        j.exprs("children", e.kids)
+    } else if e.name.starts_with("COMPARE") && e.name != "COMPARE_IN" {
+        j.open("COMPARISON", e.name, e)
+        j.two("left", "right", e.kids)
+    } else {
+        j.open("OPERATOR", e.name, e)
+        j.exprs("children", e.kids)
+    }
+}
+fn TreeOut.expr(mut j: TreeOut, e: Expr) {
+    match e.k {
+        .Func if e.over() => { j.window(e) }
+        .Func => { j.call(e) }
+        .Node => { j.own(e) }
+        .Star => { j.star(e) }
+        .Const if e.path.len() == 1 => {
+            j.open("CONSTANT", "VALUE_CONSTANT", e)
+            j.raw("literal", "{")
+            j.must("kind", e.path[0])
+            // A text is told as it is, also where names are not.
+            if e.name != "" || !j.no_default && !j.no_empty { j.must("text", e.name) }
+            j.out.push_byte('}')
+        }
+        .Col => {
+            j.open("COLUMN_REF", "COLUMN_REF", e)
+            j.names("column_names", e.path)
+        }
+        .Param => {
+            j.open("PARAMETER", "VALUE_PARAMETER", e)
+            j.text("identifier", e.name)
+        }
+        .Cast | .TryCast if e.kids.len() == 2 => {
+            j.open("CAST", "OPERATOR_CAST", e)
+            j.key("child")
+            j.expr(e.kids[0])
+            j.flag("try_cast", e.k == .TryCast, false)
+            j.key("type_expr")
+            j.expr(e.kids[1])
+        }
+        .Lambda if e.kids.len() == 2 => {
+            j.open("LAMBDA", "LAMBDA", e)
+            j.two("lhs", "expr", e.kids)
+            j.must("syntax_type", e.name)
+        }
+        .Case => {
+            j.open("CASE", "CASE_EXPR", e)
+            let n = e.kids.len() / 2
+            if j.list("case_checks", n) {
+                for i in 0..n {
+                    j.next()
+                    j.out.push_byte('{')
+                    j.two("when_expr", "then_expr", e.kids[2 * i..2 * i + 2].to_vec())
+                    j.out.push_byte('}')
+                }
+                j.out.push_byte(']')
+            }
+            j.maybe("else_expr", e.kids[2 * n..].to_vec())
+        }
+        .Scalar | .Exists | .InSub if e.x.len() == 1 => {
+            j.open("SUBQUERY", "SUBQUERY", e)
+            j.must("subquery_type", match e.k { .Scalar => "SCALAR", .Exists => "EXISTS", _ => "ANY" })
+            j.query("subquery", e.x[0].sub)
+            j.maybe("child", e.kids)
+            j.must("comparison_type", if e.k == .InSub { e.name } else { "INVALID" })
+        }
+        _ => {
+            j.lost = "expression"
+            j.out.push_byte('{')
+        }
+    }
+    j.out.push_byte('}')
+}
+/// What an expression has in common with every other that is the same.
+fn told_key(e: Expr) -> str {
+    let j = TreeOut { bare: true }
+    j.expr(e)
+    std.text.from_utf8_lossy(j.out)
+}
+
+fn TreeOut.sample(mut j: TreeOut, x: Vec<Sample>) {
+    if x.len() == 0 { return j.none("sample") }
+    let s = x[0]
+    j.raw("sample", "{")
+    j.raw("sample_size", "{")
+    j.raw("type", "{")
+    j.must("id", if s.percent { "DOUBLE" } else { "BIGINT" })
+    j.none("type_info")
+    j.out.push_byte('}')
+    j.raw("is_null", "false")
+    j.key("value")
+    if s.percent { push_f(mut j.out, s.size, false) } else { j.out.push_str("${s.size.to_i64()}") }
+    j.out.push_byte('}')
+    j.flag("is_percentage", s.percent, false)
+    j.must("method", match s.how { "system" => "System", "bernoulli" => "Bernoulli", "reservoir" => "Reservoir", _ => if s.percent { "System" } else { "Reservoir" } })
+    if s.seed != 0 || !j.no_default { j.raw("seed", "${s.seed}") }
+    j.raw("repeatable", if s.seed >= 0 { "true" } else { "false" })
+    if !j.no_default { j.raw("sample_rate", "-1.0") }
+    j.out.push_byte('}')
+}
+
+/// The names a value of `IN (…)` of a PIVOT is, where it is nothing else.
+fn pivot_names(e: Expr) -> Option<Vec<str>> {
+    if e.k == .Col { return if e.path.len() == 1 { .Some(e.path.clone()) } else { .None } }
+    if !is_row(e) || e.kids.len() == 0 { return .None }
+    let all: Vec<str> = []
+    for k in e.kids { if pivot_names(k) is .Some(ns) { for n in ns { all.push(n.clone()) } } else { return .None } }
+    .Some(all)
+}
+/// `up` for an UNPIVOT, `whole` for a statement of its own.
+fn TreeOut.pivot_by(mut j: TreeOut, by: PivotBy, up: bool, whole: bool) {
+    if by.open || by.ask.len() > 0 { j.lost = "pivot" }
+    // What nothing but names is, or nothing.
+    let names = by.entries.map({ e => if up { [] } else { pivot_names(e) ?? [] } })
+    let es = by.es.clone()
+    if es.len() == 1 && is_row(es[0]) {
+        let split = false
+        let many = false
+        for i in 0..names.len() {
+            let n = names[i].len()
+            if n > 1 { many = true }
+            if n > 1 || n == 0 && is_row(by.entries[i]) { split = true }
+        }
+        if split { es = es[0].kids.map({ k => if k.k == .Named { given(k) } else { k.clone() } }) }
+        if whole && es.len() > 1 && !many { es = [e_func("row", es.clone())] }
+    }
+    j.out.push_byte('{')
+    j.exprs("pivot_expressions", es)
+    j.names("unpivot_names", if up { [by.name.clone()] } else { [] })
+    if j.list("entries", by.entries.len()) {
+        for i in 0..by.entries.len() {
+            j.next()
+            j.out.push_byte('{')
+            let own = names[i].clone()
+            if j.list("values", own.len()) {
+                for n in own {
+                    j.next()
+                    j.out.push_byte('{')
+                    j.raw("type", "{")
+                    j.must("id", "VARCHAR")
+                    j.none("type_info")
+                    j.out.push_byte('}')
+                    j.raw("is_null", "false")
+                    j.must("value", n)
+                    j.out.push_byte('}')
+                }
+                j.out.push_byte(']')
+            }
+            if own.len() > 0 { j.none("star_expr") } else {
+                j.key("star_expr")
+                j.expr(by.entries[i])
+            }
+            j.text("alias", by.entries[i].alias)
+            j.out.push_byte('}')
+        }
+        j.out.push_byte(']')
+    }
+    j.text("pivot_enum", if up { "" } else { by.name })
+    j.out.push_byte('}')
+}
+fn TreeOut.table(mut j: TreeOut, kind: str, f: From) {
+    j.out.push_byte('{')
+    j.must("type", kind)
+    j.text("alias", f.alias)
+    j.sample(f.sample)
+    j.place(f.at, f.to)
+}
+fn TreeOut.from(mut j: TreeOut, f: From) {
+    if f.ready.len() > 0 || f.here { j.lost = "table" }
+    if f.piv.len() > 0 {
+        let p = f.piv[0]
+        let whole = f.at < 0
+        j.table("PIVOT", f)
+        j.key("source")
+        j.from(f.l[0])
+        j.exprs("aggregates", if whole && !p.up && p.aggs.len() == 0 { [e_func("count_star", [])] } else { p.aggs.clone() })
+        j.names("unpivot_names", if p.up { p.names.clone() } else { [] })
+        if j.list("pivots", p.by.len()) {
+            for b in p.by {
+                j.next()
+                j.pivot_by(b, p.up, whole)
+            }
+            j.out.push_byte(']')
+        }
+        j.names("groups", p.groups)
+        j.names("column_name_alias", f.cols)
+        j.flag("include_nulls", p.nulls, false)
+    } else if f.l.len() > 0 {
+        if f.l.len() != 1 || f.r.len() != 1 || f.cols.len() > 0 { j.lost = "join" }
+        j.table("JOIN", f)
+        j.key("left")
+        j.from(f.l[0])
+        j.key("right")
+        j.from(f.r[0])
+        j.maybe("condition", f.on)
+        j.must("join_type", match f.jk { .Left => "LEFT", .Right => "RIGHT", .Full => "FULL", .Semi => "SEMI", .Anti => "ANTI", .Inner | .Cross | .Positional => "INNER" })
+        j.must("ref_type", if f.asof { "ASOF" } else if f.natural { "NATURAL" } else if f.jk == .Cross { "CROSS" } else if f.jk == .Positional { "POSITIONAL" } else { "REGULAR" })
+        j.names("using_columns", f.using)
+        j.flag("delim_flipped", false, false)
+        let _ = j.list("duplicate_eliminated_columns", 0)
+        j.flag("is_implicit", f.comma, true)
+        j.none("ranking_expression")
+        if !j.no_default { j.raw("nearest_count", "1") }
+        j.one_of("nearest_order_type", "ASCENDING", "ASCENDING")
+        j.flag("nearest_approx", false, false)
+    } else if f.func.len() > 0 {
+        j.table("TABLE_FUNCTION", f)
+        j.maybe("function", f.func)
+        j.names("column_name_alias", f.cols)
+        j.one_of("with_ordinality", if f.ordinality { "WITH_ORDINALITY" } else { "WITHOUT_ORDINALITY" }, "WITHOUT_ORDINALITY")
+    } else if f.show != "" {
+        let name = if f.show != "SHOW_SPECIAL" { f.name.clone() } else if f.name == "all tables" { "__show_tables_expanded" } else { "\"${f.name}\"" }
+        if f.show == "SHOW_FROM" { name = "" }
+        let path: Vec<str> = if name == "" && f.quals.len() == 0 { [] } else { all_but_last(f.quals, name) }
+        j.table("SHOW_REF", f)
+        j.text("table_name", name)
+        if f.sub.len() == 0 { j.none("query") } else {
+            j.key("query")
+            j.node(f.sub[0], [])
+        }
+        j.must("show_type", f.show)
+        j.text("catalog_name", catalog_in(path))
+        j.text("schema_name", schema_in(path))
+        j.path(path)
+    } else if f.sub.len() > 0 {
+        j.table("SUBQUERY", f)
+        j.query("subquery", f.sub)
+        j.names("column_name_alias", f.cols)
+    } else {
+        let path = all_but_last(f.quals, f.name)
+        j.table("BASE_TABLE", f)
+        j.text("schema_name", schema_in(path))
+        j.text("table_name", f.name)
+        j.names("column_name_alias", f.cols)
+        j.text("catalog_name", catalog_in(path))
+        if f.on.len() == 0 { j.none("at_clause") } else {
+            j.raw("at_clause", "{")
+            j.must("unit", f.on[0].name)
+            j.key("expr")
+            j.expr(f.on[0].kids[0])
+            j.out.push_byte('}')
+        }
+        j.path(path)
+    }
+    j.out.push_byte('}')
+}
+
+fn TreeOut.modifier(mut j: TreeOut, kind: str) {
+    j.next()
+    j.out.push_byte('{')
+    j.must("type", kind)
+}
+/// How many of DISTINCT, ORDER BY and LIMIT there are in and around a query in parentheses.
+fn modifiers_of(q: Query) -> u64 {
+    let b = q.body[0]
+    let inner = if is_wrap(q) { modifiers_of(b.r[0]) } else if b.select.len() > 0 && (b.select[0].distinct || b.select[0].distinct_on.len() > 0) { 1 } else { 0 }
+    inner + (if q.order.len() > 0 { 1u64 } else { 0 }) + (if q.limit.len() + q.offset.len() > 0 { 1u64 } else { 0 })
+}
+/// What stands behind a query, after whatever the query in its parentheses has itself.
+fn TreeOut.modifiers(mut j: TreeOut, q: Query) {
+    let b = q.body[0]
+    if is_wrap(q) { j.modifiers(b.r[0]) } else if b.select.len() > 0 && (b.select[0].distinct || b.select[0].distinct_on.len() > 0) {
+        j.modifier("DISTINCT_MODIFIER")
+        j.exprs("distinct_on_targets", b.select[0].distinct_on)
+        j.out.push_byte('}')
+    }
+    if q.order.len() > 0 {
+        j.modifier("ORDER_MODIFIER")
+        j.sorts("orders", q.order)
+        j.out.push_byte('}')
+    }
+    if q.limit.len() + q.offset.len() > 0 {
+        j.modifier("LIMIT_MODIFIER")
+        j.maybe("limit", q.limit)
+        j.maybe("offset", q.offset)
+        j.one_of("limit_type", if q.percent { "PERCENTAGE" } else { "ROW_COUNT" }, "ROW_COUNT")
+        j.out.push_byte('}')
+    }
+}
+/// The WITH clauses in and around a query in parentheses. DuckDB forgets the inner one where there are both and then does not find
+/// what it defines, or finds something else of that name. Here both run, and so both are told.
+fn ctes_of(q: Query) -> Vec<Cte> {
+    let all = q.ctes.clone()
+    if is_wrap(q) { for c in ctes_of(q.body[0].r[0]) { all.push(c.clone()) } }
+    all
+}
+fn body_of(q: Query) -> Body { if is_wrap(q) { body_of(q.body[0].r[0]) } else { q.body[0].clone() } }
+
+/// `rec` is the recursive CTE the query defines.
+fn TreeOut.node(mut j: TreeOut, q: Query, rec: Vec<Cte>) {
+    let b = body_of(q)
+    if q.writes || q.asks || q.later.len() > 0 { j.lost = "query" }
+    // By name nothing is recursive: what is read there is the catalog's.
+    let again = rec.len() > 0 && b.l.len() > 0 && b.op == .Union && !b.by_name
+    j.out.push_byte('{')
+    j.must("type", if b.select.len() > 0 { "SELECT_NODE" } else if again { "RECURSIVE_CTE_NODE" } else { "SET_OPERATION_NODE" })
+    if j.list("modifiers", modifiers_of(q)) {
+        j.modifiers(q)
+        j.out.push_byte(']')
+    }
+    j.raw("cte_map", "{")
+    let ctes = ctes_of(q)
+    if j.list("map", ctes.len()) {
+        for c in ctes {
+            if c.change.len() > 0 { j.lost = "change" }
+            j.next()
+            j.out.push_byte('{')
+            j.key("key")
+            j.word(c.name)
+            j.raw("value", "{")
+            j.names("aliases", c.cols)
+            j.must("materialized", if c.how == "" { "CTE_MATERIALIZE_DEFAULT" } else if c.how.starts_with("NOT") { "CTE_MATERIALIZE_NEVER" } else { "CTE_MATERIALIZE_ALWAYS" })
+            j.exprs("key_targets", c.keys)
+            let _ = j.list("payload_aggregates", 0)
+            j.key("query_node")
+            j.node(c.q, if c.recursive { [c.clone()] } else { [] })
+            j.out.push_str("}}")
+        }
+        j.out.push_byte(']')
+    }
+    j.out.push_byte('}')
+    if b.select.len() > 0 { j.select(b.select[0]) } else {
+        let kids = links_of(b)
+        let last = kids[kids.len() - 1].clone()
+        if again {
+            j.text("cte_name", rec[0].name)
+            j.flag("union_all", b.all, false)
+            j.key("left")
+            if kids.len() == 2 { j.node(kids[0], []) } else {
+                j.out.push_byte('{')
+                j.must("type", "SET_OPERATION_NODE")
+                let _ = j.list("modifiers", 0)
+                j.raw("cte_map", "{")
+                let _ = j.list("map", 0)
+                j.out.push_byte('}')
+                j.links(b, kids[0..kids.len() - 1].to_vec())
+                j.out.push_byte('}')
+            }
+            j.key("right")
+            j.node(last, [])
+            j.names("aliases", rec[0].cols)
+            j.exprs("key_targets", rec[0].keys)
+        } else { j.links(b, kids) }
+    }
+    j.out.push_byte('}')
+}
+/// The queries that UNION puts together one after the other, or the two sides of anything else.
+fn links_of(b: Body) -> Vec<Query> {
+    let left = b.l[0]
+    let same = b.op == .Union && !left.closed && left.body[0].l.len() > 0 && left.body[0].op == .Union && left.body[0].all == b.all && left.body[0].by_name == b.by_name
+    let all = if same { links_of(left.body[0]) } else { [left.clone()] }
+    all.push(b.r[0].clone())
+    all
+}
+fn TreeOut.links(mut j: TreeOut, b: Body, kids: Vec<Query>) {
+    j.must("setop_type", match b.op { .Union => if b.by_name { "UNION_BY_NAME" } else { "UNION" }, .Intersect => "INTERSECT", .Except => "EXCEPT" })
+    j.none("left")
+    j.none("right")
+    j.flag("setop_all", b.all, true)
+    if j.list("children", kids.len()) {
+        for k in kids {
+            j.next()
+            j.node(k, [])
+        }
+        j.out.push_byte(']')
+    }
+}
+fn TreeOut.select(mut j: TreeOut, s: Select) {
+    if s.from.len() + (if s.values.len() > 0 { 1u64 } else { 0 }) > 1 || s.given.len() > 0 { j.lost = "from" }
+    j.exprs("select_list", if s.items.len() == 0 { [e_of(.Star)] } else { s.items.clone() })
+    j.key("from_table")
+    if s.from.len() > 0 { j.from(s.from[0]) } else {
+        let none = From { alias: if s.values.len() > 0 { "valueslist" } else { "" } }
+        j.table(if s.values.len() > 0 { "EXPRESSION_LIST" } else { "EMPTY" }, none)
+        if s.values.len() > 0 {
+            let _ = j.list("expected_names", 0)
+            let _ = j.list("expected_types", 0)
+            j.raw("values", "[")
+            for row in s.values {
+                j.next()
+                j.out.push_byte('[')
+                for e in row {
+                    j.next()
+                    j.expr(e)
+                }
+                j.out.push_byte(']')
+            }
+            j.out.push_byte(']')
+        }
+        j.out.push_byte('}')
+    }
+    j.maybe("where_clause", s.wher)
+    j.exprs("group_expressions", s.group)
+    if j.list("group_sets", s.sets.len()) {
+        for set in s.sets {
+            j.next()
+            let at = set.clone()
+            at.sort()
+            j.out.push_byte('[')
+            for i in 0..at.len() { if i == 0 || at[i] != at[i - 1] {
+                j.next()
+                j.out.push_str("${at[i]}")
+            } }
+            j.out.push_byte(']')
+        }
+        j.out.push_byte(']')
+    }
+    j.must("aggregate_handling", if s.group_all { "FORCE_AGGREGATES" } else { "STANDARD_HANDLING" })
+    j.maybe("having", s.having)
+    j.sample(s.sample)
+    j.maybe("qualify", s.qualify)
+}
+
+fn told_error(e: Err) -> str {
+    let j = TreeOut {}
+    j.out.push_byte('{')
+    j.raw("error", "true")
+    j.must("error_type", low(e.kind))
+    j.must("error_message", e.msg)
+    if e.at >= 0 {
+        j.must("location", "[${e.at},${e.to - e.at}]")
+        j.must("position", "${e.at}")
+        if e.msg.starts_with("syntax error") || e.msg.starts_with("unterminated") || e.msg.starts_with("zero-length") || e.msg.starts_with("Invalid UTF-8 in query") { j.must("error_subtype", "SYNTAX_ERROR") }
+    }
+    j.out.push_byte('}')
+    std.text.from_utf8_lossy(j.out)
+}
+
+/// The statements of `sql` as JSON.
+fn tell(sql: str, no_null: bool, no_empty: bool, no_default: bool) -> str fails { Err } {
+    let s = parser(sql, [])?
+    s.tree = true
+    let j = TreeOut { no_null, no_empty, no_default }
+    j.out.push_str("{\"error\":false,\"statements\":[")
+    let other = false
+    while s.op(";") {}
+    while s.kind() != .End {
+        s.params = []
+        if !starts_query(s) && !shows_something(s) && !s.is_op("(") || s.may_change() {
+            // Other statements are read as they always are. What is wrong with them but for their syntax is nobody's concern.
+            s.tree = false
+            let from = s.p
+            let asks = starts_query(s)
+            match (try parse_stmt(mut s)) {
+                .Ok(st) => if just_selects(st) {
+                    s.p = from
+                    s.tree = true
+                } else { other = true },
+                // A query may have been told off for what a tree has no trouble with.
+                .Err(_) if asks => {
+                    s.p = from
+                    s.tree = true
+                }
+                .Err(e) if e.kind == "Parser" || e.kind == "Invalid Input" => fail e.clone(),
+                .Err(_) => {
+                    other = true
+                    while s.kind() != .End && !s.is_op(";") { s.p += 1 }
+                }
+            }
+            s.tree = true
+            if s.p != from {
+                if s.kind() != .End && !s.op(";") { fail s.error() }
+                while s.op(";") {}
+                continue
+            }
+        }
+        let st = parse_stmt(mut s)?
+        s.all_found(0)?
+        s.named = []
+        if s.kind() != .End && !s.is_op(";") { fail s.error() }
+        if s.wrong.len() > 0 { fail s.wrong[0].clone() }
+        if just_selects(st) { if st is .Select { q } { j.statement(q, s.params) } } else { other = true }
+        while s.op(";") {}
+    }
+    if other { fail only_selects() }
+    j.out.push_str("]}")
+    if j.lost != "" { fail Err { kind: "Not implemented", msg: "This statement cannot be serialized to json: ${j.lost}" } }
+    std.text.from_utf8_lossy(j.out)
+}
+/// Whether a word that changes something stands in the statement, which then is not read as a tree before it is known to change nothing.
+fn Parser.may_change(s: Parser) -> bool {
+    let i = s.p
+    while s.toks[i].k != .End && !(s.toks[i].k == .Op && s.toks[i].text == ";") {
+        if s.toks[i].k == .Word && match s.toks[i].low { "insert" | "update" | "delete" | "merge" | "copy" => true, _ => false } { return true }
+        i += 1
+    }
+    false
+}
+fn just_selects(st: Stmt) -> bool { match st { .Select { q } => !q.asks && !q.writes, _ => false } }
+fn only_selects() -> Err { Err { kind: "Not implemented", msg: "Only SELECT statements can be serialized to json!" } }
+fn TreeOut.statement(mut j: TreeOut, q: Query, params: Vec<(str, u64)>) {
+    j.next()
+    j.out.push_byte('{')
+    j.key("node")
+    j.node(q, [])
+    if j.list("named_param_map", params.len()) {
+        for p in params {
+            j.next()
+            j.out.push_byte('{')
+            j.must("key", p.0)
+            j.raw("value", "${p.1}")
+            j.out.push_byte('}')
+        }
+        j.out.push_byte(']')
+    }
+    j.out.push_byte('}')
+}
+fn serialize_sql(sql: str, no_null: bool, no_empty: bool, no_default: bool) -> str {
+    match (try tell(sql, no_null, no_empty, no_default)) {
+        .Ok(t) => t.clone(),
+        .Err(e) => told_error(e),
+    }
+}

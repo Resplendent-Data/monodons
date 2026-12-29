@@ -1,0 +1,793 @@
+namespace monodons
+
+// List and map functions.
+
+@derive(Copy)
+pub struct Span { start: u64, end: u64 }
+
+/// Element positions of row `i`.
+fn elems(c: Col, i: u64) -> Span {
+    let p = c.at(i)
+    Span { start: c.off[p].to_u64(), end: c.off[p + 1].to_u64() }
+}
+
+// Membership compares intervals inside maps by their parts, even in a nested map. `= ANY` compares lengths everywhere.
+@derive(Copy, Eq)
+enum ListMatch { Member, Equal, Raw }
+
+fn list_find(l: Col, i: u64, v: Col, j: u64, how: ListMatch) -> i64 {
+    let r = elems(l, i)
+    for k in r.start..r.end {
+        let hit = match how {
+            .Raw => same_raw(l.kids[0], k, v, j),
+            .Member if v.ty.k.nested() => cmp_null_last(l.kids[0], k, v, j) == .Equal,
+            _ => same_val(l.kids[0], k, v, j),
+        }
+        if hit { return (k - r.start).to_i64() + 1 }
+    }
+    0
+}
+
+/// Whether the constant argument `k`, which may be missing or NULL, has this in it.
+fn option_is(vals: Vec<Val>, k: u64, c: Chunk, what: str) -> bool { vals.len() > k && vals[k].col(c).is_ok(0) && low(vals[k].col(c).text(0)).contains(what) }
+
+/// Appends a list of the elements `pick` of `l`'s lists.
+fn push_elems(mut r: Col, l: Col, pick: [u32], env: Env) {
+    let (last, at): (u64, u64) = (0, 0)
+    // Each may have to come from disk.
+    while at < pick.len && !(at > 0 && env.quits(mut last)) {
+        let to = (at + 1024).min_with(pick.len)
+        Col.append_sel(mut r.kids[0], l.kids[0], pick[at..to])
+        at = to
+    }
+    r.end_list()
+}
+
+fn call_list(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Option<Col> fails { Err } {
+    let name = e.name
+    let out: Col = Col.new(t_null())
+    match name {
+        "list_value" => {
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            for i in 0..(if vals.len() == 0 { c.n } else { m }) {
+                for v in vals { Col.push_from(mut r.kids[0], v.col(c), i) }
+                r.end_list()
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "list_len" => {
+            let l = vals[0].col(c)
+            let (m, konst) = span(vals, c)
+            let r = Col { ty: e.ty.clone(), n: c.n, konst, ok: l.ok.clone(), i: Vec.filled(m, 0) }
+            // A NULL without a type is no list and has no places.
+            if l.ty.k == .Null { r = Col.nulls(e.ty, c.n) } else { byte_lens(l.off, mut r.i) }
+            out = r
+        }
+        "list_extract" => {
+            let l = vals[0].col(c)
+            let x = vals[1].col(c)
+            let (m, konst) = span(vals, c)
+            let at: Vec<u32> = Vec.filled(m, SKIP)
+            let gaps = false
+            for i in 0..m {
+                let g = elems(l, i)
+                let n = (g.end - g.start).to_i64()
+                let k = x.i[x.at(i)]
+                let p = if k > 0 { k - 1 } else if k < 0 { n + k } else { -1 }
+                if p >= 0 && p < n && l.is_ok(i) && x.is_ok(i) { at[i] = (g.start + p.to_u64()).to_u32() } else { gaps = true }
+            }
+            out = take_or_null(l.kids[0], at, gaps)
+            if konst {
+                out.konst = true
+                out.n = c.n
+            }
+        }
+        "list_slice" => {
+            let l = vals[0].col(c)
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            for i in 0..m {
+                if !l.is_ok(i) {
+                    r.push_null()
+                    continue
+                }
+                let p = vals[1].col(c)
+                let q = vals[2].col(c)
+                let step: i64 = 1
+                if vals.len() > 3 {
+                    let s = vals[3].col(c)
+                    if s.is_ok(i) { step = s.i[s.at(i)] } else {
+                        r.push_null()
+                        continue
+                    }
+                    if step == 0 { fail Err { kind: "Invalid Input", msg: "Slice step cannot be zero" } }
+                }
+                if !p.is_ok(i) || !q.is_ok(i) {
+                    r.push_null()
+                    continue
+                }
+                let g = elems(l, i)
+                let a = p.i[p.at(i)]
+                let b = q.i[q.at(i)]
+                let n = (g.end - g.start).to_i64()
+                // Backwards, the ends change places.
+                let (from, to) = if step > 0 { slice_of(n, a, b) } else { slice_of(n, if e.idx & 2 != 0 { std.i64.MIN } else { b }, if e.idx & 1 != 0 { std.i64.MAX } else { a }) }
+                let k = if step > 0 { from } else { to - 1 }
+                while k >= from && k < to {
+                    Col.push_from(mut r.kids[0], l.kids[0], g.start + k.to_u64())
+                    k = k.saturating_add(step)
+                }
+                r.end_list()
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "list_any" => {
+            // `x = ANY (list)`: null when only a null keeps it from being false, and false in no list at all.
+            let l = vals[0].col(c)
+            let x = vals[1].col(c)
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            for i in 0..m {
+                let g = if l.is_ok(i) { elems(l, i) } else { Span { start: 0, end: 0 } }
+                if x.is_ok(i) && g.end > g.start && list_find(l, i, x, i, .Equal) > 0 { r.push_b(true) } else {
+                    let some = g.end > g.start && !x.is_ok(i)
+                    let k = g.start
+                    while !some && k < g.end {
+                        some = !Col.is_ok(l.kids[0], k)
+                        k += 1
+                    }
+                    if some { r.push_null() } else { r.push_b(false) }
+                }
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "list_contains" | "list_position" => {
+            let l = vals[0].col(c)
+            let x = vals[1].col(c)
+            if x.ok.len() > 0 {
+                // A null is in no list, though it has a place in one.
+                let (m, konst) = span(vals, c)
+                let r = Col.new(e.ty)
+                for i in 0..m {
+                    if !l.is_ok(i) {
+                        r.push_null()
+                        continue
+                    }
+                    let g = elems(l, i)
+                    let k = g.start
+                    if x.is_ok(i) {
+                        let p = list_find(l, i, x, i, .Member)
+                        if name == "list_contains" { r.push_b(p > 0) } else if p == 0 { r.push_null() } else { r.push_i(p) }
+                    } else if name == "list_contains" { if g.start == g.end { r.push_b(false) } else { r.push_null() } } else {
+                        while k < g.end && Col.is_ok(l.kids[0], k) { k += 1 }
+                        if k == g.end { r.push_null() } else { r.push_i((k - g.start).to_i64() + 1) }
+                    }
+                }
+                if konst {
+                    r.konst = true
+                    r.n = c.n
+                }
+                return .Some(move r)
+            }
+            // One value is looked for in all lists at once.
+            let together = x.konst && !has_map(x.ty)
+            let hit = if together && l.kids.len() > 0 { cmp_col("=", l.kids[0], x) } else { Col.new(t_bool()) }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let p: i64 = 0
+                if together {
+                    let g = elems(l, i)
+                    let k = g.start
+                    while k < g.end && (hit.b[hit.at(k)] == 0 || !hit.is_ok(k)) { k += 1 }
+                    if k < g.end { p = (k - g.start).to_i64() + 1 }
+                } else { p = list_find(l, i, x, i, .Member) }
+                if name == "list_contains" { r.push_b(p > 0) } else if p == 0 { r.push_null() } else { r.push_i(p) }
+            })
+        }
+        "list_has_any" | "list_has_all" | "list_intersect" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let g = elems(b, i)
+                if name == "list_intersect" {
+                    // In the order of the longer list, or else of the second.
+                    let h = elems(a, i)
+                    let turn = h.end - h.start > g.end - g.start
+                    let (x, y, on) = if turn { (a, b, h) } else { (b, a, g) }
+                    let keep: Vec<u32> = []
+                    for k in on.start..on.end {
+                        if !Col.is_ok(x.kids[0], k) || list_find(y, i, x.kids[0], k, .Raw) == 0 { continue }
+                        let dup = false
+                        for q in keep { if same_raw(x.kids[0], q.to_u64(), x.kids[0], k) { dup = true } }
+                        if !dup { keep.push(k.to_u32()) }
+                    }
+                    push_elems(mut r, x, keep, env)
+                } else {
+                    let hits: u64 = 0
+                    let want: u64 = 0
+                    for k in g.start..g.end {
+                        if !Col.is_ok(b.kids[0], k) { continue }
+                        want += 1
+                        if list_find(a, i, b.kids[0], k, .Member) > 0 { hits += 1 }
+                    }
+                    r.push_b(if name == "list_has_any" { hits > 0 } else { hits == want })
+                }
+            })
+        }
+        "list_concat" => {
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            for i in 0..m {
+                if e.idx == STRICT && vals.find_index({ v => !v.col(c).is_ok(i) }) is .Some(_) {
+                    r.push_null()
+                    continue
+                }
+                for v in vals {
+                    let l = v.col(c)
+                    if !l.is_ok(i) { continue }
+                    let g = elems(l, i)
+                    for k in g.start..g.end { Col.push_from(mut r.kids[0], l.kids[0], k) }
+                }
+                r.end_list()
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "list_zip" => {
+            // As long as the longest list, or as the shortest when the last argument says so.
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            let w = e.ty.kids[0].kids.len()
+            for i in 0..m {
+                let short = false
+                if vals.len() > w {
+                    let q = vals[w].col(c)
+                    short = q.is_ok(i) && q.b[q.at(i)] != 0
+                }
+                let len: u64 = 0
+                for j in 0..w {
+                    let l = vals[j].col(c)
+                    let g = if l.ty.k == .List && l.is_ok(i) { elems(l, i) } else { Span { start: 0, end: 0 } }
+                    let size = g.end - g.start
+                    len = if j == 0 { size } else if short { len.min_with(size) } else { len.max_with(size) }
+                }
+                for k in 0..len {
+                    for j in 0..w {
+                        let l = vals[j].col(c)
+                        let g = if l.ty.k == .List && l.is_ok(i) { elems(l, i) } else { Span { start: 0, end: 0 } }
+                        if g.start + k < g.end { Col.push_from(mut r.kids[0].kids[j], l.kids[0], g.start + k) } else { Col.push_null(mut r.kids[0].kids[j]) }
+                    }
+                    Col.end_struct(mut r.kids[0])
+                }
+                r.end_list()
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "list_select" | "list_where" => {
+            let l = vals[0].col(c)
+            let by = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let g = elems(l, i)
+                let h = elems(by, i)
+                for k in h.start..h.end {
+                    let w = by.kids[0]
+                    if !w.is_ok(k) { fail Err { kind: "Invalid Input", msg: "NULLs are not allowed as list elements in the second input parameter." } }
+                    let at: i64 = if name == "list_select" { i_max(w.i[w.at(k)], 0) - 1 } else if w.b[w.at(k)] != 0 { (k - h.start).to_i64() } else { -2 }
+                    if at == -2 && name == "list_where" { continue }
+                    if at >= 0 && at.to_u64() < g.end - g.start { Col.push_from(mut r.kids[0], l.kids[0], g.start + at.to_u64()) } else { Col.push_null(mut r.kids[0]) }
+                }
+                r.end_list()
+            })?
+        }
+        "list_resize" => {
+            let l = vals[0].col(c)
+            let size = vals[1].col(c)
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            for i in 0..m {
+                if !l.is_ok(i) {
+                    r.push_null()
+                    continue
+                }
+                let n = if size.is_ok(i) { size.i[size.at(i)] } else { 0 }
+                if n < 0 { fail conv_err("Type INT64 with value $n can't be cast because the value is out of range for the destination type UINT64") }
+                if n > 17179869184 { fail Err { kind: "Out of Range", msg: "Cannot resize vector to $n rows: maximum allowed vector size is 128.0 GiB" } }
+                env.fits((r.kids[0].n.to_f64() + n.to_f64()) * 8.0)?
+                let g = elems(l, i)
+                for k in 0..n.to_u64() {
+                    if g.start + k < g.end { Col.push_from(mut r.kids[0], l.kids[0], g.start + k) } else if vals.len() > 2 {
+                        let x = vals[2].col(c)
+                        Col.push_from(mut r.kids[0], x, i)
+                    } else { Col.push_null(mut r.kids[0]) }
+                }
+                r.end_list()
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "list_append" | "list_prepend" => {
+            let l = vals[0].col(c)
+            let x = vals[1].col(c)
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            for i in 0..m {
+                if name == "list_prepend" { Col.push_from(mut r.kids[0], x, i) }
+                if l.is_ok(i) {
+                    let g = elems(l, i)
+                    for k in g.start..g.end { Col.push_from(mut r.kids[0], l.kids[0], k) }
+                }
+                if name == "list_append" { Col.push_from(mut r.kids[0], x, i) }
+                r.end_list()
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "list_distinct" | "list_unique" => {
+            let l = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let keep = distinct_elems(l.kids[0], elems(l, i), env)
+                if name == "list_unique" { r.push_i(keep.len().to_i64()) } else { push_elems(mut r, l, keep, env) }
+            })
+        }
+        "list_sort" | "list_reverse_sort" | "list_reverse" => {
+            let l = vals[0].col(c)
+            // A NULL of no type has no elements at all.
+            let x = if l.kids.len() > 0 { l.kids[0].clone() } else { Col.new(t_null()) }
+            // The order is a constant, or it is refused.
+            let desc = (name == "list_reverse_sort") != option_is(vals, 1, c, "desc")
+            let first = option_is(vals, 2, c, "first")
+            let pick: Vec<u32> = []
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let g = elems(l, i)
+                pick.clear()
+                if name == "list_reverse" {
+                    push_run(g.start.to_u32(), g.end.to_u32(), mut pick)
+                    pick.reverse()
+                } else if g.end - g.start < 64 {
+                    push_run(g.start.to_u32(), g.end.to_u32(), mut pick)
+                    std.slice.sort_by(mut pick, { a, b => cmp_sort(x, a.to_u64(), x, b.to_u64(), desc, first) })
+                } else {
+                    let n = g.end - g.start
+                    let by = Keyed { c: Chunk { n, cols: [x.slice(g.start, g.end).flat()] }, at: [0], sorts: [Sort { e: e_ref(0, x.ty), desc, nulls_first: first }], flag: env.flag }
+                    for k in by.order() { pick.push(g.start.to_u32() + k) }
+                }
+                push_elems(mut r, l, pick, env)
+            })
+        }
+        "flatten" => {
+            let l = vals[0].col(c)
+            // Of a list of nulls nothing is left.
+            if l.ty.k == .List && l.ty.kids[0].k != .List { return .Some(each(env, vals, c, e.ty, { i, mut r => r.end_list() })) }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let g = elems(l, i)
+                let inner = l.kids[0]
+                for k in g.start..g.end {
+                    if !inner.is_ok(k) { continue }
+                    let h = elems(inner, k)
+                    for j in h.start..h.end { Col.push_from(mut r.kids[0], inner.kids[0], j) }
+                }
+                r.end_list()
+            })
+        }
+        "array_to_string" => {
+            let l = vals[0].col(c)
+            let sep = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let g = elems(l, i)
+                let some = false
+                for k in g.start..g.end {
+                    if !Col.is_ok(l.kids[0], k) { continue }
+                    if some { r.b.push_bytes(sep.str_at(i)) }
+                    r.b.push_bytes(Col.str_at(l.kids[0], k))
+                    some = true
+                }
+                // Nothing but nulls makes a null, and no elements an empty text.
+                if some || g.start == g.end { r.end_s() } else { r.push_null() }
+            })
+        }
+        "range" | "generate_series" => {
+            let a = vals[0].col(c)
+            let b = vals[1].col(c)
+            let incl = name == "generate_series"
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let x = a.i[a.at(i)]
+                let y = b.i[b.at(i)]
+                let k = a.ty.k
+                if k == .Int {
+                    let s: i64 = 1
+                    if vals.len() > 2 {
+                        let q = vals[2].col(c)
+                        s = q.i[q.at(i)]
+                    }
+                    env.fits((r.kids[0].n.to_f64() + count_steps(x, y, s, incl).to_f64()) * 8.0)?
+                    if s != 0 {
+                        while (if s > 0 { x < y } else { x > y }) || (incl && x == y) {
+                            Col.push_i(mut r.kids[0], x)
+                            // The last number may be the last there is.
+                            let .Ok(z) = (try std.i64.checked_add(x, s)) else { break }
+                            x = z
+                        }
+                    }
+                } else {
+                    let v = vals[2].col(c).iv(i)
+                    if endless(.Ts, x) || endless(.Ts, y) { fail Err { kind: "Invalid Input", msg: "Interval infinite bounds not supported" } }
+                    let up = iv_us(v) > 0.0
+                    if iv_us(v) == 0.0 { fail Err { kind: "Invalid Input", msg: "interval cannot be 0!" } }
+                    if (v.mo > 0 || v.d > 0 || v.us > 0) && (v.mo < 0 || v.d < 0 || v.us < 0) { fail Err { kind: "Invalid Input", msg: "Interval with mix of negative/positive entries not supported" } }
+                    let zoned = k == .TsTz
+                    // Each step starts from the one before, so months from the 31st drift, as in DuckDB.
+                    env.fits((r.kids[0].n.to_f64() + ((y.to_f64() - x.to_f64()) / iv_us(v)).max(0.0)) * 8.0)?
+                    let t = x
+                    loop {
+                        if !((if up { t < y } else { t > y }) || (incl && t == y)) { break }
+                        Col.push_i(mut r.kids[0], t)
+                        t = if zoned { zoned_add(t, v.mo.to_i64(), v.d.to_i64(), v.us, env.tz)? } else { add_iv(t, v, 1)? }
+                    }
+                }
+                r.end_list()
+            })?
+        }
+        "map" => {
+            if vals.len() == 0 {
+                out = Col.new(e.ty)
+                out.end_list()
+                out.konst = true
+                out.n = c.n
+                return .Some(move out)
+            }
+            let k = vals[0].col(c)
+            let v = vals[1].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let g = elems(k, i)
+                let h = elems(v, i)
+                if g.end - g.start != h.end - h.start { fail Err { kind: "Invalid Input", msg: "The map key list does not align with the map value list." } }
+                for j in 0..g.end - g.start {
+                    Col.push_from(mut r.kids[0].kids[0], k.kids[0], g.start + j)
+                    Col.push_from(mut r.kids[0].kids[1], v.kids[0], h.start + j)
+                    Col.end_struct(mut r.kids[0])
+                }
+                r.end_list()
+            })?
+            sound_maps(mut out, false)?
+        }
+        "map_from_entries" | "map_entries" => {
+            let r = vals[0].col(c).to_owned()
+            if name == "map_from_entries" {
+                for i in 0..r.stored() { if r.is_ok(i) {
+                    let g = elems(r, i)
+                    for j in g.start..g.end { if !r.kids[0].is_ok(j) { fail Err { kind: "Invalid Input", msg: "Map keys can not be NULL." } } }
+                } }
+            }
+            r.ty = e.ty.clone()
+            if name == "map_from_entries" { sound_maps(mut r, false)? }
+            out = r
+        }
+        "map_concat" => {
+            let ms: Vec<Col> = []
+            for v in vals { ms.push(v.col(c).to_owned()) }
+            out = Col.new(e.ty)
+            for i in 0..c.n {
+                // Which map each key comes from and where it is there, and the same of its value. A key stays as it came first and gets its last value.
+                let got: Vec<(u64, u64, u64, u64)> = []
+                let seen: std.Map<u64, u64> = Map.new()
+                let some = false
+                for q in 0..ms.len() {
+                    let m = ms[q]
+                    if !m.is_ok(i) { continue }
+                    some = true
+                    let keys = m.kids[0].kids[0]
+                    let g = elems(m, i)
+                    for j in g.start..g.end {
+                        let h = hash_val(keys, j)
+                        loop {
+                            let at = seen.get(h) ?? got.len()
+                            if at == got.len() {
+                                seen.insert(h, at)
+                                got.push((q, j, q, j))
+                                break
+                            }
+                            let (a, b, _, _) = got[at]
+                            if same_val(ms[a].kids[0].kids[0], b, keys, j) {
+                                got[at] = (a, b, q, j)
+                                break
+                            }
+                            h = mix(h, 1)
+                        }
+                    }
+                }
+                if !some {
+                    out.push_null()
+                    continue
+                }
+                for (a, b, q, j) in got {
+                    Col.push_from(mut out.kids[0].kids[0], ms[a].kids[0].kids[0], b)
+                    Col.push_from(mut out.kids[0].kids[1], ms[q].kids[0].kids[1], j)
+                    Col.end_struct(mut out.kids[0])
+                }
+                out.end_list()
+            }
+        }
+        "map_keys" | "map_values" => {
+            let m = vals[0].col(c)
+            let r = Col { ty: e.ty.clone(), n: m.n, konst: m.konst, ok: m.ok.clone(), off: m.off.clone() }
+            r.kids.push(m.kids[0].kids[if name == "map_keys" { 0u64 } else { 1u64 }].clone())
+            out = r
+        }
+        "map_contains" | "map_extract_value" | "map_extract" => {
+            let m = vals[0].col(c)
+            let x = vals[1].col(c)
+            // Nothing is in an empty map, not even a null.
+            let one: Vec<Val> = [vals[0].clone()]
+            let lone = if name == "map_contains" && (!m.konst || x.konst) { one } else { vals.clone() }
+            if name == "map_contains" && m.konst && !x.konst && m.is_ok(0) && elems(m, 0).start == elems(m, 0).end {
+                let no = Col.new(e.ty)
+                for _ in 0..c.n { no.push_b(false) }
+                return .Some(no)
+            }
+            out = each(env, lone, c, e.ty, { i, mut r =>
+                let g = elems(m, i)
+                if !x.is_ok(i) {
+                    if g.start == g.end { r.push_b(false) } else { r.push_null() }
+                    return
+                }
+                let hit: i64 = -1
+                for k in g.start..g.end { if same_val(m.kids[0].kids[0], k, x, i) {
+                    hit = k.to_i64()
+                    break
+                } }
+                if name == "map_contains" { r.push_b(hit >= 0) } else if name == "map_extract" {
+                    if hit >= 0 { Col.push_from(mut r.kids[0], m.kids[0].kids[1], hit.to_u64()) }
+                    r.end_list()
+                } else if hit < 0 { r.push_null() } else { r.push_from(m.kids[0].kids[1], hit.to_u64()) }
+            })
+        }
+        "uuid" | "uuidv7" => {
+            if name == "uuid" && env.rolled(e, c.n) is .Some(r) { return .Some(move r) }
+            out = Col.new(e.ty)
+            let (h, k) = env.seeds()
+            for i in 0..c.n {
+                let x = mix(mix(h, i), k)
+                // Version 7 starts with the milliseconds since 1970.
+                let a = if name == "uuidv7" { (env.now_us / 1000).to_u64() << 16 | 0x7000 | x & 0xFFF } else { (x & 0xFFFFFFFFFFFF0FFF) | 0x4000 }
+                let b = (mix(mix(k, i), h) & 0x3FFFFFFFFFFFFFFF) | 0x8000000000000000
+                let t: Vec<u8> = []
+                t.push_hex(a, 16, .Lower)
+                t.push_hex(b, 16, .Lower)
+                for j in 0..32u64 {
+                    if j == 8 || j == 12 || j == 16 || j == 20 { out.b.push('-') }
+                    out.b.push(t.byte(j))
+                }
+                out.end_s()
+            }
+        }
+        _ => return .None,
+    }
+    .Some(move out)
+}
+
+/// Whether two elements count as one: intervals of the same length but other parts are two.
+fn same_raw(a: Col, i: u64, b: Col, j: u64) -> bool { if has_iv(a.ty) { cmp_raw(a, i, b, j, false) == .Equal } else { same_val(a, i, b, j) } }
+/// First occurrences, without nulls.
+fn distinct_elems(x: Col, g: Span, env: Env) -> Vec<u32> {
+    let keep: Vec<u32> = []
+    let n = g.end - g.start
+    if n < 32 {
+        for k in g.start..g.end {
+            if !x.is_ok(k) { continue }
+            let dup = false
+            for q in keep { if same_raw(x, q.to_u64(), x, k) { dup = true } }
+            if !dup { keep.push(k.to_u32()) }
+        }
+        return keep
+    }
+    let cap: u64 = 64
+    while cap < n * 2 { cap = cap * 2 }
+    let slots: Vec<u32> = Vec.filled(cap, 0)
+    let last: u64 = 0
+    for k in g.start..g.end {
+        if k % 65536 == 0 && env.quits(mut last) { break }
+        if !x.is_ok(k) { continue }
+        let h = hash_val(x, k) & (cap - 1)
+        let dup = false
+        while slots[h] != 0 {
+            if same_raw(x, keep[slots[h].to_u64() - 1].to_u64(), x, k) {
+                dup = true
+                break
+            }
+            h = (h + 1) & (cap - 1)
+        }
+        if !dup {
+            keep.push(k.to_u32())
+            slots[h] = keep.len().to_u32()
+        }
+    }
+    keep
+}
+
+/// ORDER BY's comparison: nulls go where asked whatever the direction.
+@inline
+pub fn cmp_sort(a: Col, i: u64, b: Col, j: u64, desc: bool, nulls_first: bool) -> Ordering {
+    let x = a.is_ok(i)
+    let y = b.is_ok(j)
+    if x && y { return if desc { cmp_val(b, j, a, i) } else { cmp_val(a, i, b, j) } }
+    if x == y { return .Equal }
+    if x == nulls_first { .Greater } else { .Less }
+}
+
+// ---------------------------------------------------------------- JSON functions
+
+fn json_steps(k: Col, i: u64) -> Vec<Step> fails { Err } {
+    if k.ty.phys() == .I {
+        let one: Vec<Step> = []
+        one.push(Step.At(i_max(k.i[k.at(i)], 0 - FAR_PLACE)))
+        return one
+    }
+    json_path(k.str_at(i))?
+}
+fn not_constant() -> Err { bad_input("JSON path cannot contain wildcards if the path is not a constant parameter") }
+
+/// The paths of one row: a single one, or those of a list.
+fn json_ways(k: Col, i: u64) -> Vec<Vec<Step>> fails { Err } {
+    let out: Vec<Vec<Step>> = []
+    if k.ty.k == .List { for p in elems(k, i).start..elems(k, i).end { out.push(json_steps(k.kids[0], p)?) } } else { out.push(json_steps(k, i)?) }
+    out
+}
+/// Looks at JSON through the path or the paths beside it, or as a whole, and has `put` say what is there. With `many`, that is for each value a path with wildcards leads to.
+/// Text is checked on the way.
+fn at_paths(e: Expr, vals: Vec<Val>, c: Chunk, env: Env, many: bool, put: |mut Col, [u8], Option<u64>| -> ()) -> Col fails { Err } {
+    let x = vals[0].col(c)
+    let known = x.ty.k != .Str
+    let whole = vals.len() < 2
+    let k = vals[vals.len() - 1].col(c)
+    let listed = !whole && k.ty.k == .List
+    // Paths that are the same in all rows are read once.
+    let same = whole || k.konst && k.is_ok(0)
+    let fixed: Vec<Vec<Step>> = if whole { [[]] } else if same { json_ways(k, 0)? } else { [] }
+    each(env, vals, c, e.ty, { i, mut r =>
+        let s = x.str_at(i)
+        let seen = known
+        // A broken text comes before a broken path.
+        if !known && (many || !same || fixed.len() == 0) {
+            if !json_valid(s) { fail not_json(s) }
+            seen = true
+        }
+        let own: Vec<Vec<Step>> = if same { [] } else { json_ways(k, i)? }
+        let ways: [Vec<Step>] = if same { fixed } else { own }
+        if many { for w in ways { for at in json_hits(s, w) { put(mut r.kids[0], s, .Some(at)) } } } else { for w in ways {
+            let at = json_find(s, w, seen)?
+            if has_all(w) { fail not_constant() }
+            if listed { put(mut r.kids[0], s, at) } else { put(mut r, s, at) }
+            seen = true
+        } }
+        if many || listed { r.end_list() }
+    })?
+}
+fn push_found(mut r: Col, s: [u8], from: u64, text: bool) {
+    let at = from
+    if text { if json_as_text(s, at, mut r.b) { r.end_s() } else { r.push_null() } } else {
+        json_copy(s, mut at, mut r.b)
+        r.end_s()
+    }
+}
+
+fn call_json(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Option<Col> fails { Err } {
+    let name = e.name
+    let out: Col = Col.new(t_null())
+    match name {
+        "json_extract" | "json_extract_string" => {
+            let text = name == "json_extract_string"
+            out = at_paths(e, vals, c, env, e.ty.k == .List && vals[1].col(c).ty.k != .List, { mut r, s, at => if at is .Some(p) { push_found(mut r, s, p, text) } else { r.push_null() } })?
+        }
+        "to_json" => {
+            let x = vals[0].col(c)
+            let r = Col.new(e.ty)
+            let last: u64 = 0
+            let cut = false
+            for i in 0..x.stored() {
+                if i % 64 == 63 && env.quits(mut last) { cut = true }
+                if !cut && x.is_ok(i) {
+                    push_json(mut r.b, x, i, env)
+                    r.end_s()
+                } else { r.push_null() }
+            }
+            out = r.like(x)
+        }
+        "json_object" | "json_array" => {
+            let (m, konst) = span(vals, c)
+            let r = Col.new(e.ty)
+            let obj = name == "json_object"
+            let last: u64 = 0
+            for i in 0..(if vals.len() == 0 { c.n } else { m }) {
+                if i % 64 == 63 { env.hear(mut last)? }
+                r.b.push(if obj { '{' } else { '[' })
+                for k in 0..vals.len() {
+                    if k > 0 { r.b.push(if obj && k % 2 == 1 { ':' } else { ',' }) }
+                    let x = vals[k].col(c)
+                    if obj && k % 2 == 0 {
+                        if !x.is_ok(i) { fail Err { kind: "Invalid Input", msg: "JSON key cannot be NULL" } }
+                        if x.ty.k == .Str { json_quote(mut r.b, x.str_at(i)) } else {
+                            let t: Vec<u8> = []
+                            push_val(mut t, x, i, env)
+                            json_quote(mut r.b, t)
+                        }
+                    } else { push_json(mut r.b, x, i, env) }
+                }
+                r.b.push(if obj { '}' } else { ']' })
+                r.end_s()
+            }
+            if konst {
+                r.konst = true
+                r.n = c.n
+            }
+            out = r
+        }
+        "json_transform" | "json_transform_strict" => {
+            let x = vals[0].col(c)
+            if x.ty.k == .Str { check_json(x)? }
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                if name == "json_transform_strict" { json_strict(x.str_at(i), 0, e.ty, false, env)? }
+                json_push_as(mut r, x.str_at(i), 0, name == "json_transform", env)
+            })?
+        }
+        "json_valid" => {
+            let x = vals[0].col(c)
+            out = each(env, vals, c, e.ty, { i, mut r => r.push_b(json_valid(x.str_at(i))) })
+        }
+        "json" => {
+            let x = vals[0].col(c)
+            check_json(x)?
+            out = each(env, vals, c, e.ty, { i, mut r =>
+                let at: u64 = 0
+                json_copy(x.str_at(i), mut at, mut r.b)
+                r.end_s()
+            })
+        }
+        _ => return .None,
+    }
+    .Some(move out)
+}
+fn check_json(x: Col) fails { Err } {
+    if x.ty.phys() != .S { fail Err { kind: "Binder", msg: "JSON functions need text" } }
+    for i in 0..x.stored() { if x.is_ok(i) && !json_valid(x.str_at(i)) { fail not_json(x.str_at(i)) } }
+}
+
+/// How many numbers from `x` in steps of `s` come before `y`, or up to it when `incl`.
+fn count_steps(x: i64, y: i64, s: i64, incl: bool) -> u64 {
+    if s == 0 || (if s > 0 { x > y } else { x < y }) { return 0 }
+    let gap = I128.of(y).sub(I128.of(x)).abs()
+    let by = I128.of(s).abs()
+    let (q, r) = gap.divrem(by)
+    q.lo.saturating_add(if incl || !r.is_zero() { 1 } else { 0 })
+}
+
+/// The elements from `a` to `b` of a list of `n`, counted from one or, below zero, from the end: the first one's index and the index after the last.
+fn slice_of(n: i64, a: i64, b: i64) -> (i64, i64) {
+    let from = if a < 0 { n.saturating_add(a) } else { a - 1 }
+    let to = if b < 0 { n.saturating_add(b) + 1 } else { b }
+    (i_max(from, 0), i_min(to, n))
+}

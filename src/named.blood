@@ -1,0 +1,157 @@
+namespace monodons
+
+// What a connection keeps by name: variables and prepared statements.
+
+/// `text` is parsed anew each time, with the values given to EXECUTE in it.
+pub struct Prepared { name: str, text: str }
+
+/// `SET VARIABLE x = 5`, after the word VARIABLE.
+fn parse_variable(mut s: Parser) -> Stmt fails { Err } {
+    let name = s.ident()?
+    if !s.op("=") { s.want_kw("to")? }
+    let e = parse_expr(mut s)?
+    // A bare word is a text, as in other settings.
+    if e.k == .Col && e.path.len() == 1 { e = e_str(e.path[0]) }
+    if s.is_op(",") { fail parse_err("SET can only contain a single value") }
+    .Let { name, e }
+}
+/// `PREPARE p AS SELECT ?`, `EXECUTE p(1)` and `DEALLOCATE p`, or nothing if none of them starts here.
+fn parse_prepared(mut s: Parser) -> Option<Stmt> fails { Err } {
+    if s.kw("prepare") {
+        let name = s.ident()?
+        if s.is_op("(") { fail unsupported("PREPARE with the types of its parameters") }
+        s.want_kw("as")?
+        let at = s.p
+        // Whatever values the statement around it has are not for this one.
+        let args = std.mem.take(mut s.args)
+        let st = parse_stmt(mut s)?
+        s.args = move args
+        match st {
+            .Select { .. } | .Copy { .. } | .Load { .. } | .Explain { .. } | .Explained { .. } | .Call { .. } => {}
+            .Change { .. } => {}
+            _ => fail parse_err("${stmt_kind(st)}_STATEMENT is not a preparable statement"),
+        }
+        return .Some(.Prepare { name, text: s.text(at, s.p) })
+    }
+    if s.kw("execute") {
+        let name = s.ident()?
+        let args: Vec<Expr> = []
+        if s.op("(") { args = parse_args(mut s, "execute")? }
+        for a in args { if has_sub(a) || reads_column(a) { fail bad_input("Only scalar parameters, named parameters or NULL supported for EXECUTE") } }
+        return .Some(.Execute { name, args })
+    }
+    if s.kw("deallocate") {
+        let _ = s.kw("prepare")
+        return .Some(.Deallocate { name: s.ident()? })
+    }
+    .None
+}
+
+/// The value of an expression without columns, which may hold subqueries.
+fn Conn.value(mut c: Conn, e: Expr, set: Settings, words: Vec<str>) -> Expr needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let sel = Select {}
+    sel.items.push(e.clone())
+    let cx = c.cx(words, set)
+    let p = bind_query(mut cx, wrap_select(move sel))?
+    let a = c.open(mut cx, move p)?
+    let ty = a.types[0].clone()
+    for x in c.rest(mut a)? { if x.n > 0 {
+        if x.n > 1 { fail bad_input("PhysicalSetVariable can only handle a single value") }
+        let v = Col.new(ty)
+        v.push_from(eval_col(e_ref(0, ty), x, a.env)?, 0)
+        return e_const(move v)
+    } }
+    typed_null(ty)
+}
+fn Conn.let_variable(mut c: Conn, name: str, e: Expr, set: Settings, words: Vec<str>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let v = c.value(e, set, words)?
+    if is_int_literal(e) { v.literal = true }
+    c.vars.retain({ x => !eq_ci(x.0, name) })
+    c.vars.push((name.clone(), move v))
+    done("Success")
+}
+fn Conn.prepare(mut c: Conn, name: str, text: str, set: Settings) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    // Its mistakes are for whoever writes it, unless they hang on values it does not have yet.
+    let args: Vec<(str, Expr)> = []
+    for n in wanted(text)? { args.push((n.clone(), e_null())) }
+    let s = parser(text, args)?
+    // The text is a part of the statement, so places in it are not places in that.
+    s.kept = true
+    let st = parse_stmt(mut s)?
+    let cx = c.cx(words_of(text)?, set)
+    // DuckDB lets PREPARE name a sequence of a read-only database and refuses it when EXECUTE runs it.
+    cx.defer_write = true
+    let bad = try { match st {
+        .Select { q } if !q.asks => { let _ = bind_query(mut cx, q)? }
+        .Change { c: ch } => check_change(cx, ch, args)?,
+        _ => {}
+    } }
+    if bad is .Err(e) { if args.len() == 0 || e.kind == "Catalog" || e.msg.starts_with("Referenced ") || e.msg.contains("a generated column") || e.msg.contains(" does not have a column ") || e.msg.contains(" values were supplied") { fail e.clone() } }
+    c.prepared.retain({ x => !eq_ci(x.name, name) })
+    c.prepared.push(Prepared { name: name.clone(), text: text.clone() })
+    done("Success")
+}
+/// Whether a change names a table and columns that are there.
+fn check_change(cx0: Cx, ch: Change, args: Vec<(str, Expr)>) needs { Store } fails { Err } {
+    let cx = cx0.clone()
+    let t = target(cx, ch.table, change_kind(ch))?
+    if ch.merge { return }
+    for n in ch.cols { if t.col(n) is .None { fail no_target(t, n) } }
+    cx.with = ch.ctes.clone()
+    if ch.act == .Insert {
+        if ch.body.len() == 0 || ch.by_name { return }
+        let q = cx.within(ch.body[0])
+        let n = bind_query(mut cx, q)?.fields.len()
+        let want = if ch.cols.len() > 0 { ch.cols.len() } else { t.cols.len() }
+        if n != want { fail bind_err("table \"${t.name}\" has $want columns but $n values were supplied") }
+        return
+    }
+    let reads: Vec<str> = []
+    for (n, e) in ch.sets {
+        if t.col(n) is .None { fail no_update(t, n) }
+        if e != "" { reads.push("($e)") }
+    }
+    let sql = "SELECT ${std.text.join(reads, ", ")}${if reads.len() > 0 { "" } else { "1" }} FROM ${cx.aimed(t, ch)}${if ch.from == "" { "" } else { ", ${ch.from}" }}${if ch.wher == "" { "" } else { " WHERE (${ch.wher})" }}"
+    let q = cx.within(parse_text(sql, args)?)
+    let _ = bind_query(mut cx, q)?
+}
+/// The parameters of a statement; `?` are numbered as they come.
+fn wanted(text: str) -> Vec<str> fails { Err } {
+    let wants: Vec<str> = []
+    for t in lex(text)? { if t.k == .Param {
+        let n = t.text.clone()
+        if wants.find_index({ x => eq_ci(x, n) }) is .None { wants.push(move n) }
+    } }
+    wants
+}
+fn has_sub(e: Expr) -> bool { e.x.find_index({ x => x.sub.len() > 0 }) is .Some(_) || e.kids.find_index({ k => has_sub(k) }) is .Some(_) }
+fn Conn.execute(mut c: Conn, name: str, args: Vec<Expr>, set: Settings, words: Vec<str>) -> Answer needs { Store, Mem, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { Err } {
+    let .Some(at) = c.prepared.find_index({ x => eq_ci(x.name, name) }) else { fail bind_err("Prepared statement \"$name\" does not exist") }
+    let text = c.prepared[at].text.clone()
+    let given: Vec<(str, Expr)> = []
+    for i in 0..args.len() {
+        let named = args[i].k == .Named
+        let e = if named { args[i].kids[0].clone() } else { args[i].clone() }
+        if has_sub(e) { fail Err { kind: "Invalid Input", msg: "Only scalar parameters, named parameters or NULL supported for EXECUTE" } }
+        let v = c.value(e, set, words)?
+        // Here it does take that type, as in the text of a query.
+        if is_int_literal(e) { v.literal = true }
+        given.push((if named { args[i].name.clone() } else { "${i + 1}" }, move v))
+    }
+    let wants = wanted(text)?
+    let extra: Vec<str> = []
+    for (n, _) in given { if wants.find_index({ x => eq_ci(x, n) }) is .None { extra.push(n.clone()) } }
+    if extra.len() > 0 { fail Err { kind: "Invalid Input", msg: "Parameter argument/count mismatch, identifiers of the excess parameters: ${std.text.join(extra, ", ")}" } }
+    c.check_parameters(wants, given)?
+    let s = parser(text, given)?
+    // Its places are not places of the statement that runs it.
+    s.kept = true
+    let st = parse_stmt(mut s)?
+    c.step(st, given, set, words_of(text)?)?
+}
+/// Even an unused parameter needs a value. Earlier statements may have set a variable of that name.
+fn Conn.check_parameters(c: Conn, wants: Vec<str>, given: Vec<(str, Expr)>) fails { Err } {
+    let missing: Vec<str> = []
+    for n in wants { if given.find_index({ x => eq_ci(x.0, n) }) is .None && c.vars.find_index({ x => eq_ci(x.0, n) }) is .None { missing.push(n.clone()) } }
+    if missing.len() > 0 { fail Err { kind: "Invalid Input", msg: "Values were not provided for the following parameters: ${std.text.join(missing, ", ")}" } }
+}

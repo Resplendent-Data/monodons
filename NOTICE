@@ -1,0 +1,20 @@
+Monodons
+Copyright 2026 The Monodons Authors
+
+Monodons is distributed under the Apache License, Version 2.0 (LICENSE).
+The following components retain their original notices and terms:
+
+* Blood runtime and standard packages, including brotli, regex and time:
+  Copyright (c) 2026 Anomaly. See licenses/blood/ for the MIT license,
+  Unicode license and the upstream distribution's third-party notices.
+  The Parquet reader includes code adapted from Blood's pkg/parquet
+  v0.0.20 (src/parquet/LICENSE).
+* DuckDB 2.0.1: function, type and setting catalog data, definitions of
+  built-in views and macros, error messages, and code adapted from DuckDB,
+  including its type-combination rules, histogram binning and hash function.
+  Copyright 2018-2026 Stichting DuckDB Foundation.
+  See licenses/duckdb.txt for the MIT terms.
+* Unicode Character Database: the tables in src/accents.blood and
+  src/marks.blood are derived from Unicode data files.
+  Copyright (c) 1991-2026 Unicode, Inc.
+  See licenses/blood/UNICODE-LICENSE.txt for the Unicode License V3.

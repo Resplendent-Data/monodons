@@ -1,0 +1,684 @@
+namespace monodons
+
+// Reading dates, times and intervals from text.
+
+fn skip_space(s: [u8], mut at: u64) { while at < s.len && space(s[at]) { at += 1 } }
+
+/// One or two digits, or `-1`.
+fn pair(s: [u8], mut at: u64) -> i64 { digits(s, mut at, 2) }
+/// The number of the two digits at `at`, or more than 99 when they are none.
+@inline(always) @overflow(wrap)
+fn two(s: [u8], at: u64) -> i64 {
+    let (a, b) = (s[at] - '0', s[at + 1] - '0')
+    if a > 9 || b > 9 { 100000 } else { a.to_i64() * 10 + b.to_i64() }
+}
+
+/// `YYYY-MM-DD` with any of four separators, and `(BC)` after it.
+fn scan_date(s: [u8], mut at: u64) -> Option<i64> {
+    // Nearly all are written this way, with nothing or a time after it.
+    if at + 10 <= s.len && s[at + 4] == '-' && s[at + 7] == '-' && (at + 10 == s.len || at + 11 < s.len && dig(s[at + 11]) && !dig(s[at + 10])) {
+        let (y, m, d) = (two(s, at) * 100 + two(s, at + 2), two(s, at + 5), two(s, at + 8))
+        if y < 10000 && valid_date(y, m, d) {
+            at += 10
+            return .Some(days_of(y, m, d))
+        }
+    }
+    let neg = at < s.len && s[at] == '-'
+    if neg { at += 1 }
+    let y = digits(s, mut at, 9)
+    if y < 0 || at >= s.len { return .None }
+    let sep = s[at]
+    if sep != '-' && sep != '/' && sep != ' ' && sep != '\\' { return .None }
+    at += 1
+    let m = pair(s, mut at)
+    if m < 0 || at >= s.len || s[at] != sep { return .None }
+    at += 1
+    let d = pair(s, mut at)
+    if d < 0 || (at < s.len && dig(s[at])) { return .None }
+    if at + 5 <= s.len && space(s[at]) && std.bytes.eq_ignore_ascii_case(s, at + 1, at + 5, "(BC)") {
+        if neg || y == 0 { return .None }
+        y = 1 - y
+        at += 5
+    }
+    if neg { y = 0 - y }
+    if !valid_date(y, m, d) { return .None }
+    .Some(days_of(y, m, d))
+}
+
+/// Whether this has the form of a date, or of a date and a time, and only names one there is not.
+pub fn past_range(s: [u8]) -> bool {
+    let at: u64 = 0
+    skip_space(s, mut at)
+    if at < s.len && s[at] == '-' { at += 1 }
+    let y = digits(s, mut at, 9)
+    if y < 0 || at >= s.len { return false }
+    let sep = s[at]
+    if sep != '-' && sep != '/' && sep != ' ' && sep != '\\' { return false }
+    at += 1
+    let m = pair(s, mut at)
+    if m < 0 || at >= s.len || s[at] != sep { return false }
+    at += 1
+    let d = pair(s, mut at)
+    if d < 0 || (at < s.len && dig(s[at])) { return false }
+    if !valid_date(y, m, d) || days_of(y, m, d) > LAST_DAY || std.bytes.find(s, at, s.len, "(BC)") < s.len && days_of(1 - y, m, d) <= 0 - LAST_DAY { return true }
+    if at >= s.len || (!space(s[at]) && s[at] != 'T') { return false }
+    at += 1
+    let .Some(t) = scan_time(s, mut at) else { return false }
+    t.us > DAY_US
+}
+
+/// A time of day, or a length of time that may pass 24 hours.
+@derive(Copy)
+struct Clock {
+    us: i64
+    /// Nanoseconds past the microseconds.
+    ns: i64
+    /// Whether it went as far as the seconds.
+    full: bool
+}
+/// `HH:MM:SS.fff`, whose minutes and seconds may be missing.
+fn scan_time(s: [u8], mut at: u64) -> Option<Clock> {
+    skip_space(s, mut at)
+    let h: i64 = 0
+    let from = at
+    while at < s.len && dig(s[at]) {
+        h = h * 10 + (s[at] - '0').to_i64()
+        // The hours of the longest interval: one more does not fit.
+        if h > 2_562_047_788 { return .None }
+        at += 1
+    }
+    if at == from || at >= s.len || s[at] != ':' { return .None }
+    at += 1
+    let r = Clock { us: h * HOUR_US, ns: 0, full: false }
+    if at >= s.len || !dig(s[at]) { return .Some(r) }
+    let m = pair(s, mut at)
+    if m > 59 { return .None }
+    // The last hour of the longest interval is not a whole one.
+    if m * MIN_US > std.i64.MAX - r.us { return .None }
+    r.us += m * MIN_US
+    if at >= s.len || s[at] != ':' { return .Some(r) }
+    at += 1
+    if at >= s.len || !dig(s[at]) { return .Some(r) }
+    let sec = pair(s, mut at)
+    if sec > 59 { return .None }
+    if sec * SEC_US > std.i64.MAX - r.us { return .None }
+    r.us += sec * SEC_US
+    r.full = true
+    if at < s.len && s[at] == '.' {
+        at += 1
+        let scale: i64 = 100_000_000
+        let part: i64 = 0
+        while at < s.len && dig(s[at]) {
+            part += (s[at] - '0').to_i64() * scale
+            scale = scale / 10
+            at += 1
+        }
+        let .Ok(us) = (try std.i64.checked_add(r.us, part / 1000)) else { return .None }
+        r.us = us
+        r.ns = part % 1000
+    }
+    .Some(r)
+}
+
+/// `+HH`, `+HHMM`, `+HH:MM` or `+HH:MM:SS` in seconds.
+fn scan_offset(s: [u8], mut at: u64) -> Option<i64> {
+    if at >= s.len || (s[at] != '+' && s[at] != '-') { return .None }
+    let neg = s[at] == '-'
+    let k = at + 1
+    let v: i64 = 0
+    let each: i64 = 3600
+    let colon = false
+    loop {
+        if k + 2 > s.len || !dig(s[k]) || !dig(s[k + 1]) { return .None }
+        v += ((s[k] - '0').to_i64() * 10 + (s[k + 1] - '0').to_i64()) * each
+        k += 2
+        each = each / 60
+        if each == 0 || k >= s.len { break }
+        if s[k] == ':' && (colon || each == 60) {
+            colon = true
+            k += 1
+        } else if colon || each != 60 || k + 2 > s.len || !dig(s[k]) { break }
+    }
+    at = k
+    .Some(if neg { 0 - v } else { v })
+}
+/// What the name of a time zone is made of.
+fn zone_byte(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || dig(c) || c == '/' || c == '_' || c == '+' || c == '-' || c == ':' }
+
+/// A date and time as it was written. The zone is `s[from..to]`, or an offset when `off` is set.
+@derive(Copy)
+struct Stamp { days: i64, us: i64, ns: i64, off: Option<i64>, from: u64, to: u64 }
+/// With `far` also days no timestamp reaches.
+fn scan_stamp(s: [u8], far: bool = false) -> Option<Stamp> {
+    let at: u64 = 0
+    skip_space(s, mut at)
+    let .Some(days) = scan_date(s, mut at) else { return .None }
+    if !far && (days > LAST_DAY || days < -1 - LAST_DAY) { return .None }
+    let r = Stamp { days, us: 0, ns: 0, off: .None, from: 0, to: 0 }
+    if at >= s.len { return .Some(r) }
+    if !space(s[at]) && s[at] != 'T' { return .None }
+    at += 1
+    let .Some(t) = scan_time(s, mut at) else { return .None }
+    if t.us > DAY_US { return .None }
+    r.us = t.us
+    r.ns = t.ns
+    if at >= s.len { return .Some(r) }
+    if s[at] == 'Z' {
+        at += 1
+        r.off = .Some(0)
+    } else if s[at] == ' ' {
+        at += 1
+        r.from = at
+        while at < s.len && zone_byte(s[at]) { at += 1 }
+        r.to = at
+    } else {
+        let .Some(o) = scan_offset(s, mut at) else { return .None }
+        r.off = .Some(o)
+    }
+    skip_space(s, mut at)
+    if at == s.len { .Some(r) } else { .None }
+}
+
+/// The words that stand for a day: `epoch` and the infinities.
+fn special_day(s: [u8]) -> Option<i64> {
+    if s.len > 0 && dig(s[0]) { return .None }
+    let t = std.bytes.trim_ascii(s)
+    if t.len < 3 || t.len > 9 || (t[0] != '-' && (t[0] | 32) != 'e' && (t[0] | 32) != 'i') { return .None }
+    // The short form stands at the end of the text.
+    if t[t.len - 1] | 32 == 'f' && space(s[s.len - 1]) { return .None }
+    match low(std.text.from_utf8_lossy(t)) {
+        "epoch" | "-epoch" => .Some(0),
+        "infinity" | "inf" => .Some(INF_DAY),
+        "-infinity" | "-inf" => .Some(0 - INF_DAY),
+        _ => .None,
+    }
+}
+fn special_us(s: [u8]) -> Option<i64> { special_day(s).map({ move d => if d == 0 { 0 } else if d > 0 { INF_US } else { 0 - INF_US } }) }
+
+/// An instant or a local time: microseconds, and the nanoseconds past them.
+@derive(Copy)
+struct Moment { us: i64, ns: i64 = 0 }
+/// Text to TIMESTAMP (`tz` unset: a zone after it is read past) or TIMESTAMPTZ (instant). Fails only when the zone is one that was not loaded.
+fn parse_ts(s: [u8], tz: bool, env: Env) -> Option<Moment> fails { Err } {
+    if special_us(s) is .Some(us) { return .Some(Moment { us }) }
+    let .Some(r) = scan_stamp(s) else { return .None }
+    let .Some(us) = day_and(r.days, r.us) else { return .None }
+    if us == INF_US || us == 0 - INF_US { return .None }
+    if tz {
+        if r.off is .Some(off) {
+            let .Some(there) = less_secs(us, off) else { return .None }
+            us = there
+        } else if r.from == r.to { us = try { from_local(us, env.tz)? } catch { _ => return .None } } else {
+            let .Some(there) = env.at_zone(us, std.text.from_utf8_lossy(s[r.from..r.to]))? else { return .None }
+            us = there
+        }
+    }
+    .Some(Moment { us, ns: r.ns })
+}
+/// `us` without `secs` seconds, or nothing where no timestamp reaches.
+fn less_secs(us: i64, secs: i64) -> Option<i64> {
+    let .Ok(v) = (try std.i64.checked_sub(us, secs * SEC_US)) else { return .None }
+    if v == INF_US || v == 0 - INF_US { .None } else { .Some(v) }
+}
+/// The instant when clocks in a zone show `us`, or nothing where there is no such zone.
+fn Env.at_zone(env: Env, us: i64, name: str) -> Option<i64> fails { Err } {
+    if eq_ci(name, "UTC") || eq_ci(name, "GMT") { return .Some(us) }
+    if fixed_zone(name) is .Some(z) { return less_secs(us, z.1.to_i64()) }
+    if env.nameless { return .None }
+    match (try env.zone(name)) {
+        .Ok(z) => try { .Some(from_local(us, z.1)?) } catch { _ => .None },
+        .Err(e) => if e.kind == MORE_ZONES { fail e.clone() } else { .None },
+    }
+}
+
+fn parse_date(s: [u8]) -> Option<i64> {
+    if special_day(s) is .Some(d) { return .Some(d) }
+    let at: u64 = 0
+    skip_space(s, mut at)
+    if scan_date(s, mut at) is .Some(d) {
+        skip_space(s, mut at)
+        if at == s.len { return if d < INF_DAY && d > 0 - INF_DAY { .Some(d) } else { .None } }
+    }
+    // A full timestamp is a date with its time dropped.
+    let .Some(r) = scan_stamp(s, true) else { return .None }
+    if r.days < INF_DAY && r.days > 0 - INF_DAY { .Some(r.days) } else { .None }
+}
+/// Text to TIME WITH TIME ZONE. Without an offset it is one of the session's clock as it is now.
+fn parse_timetz(s: [u8], env: Env) -> Option<i64> {
+    let off: Option<i64> = .None
+    let .Some(t) = read_time(s, false, mut off) else { return .None }
+    if off is .None { if scan_stamp(s) is .Some(r) {
+        // Behind a date an offset takes the time to UTC and is gone then, as in DuckDB, and the only zone with a name is UTC.
+        if r.from != r.to && !eq_ci(std.text.from_utf8_lossy(s[r.from..r.to]), "UTC") { return .None }
+        return .Some(zoned_time(mod_floor(t.us - (r.off ?? 0) * SEC_US, DAY_US), env.off_now()))
+    } }
+    .Some(zoned_time(t.us, off ?? env.off_now()))
+}
+fn parse_time(s: [u8], fine: bool = false) -> Option<Moment> {
+    let off: Option<i64> = .None
+    read_time(s, fine, mut off)
+}
+/// Unless `fine`, nanoseconds past 24:00:00 count for nothing.
+fn read_time(s: [u8], fine: bool, mut off: Option<i64>) -> Option<Moment> {
+    let at: u64 = 0
+    if scan_time(s, mut at) is .Some(t) {
+        if t.us <= DAY_US && (t.us < DAY_US || t.ns == 0 || !fine) {
+            let r = Moment { us: t.us, ns: t.ns }
+            if at == s.len { return .Some(r) }
+            if t.full {
+                skip_space(s, mut at)
+                if at < s.len && s[at] == 'Z' {
+                    at += 1
+                    off = .Some(0)
+                } else if scan_offset(s, mut at) is .Some(x) {
+                    if x > FAR_OFF || x < 0 - FAR_OFF { return .None }
+                    off = .Some(x)
+                }
+                skip_space(s, mut at)
+                if at == s.len { return .Some(r) }
+            }
+        }
+        return .None
+    }
+    if special_day(s) is .Some(d) { return if d == 0 { .Some(Moment { us: 0 }) } else { .None } }
+    scan_stamp(s).map({ move r => Moment { us: r.us % DAY_US, ns: r.ns } })
+}
+
+/// The part of a unit a fraction adds: half a day is twelve hours, half a month fifteen days.
+fn iv_fraction(unit: U, f: f64) -> Iv {
+    // Units longer than a month round to whole months.
+    let months: f64 = match unit {
+        .Year => 12.0,
+        .Decade => 120.0,
+        .Century => 1200.0,
+        .Millennium => 12000.0,
+        _ => 0.0,
+    }
+    if months > 0.0 { return Iv { mo: (f * months).round().to_i32(), d: 0, us: 0 } }
+    match unit {
+        .Quarter => {
+            let mo = (f * 3.0).trunc()
+            Iv { mo: mo.to_i32(), d: ((f * 3.0 - mo) * 30.0).round().to_i32(), us: 0 }
+        }
+        .Month | .Week => {
+            let x = f * (if unit == .Month { 30.0 } else { 7.0 })
+            Iv { mo: 0, d: x.trunc().to_i32(), us: ((x - x.trunc()) * DAY_US.to_f64()).round().to_i64() }
+        }
+        .Micro => Iv { mo: 0, d: 0, us: 0 },
+        _ => {
+            let one = match unit {
+                .Day => DAY_US,
+                .Hour => HOUR_US,
+                .Minute => MIN_US,
+                .Second => SEC_US,
+                _ => 1000,
+            }
+            Iv { mo: 0, d: 0, us: (f * one.to_f64()).round().to_i64() }
+        }
+    }
+}
+fn parse_iv(s: [u8]) -> Option<Iv> {
+    let r = Iv { mo: 0, d: 0, us: 0 }
+    let at: u64 = 0
+    let any = false
+    if s.len > 0 && s[0] == '@' { at = 1 }
+    loop {
+        while at < s.len && (s[at] == ' ' || s[at] == '\t' || s[at] == '\n') { at += 1 }
+        if at >= s.len { break }
+        if s.len - at >= 3 && std.bytes.eq_ignore_ascii_case(s, at, at + 3, "ago") {
+            at += 3
+            skip_space(s, mut at)
+            if at < s.len || !any { return .None }
+            return (try add_ivs(Iv { mo: 0, d: 0, us: 0 }, r, -1)).ok()
+        }
+        let neg = s[at] == '-'
+        if neg { at += 1 }
+        let start = at
+        let n = digits(s, mut at, 19)
+        if n < 0 || (at < s.len && dig(s[at])) { return .None }
+        if at < s.len && s[at] == ':' {
+            // A time ends the interval, whatever follows its seconds.
+            at = start
+            let .Some(t) = scan_time(s, mut at) else { return .None }
+            if !t.full && at < s.len { return .None }
+            return (try add_ivs(r, Iv { mo: 0, d: 0, us: t.us }, if neg { -1 } else { 1 })).ok()
+        }
+        let f: f64 = 0.0
+        if at < s.len && s[at] == '.' {
+            at += 1
+            let dot = at - 1
+            while at < s.len && dig(s[at]) { at += 1 }
+            if at > dot + 1 { f = parse_double(s[dot..at]) ?? 0.0 }
+        }
+        while at < s.len && (s[at] == ' ' || s[at] == '\t' || s[at] == '\n') { at += 1 }
+        let from = at
+        while at < s.len && ((s[at] >= 'a' && s[at] <= 'z') || (s[at] >= 'A' && s[at] <= 'Z')) { at += 1 }
+        // A number alone counts seconds.
+        if from == s.len && any { return .None }
+        let .Some(unit) = u_named(if from == s.len { "second" } else { std.text.from_utf8_lossy(s[from..at]) }) else { return .None }
+        let .Some(w) = (try iv_of(unit, if neg { 0 - n } else { n })).ok() ?? .None else { return .None }
+        let .Ok(whole) = (try add_ivs(r, w, 1)) else { return .None }
+        let .Ok(sum) = (try add_ivs(whole, iv_fraction(unit, if neg { 0.0 - f } else { f }), 1)) else { return .None }
+        r = sum
+        any = true
+    }
+    if any { .Some(r) } else { .None }
+}
+
+// ---------------------------------------------------------------- strptime
+
+/// A `strptime` format: words to match, each with the field read after it, or 0 after the last.
+/// With `here`, times are those of the session's zone: another format in the list names zones, this one does not.
+/// `here` says that times are those of the session's zone, and `mind` that a zone may be named: in files such a name is passed over.
+/// `plain` ones have nothing but numbers that most dates and times are made of, each once.
+struct Form { text: str, words: Vec<Vec<u8>> = [], fields: Vec<u8> = [], here: bool = false, mind: bool = false, plain: bool = false }
+const FIELDS: str = "aAbBcdfgGhHIjmMnpSTuUVwWxXyYzZ%"
+/// Fields that may drop their leading zero.
+const SHORT_FIELDS: str = "dmyHIMSj"
+
+/// The field a `%` at `i` starts, moving `i` past it. Fails on one that does not exist.
+fn read_field(fmt: [u8], mut i: u64) -> u8 fails { Err } {
+    let from = i
+    i += 1
+    let short = i < fmt.len && fmt[i] == '-'
+    if short { i += 1 }
+    let whole = std.text.from_utf8_lossy(fmt)
+    if i >= fmt.len && !short { fail Err { kind: "Invalid Input", msg: "Failed to parse format specifier $whole: Trailing format character %" } }
+    if i >= fmt.len || !(if short { SHORT_FIELDS } else { FIELDS }).contains(std.text.from_utf8_lossy(fmt[i..i + 1])) {
+        let end = (i + 1).min_with(fmt.len)
+        while end < fmt.len && (fmt[end] & 0xC0) == 0x80 { end += 1 }
+        fail Err { kind: "Invalid Input", msg: "Failed to parse format specifier $whole: Unrecognized format for strftime/strptime: ${std.text.from_utf8_lossy(fmt[from..end])}" }
+    }
+    i += 1
+    fmt[i - 1]
+}
+fn Form.read(fmt: [u8]) -> Form fails { Err } {
+    if fmt.len == 0 { fail Err { kind: "Invalid Input", msg: "Failed to parse format specifier : Empty format string" } }
+    let r = Form { text: std.text.from_utf8_lossy(fmt) }
+    let word: Vec<u8> = []
+    let i: u64 = 0
+    while i < fmt.len {
+        if fmt[i] != '%' {
+            word.push_byte(fmt[i])
+            i += 1
+            continue
+        }
+        let c = read_field(fmt, mut i)?
+        // The three that stand for several, written in the ISO way.
+        let parts: str = match c {
+            '%' => {
+                word.push_byte('%')
+                continue
+            }
+            'c' => "Y-m-d H:M:S",
+            'x' => "Y-m-d",
+            'X' | 'T' => "H:M:S",
+            _ => {
+                r.words.push(std.mem.take(mut word))
+                r.fields.push(c)
+                continue
+            }
+        }
+        let b: [u8] = parts
+        for k in 0..b.len { if b[k] == '-' || b[k] == ':' || b[k] == ' ' { word.push_byte(b[k]) } else {
+            r.words.push(std.mem.take(mut word))
+            r.fields.push(b[k])
+        } }
+    }
+    r.words.push(move word)
+    r.plain = r.fields.len() > 0
+    for k in 0..r.fields.len() { if std.bytes.find_byte_opt("YmdHMS", r.fields[k]) is .None || std.bytes.find_byte_opt(r.fields[0..k], r.fields[k]) is .Some(_) { r.plain = false } }
+    r.fields.push(0)
+    r
+}
+
+fn scan_name(s: [u8], mut at: u64, names: [str], short: bool) -> i64 {
+    for i in 0..names.len {
+        let n: u64 = if short { 3 } else { names[i].len() }
+        let full: str = names[i]
+        let want: str = full[0..n]
+        if at + n <= s.len && std.bytes.eq_ignore_ascii_case(s, at, at + n, want) {
+            at += n
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+const NO_DATE: i64 = -2
+const NO_ZONE: i64 = -3
+/// Why a text did not fit a format, and where: a byte of it, or -1 for all of it.
+struct Miss { why: str = "", at: i64 = 0 }
+fn Miss.set(mut m: Miss, why: str, at: i64) -> Option<Moment> {
+    m.why = why.clone()
+    m.at = at
+    .None
+}
+fn Miss.say(m: Miss, s: str, f: Form) -> Err {
+    if m.at == NO_DATE { return conv_err(m.why) }
+    if m.at == NO_ZONE { return no_zone(m.why) }
+    let place = ""
+    if m.at >= 0 {
+        // As many characters as come before it.
+        let gap: Vec<u8> = []
+        for c in std.bytes.of_str(s)[0..m.at.to_u64()] { if (c & 0xC0) != 0x80 { gap.push_byte(' ') } }
+        place = "$s\n${std.text.from_utf8_lossy(gap)}^"
+    }
+    Err { kind: "Invalid Input", msg: "Could not parse string \"$s\" according to format specifier \"${f.text}\"\n$place\nError: ${m.why}" }
+}
+
+/// The largest number of digits a field reads, or 0 where it is no number.
+fn field_width(c: u8) -> u64 {
+    match c {
+        'd' | 'm' | 'y' | 'H' | 'I' | 'M' | 'S' | 'U' | 'W' | 'V' => 2,
+        'Y' | 'G' => 4,
+        'j' | 'g' => 3,
+        'f' => 6,
+        'n' => 9,
+        'w' | 'u' => 1,
+        _ => 0,
+    }
+}
+const TEN: [i64; 10] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000]
+
+/// What a format has read so far.
+struct Read {
+    y: i64 = 1900
+    mo: i64 = 1
+    d: i64 = 1
+    h: i64 = 0
+    min: i64 = 0
+    sec: i64 = 0
+    ns: i64 = 0
+    /// 1 after noon, 0 before it, or -1 when not said.
+    pm: i64 = -1
+    off: i64 = 0
+    zone: str = ""
+    has_year: bool = false
+    /// What says where in the year the day is: `d` a month or day, `U` or `W` a week, `j` a day of the year, `V` an ISO week.
+    by: u8 = 0
+    week: i64 = 0
+    wday: i64 = -1
+    yday: i64 = 0
+    iso_y: i64 = -1
+    iso_w: i64 = -1
+    iso_d: i64 = -1
+}
+fn beyond(v: i64, low: i64, high: i64, why: str) -> str { if v < low || v > high { why.clone() } else { "" } }
+/// Why a number does not do for a field, or nothing.
+fn Read.wrong(r: Read, c: u8, v: i64) -> str {
+    if v < 0 { return "Expected a number" }
+    let plain = r.by == 'U' || r.by == 'W' || r.by == 'j'
+    let placed = plain || r.by == 'V'
+    match c {
+        'd' => beyond(v, 1, 31, "Day out of range, expected a value between 1 and 31"),
+        'm' => beyond(v, 1, 12, "Month out of range, expected a value between 1 and 12"),
+        'H' => beyond(v, 0, 23, "Hour out of range, expected a value between 0 and 23"),
+        'I' => beyond(v, 1, 12, "Hour12 out of range, expected a value between 1 and 12"),
+        'M' => beyond(v, 0, 59, "Minutes out of range, expected a value between 0 and 59"),
+        'S' => beyond(v, 0, 59, "Seconds out of range, expected a value between 0 and 59"),
+        'w' => beyond(v, 0, 6, "Weekday out of range, expected a value between 0 and 6"),
+        'U' | 'W' => if placed { "Multiple week offsets specified" } else { beyond(v, 0, 53, "Week out of range, expected a value between 0 and 53") },
+        'j' => if placed { "Multiple year offsets specified" } else { beyond(v, 1, 366, "Year day out of range, expected a value between 1 and 366") },
+        'G' => if plain { "Incompatible ISO year offset specified" } else if placed && r.iso_y >= 0 { "Multiple ISO year offsets specified" } else { "" },
+        'V' => if plain { "Incompatible ISO week offset specified" } else if placed && r.iso_w >= 0 { "Multiple ISO week offsets specified" } else if r.by != 'd' && r.has_year { "ISO week offsets are incompatible with non-ISO year specifiers. Use '%G' instead" } else { beyond(v, 1, 53, "ISO week offset out of range, expected a value between 1 and 53") },
+        'u' => if r.iso_d >= 0 { "Multiple ISO weekday offsets specified" } else { beyond(v, 1, 7, "ISO weekday offset out of range, expected a value between 1 and 7") },
+        _ => "",
+    }
+}
+fn Read.number(mut r: Read, c: u8, v: i64, wide: u64) {
+    match c {
+        'd' => { r.d = v }
+        'm' => { r.mo = v }
+        'y' => { r.y = if v >= 69 { 1900 + v } else { 2000 + v } }
+        'Y' => { r.y = v }
+        'H' | 'I' => { r.h = v }
+        'M' => { r.min = v }
+        'S' => { r.sec = v }
+        'f' | 'g' | 'n' => { r.ns = v * TEN[9 - wide] }
+        'U' | 'W' => { r.week = v }
+        'w' => { r.wday = v }
+        'j' => { r.yday = v }
+        'G' => { r.iso_y = v }
+        'V' => { r.iso_w = v }
+        _ => { r.iso_d = v }
+    }
+    if c == 'y' || c == 'Y' {
+        r.has_year = true
+        if r.by == 'V' { r.by = 0 }
+    }
+    if c == 'd' || c == 'm' { r.by = 'd' } else if r.by == 0 {
+        if c == 'U' || c == 'W' || c == 'j' || c == 'V' { r.by = c } else if c == 'G' && !r.has_year { r.by = 'V' }
+    }
+}
+/// Reads a field that is a word. Says why when it cannot.
+fn Read.word(mut r: Read, c: u8, s: [u8], mut at: u64) -> str {
+    match c {
+        'p' => {
+            if at + 2 > s.len || (s[at + 1] | 32) != 'm' || ((s[at] | 32) != 'a' && (s[at] | 32) != 'p') { return "Expected AM/PM" }
+            r.pm = if (s[at] | 32) == 'p' { 1 } else { 0 }
+            at += 2
+        }
+        'b' | 'h' | 'B' => {
+            r.mo = scan_name(s, mut at, MONTHS, c != 'B') + 1
+            if r.mo == 0 { return if c == 'B' { "Expected a full month name (January, February, etc...)" } else { "Expected an abbreviated month name (Jan, Feb, Mar, etc..)" } }
+        }
+        'a' | 'A' => {
+            // The day of the week it says is not looked at.
+            if scan_name(s, mut at, DAYS, c == 'a') < 0 { return if c == 'A' { "Expected a full day name (Monday, Tuesday, etc...)" } else { "Expected an abbreviated day name (Mon, Tue, Wed, Thu, Fri, Sat, Sun)" } }
+        }
+        'z' => {
+            let .Some(o) = scan_offset(s, mut at) else { return "Expected ±HH[MM] or -HH[:MM[:SS]]" }
+            r.off = o
+        }
+        _ => {
+            skip_space(s, mut at)
+            let from = at
+            while at < s.len && zone_byte(s[at]) { at += 1 }
+            if at == from { return "Empty Time Zone name" }
+            r.zone = std.text.from_utf8_lossy(s[from..at])
+        }
+    }
+    ""
+}
+/// Matches the words between fields: any run of spaces for a run of spaces, everything else as it is.
+fn match_words(w: [u8], s: [u8], mut at: u64) -> str {
+    let k: u64 = 0
+    while k < w.len {
+        if space(w[k]) {
+            if at >= s.len || !space(s[at]) { return "Space does not match, expected ${std.text.from_utf8_lossy(w)}" }
+            skip_space(s, mut at)
+            skip_space(w, mut k)
+        } else {
+            if at >= s.len || s[at] != w[k] { return "Literal does not match, expected ${std.text.from_utf8_lossy(w)}" }
+            at += 1
+            k += 1
+        }
+    }
+    ""
+}
+/// The day, from whichever fields gave it. Nothing when there is no such day.
+fn Read.day(r: Read) -> Option<i64> {
+    match r.by {
+        'V' => {
+            // The fourth of January is always in the first ISO week.
+            let jan4 = days_of(if r.iso_y < 0 { 1900 } else { r.iso_y }, 1, 4)
+            .Some(jan4 - isodow(jan4) + ((if r.iso_w < 0 { 1 } else { r.iso_w }) - 1) * 7 + (if r.iso_d < 0 { 1 } else { r.iso_d }))
+        }
+        'U' | 'W' => {
+            let monday: i64 = if r.by == 'W' { 1 } else { 0 }
+            let jan1 = days_of(r.y, 1, 1)
+            // The first week starts on the first Sunday or Monday of the year.
+            let first = jan1 - isodow(jan1) + monday
+            if first >= jan1 { first -= 7 }
+            .Some(first + r.week * 7 + (if r.wday < 0 { 0 } else { (r.wday + 7 - monday) % 7 }))
+        }
+        'j' => if r.yday == 366 && !is_leap(r.y) { .None } else { .Some(days_of(r.y, 1, 1) + r.yday - 1) },
+        _ => if valid_date(r.y, r.mo, r.d) { .Some(days_of(r.y, r.mo, r.d)) } else { .None },
+    }
+}
+
+/// `parse` for a plain format and a text that is spelled just as it says; nothing for all others, right or wrong.
+fn Form.quick(f: Form, s: [u8]) -> Option<i64> {
+    let (y, m, d, us): (i64, i64, i64, i64) = (1900, 1, 1, 0)
+    let at: u64 = 0
+    // Spaces before it are not part of what the format has to match.
+    if s.len == 0 || space(s[0]) { return .None }
+    for i in 0..f.words.len() {
+        for c in f.words[i] {
+            if at >= s.len || s[at] != c { return .None }
+            at += 1
+        }
+        let c = f.fields[i]
+        if c == 0 { break }
+        let v = digits(s, mut at, if c == 'Y' { 4 } else { 2 })
+        if v < 0 || v > 59 && c != 'Y' || v > 23 && c == 'H' { return .None }
+        match c {
+            'Y' => { y = v }
+            'm' => { m = v }
+            'd' => { d = v }
+            'H' => { us += v * HOUR_US }
+            'M' => { us += v * MIN_US }
+            _ => { us += v * SEC_US }
+        }
+    }
+    if at < s.len || !valid_date(y, m, d) { .None } else { .Some(days_of(y, m, d) * DAY_US + us) }
+}
+
+/// `strptime`: microseconds, as an instant when the format has a zone. Without one, `miss` says why.
+fn Form.parse(f: Form, s: [u8], env: Env, mut miss: Miss) -> Option<Moment> fails { Err } {
+    let at: u64 = 0
+    skip_space(s, mut at)
+    if s.len - at > 4 && special_us(s) is .Some(us) { return .Some(Moment { us }) }
+    let r = Read {}
+    for i in 0..f.words.len() {
+        let off = match_words(f.words[i], s, mut at)
+        if off != "" { return miss.set(off, at.to_i64()) }
+        let c = f.fields[i]
+        if c == 0 { break }
+        let from = at
+        let wide = field_width(c)
+        let why = ""
+        if wide > 0 {
+            let v = digits(s, mut at, wide)
+            why = r.wrong(c, v)
+            if why == "" { r.number(c, v, at - from) }
+        } else { why = r.word(c, s, mut at) }
+        if why != "" { return miss.set(why, from.to_i64()) }
+    }
+    skip_space(s, mut at)
+    if at != s.len { return miss.set("Full specifier did not match: trailing characters", at.to_i64()) }
+    if r.pm >= 0 {
+        if r.h > 12 { return miss.set("Invalid hour: ${r.h} AM/PM, expected an hour within the range [0..12]", -1) }
+        r.h = r.h % 12 + r.pm * 12
+    }
+    let .Some(days) = r.day() else { return if r.by == 'j' { miss.set("Year day out of range for the year", 0) } else { miss.set("Date out of range: ${r.y}-${r.mo}-${r.d}", NO_DATE) } }
+    let us = days * DAY_US + r.h * HOUR_US + r.min * MIN_US + r.sec * SEC_US + r.ns / 1000 - r.off * SEC_US
+    if f.mind && r.zone != "" {
+        let .Some(there) = env.at_zone(us, r.zone)? else { return miss.set(r.zone, NO_ZONE) }
+        // An offset says more than the zone's name beside it.
+        if !f.fields.contains('z') { us = there }
+    }
+    if f.here { us = from_local(us, env.tz)? }
+    .Some(Moment { us, ns: r.ns % 1000 })
+}

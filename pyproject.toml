@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "build_monodons"
+backend-path = ["tools"]
+
+# tools/wheel.py writes the wheel's metadata and takes the version from src/about.blood. Keep these in step with it.
+[project]
+name = "monodons"
+dynamic = ["version", "readme"]
+description = "Embedded analytical SQL engine for Parquet and Arrow, written in Blood"
+authors = [{ name = "The Monodons Authors" }]
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = ["pyarrow"]

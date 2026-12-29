@@ -1,0 +1,172 @@
+namespace monodons
+
+// Groups by one key that is a whole number. The hash of a number can be undone, so where two hashes are the same, the numbers
+// are: there is nothing to compare. A slot is two words, the hash, and a group's number plus one with how many rows it got above
+// that, so that a row of a known group touches one place in memory. With many threads at the same tables that counts for more
+// than anything else, as each of them has to fetch what another one changed.
+
+struct Sure {
+    on: bool = false
+    slots: Vec<u64> = []
+    /// The group of NULL plus one, and its rows.
+    none: u64 = 0
+    /// How many rows were counted in the slots, each of which has room for 32 bits of them.
+    seen: u64 = 0
+}
+const ROW: u64 = 0x100000000
+/// Whether the groups of a table are found that way. Without anything to count, slots of half the size are better.
+fn Groups.may_be_sure(g: Groups) -> bool { g.keys.len() == 1 && g.keys[0].ty.phys() == .I && (g.sure.on || g.asks_rows()) }
+
+/// Where a hash looks first among `cap` pairs of words.
+@inline
+fn sure_place(h: u64, cap: u64) -> u64 { std.u64.mul_hi(h, cap) * 2 }
+
+/// Makes room for `cap` slots. Slots are in the order of their hashes, so they go from one place to the next in both tables.
+fn Sure.resize(mut s: Sure, cap: u64) {
+    let old = std.mem.take(mut s.slots)
+    let t: Vec<u64> = Vec.filled(cap * 2, 0)
+    {
+        let to = t.slice_mut(0, cap * 2)
+        let from: [u64] = old
+        let i: u64 = 0
+        while i < from.len {
+            if from[i + 1] != 0 {
+                let p = sure_place(from[i], cap)
+                while to[p + 1] != 0 { p = if p + 2 == to.len { 0 } else { p + 2 } }
+                to[p] = from[i]
+                to[p + 1] = from[i + 1]
+            }
+            i += 2
+        }
+    }
+    s.slots = move t
+}
+/// Slots for `n` groups at most two thirds full.
+fn sure_size(n: u64) -> u64 { (n + n / 2 + 1).max_with(256) }
+
+/// Begins to look for groups that way, those there are included.
+fn Groups.begin_sure(mut g: Groups, n: u64) {
+    if g.near.on || g.near.map.len() > 0 { g.near = Direct { off: true } }
+    g.slots = []
+    g.entered = 0
+    let cap = sure_size(n.max_with(g.n))
+    let t: Vec<u64> = Vec.filled(cap * 2, 0)
+    g.sure = Sure { on: true }
+    if g.n > 0 {
+        let hs = g.hashes()
+        let to = t.slice_mut(0, cap * 2)
+        for i in 0..hs.len() {
+            if !g.keys[0].is_ok(i) {
+                g.sure.none = i + 1
+                continue
+            }
+            let p = sure_place(hs[i], cap)
+            while to[p + 1] != 0 { p = if p + 2 == to.len { 0 } else { p + 2 } }
+            to[p] = hs[i]
+            to[p + 1] = i + 1
+        }
+    }
+    g.sure.slots = move t
+}
+/// Puts the rows counted in the slots where all other counts are.
+fn Groups.settle_rows(mut g: Groups) {
+    if g.sure.seen == 0 { return }
+    fill_i(mut g.rows, g.n, 0)
+    let i: u64 = 1
+    let slots = g.sure.slots.slice_mut(0, g.sure.slots.len())
+    while i < slots.len {
+        if slots[i] >= ROW {
+            g.rows[(slots[i] & 0xFFFFFFFF) - 1] += (slots[i] >> 32).to_i64()
+            slots[i] = slots[i] & 0xFFFFFFFF
+        }
+        i += 2
+    }
+    g.sure.seen = 0
+}
+/// Goes back to other ways of finding groups.
+fn Groups.end_sure(mut g: Groups) {
+    if !g.sure.on { return }
+    g.settle_rows()
+    g.sure = Sure {}
+    g.entered = 0
+    g.slots = []
+}
+
+/// The group of each of the hashes `hs`, which are those of `rows` of `x`, or of all its rows. `fresh` gets the numbers of the
+/// ones that made a new group. With `count`, each row counts for its group.
+fn Groups.find_sure(mut g: Groups, hs: [u64], x: Col, rows: [u32], whole: bool, count: bool, mut ids: Vec<u32>, mut fresh: Vec<u32>) {
+    let n = hs.len
+    if count {
+        if g.sure.seen + n >= 0xFFFFFFFF { g.settle_rows() }
+        g.sure.seen += n
+    }
+    ids.truncate(n)
+    ids.reserve(n - ids.len())
+    while ids.len() < n { ids.push(0) }
+    let to = ids.slice_mut(0, n)
+    let k = g.n
+    let j: u64 = 0
+    let nulls = x.ok.len() > 0 || (x.konst && !x.is_ok(0))
+    while j < n {
+        let cap = g.sure.slots.len() / 2
+        let room = cap * 3 / 4
+        {
+            let slots = g.sure.slots.slice_mut(0, cap * 2)
+            while j < n && k < room {
+                if nulls { if !x.is_ok(if whole { j } else { rows[j].to_u64() }) {
+                    if g.sure.none == 0 {
+                        k += 1
+                        g.sure.none = k
+                        fresh.push(j.to_u32())
+                    }
+                    to[j] = g.sure.none.to_u32() - 1
+                    if count {
+                        while g.rows.len() < g.sure.none { g.rows.push(0) }
+                        g.rows[g.sure.none - 1] += 1
+                    }
+                    j += 1
+                    continue
+                } }
+                let h = hs[j]
+                let p = sure_place(h, cap)
+                loop {
+                    let w = slots[p + 1]
+                    if w == 0 {
+                        k += 1
+                        slots[p] = h
+                        slots[p + 1] = if count { ROW | k } else { k }
+                        fresh.push(j.to_u32())
+                        to[j] = k.to_u32() - 1
+                        break
+                    }
+                    if slots[p] == h {
+                        if count { slots[p + 1] = w + ROW }
+                        to[j] = (w & 0xFFFFFFFF).to_u32() - 1
+                        break
+                    }
+                    p = if p + 2 == slots.len { 0 } else { p + 2 }
+                }
+                j += 1
+            }
+        }
+        if j < n { Sure.resize(mut g.sure, cap * (if cap < 4096 { 8 } else if cap < 131072 { 4 } else { 3 }) / 2) }
+    }
+    g.n = k
+}
+
+/// Groups past `before` were first seen before `end`.
+fn Groups.step(mut g: Groups, before: u64, end: u64) {
+    if !g.placed || g.n == before { return }
+    let m = g.steps.len()
+    if m == 0 || g.steps[m - 1].1 < end { g.steps.push((before, end)) }
+}
+/// The first group that may have been first seen after `seq`: none before it was.
+fn Groups.late_from(g: Groups, seq: u64) -> u64 {
+    let m = g.steps.len()
+    let low = g.n
+    while m > 0 && g.steps[m - 1].1 > seq {
+        m -= 1
+        low = g.steps[m].0
+    }
+    low
+}

@@ -1,0 +1,1261 @@
+namespace monodons
+
+// Many rows sorted without ever being one piece. Some of the rows say where to cut their order into ranges. Each chunk then
+// puts its rows range by range, and whoever asks for a range picks its rows from all chunks and sorts only those.
+
+/// Where ranges begin: the sort keys of the first row of every range but the first one.
+struct Cuts {
+    keys: Vec<Col>
+    sorts: Vec<Sort>
+    /// The chunk and row of each, which settle what keys leave open, or nothing when rows with the same keys stay together.
+    place: Vec<(u32, u32)>
+    /// Words that sort like the first key, and whether they say all about it.
+    words: Vec<u64>
+    how: Wording
+    /// The same for the second key, when the first is exact and several cuts agree on it.
+    words2: Vec<u64> = []
+    how2: Wording
+    /// Cuts that go by the first `np` keys alone: 1 comes before all rows that agree with it on those, 2 after them; 3 and 4
+    /// are the same for all keys. Nothing when all cuts are 0 and go by every key and the place.
+    np: u64 = 0
+    kind: Vec<u8> = []
+    /// For every range which run of ranges it is of, counted from 1, whose rows all agree on the first `np` keys, or 0.
+    runs: Vec<u32> = []
+    /// And which group of ties, counted from 1, all of its rows belong to, or 0.
+    tied: Vec<u32> = []
+}
+/// What becomes of rows that agree on all keys: they may part, in the order they came, or have to stay in one range, unless
+/// (`Group`) they are so many that they get ranges to themselves.
+@derive(Copy, Eq)
+enum Ties { Part, Keep, Group }
+/// How to turn a key into words: the same way for all chunks.
+/// `twice` that numbers are so small that a word has room for twice as much, which leaves nulls their own word.
+struct Wording { desc: bool, nulls_first: bool, nullable: bool, exact: bool, twice: bool = false, skip: Vec<u8> }
+
+/// Words that sort the way the column does. Different words are in the right order; equal ones may still differ.
+/// `map` has the place of each word of the column's dictionary.
+fn Wording.words(h: Wording, c: Col, ix: [u32], all: bool, map: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(ix.len())
+    let p = c.ty.phys()
+    if p == .I && !c.konst && c.ok.len() == 0 && !h.twice {
+        let flip: u64 = (if c.ty.k == .Int && c.ty.s == 0 && c.ty.p == 64 { 0 } else { 0x8000000000000000 }) ^ (if h.desc { 0xFFFFFFFFFFFFFFFF } else { 0 })
+        let v: [i64] = c.i
+        // Nulls elsewhere own the outermost word.
+        let (by, side): (u64, u64) = if h.nullable { (1, if h.nulls_first { 0x8000000000000000 } else { 0 }) } else { (0, 0) }
+        if all { for x in v { out.push(((x.to_u64() ^ flip) >> by) | side) } } else { for i in ix { out.push(((v[i.to_u64()].to_u64() ^ flip) >> by) | side) } }
+        return out
+    }
+    if p == .S && !c.konst && c.kids.len() == 0 && map.len == 0 {
+        let (off, b): ([u32], [u8]) = (c.off, c.b)
+        let begin = first_word(h.skip)
+        // Each word of a dictionary is worked out once.
+        let known: Vec<u64> = []
+        if c.dict && c.off.len() <= ix.len { for k in 0..c.off.len() - 1 { known.push(h.text_word(b, off[k].to_u64(), off[k + 1].to_u64(), begin)) } }
+        for z in ix {
+            let i = z.to_u64()
+            if !c.is_ok(i) {
+                out.push(if h.nulls_first { 0 } else { 0xFFFFFFFFFFFFFFFF })
+                continue
+            }
+            let k = if c.dict { c.codes[i].to_u64() } else { i }
+            out.push(if known.len() > 0 { known[k] } else { h.text_word(b, off[k].to_u64(), off[k + 1].to_u64(), begin) })
+        }
+        return out
+    }
+    let uns = c.ty.k == .Int && c.ty.s == 0 && c.ty.p == 64
+    for z in ix {
+        let i = z.to_u64()
+        if !c.is_ok(i) {
+            out.push(if h.nulls_first { 0 } else { 0xFFFFFFFFFFFFFFFF })
+            continue
+        }
+        let q = c.at(i)
+        let v: u64 = if map.len > 0 { map[c.codes[q].to_u64()].to_u64() << 1 } else { match p {
+            .I => (if h.twice { (c.i[q] << 1).to_u64() } else { c.i[q].to_u64() }) ^ (if uns { 0 } else { 0x8000000000000000 }),
+            .B => c.b[q].to_u64() << 1,
+            .F => float_word(c.f[q]),
+            .H => (if c.hi.len() > 0 { c.hi[q] } else { c.i[q] >> 63 }).to_u64() ^ 0x8000000000000000,
+            .S => {
+                let t = c.str_at(i)
+                let n = h.skip.len()
+                if n == 0 { first_word(t) } else if t.len >= n && std.slice.eq(t[0..n], h.skip) { first_word(t[n..t.len]) } else if std.bytes.cmp(t, h.skip) == .Less { 0 } else { 0xFFFFFFFFFFFFFFFF }
+            }
+            _ => 0,
+        } }
+        if h.desc { v = ~v }
+        // Nulls own the outermost word, so halve the range to stay clear of it.
+        out.push(if !h.nullable { v } else if h.nulls_first { (v >> 1) | 0x8000000000000000 } else { v >> 1 })
+    }
+    out
+}
+
+/// The first word of the text from `a` to `z`.
+@inline
+fn front_word(b: [u8], a: u64, z: u64) -> u64 {
+    if a + 8 > b.len { return first_word(b[a..z]) }
+    let w = std.bytes.load_u64_be(b, a)
+    if z >= a + 8 { w } else if z == a { 0 } else { w & (0xFFFFFFFFFFFFFFFF << (64 - (z - a) * 8)) }
+}
+/// The word of the text from `a` to `z`; `begin` is the first word of what is skipped.
+@inline
+fn Wording.text_word(h: Wording, b: [u8], a: u64, z: u64, begin: u64) -> u64 {
+    let n = a + h.skip.len()
+    let v: u64 = if n == a || z >= n && front_word(b, a, n) == begin && (n <= a + 8 || std.slice.eq(b[a..n], h.skip)) { front_word(b, n, z) }
+        else if std.bytes.cmp(b[a..z], h.skip) == .Less { 0 } else { 0xFFFFFFFFFFFFFFFF }
+    if h.desc { v = ~v }
+    if !h.nullable { v } else if h.nulls_first { (v >> 1) | 0x8000000000000000 } else { v >> 1 }
+}
+/// How a key turns into words, going by some of its values. `coded` says that all chunks share its dictionary.
+fn wording_of(cs: Vec<Chunk>, z: u64, s: Sort, coded: bool, some: Col) -> Wording {
+    let h = Wording { desc: s.desc, nulls_first: s.nulls_first, nullable: false, exact: false, skip: [] }
+    for c in cs { if c.cols[z].ok.len() > 0 { h.nullable = true } }
+    let p = some.ty.phys()
+    let k = some.ty.k
+    h.twice = h.nullable && p == .I && (k == .Date || k == .Dec || k == .Int && some.ty.p < 64)
+    h.exact = !h.nullable && (p == .I || p == .F) || p == .B || coded || h.twice
+    if p == .S && !coded && some.n > 0 {
+        let (same, _) = begins_alike(some, identity32(some.n), 0)
+        for i in 0..some.n { if some.is_ok(i) {
+            h.skip = some.str_at(i)[0..same].to_vec()
+            break
+        } }
+    }
+    h
+}
+/// How row `i` of chunk `k` sorts against cut `j`, when their first words are the same.
+fn Cuts.beside(q: Cuts, c: Chunk, at: Vec<u64>, k: u64, i: u64, j: u64) -> Ordering {
+    let kind: u8 = if q.kind.len() > 0 { q.kind[j] } else { 0 }
+    for s in 0..(if kind == 1 || kind == 2 { q.np } else { q.keys.len() }) {
+        if s == 0 && q.how.exact { continue }
+        let o = cmp_sort(c.cols[at[s]], i, q.keys[s], j, q.sorts[s].desc, q.sorts[s].nulls_first)
+        if o != .Equal { return o }
+    }
+    if kind > 0 { return if kind == 1 || kind == 3 { .Equal } else { .Less } }
+    if q.place.len() == 0 { return .Equal }
+    let (a, b) = q.place[j]
+    if a.to_u64() != k { return cmp_i(k.to_i64(), a.to_i64()) }
+    cmp_i(i.to_i64(), b.to_i64())
+}
+/// The range of every row of chunk `k`.
+@overflow(wrap)
+fn Cuts.ranges(q: Cuts, c: Chunk, at: Vec<u64>, k: u64, map: [u32], map2: [u32]) -> Vec<u16> {
+    let ws = q.how.words(c.cols[at[0]], identity32(c.n), true, map)
+    let cs: [u64] = q.words
+    let m = cs.len
+    if m == 0 { return Vec.filled(c.n, 0) }
+    let only = q.keys.len() == 1 && q.how.exact && q.place.len() == 0 && q.kind.len() == 0
+    // The words between the first cut and the last one in steps of the same size, and how many cuts come before each step.
+    let least = cs[0]
+    let span = cs[m - 1] - least
+    let by = (64 - span.leading_zeros()).max_with(STEP_BITS) - STEP_BITS
+    let steps: Vec<u32> = Vec.with_capacity((1u64 << STEP_BITS) + 1)
+    let j: u64 = 0
+    for d in 0..(1u64 << STEP_BITS) + 1 {
+        while j < m && (cs[j] - least) >> by < d { j += 1 }
+        steps.push(j.to_u32())
+    }
+    // Where the cuts with the same word as each cut end. Few different values make long runs of them.
+    let ends: Vec<u64> = Vec.filled(m, m)
+    for e in 1..m {
+        let z = m - 1 - e
+        ends[z] = if cs[z] == cs[z + 1] { ends[z + 1] } else { z + 1 }
+    }
+    let c2: [u64] = q.words2
+    // The same for cuts that agree on both words.
+    let ends2: Vec<u64> = Vec.filled(c2.len, m)
+    for e in 1..c2.len {
+        let z = m - 1 - e
+        ends2[z] = if cs[z] == cs[z + 1] && c2[z] == c2[z + 1] { ends2[z + 1] } else { z + 1 }
+    }
+    let w2: Vec<u64> = if c2.len > 0 { q.how2.words(c.cols[at[1]], identity32(c.n), true, map2) } else { [] }
+    // Whether two keys are all there is to it.
+    let both = q.keys.len() == 2 && q.how2.exact && q.place.len() == 0 && q.np < 2
+    // Whether rows with the same words only differ in their places. Those go up, so the last such row says where to go on.
+    let by_place = q.place.len() > 0 && (q.keys.len() == 1 && q.how.exact || q.keys.len() == 2 && c2.len > 0 && q.how2.exact && q.np < 2)
+    let at_cut: Vec<u32> = if by_place { Vec.filled(m, 0) } else { [] }
+    let out: Vec<u16> = Vec.with_capacity(c.n)
+    for i in 0..c.n {
+        let x = ws[i]
+        // How many cuts have a smaller word.
+        let from: u64 = 0
+        if x > least {
+            let d = (x - least).min_with(span) >> by
+            from = steps[d].to_u64()
+            let to = steps[d + 1].to_u64()
+            while to - from > 4 {
+                let half = (from + to) / 2
+                if cs[half] < x { from = half + 1 } else { to = half }
+            }
+            while from < to && cs[from] < x { from += 1 }
+        }
+        if from < m && cs[from] == x {
+            let to = ends[from]
+            if only { from = to }
+            if c2.len > 0 && from < to {
+                if q.np == 1 {
+                    // The first of these cuts comes before all such rows and the last one after them.
+                    if q.kind[from] == 1 { from += 1 }
+                    if from < to && q.kind[to - 1] == 2 { to -= 1 }
+                }
+                let y = w2[i]
+                // The cuts with smaller second words are behind it, and those with larger ones ahead.
+                let end = to
+                while from < end {
+                    let half = (from + end) / 2
+                    if c2[half] < y { from = half + 1 } else { end = half }
+                }
+                if from < to && c2[from] == y {
+                    to = to.min_with(ends2[from])
+                    if both { from = to }
+                } else { to = from }
+            }
+            if by_place && from < to {
+                let first = from
+                if at_cut[first] > 0 {
+                    from = at_cut[first].to_u64() - 1
+                    while from < to && q.beside(c, at, k, i, from) != .Less { from += 1 }
+                    to = from
+                }
+                while from < to {
+                    let half = (from + to) / 2
+                    if q.beside(c, at, k, i, half) == .Less { to = half } else { from = half + 1 }
+                }
+                at_cut[first] = from.to_u32() + 1
+            }
+            while !by_place && from < to {
+                let half = (from + to) / 2
+                if q.beside(c, at, k, i, half) == .Less { to = half } else { from = half + 1 }
+            }
+        }
+        out.push(from.to_u16())
+    }
+    out
+}
+const STEP_BITS: u64 = 12
+
+/// Rows by the range they belong to.
+struct Ranged {
+    /// A few ranges in a row make a band, whose rows have chunks of their own, so that they can go when nobody needs them any
+    /// more. In each of its chunks the rows of its first range come first, then those of the second one. `starts[k]` says
+    /// where in chunk `k` each range of its band begins, and has the number of its rows last.
+    chunks: Vec<Chunk>
+    starts: Vec<Vec<u32>>
+    bands: Vec<Band>
+    /// The band of each range, and how many bands are gone.
+    band: Vec<u32>
+    gone: u64 = 0
+    /// Columns past `width` were added to sort by.
+    types: Vec<Type>
+    width: u64
+    at: Vec<u64>
+    sorts: Vec<Sort>
+    /// The dictionary, in order, of each text column whose chunks only have codes.
+    dicts: Vec<Option<Col>>
+    /// How many rows come before each range, and last all of them.
+    before: Vec<u64>
+    /// How many bytes a row has on average.
+    each: u64
+    /// See `Cuts`.
+    runs: Vec<u32> = []
+    tied: Vec<u32> = []
+}
+
+/// A band's first range, and its chunks from the first one to before the last.
+struct Band { first: u64, from: u64, to: u64 }
+
+/// The most bands, and about how many rows of a chunk are worth a band.
+const BANDS: u64 = 8
+const BAND_ROWS: u64 = 8192
+/// From how many rows on they are dealt out.
+const MANY: u64 = 65536
+/// About how many rows go into one range, and the most bytes and ranges.
+const RANGE_ROWS: u64 = 32768
+const RANGE_BYTES: u64 = 6291456
+const MOST_RANGES: u64 = 2048
+
+/// Gives every chunk of a text column codes where one has them and there are few words in all: what is one text over and over is
+/// a word, and so is every row of a chunk without a dictionary.
+fn all_words(mut cs: Vec<Chunk>, z: u64, n: u64) {
+    let (words, some, all): (u64, bool, bool) = (0, false, true)
+    for c in cs {
+        let x = c.cols[z]
+        if x.kids.len() > 0 { return }
+        if x.dict && !x.konst { some = true } else { all = false }
+        words += if x.konst { 1 } else if x.dict { x.off.len() - 1 } else { x.n }
+    }
+    if all || !some || words * 4 > n { return }
+    for c in mut cs {
+        let x = std.mem.replace(mut c.cols[z], Col.new(t_null()))
+        if x.dict && !x.konst {
+            c.cols[z] = move x
+            continue
+        }
+        let m = x.n
+        let same = x.konst
+        if same { x = x.take([0]).flat() }
+        x.codes = Vec.with_capacity(m)
+        for i in 0..m { x.codes.push(if same { 0 } else { i.to_u32() }) }
+        if same && x.ok.len() > 0 { x.ok = Vec.filled(m, x.ok[0]) }
+        x.n = m
+        x.dict = true
+        c.cols[z] = move x
+    }
+}
+/// One dictionary for all chunks of a text column, its words in order, and for each chunk the new codes of its words. Nothing
+/// when a chunk has no dictionary or that would hardly save anything.
+fn common_dict(cs: Vec<Chunk>, z: u64, n: u64) -> Option<(Col, Vec<Vec<u32>>)> {
+    let words: u64 = 0
+    for c in cs {
+        let x = c.cols[z]
+        if !x.dict || x.konst { return .None }
+        words += x.off.len() - 1
+    }
+    if words == 0 || words * 4 > n { return .None }
+    let d = Col { ty: cs[0].cols[z].ty.clone(), dict: true }
+    d.off.push(0)
+    let size: u64 = 64
+    while size < words * 2 { size *= 2 }
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    let maps: Vec<Vec<u32>> = []
+    for c in cs {
+        let x = c.cols[z]
+        let to: Vec<u32> = Vec.with_capacity(x.off.len())
+        for k in 0..x.off.len() - 1 {
+            let t = dict_word(x, k)
+            let at = hash_bytes(t) & (size - 1)
+            loop {
+                let q = slots[at].to_u64()
+                if q == 0 {
+                    d.b.push_bytes(t)
+                    d.off.push(place(d.b.len()))
+                    slots[at] = (d.off.len() - 1).to_u32()
+                    to.push(slots[at] - 1)
+                    break
+                }
+                if std.slice.eq(dict_word(d, q - 1), t) {
+                    to.push((q - 1).to_u32())
+                    break
+                }
+                at = (at + 1) & (size - 1)
+            }
+        }
+        // Nulls may have a code of nothing.
+        if to.len() == 0 { to.push(0) }
+        maps.push(move to)
+    }
+    if d.off.len() == 1 { d.off.push(0) }
+    let ranks = dict_ranks(d)
+    let sorted: Vec<u32> = Vec.filled(ranks.len(), 0)
+    for j in 0..ranks.len() { sorted[ranks[j].to_u64()] = j.to_u32() }
+    let r = Col { ty: d.ty.clone(), dict: true }
+    r.off.push(0)
+    for j in sorted {
+        r.b.push_bytes(dict_word(d, j.to_u64()))
+        r.off.push(place(r.b.len()))
+    }
+    for m in mut maps { for x in mut m { x = ranks[x.to_u64()] } }
+    .Some((r, maps))
+}
+
+/// Puts a column's rows in another order. One whose dictionary is kept elsewhere takes the new codes and loses its own.
+fn moved(move c: Col, perm: [u32], same: bool, map: [u32]) -> Col {
+    if map.len == 0 { return if same || c.konst { move c } else if c.dict {
+        let r = Col { ty: c.ty.clone(), n: c.n, dict: true, codes: Vec.with_capacity(c.n) }
+        for i in perm { r.codes.push(c.codes[i.to_u64()]) }
+        if c.ok.len() > 0 { r.ok = take_b(c.ok, perm) }
+        r.off = std.mem.take(mut c.off)
+        r.b = std.mem.take(mut c.b)
+        r
+    } else { c.take(perm) } }
+    let r = Col { ty: c.ty.clone(), n: c.n, dict: true, codes: Vec.with_capacity(c.n) }
+    let last = map.len - 1
+    if same {
+        for x in c.codes { r.codes.push(map[x.to_u64().min_with(last)]) }
+        r.ok = std.mem.take(mut c.ok)
+        return r
+    }
+    for i in perm { r.codes.push(map[c.codes[i.to_u64()].to_u64().min_with(last)]) }
+    if c.ok.len() > 0 { r.ok = take_b(c.ok, perm) }
+    r
+}
+
+/// Whether the rows of all chunks, one after another, are in this order already.
+fn Run.goes_up(r: Run, cs: Vec<Chunk>, sorts: Vec<Sort>) -> bool needs { std.tasks.Tasks } {
+    if sorts.len() == 0 { return true }
+    let at: Vec<u64> = []
+    for s in sorts { if s.e.k == .Ref { at.push(s.e.idx) } else { return false } }
+    // The first rows tell most of the time.
+    if cs.len() == 0 || !steps_up(cs[0], at, sorts, cs[0].n.min_with(64)) { return false }
+    for k in 1..cs.len() { for s in 0..at.len() {
+        let o = cmp_sort(cs[k - 1].cols[at[s]], cs[k - 1].n - 1, cs[k].cols[at[s]], 0, sorts[s].desc, sorts[s].nulls_first)
+        if o == .Greater { return false }
+        if o == .Less { break }
+    } }
+    let off = std.sync.Atomic.new(0u64)
+    let next = std.sync.Atomic.new(0u64)
+    let _ = par_map(r.workers(cs.len()), { _ =>
+        at_work()
+        while off.load(.Relaxed) == 0 {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= cs.len() { break }
+            if !steps_up(cs[k], at, sorts, cs[k].n) { off.store(1, .Relaxed) }
+        }
+        0u64
+    })
+    off.load(.Relaxed) == 0
+}
+fn steps_up(c: Chunk, at: Vec<u64>, sorts: Vec<Sort>, n: u64) -> bool {
+    let x = c.cols[at[0]]
+    let plain = x.ty.phys() == .I && !x.konst && x.ok.len() == 0 && !(x.ty.k == .Int && x.ty.s == 0 && x.ty.p == 64)
+    let v: [i64] = x.i
+    let desc = sorts[0].desc
+    for i in 1..n {
+        if plain {
+            let a = v[i - 1]
+            let b = v[i]
+            if if desc { a > b } else { a < b } { continue }
+            if a != b { return false }
+            if at.len() == 1 { continue }
+        }
+        for s in 0..at.len() {
+            let o = cmp_sort(c.cols[at[s]], i - 1, c.cols[at[s]], i, sorts[s].desc, sorts[s].nulls_first)
+            if o == .Greater { return false }
+            if o == .Less { break }
+        }
+    }
+    true
+}
+
+/// The chunks in an order in which no row has to leave its chunk, if there is one: time that goes down in a file where it goes
+/// up, or days that came one after another. Nothing otherwise. With `ties` rows that agree on all keys may be in two of them.
+fn Run.side_by_side(r: Run, cs: Vec<Chunk>, sorts: Vec<Sort>, ties: bool) -> Vec<u32> needs { std.tasks.Tasks } {
+    if cs.len() < 2 || sorts.len() == 0 { return [] }
+    for s in sorts { if s.e.k != .Ref { return [] } }
+    let z = sorts[0].e.idx
+    let n: u64 = 0
+    let most: u64 = 0
+    for c in cs {
+        let x = c.cols[z]
+        if c.n == 0 || x.ok.len() > 0 || x.ty.phys() != .I || x.ty.k == .Int && x.ty.s == 0 && x.ty.p == 64 { return [] }
+        n += c.n
+        most = most.max_with(c.n)
+    }
+    // Every worker should get some.
+    if most * 4 > n { return [] }
+    let touch = ties && sorts.len() == 1
+    // Some of the rows tell most of the time.
+    let some: Vec<(i64, i64)> = []
+    for c in cs { some.push(c.cols[z].reach(c.n, 64)) }
+    if apart_order(some, sorts[0].desc, touch).len() == 0 { return [] }
+    let all = unlace(par_map(lanes(r.threads, cs.len()), { ks =>
+        at_work()
+        let out: Vec<(i64, i64)> = []
+        for k in ks { out.push(cs[k].cols[z].reach(cs[k].n, cs[k].n)) }
+        out
+    }))
+    apart_order(all, sorts[0].desc, touch)
+}
+/// The least and the greatest of a column's `n` numbers, or of about `some` of them.
+fn Col.reach(x: Col, n: u64, some: u64) -> (i64, i64) {
+    if x.konst { return (x.i[0], x.i[0]) }
+    let v: [i64] = x.i[0..n]
+    let lo = v[n - 1]
+    let hi = lo
+    let step = (n / some).max_with(1)
+    let i: u64 = 0
+    while i < n {
+        let a = v[i]
+        lo = if a < lo { a } else { lo }
+        hi = if a > hi { a } else { hi }
+        i += step
+    }
+    (lo, hi)
+}
+/// The order of pieces that reach from one number to another, if none reaches into the next one. `touch` allows the same number
+/// at the end of one and the start of the next, if they came in that order.
+fn apart_order(xs: Vec<(i64, i64)>, desc: bool, touch: bool) -> Vec<u32> {
+    let o = identity32(xs.len())
+    std.slice.sort_by(mut o, { a, b =>
+        let (x, y) = (xs[a.to_u64()], xs[b.to_u64()])
+        let c = if desc { cmp_i(y.1, x.1) } else { cmp_i(x.0, y.0) }
+        if c == .Equal { c = if desc { cmp_i(y.0, x.0) } else { cmp_i(x.1, y.1) } }
+        if c == .Equal { cmp_i(a.to_i64(), b.to_i64()) } else { c }
+    })
+    for j in 1..o.len() {
+        let (x, y) = (xs[o[j - 1].to_u64()], xs[o[j].to_u64()])
+        let (end, start) = if desc { (y.1, x.0) } else { (x.1, y.0) }
+        if end > start || end == start && !(touch && o[j - 1] < o[j]) { return [] }
+    }
+    o
+}
+/// Chunks in the order `side_by_side` gave as ranges.
+fn ranges_beside(move cs: Vec<Chunk>, o: Vec<u32>, types: Vec<Type>, sorts: Vec<Sort>) -> Ranged {
+    let w = Ranged { chunks: [], starts: [], bands: [], band: [], types: types.clone(), width: types.len(), at: [], sorts: sorts.clone(), dicts: [], before: [0], each: 0 }
+    for s in sorts { w.at.push(s.e.idx) }
+    for _ in types { w.dicts.push(.None) }
+    let sum: u64 = 0
+    let from: u64 = 0
+    let rows: u64 = 0
+    for j in 0..o.len() {
+        let c = std.mem.replace(mut cs[o[j].to_u64()], Chunk { n: 0, cols: [] })
+        rows += c.n
+        w.starts.push([0, c.n.to_u32()])
+        w.chunks.push(move c)
+        // Small ones go together.
+        if j + 1 < o.len() && rows + cs[o[j + 1].to_u64()].n <= RANGE_ROWS { continue }
+        w.band.push(w.bands.len().to_u32())
+        w.bands.push(Band { first: w.bands.len(), from, to: j + 1 })
+        sum += rows
+        w.before.push(sum)
+        from = j + 1
+        rows = 0
+    }
+    w.each = w.bytes() / sum.max_with(1) + 1
+    w
+}
+
+/// Deals rows out to ranges by the first `cut` of the keys `sorts`; `ties` says what becomes of those that agree on them. Rows that agree on the first `np` keys stay in one range, or when they are many get a run of ranges to themselves.
+fn Run.deal(r: Run, move cs: Vec<Chunk>, types0: Vec<Type>, sorts: Vec<Sort>, cut: u64, ties: Ties, np: u64) -> Ranged needs { Store, std.tasks.Tasks } fails { Err } {
+    let types = types0.clone()
+    let width = types.len()
+    let env = r.g.env
+    let n: u64 = 0
+    let bytes: u64 = 0
+    for c in cs {
+        n += c.n
+        bytes += c.bytes()
+    }
+    // Keys that have to be worked out become columns.
+    let at: Vec<u64> = []
+    let made: Vec<Expr> = []
+    for s in sorts { if s.e.k == .Ref { at.push(s.e.idx) } else {
+        at.push(types.len())
+        types.push(s.e.ty.clone())
+        made.push(s.e.clone())
+    } }
+    if made.len() > 0 {
+        let got = unlace(par_map(lanes(r.threads, cs.len()), { ks =>
+            at_work()
+            let out: Vec<Result<Vec<Col>, Err>> = []
+            for k in ks { out.push(try eval_all(made, cs[k], env)) }
+            out
+        }))
+        let k: u64 = 0
+        for g in move got {
+            match move g {
+                .Ok(xs) => { for x in move xs { cs[k].cols.push(move x) } }
+                .Err(e) => fail e.clone(),
+            }
+            k += 1
+        }
+    }
+    let texts: Vec<u64> = []
+    for z in 0..types.len() { if types[z].phys() == .S {
+        all_words(mut cs, z, n)
+        texts.push(z)
+    } }
+    let dicts: Vec<Option<Col>> = []
+    let maps: Vec<Vec<Vec<u32>>> = []
+    for _ in types {
+        dicts.push(.None)
+        maps.push([])
+    }
+    let q: u64 = 0
+    for x in move unlace(par_map(lanes(r.threads, texts.len()), { ks =>
+        at_work()
+        let out: Vec<Option<(Col, Vec<Vec<u32>>)>> = []
+        for k in ks { out.push(common_dict(cs, texts[k], n)) }
+        out
+    })) {
+        if move x is .Some((d, m)) {
+            dicts[texts[q]] = .Some(move d)
+            maps[texts[q]] = move m
+        }
+        q += 1
+    }
+    let each = (RANGE_BYTES / (bytes / n.max_with(1)).max_with(1)).max_with(4096).min_with(RANGE_ROWS)
+    // The number of threads has no say in it, so that sums of floats come out the same.
+    let parts = (n / each).max_with((n / 8192).min_with(16)).max_with(1).min_with(MOST_RANGES)
+    let cuts = cuts_of(cs, types, at[0..cut].to_vec(), sorts[0..cut].to_vec(), maps, n, parts, ties, np)
+    let m = cuts.words.len() + 1
+    // Now a few chunks at a time, since rows are best dealt out many at once. Each worker gets some.
+    let most = (n / (r.threads * 4)).max_with(BAND_ROWS * 2).min_with(MORSEL)
+    let slots: Vec<std.sync.Mutex<Vec<Chunk>>> = []
+    // The number of the first chunk of each.
+    let nos: Vec<u64> = []
+    let mine: Vec<Chunk> = []
+    let rows: u64 = 0
+    let no: u64 = 0
+    for c in move cs {
+        if mine.len() > 0 && rows + c.n > most {
+            nos.push(no - mine.len())
+            slots.push(std.sync.Mutex.new(std.mem.take(mut mine)))
+            rows = 0
+        }
+        rows += c.n
+        no += 1
+        mine.push(move c)
+    }
+    nos.push(no - mine.len())
+    slots.push(std.sync.Mutex.new(move mine))
+    let count = slots.len()
+    let each_band = up_to(m, BANDS.min_with(n / count / BAND_ROWS).max_with(1))
+    let next = std.sync.Atomic.new(0u64)
+    let got = par_map(r.workers(count), { _ =>
+        at_work()
+        let out: Vec<Dealt> = []
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= count { break }
+            let some = std.sync.Mutex.with(slots[k], { mut x => std.mem.take(mut x) })
+            let (cs, from) = if some.len() == 1 {
+                let map: Vec<Vec<u32>> = []
+                for z in 0..types.len() { map.push(if maps[z].len() > 0 { maps[z][nos[k]].clone() } else { [] }) }
+                by_range(some.pop() ?? Chunk { n: 0, cols: [] }, cuts, at, nos[k], m, map, each_band)
+            } else { all_by_range(move some, cuts, at, nos[k], m, maps, types, each_band) }
+            out.push(Dealt { k, cs, from })
+        }
+        out
+    })
+    for x in move slots { let _ = std.sync.Mutex.into_inner(move x) }
+    let done: Vec<Dealt> = []
+    for l in move got { for d in move l { done.push(move d) } }
+    std.slice.sort_by(mut done, { a, b => cmp_i(a.k.to_i64(), b.k.to_i64()) })
+    let w = Ranged { chunks: [], starts: [], bands: [], band: [], types, width, at, sorts: sorts.clone(), dicts, before: [0], each: bytes / n.max_with(1) + 1, runs: cuts.runs.clone(), tied: cuts.tied.clone() }
+    // Band by band, and in each the chunks as they came.
+    let parts2: Vec<Vec<Chunk>> = []
+    let sum: u64 = 0
+    for d in mut done { parts2.push(std.mem.take(mut d.cs)) }
+    for b in 0..up_to(m, each_band) {
+        let first = b * each_band
+        w.bands.push(Band { first, from: w.chunks.len(), to: w.chunks.len() + count })
+        for k in 0..count {
+            w.chunks.push(std.mem.replace(mut parts2[k][b], Chunk { n: 0, cols: [] }))
+            w.starts.push(std.mem.take(mut done[k].from[b]))
+        }
+        for p in first..(first + each_band).min_with(m) {
+            w.band.push(b.to_u32())
+            for k in w.bands[b].from..w.bands[b].to { sum += (w.starts[k][p - first + 1] - w.starts[k][p - first]).to_u64() }
+            w.before.push(sum)
+        }
+    }
+    balanced("the ranges of a sort", n, sum)?
+    w
+}
+/// How many times `by` it takes to get to `n`.
+fn up_to(n: u64, by: u64) -> u64 { (n + by - 1) / by }
+struct Dealt { k: u64, cs: Vec<Chunk>, from: Vec<Vec<u32>> }
+fn eval_all(es: Vec<Expr>, c: Chunk, env: Env) -> Vec<Col> needs { Store } fails { Err } {
+    let out: Vec<Col> = []
+    for e in es { out.push(eval_col(e, c, env)?.flat()) }
+    out
+}
+
+/// Cuts that part the rows into about `parts` ranges of the same size, as far as some of the rows can tell.
+fn cuts_of(cs: Vec<Chunk>, types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>, maps: Vec<Vec<Vec<u32>>>, n: u64, parts: u64, ties: Ties, np: u64) -> Cuts {
+    let some: Vec<Col> = []
+    for a in at { some.push(Col.new(types[a])) }
+    let where: Vec<(u32, u32)> = []
+    let step = (n / (parts * 32)).max_with(1)
+    let sels: Vec<Vec<u32>> = []
+    // Rows a little apart from a fixed distance, so that no pattern in the data goes unseen.
+    let i = step / 2
+    let turn: u64 = 0
+    for k in 0..cs.len() {
+        let sel: Vec<u32> = []
+        while i < cs[k].n {
+            sel.push(i.to_u32())
+            where.push((k.to_u32(), i.to_u32()))
+            turn = (turn * 5 + 3) & 0xFFFF
+            i += (step / 2 + (turn * step >> 16)).max_with(1)
+        }
+        i -= cs[k].n
+        for s in 0..at.len() { Col.append(mut some[s], cs[k].cols[at[s]].take(sel)) }
+        sels.push(move sel)
+    }
+    let coded = maps[at[0]].len() > 0
+    let how = wording_of(cs, at[0], sorts[0], coded, some[0])
+    let q = Cuts { keys: [], sorts: sorts.clone(), place: [], words: [], how: how.clone(), how2: move how }
+    let words: Vec<u64> = []
+    let none: Vec<u32> = []
+    for k in 0..cs.len() {
+        let map: [u32] = if coded { maps[at[0]][k] } else { none }
+        words.append_copy(q.how.words(cs[k].cols[at[0]], sels[k], false, map))
+    }
+    let m = where.len()
+    let own = identity(at.len())
+    let ks = Keyed { c: Chunk { n: m, cols: some }, at: own, sorts: sorts.clone() }
+    let order = ks.order()
+    let sel: Vec<u32> = []
+    if np > 0 {
+        let some = (m / parts).max_with(1)
+        let runs: u32 = 0
+        q.np = np
+        q.runs.push(0)
+        let i: u64 = 0
+        let last: u64 = 0
+        while i < m {
+            let e = i + 1
+            while e < m && ks.agree(order[e].to_u64(), order[i].to_u64(), np) { e += 1 }
+            if e - i >= some * 2 {
+                // Others around them that no sampled row has are kept out by a cut at either end.
+                runs += 1
+                sel.push(order[i])
+                q.kind.push(1)
+                q.runs.push(runs)
+                if ties == .Part {
+                    let k = i + some
+                    while k + some / 2 < e {
+                        sel.push(order[k])
+                        q.kind.push(0)
+                        q.runs.push(runs)
+                        k += some
+                    }
+                } else {
+                    while q.tied.len() < q.runs.len() { q.tied.push(0) }
+                    q.within(ks, order, i, e, some, ties == .Group, mut sel)
+                    while q.runs.len() < q.tied.len() { q.runs.push(runs) }
+                }
+                sel.push(order[i])
+                q.kind.push(2)
+                q.runs.push(0)
+                last = e
+            } else if i - last >= some {
+                sel.push(order[i])
+                q.kind.push(1)
+                q.runs.push(0)
+                last = i
+            }
+            i = e
+        }
+        if runs == 0 { q.runs = [] }
+    } else if ties == .Part { for j in 1..parts {
+        // Each row has its place, so that any two of them differ.
+        let x = order[(j * m / parts).min_with(m - 1)]
+        if x != (if sel.len() > 0 { sel[sel.len() - 1] } else { order[0] }) { sel.push(x) }
+    } } else {
+        q.tied.push(0)
+        q.within(ks, order, 0, m, (m / parts).max_with(1), ties == .Group, mut sel)
+    }
+    let groups = q.tied.find_index({ x => x > 0 }) is .Some(_)
+    if groups { while q.tied.len() <= sel.len() { q.tied.push(0) } } else {
+        q.tied = []
+        if np == 0 { q.kind = [] } else { for x in mut q.kind { if x == 3 { x = 0 } } }
+    }
+    let again = false
+    for j in sel {
+        let x = words[j.to_u64()]
+        if q.words.len() > 0 && q.words[q.words.len() - 1] == x { again = true }
+        q.words.push(x)
+        if ties == .Part || groups { q.place.push(where[j.to_u64()]) }
+    }
+    for c in ks.c.cols { q.keys.push(c.take(sel).flat()) }
+    if again && q.how.exact && at.len() > 1 {
+        let coded = maps[at[1]].len() > 0
+        q.how2 = wording_of(cs, at[1], sorts[1], coded, ks.c.cols[1])
+        for j in sel {
+            let (k, i) = where[j.to_u64()]
+            let map: [u32] = if coded { maps[at[1]][k.to_u64()] } else { none }
+            q.words2.append_copy(q.how2.words(cs[k.to_u64()].cols[at[1]], [i], false, map))
+        }
+    }
+    q
+}
+
+/// Which rows of a chunk each range gets: all of them by range, and where each range begins.
+/// Cuts between the sampled rows from `a` to before `b`, about every `some` of them, none of which parts rows that agree on all
+/// keys. With `group` those that are many get ranges that have no others.
+fn Cuts.within(mut q: Cuts, ks: Keyed, order: [u32], a: u64, b: u64, some: u64, group: bool, mut sel: Vec<u32>) {
+    let last = a
+    let i = a
+    while i < b {
+        let e = i + 1
+        while e < b && ks.compare(order[e].to_u64(), order[i].to_u64(), 0) == .Equal { e += 1 }
+        if group && e - i >= some * 2 {
+            let no: u32 = 1
+            for x in q.tied { if x >= no { no = x + 1 } }
+            sel.push(order[i])
+            q.kind.push(3)
+            q.tied.push(no)
+            let k = i + some
+            while k + some / 2 < e {
+                sel.push(order[k])
+                q.kind.push(0)
+                q.tied.push(no)
+                k += some
+            }
+            sel.push(order[i])
+            q.kind.push(4)
+            q.tied.push(0)
+            last = e
+        } else if i - last >= some {
+            sel.push(order[i])
+            q.kind.push(3)
+            q.tied.push(0)
+            last = i
+        }
+        i = e
+    }
+}
+fn Cuts.split(q: Cuts, c: Chunk, at: Vec<u64>, k: u64, m: u64, map: [u32], map2: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let ids = q.ranges(c, at, k, map, map2)
+    let from: Vec<u32> = Vec.filled(m + 1, 0)
+    for x in ids { from[x.to_u64() + 1] += 1 }
+    for p in 0..m { from[p + 1] += from[p] }
+    let ix: Vec<u32> = Vec.filled(c.n, 0)
+    let to = from.clone()
+    for i in 0..c.n {
+        let p = ids[i].to_u64()
+        ix[to[p].to_u64()] = i.to_u32()
+        to[p] += 1
+    }
+    (ix, from)
+}
+/// `by_range` for several chunks in a row, the first of which is number `k`. What they become is as if they were one.
+fn all_by_range(move cs: Vec<Chunk>, cuts: Cuts, at: Vec<u64>, k: u64, m: u64, maps: Vec<Vec<Vec<u32>>>, types: Vec<Type>, each: u64) -> (Vec<Chunk>, Vec<Vec<u32>>) {
+    let ixs: Vec<Vec<u32>> = []
+    let froms: Vec<Vec<u32>> = []
+    for j in 0..cs.len() {
+        let map: Vec<u32> = if maps[at[0]].len() > 0 { maps[at[0]][k + j].clone() } else { [] }
+        let map2: Vec<u32> = if at.len() > 1 && maps[at[1]].len() > 0 { maps[at[1]][k + j].clone() } else { [] }
+        let (ix, from) = cuts.split(cs[j], at, k + j, m, map, map2)
+        ixs.push(move ix)
+        froms.push(move from)
+    }
+    let out: Vec<Chunk> = []
+    let starts: Vec<Vec<u32>> = []
+    // For each band the rows it gets: which chunk, and from where to where in its `ixs`.
+    let cuts_of: Vec<Vec<(u64, u64, u64)>> = []
+    let b: u64 = 0
+    while b < m {
+        let to = (b + each).min_with(m)
+        let n: u32 = 0
+        let s: Vec<u32> = [0]
+        let own: Vec<(u64, u64, u64)> = []
+        for p in b..to {
+            for j in 0..cs.len() {
+                let (x, y) = (froms[j][p], froms[j][p + 1])
+                if x < y { own.push((j, x.to_u64(), y.to_u64())) }
+                n += y - x
+            }
+            s.push(n)
+        }
+        starts.push(move s)
+        cuts_of.push(move own)
+        out.push(Chunk { n: n.to_u64(), cols: Vec.with_capacity(types.len()) })
+        b = to
+    }
+    for z in 0..types.len() {
+        let xs: Vec<Col> = []
+        for c in mut cs { xs.push(std.mem.replace(mut c.cols[z], Col { ty: t_null() })) }
+        let last = if maps[z].len() > 0 { k + xs.len() } else { k }
+        let first = k.min_with(maps[z].len())
+        for b in 0..out.len() { out[b].cols.push(picked_of(xs, types[z], ixs, cuts_of[b], out[b].n, maps[z][first..last.min_with(maps[z].len())])) }
+    }
+    (move out, move starts)
+}
+/// Whether two columns have one and the same value in every row. Doubles and intervals that are equal can still look different.
+fn all_alike(a: Col, b: Col) -> bool {
+    if !a.konst || !b.konst { return false }
+    match a.ty.phys() {
+        .I | .H | .B | .S => same_val(a, 0, b, 0),
+        _ => !a.is_ok(0) && !b.is_ok(0),
+    }
+}
+/// The rows of several columns that `cuts` names, `n` in all. With `maps` they become codes of a dictionary kept elsewhere.
+fn picked_of(xs: Vec<Col>, ty: Type, ixs: Vec<Vec<u32>>, cuts: Vec<(u64, u64, u64)>, n: u64, maps: [Vec<u32>]) -> Col {
+    let r = Col { ty: ty.clone(), n }
+    let p = ty.phys()
+    let nulls = false
+    let plain = p == .I || p == .F || p == .S
+    for x in xs {
+        if x.ok.len() > 0 { nulls = true }
+        if x.konst || x.kids.len() > 0 || (x.dict && maps.len == 0) { plain = false }
+    }
+    if !plain {
+        if xs[0].konst && maps.len == 0 && xs.all({ x => all_alike(xs[0], x) }) {
+            r = xs[0].clone()
+            r.n = n
+            return r
+        }
+        r = Col.new(ty)
+        for (j, a, b) in cuts { Col.append(mut r, xs[j].take(ixs[j][a..b])) }
+        return r
+    }
+    let at: u64 = 0
+    if nulls {
+        r.ok = Vec.filled(n, 1)
+        for (j, a, b) in cuts {
+            if xs[j].ok.len() > 0 { take_into(xs[j].ok, ixs[j][a..b], mut r.ok[at..at + b - a]) }
+            at += b - a
+        }
+        at = 0
+    }
+    if maps.len > 0 {
+        r.dict = true
+        r.codes = Vec.with_capacity(n)
+        for (j, a, b) in cuts {
+            let map: [u32] = maps[j]
+            let last = map.len - 1
+            let codes: [u32] = xs[j].codes
+            for i in ixs[j][a..b] { r.codes.push(map[codes[i.to_u64()].to_u64().min_with(last)]) }
+        }
+        return r
+    }
+    if p == .I {
+        r.i = Vec.filled(n, 0)
+        for (j, a, b) in cuts {
+            take_into(xs[j].i, ixs[j][a..b], mut r.i[at..at + b - a])
+            at += b - a
+        }
+    } else if p == .F {
+        r.f = Vec.filled(n, 0.0)
+        for (j, a, b) in cuts {
+            take_into(xs[j].f, ixs[j][a..b], mut r.f[at..at + b - a])
+            at += b - a
+        }
+    } else {
+        let bytes: u64 = 0
+        for (j, a, b) in cuts {
+            let off: [u32] = xs[j].off
+            for i in ixs[j][a..b] { bytes += (off[i.to_u64() + 1] - off[i.to_u64()]).to_u64() }
+        }
+        let _ = place(bytes)
+        r.off = Vec.with_capacity(n + 1)
+        r.off.push(0)
+        let out: Vec<u8> = Vec.filled(bytes + 32, 0)
+        let to: u64 = 0
+        for (j, a, b) in cuts {
+            let off: [u32] = xs[j].off
+            for i in ixs[j][a..b] {
+                let len = (off[i.to_u64() + 1] - off[i.to_u64()]).to_u64()
+                copy_text(xs[j].b, off[i.to_u64()].to_u64(), len, mut out, to)
+                to += len
+                r.off.push(to.to_u32())
+            }
+        }
+        out.truncate(to)
+        r.b = move out
+    }
+    r
+}
+/// Orders the rows of a chunk by range, in one chunk for each `each` ranges, and says where in those each range begins.
+fn by_range(move c: Chunk, cuts: Cuts, at: Vec<u64>, k: u64, m: u64, map: Vec<Vec<u32>>, each: u64) -> (Vec<Chunk>, Vec<Vec<u32>>) {
+    let none: Vec<u32> = []
+    let map2: [u32] = if at.len() > 1 { map[at[1]] } else { none }
+    let ids = cuts.ranges(c, at, k, map[at[0]], map2)
+    let from: Vec<u32> = Vec.filled(m + 1, 0)
+    let same = true
+    let last: u16 = 0
+    for x in ids {
+        from[x.to_u64() + 1] += 1
+        if x < last { same = false }
+        last = x
+    }
+    for p in 0..m { from[p + 1] += from[p] }
+    let perm: Vec<u32> = []
+    if !same {
+        perm = Vec.filled(c.n, 0)
+        let to = from.clone()
+        for i in 0..c.n {
+            let p = ids[i].to_u64()
+            perm[to[p].to_u64()] = i.to_u32()
+            to[p] += 1
+        }
+    }
+    let out: Vec<Chunk> = []
+    let starts: Vec<Vec<u32>> = []
+    let b: u64 = 0
+    while b < m {
+        let to = (b + each).min_with(m)
+        let s: Vec<u32> = Vec.with_capacity(to - b + 1)
+        for p in b..to + 1 { s.push(from[p] - from[b]) }
+        starts.push(move s)
+        out.push(Chunk { n: (from[to] - from[b]).to_u64(), cols: Vec.with_capacity(c.cols.len()) })
+        b = to
+    }
+    let ix: Vec<u32> = if same { identity32(c.n) } else { perm.clone() }
+    for z in 0..c.cols.len() {
+        let x = std.mem.replace(mut c.cols[z], Col { ty: t_null() })
+        if out.len() == 1 {
+            out[0].cols.push(moved(move x, perm, same, map[z]))
+            continue
+        }
+        let p: u64 = 0
+        for o in mut out {
+            o.cols.push(part_moved(x, ix, p, p + o.n, same, map[z]))
+            p += o.n
+        }
+    }
+    (move out, move starts)
+}
+/// The rows `ix[from..to]` of a column.
+fn part_moved(c: Col, ix: Vec<u32>, from: u64, to: u64, same: bool, map: [u32]) -> Col {
+    if map.len == 0 { return if same && !c.dict { c.slice(from, to) } else { c.take(ix[from..to]) } }
+    let r = Col { ty: c.ty.clone(), n: to - from, dict: true, codes: Vec.with_capacity(to - from) }
+    let last = map.len - 1
+    for i in ix[from..to] { r.codes.push(map[c.codes[i.to_u64()].to_u64().min_with(last)]) }
+    if c.ok.len() > 0 { r.ok = take_b(c.ok, ix[from..to]) }
+    r
+}
+
+/// The pieces of a range: which chunk each is in, where it begins there, and how many rows come before it in the range.
+struct Pieces { of: Vec<u32>, from: Vec<u32>, to: Vec<u32>, base: Vec<u32>, n: u64 }
+fn Ranged.pieces(w: Ranged, m: u64) -> Pieces {
+    let p = Pieces { of: [], from: [], to: [], base: [], n: 0 }
+    let own = w.bands[w.band[m].to_u64()]
+    let q = m - own.first
+    for k in own.from..own.to {
+        let a = w.starts[k][q]
+        let b = w.starts[k][q + 1]
+        if a == b { continue }
+        p.of.push(k.to_u32())
+        p.from.push(a)
+        p.to.push(b)
+        p.base.push(p.n.to_u32())
+        p.n += (b - a).to_u64()
+    }
+    p
+}
+fn Ranged.ranges(w: Ranged) -> u64 { w.before.len() - 1 }
+fn Ranged.part_rows(w: Ranged, m: u64) -> u64 { w.before[m + 1] - w.before[m] }
+fn Ranged.part_bytes(w: Ranged, m: u64) -> u64 { w.part_rows(m) * w.each }
+/// Leaves only the first `n` rows, and nothing of the bands that have none of them.
+fn Ranged.leave(mut w: Ranged, n: u64) {
+    if n == 0 || w.before[w.ranges()] <= n { return }
+    let m: u64 = 1
+    while w.before[m] < n { m += 1 }
+    w.before.truncate(m + 1)
+    w.before[m] = n
+    w.band.truncate(m)
+    w.bands.truncate(w.band[m - 1].to_u64() + 1)
+    let k = w.bands[w.bands.len() - 1].to
+    w.chunks.truncate(k)
+    w.starts.truncate(k)
+}
+/// Frees what only ranges before `m` have, and returns how many bytes that was.
+fn Ranged.forget(mut w: Ranged, m: u64) -> u64 {
+    let n: u64 = 0
+    while w.gone < w.bands.len() && (if w.gone + 1 < w.bands.len() { w.bands[w.gone + 1].first } else { w.ranges() }) <= m {
+        for k in w.bands[w.gone].from..w.bands[w.gone].to {
+            n += w.chunks[k].bytes()
+            w.chunks[k] = Chunk { n: 0, cols: [] }
+        }
+        w.gone += 1
+    }
+    n
+}
+
+/// Column `z` of a range's rows as they came. The codes of one without its dictionary become numbers.
+fn Ranged.key(w: Ranged, p: Pieces, z: u64) -> Col {
+    if w.dicts[z] is .None { return w.joined(p, z).flat() }
+    let r = Col { ty: t_big(), n: p.n, i: Vec.with_capacity(p.n) }
+    for j in 0..p.of.len() {
+        let c = w.chunks[p.of[j].to_u64()].cols[z]
+        for x in c.codes[p.from[j].to_u64()..p.to[j].to_u64()] { r.i.push(x.to_i64()) }
+    }
+    r.ok = w.oks(p, z)
+    r
+}
+fn Ranged.oks(w: Ranged, p: Pieces, z: u64) -> Vec<u8> {
+    let some = false
+    for k in p.of { if w.chunks[k.to_u64()].cols[z].ok.len() > 0 { some = true } }
+    let ok: Vec<u8> = []
+    if !some { return ok }
+    ok.reserve(p.n)
+    for j in 0..p.of.len() {
+        let c = w.chunks[p.of[j].to_u64()].cols[z]
+        let (a, b) = (p.from[j].to_u64(), p.to[j].to_u64())
+        if c.ok.len() == 0 { for _ in a..b { ok.push(1) } } else if c.konst { for _ in a..b { ok.push(c.ok[0]) } } else { ok.append_copy(c.ok[a..b].to_vec()) }
+    }
+    ok
+}
+/// Column `z` of a range's rows as they came, from chunks that have all of it.
+fn Ranged.joined(w: Ranged, p: Pieces, z: u64) -> Col {
+    if p.of.len() == 1 && !w.chunks[p.of[0].to_u64()].cols[z].konst { return w.chunks[p.of[0].to_u64()].cols[z].slice(p.from[0].to_u64(), p.to[0].to_u64()).undict() }
+    if p.of.len() > 0 && p.of.all({ k => all_alike(w.chunks[p.of[0].to_u64()].cols[z], w.chunks[k.to_u64()].cols[z]) }) {
+        let r = w.chunks[p.of[0].to_u64()].cols[z].clone()
+        r.n = p.n
+        return r
+    }
+    let r = Col.new(w.types[z])
+    match r.ty.phys() {
+        .I | .H | .V => { r.i.reserve(p.n) }
+        .F => { r.f.reserve(p.n) }
+        _ => {}
+    }
+    for j in 0..p.of.len() { Col.append(mut r, w.chunks[p.of[j].to_u64()].cols[z].slice(p.from[j].to_u64(), p.to[j].to_u64())) }
+    r
+}
+/// Column `z` of a range's rows in the order `perm`, or as they came when that is empty.
+fn Ranged.picked(w: Ranged, p: Pieces, z: u64, perm: [u32], of: [u32]) -> Col {
+    if w.dicts[z] is .Some(d) {
+        let codes: Vec<u32> = Vec.with_capacity(p.n)
+        for j in 0..p.of.len() { codes.append_copy(w.chunks[p.of[j].to_u64()].cols[z].codes[p.from[j].to_u64()..p.to[j].to_u64()].to_vec()) }
+        let r = Col { ty: w.types[z].clone(), n: p.n, dict: true, codes, ok: w.oks(p, z) }
+        if perm.len > 0 {
+            let next: Vec<u32> = Vec.with_capacity(perm.len)
+            for i in perm { next.push(r.codes[i.to_u64()]) }
+            r.codes = move next
+            r.n = perm.len
+            if r.ok.len() > 0 { r.ok = take_b(r.ok, perm) }
+        }
+        if (d.off.len() - 1) * 2 <= r.n + 64 {
+            r.off = d.off.clone()
+            r.b = d.b.clone()
+            return r
+        }
+        r.dict = false
+        r.off = Vec.with_capacity(r.n + 1)
+        r.off.push(0)
+        for i in 0..r.n {
+            if r.ok.len() == 0 || r.ok[i] != 0 { r.b.push_bytes(dict_word(d, r.codes[i].to_u64())) }
+            r.off.push(place(r.b.len()))
+        }
+        r.codes = []
+        return r
+    }
+    if perm.len == 0 { return w.joined(p, z) }
+    if p.of.len() == 1 && p.n == w.chunks[p.of[0].to_u64()].n { return w.chunks[p.of[0].to_u64()].cols[z].take(perm) }
+    let ty = w.types[z]
+    let plain = ty.phys() == .S
+    if plain { for k in p.of { if w.chunks[k.to_u64()].cols[z].dict || w.chunks[k.to_u64()].cols[z].konst { plain = false } } }
+    if !plain { return w.joined(p, z).take(perm) }
+    // Text goes straight to its place.
+    let r = Col { ty: ty.clone(), n: perm.len }
+    r.ok = w.oks(p, z)
+    if r.ok.len() > 0 { r.ok = take_b(r.ok, perm) }
+    let where: Vec<(u32, u32, u32)> = Vec.with_capacity(perm.len)
+    let bytes: u64 = 0
+    for i in perm {
+        let j = of[i.to_u64()].to_u64()
+        let k = p.of[j]
+        let q = (p.from[j] + i - p.base[j]).to_u64()
+        let c = w.chunks[k.to_u64()].cols[z]
+        let a = c.off[q]
+        let b = c.off[q + 1]
+        where.push((k, a, b))
+        bytes += (b - a).to_u64()
+    }
+    let _ = place(bytes)
+    r.off = Vec.with_capacity(perm.len + 1)
+    r.off.push(0)
+    let out: Vec<u8> = Vec.filled(bytes + 32, 0)
+    let n: u64 = 0
+    for (k, a, b) in where {
+        let len = (b - a).to_u64()
+        if len > 0 { copy_text(w.chunks[k.to_u64()].cols[z].b, a.to_u64(), len, mut out, n) }
+        n += len
+        r.off.push(n.to_u32())
+    }
+    out.truncate(n)
+    r.b = move out
+    r
+}
+
+/// The order of range `m`: its pieces, the keys as they came, and the order that sorts them, empty when they are sorted.
+fn Ranged.order(w: Ranged, m: u64) -> (Pieces, Vec<Col>, Vec<u32>) {
+    let p = w.pieces(m)
+    if w.at.len() == 0 { return (move p, [], []) }
+    let ks = Keyed { c: Chunk { n: p.n, cols: [] }, at: identity(w.at.len()), sorts: w.sorts.clone() }
+    for a in w.at { ks.c.cols.push(w.key(p, a)) }
+    let perm = ks.order()
+    if is_identity(perm, p.n) { perm = [] }
+    (p, move ks.c.cols, perm)
+}
+/// The rows of a range in the order `perm`, or as they came when that is empty. Columns that `need` leaves out are nulls;
+/// an empty one leaves out none. `keys` may have the sort keys, which are together already.
+fn Ranged.rows(w: Ranged, p: Pieces, keys: Vec<Col>, perm: [u32], need: Vec<bool>) -> Chunk {
+    // The piece each row is in.
+    let of: Vec<u32> = []
+    if perm.len > 0 { for z in 0..w.width { if of.len() == 0 && w.types[z].phys() == .S && w.dicts[z] is .None {
+        of.reserve(p.n)
+        for j in 0..p.of.len() { for _ in p.from[j]..p.to[j] { of.push(j.to_u32()) } }
+    } } }
+    let n = if perm.len > 0 { perm.len } else { p.n }
+    let out: Vec<Col> = Vec.with_capacity(w.width)
+    for z in 0..w.width {
+        if need.len() > 0 && !need[z] {
+            out.push(Col.nulls(t_null(), n))
+            continue
+        }
+        let key: Option<u64> = .None
+        for s in 0..keys.len() { if w.at[s] == z && w.dicts[z] is .None { key = .Some(s) } }
+        if key is .Some(s) { out.push(if perm.len > 0 { keys[s].take(perm) } else { keys[s].clone() }) } else { out.push(w.picked(p, z, perm, of)) }
+    }
+    Chunk { n, cols: out }
+}
+/// A few rows of a range, by their numbers among its rows as they came.
+fn Ranged.few(w: Ranged, p: Pieces, sel: [u32], need: Vec<bool>) -> Chunk {
+    let of: Vec<u64> = Vec.with_capacity(sel.len)
+    for i in sel {
+        // The last piece that begins at the row or before it.
+        let lo: u64 = 0
+        let hi = p.of.len() - 1
+        while lo < hi {
+            let m = (lo + hi + 1) / 2
+            if p.base[m] <= i { lo = m } else { hi = m - 1 }
+        }
+        of.push(lo)
+    }
+    let out: Vec<Col> = Vec.with_capacity(w.width)
+    for z in 0..w.width {
+        if !need[z] {
+            out.push(Col.nulls(t_null(), sel.len))
+            continue
+        }
+        let r = Col.new(w.types[z])
+        for k in 0..sel.len {
+            let j = of[k]
+            let c = w.chunks[p.of[j].to_u64()].cols[z]
+            let q = (p.from[j] + sel[k] - p.base[j]).to_u64()
+            let .Some(d) = w.dicts[z] else {
+                r.push_from(c, q)
+                continue
+            }
+            if !c.is_ok(q) {
+                r.push_null()
+                continue
+            }
+            let e = c.codes[q].to_u64()
+            r.push_s(d.b[d.off[e].to_u64()..d.off[e + 1].to_u64()])
+        }
+        out.push(move r)
+    }
+    Chunk { n: sel.len, cols: out }
+}
+/// The rows of range `m` in order.
+fn Ranged.sorted(w: Ranged, m: u64) -> Chunk {
+    let (p, keys, perm) = w.order(m)
+    if p.n == 0 { return Chunk { n: 0, cols: [] } }
+    let n = w.part_rows(m)
+    if n < p.n { if perm.len() > 0 { perm.truncate(n) } else { perm = identity32(n) } }
+    w.rows(p, keys, perm, [])
+}
+/// Chunks in the order they came as ranges, `MORSEL` rows at a time.
+fn as_ranges(move cs: Vec<Chunk>, types: Vec<Type>) -> Ranged {
+    let w = Ranged { chunks: [], starts: [], bands: [], band: [], types: types.clone(), width: types.len(), at: [], sorts: [], dicts: [], before: [0], each: 0 }
+    for _ in types { w.dicts.push(.None) }
+    let sum: u64 = 0
+    for k in 0..cs.len() {
+        let n = cs[k].n
+        let s: Vec<u32> = [0]
+        if n > 0 { w.bands.push(Band { first: w.band.len(), from: k, to: k + 1 }) }
+        for m in 1..up_to(n, MORSEL) + 1 {
+            s.push((m * MORSEL).min_with(n).to_u32())
+            w.band.push((w.bands.len() - 1).to_u32())
+            w.before.push(sum + (m * MORSEL).min_with(n))
+        }
+        w.starts.push(move s)
+        sum += n
+    }
+    w.chunks = move cs
+    w.each = w.bytes() / sum.max_with(1) + 1
+    w
+}
+fn Ranged.bytes(w: Ranged) -> u64 {
+    let n: u64 = 0
+    for c in w.chunks { n += c.bytes() }
+    for d in w.dicts { if d is .Some(x) { n += x.bytes() } }
+    n
+}

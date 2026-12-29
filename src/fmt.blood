@@ -1,0 +1,579 @@
+namespace monodons
+
+// `printf` and `format`, which follow the {fmt} library as DuckDB ships it, odd corners included.
+
+/// `align` is '<', '>', '^', or '=' for padding between the sign and the digits. `prec` is -1 when none was given.
+struct Spec { align: u8 = 0, fill: u8 = ' ', sign: u8 = 0, alt: bool = false, sep: u8 = 0, width: u64 = 0, prec: i64 = -1, ty: u8 = 0 }
+
+fn bad_type(ty: u8, of: str) -> Err { bad_input("Invalid type specifier \"${std.text.from_utf8_lossy([ty])}\" for formatting a value of type $of") }
+fn bad_format() -> Err { bad_input("invalid format string") }
+
+fn push_fill(mut out: Vec<u8>, n: u64, fill: u8) fails { Err } {
+    if out.len() + n > 0xFFFFFFFF { fail Err { kind: "Out of Range", msg: "Format result of size ${out.len() + n} exceeds the maximum string size of 4294967295" } }
+    for _ in 0..n { out.push_byte(fill) }
+}
+/// Writes `body`, `wide` characters of it, into the width asked for.
+fn push_padded(mut out: Vec<u8>, sp: Spec, body: [u8], wide: u64) fails { Err } {
+    let room = if sp.width > wide { sp.width - wide } else { 0 }
+    let before = if sp.align == '>' { room } else if sp.align == '^' { room / 2 } else { 0 }
+    push_fill(mut out, before, sp.fill)?
+    out.push_bytes(body)
+    push_fill(mut out, room - before, sp.fill)?
+}
+fn push_text_as(mut out: Vec<u8>, sp: Spec, s: [u8]) fails { Err } {
+    if sp.ty != 0 && sp.ty != 's' { fail bad_type(sp.ty, "string") }
+    let body = if sp.prec >= 0 { s[0..char_off(s, sp.prec.to_u64())] } else { s }
+    push_padded(mut out, sp, body, if sp.width == 0 { 0 } else { char_len(body) })?
+}
+
+fn u_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+/// Digits with `sep` between each three of those before the point.
+fn grouped(t: [u8], sep: u8) -> Vec<u8> {
+    let n: u64 = 0
+    while n < t.len && dig(t[n]) { n += 1 }
+    let out: Vec<u8> = []
+    for i in 0..t.len {
+        if i > 0 && i < n && (n - i) % 3 == 0 && sep != 0 { out.push_byte(sep) }
+        out.push_byte(t[i])
+    }
+    out
+}
+/// The digits of a whole number that is never negative; with `hi` below zero it is one past the signed range.
+fn radix_digits(v: I128, radix: u64, upper: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if radix == 10 && v.hi >= 0 {
+        v.push_text(mut out)
+        return out
+    }
+    let parts = [v.hi.to_u64() >> 32, v.hi.to_u64() & 0xFFFFFFFF, v.lo >> 32, v.lo & 0xFFFFFFFF]
+    loop {
+        let rest: u64 = 0
+        for p in mut parts {
+            let x = rest << 32 | p
+            p = x / radix
+            rest = x % radix
+        }
+        let d = rest.to_u8()
+        out.push_byte(if d < 10 { '0' + d } else if upper { 'A' + (d - 10) } else { 'a' + (d - 10) })
+        if parts[0] | parts[1] | parts[2] | parts[3] == 0 { break }
+    }
+    out.reverse()
+    out
+}
+fn push_int_as(mut out: Vec<u8>, sp0: Spec, v: I128, neg: bool) fails { Err } {
+    let sp = sp0.clone()
+    let head: Vec<u8> = []
+    if neg { head.push_byte('-') } else if sp.sign == '+' || sp.sign == ' ' { head.push_byte(sp.sign) }
+    let body: Vec<u8> = []
+    if sp.sep != 0 { body = grouped(radix_digits(v, 10, false), sp.sep) } else { match sp.ty {
+        0 | 'd' | 'n' | 'l' | 'L' => { body = radix_digits(v, 10, false) }
+        'x' | 'X' | 'b' | 'B' => {
+            body = radix_digits(v, if sp.ty | 32 == 'x' { 16 } else { 2 }, sp.ty == 'X')
+            if sp.alt {
+                head.push_byte('0')
+                head.push_byte(sp.ty)
+            }
+        }
+        'o' => {
+            body = radix_digits(v, 8, false)
+            if sp.alt && sp.prec <= body.len().to_i64() && !v.is_zero() { head.push_byte('0') }
+        }
+        _ => { fail bad_type(sp.ty, "int") }
+    } }
+    let size = head.len() + body.len()
+    if sp.align == '=' { push_fill(mut head, if sp.width > size { sp.width - size } else { 0 }, sp.fill)? } else if sp.prec > body.len().to_i64() { push_fill(mut head, sp.prec.to_u64() - body.len(), '0')? }
+    head.push_bytes(body)
+    if sp.align == 0 { sp.align = '>' }
+    push_padded(mut out, sp, head, head.len())?
+}
+
+/// The digits of `x` in base 16 after C's `%a`.
+fn hex_float(x: f64, prec: i64, alt: bool) -> str {
+    let bits = x.to_bits()
+    let e = (bits >> 52 & 0x7FF).to_i64()
+    let m = bits & 0xFFFFFFFFFFFFF
+    if e != 0 { m = m | 1 << 52 } else if m != 0 { e = 1 }
+    let n: u64 = 13
+    if prec >= 0 && prec < 13 {
+        // Halves go to the even neighbour.
+        let cut = 4 * (13 - prec.to_u64())
+        let half: u64 = 1 << cut - 1
+        let rest = m & (1 << cut) - 1
+        m = m >> cut
+        if rest > half || rest == half && m & 1 == 1 { m += 1 }
+        n = prec.to_u64()
+    } else if prec < 0 { while n > 0 && m & 15 == 0 {
+        m = m >> 4
+        n -= 1
+    } }
+    let t = "0x${m >> 4 * n}"
+    if n > 0 || prec > 0 || alt { t.push(".") }
+    for k in 0..n {
+        let d = (m >> 4 * (n - 1 - k) & 15).to_u8()
+        t.push(std.text.from_utf8_lossy([if d < 10 { '0' + d } else { 'a' + (d - 10) }]))
+    }
+    for _ in 13..prec { t.push("0") }
+    let p = if x == 0.0 { 0 } else { e - 1023 }
+    "${t}p${if p < 0 { "-" } else { "+" }}${p.abs()}"
+}
+/// C prints at least two exponent digits and always a sign.
+fn push_exponent(mut out: Vec<u8>, e: i64) {
+    out.push_str(if e < 0 { "-" } else { "+" })
+    if e.abs() < 10 { out.push_byte('0') }
+    out.push_str("${e.abs()}")
+}
+/// Every digit `x` has, which is more than zero, and how many of them go before the point.
+fn every_digit(x: f64) -> (Vec<u8>, i64) {
+    let bits = x.to_bits()
+    let p = (bits >> 52 & 0x7FF).to_i64() - 1075
+    let m = bits & 0xFFFFFFFFFFFFF
+    if p > -1075 { m = m | 1 << 52 } else { p = -1074 }
+    while p < 0 && m & 1 == 0 {
+        m = m >> 1
+        p += 1
+    }
+    // Nine digits in each limb, the last ones first. A half is five tenths.
+    let limbs: Vec<u64> = [m % 1_000_000_000, m / 1_000_000_000]
+    let left = p.abs()
+    while left > 0 {
+        let step = if left < 13 { left } else { 13 }
+        let by: u64 = 1
+        for _ in 0..step { by = by * (if p < 0 { 5 } else { 2 }) }
+        let carry: u64 = 0
+        for k in 0..limbs.len() {
+            let v = limbs[k] * by + carry
+            limbs[k] = v % 1_000_000_000
+            carry = v / 1_000_000_000
+        }
+        while carry > 0 {
+            limbs.push(carry % 1_000_000_000)
+            carry = carry / 1_000_000_000
+        }
+        left -= step
+    }
+    let d: Vec<u8> = []
+    for k in 0..limbs.len() {
+        let v = limbs[limbs.len() - 1 - k]
+        let ten: u64 = 100_000_000
+        while ten > 0 {
+            let c = (v / ten % 10).to_u8()
+            if c != 0 || d.len() > 0 { d.push('0' + c) }
+            ten = ten / 10
+        }
+    }
+    let full = d.len().to_i64() + (if p < 0 { p } else { 0 })
+    (d, full)
+}
+/// The first `keep` of these digits, rounded, a half to the even neighbour.
+fn round_digits(move x: (Vec<u8>, i64), keep: u64) -> (Vec<u8>, i64) {
+    let (d, full) = x
+    if keep >= d.len() { return (d, full) }
+    let more = d[keep + 1..d.len()].find_index({ c => c != '0' }) is .Some(_)
+    let up = d[keep] > '5' || d[keep] == '5' && (more || keep > 0 && d[keep - 1] % 2 == 1)
+    d.truncate(keep)
+    if !up { return (d, full) }
+    let k = keep
+    while k > 0 && d[k - 1] == '9' {
+        d[k - 1] = '0'
+        k -= 1
+    }
+    if k > 0 {
+        d[k - 1] += 1
+        return (d, full)
+    }
+    let r: Vec<u8> = ['1']
+    for c in d { r.push(c) }
+    if keep > 0 { let _ = r.try_pop() }
+    (r, full + 1)
+}
+/// `x`, at least zero, with `prec` digits after the point.
+fn fixed_digits(x: f64, prec: u64) -> str {
+    // The library's own are exact as far as they go.
+    if prec <= 18 { return std.text.fmt_f64_fixed_ties_even(x, prec) }
+    let whole: (Vec<u8>, i64) = ([], 0)
+    if x != 0.0 { whole = every_digit(x) }
+    let keep = whole.1 + prec.to_i64()
+    if keep < 0 { whole.0.clear() }
+    let (d, full) = round_digits(move whole, i_max(keep, 0).to_u64())
+    let out: Vec<u8> = []
+    if full <= 0 { out.push('0') }
+    for k in 0..full { out.push(if k.to_u64() < d.len() { d[k.to_u64()] } else { '0' }) }
+    out.push('.')
+    for k in 0..prec.to_i64() {
+        let at = full + k
+        out.push(if at >= 0 && at.to_u64() < d.len() { d[at.to_u64()] } else { '0' })
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// The digits of `x` up to the `n`th, and how many of them go before the point.
+fn sci_digits(x: f64, n: u64) -> (Vec<u8>, i64) {
+    if n > 19 { return round_digits(every_digit(x), n) }
+    let t: str = std.text.fmt_f64_sci(x, n - 1)
+    let s: [u8] = t
+    let d: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len && s[i] != 'e' {
+        if dig(s[i]) { d.push_byte(s[i]) }
+        i += 1
+    }
+    let neg = i + 1 < s.len && s[i + 1] == '-'
+    i += if i + 1 < s.len && (neg || s[i + 1] == '+') { 2 } else { 1 }
+    let e = digits(s, mut i, 5)
+    (d, (if neg { 0 - e } else { e }) + 1)
+}
+/// `x` in `n` digits without the zeros that end them. A half goes to the even neighbour, or stays in full where no digit was asked for.
+fn some_digits(x: f64, n: u64) -> (Vec<u8>, i64) {
+    if x == 0.0 { return (std.bytes.of_str("0"), 1) }
+    let keep = u_max(n, 1)
+    if keep > 17 { return trim_zeros(round_digits(every_digit(x), keep)) }
+    let near = sci_digits(x, 19).0
+    let half = near[keep] == '5'
+    for k in keep + 1..near.len() { if near[k] != '0' { half = false } }
+    if !half { return trim_zeros(sci_digits(x, keep)) }
+    // Nineteen digits cannot tell an exact half from what is only close to one.
+    let whole = every_digit(x)
+    if n == 0 && whole.0.len() == 2 && whole.0[1] == '5' { return some_digits(x, 7) }
+    trim_zeros(round_digits(move whole, keep))
+}
+fn trim_zeros(move x: (Vec<u8>, i64)) -> (Vec<u8>, i64) {
+    let (d, full) = x
+    while d.len() > 1 && d.byte(d.len() - 1) == '0' { let _ = d.try_pop() }
+    (d, full)
+}
+fn push_float_as(mut out: Vec<u8>, sp0: Spec, x0: f64) fails { Err } {
+    let sp = sp0.clone()
+    let low = if sp.ty >= 'A' && sp.ty <= 'Z' && sp.ty != 'L' { sp.ty + 32 } else { sp.ty }
+    let upper = low != sp.ty
+    match low {
+        0 | 'g' | 'e' | 'f' | 'a' | 'n' | 'l' | 'L' if sp.ty != 'N' => {}
+        _ => { fail bad_type(sp.ty, "float") }
+    }
+    let neg = x0.to_bits() >> 63 == 1
+    let x = if neg { -x0 } else { x0 }
+    let body: Vec<u8> = []
+    if neg { body.push_byte('-') } else if sp.sign == '+' || sp.sign == ' ' { body.push_byte(sp.sign) }
+    if x.is_nan() || x.is_infinite() {
+        body.push_str(if x.is_nan() { if upper { "NAN" } else { "nan" } } else if upper { "INF" } else { "inf" })
+        push_padded(mut out, sp, body, body.len())?
+        return
+    }
+    if sp.align == '=' {
+        // The sign goes ahead of the padding.
+        if body.len() > 0 {
+            out.push_bytes(body)
+            body.clear()
+            if sp.width != 0 { sp.width -= 1 }
+        }
+    }
+    if sp.align == 0 || sp.align == '=' { sp.align = '>' }
+    let prec = if sp.prec >= 0 || sp.ty == 0 { sp.prec } else { 6 }
+    if prec > 1000000 { fail bad_input("Precision of $prec is too large, the maximum is 1000000") }
+    let point: u8 = if sp.sep == '.' && low != 'n' && low != 'l' && low != 'L' { ',' } else { '.' }
+    if low == 'a' {
+        let t = hex_float(x, sp.prec, sp.alt)
+        body.push_str(if upper { std.text.upper(t) } else { t })
+    } else if low == 'f' {
+        let t: str = fixed_digits(x, prec.to_u64())
+        let s = grouped(t, sp.sep)
+        for k in 0..s.len() { body.push_byte(if s.byte(k) == '.' && k + prec.to_u64() + 1 == s.len() { point } else { s.byte(k) }) }
+        if sp.alt && prec == 0 && (t != "0" || x == 0.0 || x >= 0.1) { body.push_byte(point) }
+    } else {
+        // Shown in full while the digits asked for reach the point, and with an exponent past that.
+        let (d, full) = if low == 'e' { some_digits(x, prec.to_u64() + 1) } else if prec >= 0 { some_digits(x, prec.to_u64()) } else if x == 0.0 { some_digits(x, 1) } else { shortest(x, false) }
+        let zeros = sp.alt || (low == 0 || low == 'e') && sp.prec != 0
+        let n = d.len().to_i64()
+        let want = if low == 'e' { prec + 1 } else { prec }
+        if low == 'e' || full < -3 || full > (if prec > 0 { prec } else { 16 }) {
+            body.push_byte(d.byte(0))
+            let more = zeros && want > n
+            if n > 1 || more { body.push_byte(point) }
+            for k in 1..d.len() { body.push_byte(d.byte(k)) }
+            if more { for _ in n..want { body.push_byte('0') } }
+            body.push_byte(if upper { 'E' } else { 'e' })
+            push_exponent(mut body, full - 1)
+        } else if full <= 0 {
+            body.push_str("0")
+            body.push_byte(point)
+            for _ in full..0 { body.push_byte('0') }
+            body.push_bytes(d)
+        } else {
+            let whole: Vec<u8> = []
+            for k in 0..full.to_u64() { whole.push_byte(if k < d.len() { d.byte(k) } else { '0' }) }
+            body.push_bytes(grouped(whole, sp.sep))
+            if n > full || zeros { body.push_byte(point) }
+            for k in full.to_u64()..d.len() { body.push_byte(d.byte(k)) }
+            if zeros {
+                let have = i_max(n, full)
+                if n <= full && want <= full { body.push_byte('0') }
+                for _ in have..want { body.push_byte('0') }
+            }
+        }
+    }
+    push_padded(mut out, sp, body, body.len())?
+}
+
+/// The arguments of one row. Numbers are taken by position; once text has named one, it must name them all.
+fn next_arg(mut next: i64, count: u64) -> u64 fails { Err } {
+    if next < 0 { fail bad_input("cannot switch from manual to automatic argument indexing") }
+    next += 1
+    have_arg(next, count)?
+}
+fn named_arg(mut next: i64, at: i64, count: u64) -> u64 fails { Err } {
+    if next > 0 { fail bad_input("cannot switch from automatic to manual argument indexing") }
+    next = -1
+    have_arg(at, count)?
+}
+/// `at` counts from one, as the arguments do after the format itself.
+fn have_arg(at: i64, count: u64) -> u64 fails { Err } {
+    if at < 1 || at.to_u64() >= count { fail bad_input("Argument index \"${at - 1}\" out of range") }
+    at.to_u64()
+}
+fn spec_int(f: [u8], mut i: u64) -> i64 fails { Err } {
+    if f[i] == '0' {
+        i += 1
+        return 0
+    }
+    let v: i64 = 0
+    while i < f.len && dig(f[i]) {
+        v = v * 10 + (f[i] - '0').to_i64()
+        if v > 2147483647 { fail bad_input("number is too big") }
+        i += 1
+    }
+    v
+}
+fn whole_number(t: Type) -> bool { t.is_integral() || t.k == .UHuge }
+/// A width or precision given as an argument, as the number it is.
+fn star(c: Col, i: u64, what: str) -> i64 fails { Err } {
+    if !whole_number(c.ty) && c.ty.k != .Bool { fail bad_input("$what is not integer") }
+    if c.ty.k == .Bool { return if c.b[c.at(i)] != 0 { 1 } else { 0 } }
+    let v = if c.ty.k == .UHuge { flipped(c.big(i)) } else { c.big(i) }
+    if !v.fits_i64() || v.lo.to_i64() > 2147483647 || v.lo.to_i64() < -2147483648 { fail bad_input("number is too big") }
+    v.lo.to_i64()
+}
+
+fn push_printf(mut out: Vec<u8>, f: [u8], vals: Vec<Val>, c: Chunk, row: u64) fails { Err } {
+    let i: u64 = 0
+    let next: i64 = 0
+    while i < f.len {
+        if f[i] != '%' {
+            out.push_byte(f[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i < f.len && f[i] == '%' {
+            out.push_byte('%')
+            i += 1
+            continue
+        }
+        let sp = Spec { align: '>' }
+        let zero = false
+        let named: i64 = -1
+        let flags = true
+        if i < f.len && dig(f[i]) {
+            let first = f[i]
+            let n = spec_int(f, mut i)?
+            if i < f.len && f[i] == '$' {
+                i += 1
+                named = n
+            } else {
+                zero = first == '0'
+                if n != 0 {
+                    sp.width = n.to_u64()
+                    flags = false
+                }
+            }
+        }
+        while flags && i < f.len {
+            match f[i] {
+                '-' => { sp.align = '<' }
+                '+' | ' ' => { sp.sign = f[i] }
+                '0' => { zero = true }
+                '#' => { sp.alt = true }
+                ',' | '\'' | '_' => { sp.sep = f[i] }
+                _ => { break }
+            }
+            i += 1
+        }
+        if flags && i < f.len {
+            if dig(f[i]) { sp.width = spec_int(f, mut i)?.to_u64() } else if f[i] == '*' {
+                i += 1
+                let w = star(vals[next_arg(mut next, vals.len())?].col(c), row, "width")?
+                if w < 0 { sp.align = '<' }
+                sp.width = w.abs().to_u64()
+            }
+        }
+        if named == 0 { fail bad_input("argument index out of range") }
+        let empty = false
+        if i < f.len && f[i] == '.' {
+            i += 1
+            sp.prec = 0
+            if i < f.len && dig(f[i]) { sp.prec = spec_int(f, mut i)? } else if i < f.len && f[i] == '*' {
+                i += 1
+                sp.prec = i_max(star(vals[next_arg(mut next, vals.len())?].col(c), row, "precision")?, 0)
+            } else { empty = true }
+        }
+        let x = vals[if named >= 0 { named_arg(mut next, named, vals.len())? } else { next_arg(mut next, vals.len())? }].col(c)
+        let whole = whole_number(x.ty) || x.ty.k == .Bool
+        let v = if x.ty.k == .Bool { I128.of(if x.b[x.at(row)] != 0 { 1 } else { 0 }) } else if x.ty.k == .UHuge { flipped(x.big(row)) } else if whole { x.big(row) } else { I128.of(0) }
+        if whole && v.is_zero() { sp.alt = false }
+        if zero { if whole || x.ty.is_num() {
+            sp.align = '='
+            sp.fill = '0'
+        } }
+        // A length says how many bits of a whole number count.
+        let bits: u64 = 0
+        if i < f.len { match f[i] {
+            'h' | 'l' => {
+                bits = if f[i] == 'l' { 64 } else { 16 }
+                i += 1
+                if i < f.len && f[i] == f[i - 1] {
+                    if f[i] == 'h' { bits = 8 }
+                    i += 1
+                }
+            }
+            'j' | 'z' | 't' => {
+                bits = 64
+                i += 1
+            }
+            'L' => { i += 1 }
+            _ => {}
+        } } else { i -= 1 }
+        if i >= f.len { fail bad_format() }
+        sp.ty = f[i]
+        i += 1
+        if !whole {
+            if x.ty.is_num() { push_float_as(mut out, sp, x.f[x.at(row)])? } else { push_text_as(mut out, sp, x.str_at(row))? }
+            continue
+        }
+        if x.ty.k == .Bool && sp.ty == 's' {
+            sp.ty = 0
+            push_text_as(mut out, sp, if v.lo == 1 { "true" } else { "false" })?
+            continue
+        }
+        if sp.ty == 'c' {
+            push_padded(mut out, Spec { align: '>', fill: sp.fill, width: sp.width }, [v.lo.to_u8()], 1)?
+            continue
+        }
+        if sp.ty == 'd' && empty || sp.ty == 'i' && empty || sp.ty == 'u' && empty { sp.sep = '.' }
+        let real = (sp.ty | 32) == 'a' || (sp.ty | 32) >= 'e' && (sp.ty | 32) <= 'g'
+        let signed = (sp.ty == 'd' || sp.ty == 'i' || sp.ty == 'c' || sp.ty == 'C' || sp.ty == 'D' || real) && !(x.ty.k == .Int && x.ty.s == 0) && x.ty.k != .UHuge
+        if sp.ty == 'i' || sp.ty == 'u' { sp.ty = 'd' }
+        if bits != 0 && bits < 64 {
+            let low = v.lo << 64 - bits
+            v = if signed { I128.of(low.to_i64() >> (64 - bits).to_i64()) } else { I128.of_u(low >> 64 - bits) }
+        } else if signed { if bits == 64 { v = I128.of(v.lo.to_i64()) } } else if x.hi.len() == 0 { v = I128.of_u(v.lo) }
+        let neg = signed && v.is_neg()
+        push_int_as(mut out, sp, if neg { v.neg() } else { v }, neg)?
+    }
+}
+
+/// What a replacement in `format` names: the next argument, or one by its place.
+fn format_arg(f: [u8], mut i: u64, mut next: i64, count: u64) -> u64 fails { Err } {
+    if i >= f.len { fail bad_format() }
+    if f[i] == '}' || f[i] == ':' { return next_arg(mut next, count)? }
+    if !dig(f[i]) {
+        let from = i
+        while i < f.len && (f[i] == '_' || word_start(f[i]) || i > from && dig(f[i])) { i += 1 }
+        if i == from { fail bad_format() }
+        let name = std.text.from_utf8_lossy(f[from..i])
+        fail bad_input("Argument with name \"$name\" not found, did you mean to use it as a format specifier (e.g. {:$name}")
+    }
+    let at = spec_int(f, mut i)?
+    if i >= f.len || f[i] != '}' && f[i] != ':' { fail bad_format() }
+    named_arg(mut next, at + 1, count)?
+}
+fn format_star(f: [u8], mut i: u64, mut next: i64, vals: Vec<Val>, c: Chunk, row: u64, what: str) -> i64 fails { Err } {
+    i += 1
+    let v = star(vals[format_arg(f, mut i, mut next, vals.len())?].col(c), row, what)?
+    if v < 0 { fail bad_input("negative $what") }
+    if i >= f.len || f[i] != '}' { fail bad_format() }
+    i += 1
+    v
+}
+fn push_format(mut out: Vec<u8>, f: [u8], vals: Vec<Val>, c: Chunk, row: u64) fails { Err } {
+    let i: u64 = 0
+    let next: i64 = 0
+    while i < f.len {
+        if f[i] == '}' {
+            if i + 1 >= f.len || f[i + 1] != '}' { fail bad_input("unmatched '}' in format string") }
+            i += 1
+        }
+        if f[i] != '{' || i + 1 < f.len && f[i + 1] == '{' {
+            out.push_byte(f[i])
+            i += if f[i] == '{' { 2 } else { 1 }
+            continue
+        }
+        i += 1
+        let x = vals[format_arg(f, mut i, mut next, vals.len())?].col(c)
+        let num = x.ty.is_number() || x.ty.k == .Bool
+        let sp = Spec {}
+        if f[i] == ':' {
+            i += 1
+            if i < f.len && f[i] != '}' { format_spec(mut sp, f, mut i, mut next, x.ty, vals, c, row)? }
+            if i >= f.len || f[i] != '}' { fail bad_input("missing '}' in format string") }
+        }
+        i += 1
+        if x.ty.k == .Bool && sp.ty == 0 { push_text_as(mut out, sp, if x.b[x.at(row)] != 0 { "true" } else { "false" })? } else if x.ty.k == .Bool { push_int_as(mut out, sp, I128.of(if x.b[x.at(row)] != 0 { 1 } else { 0 }), false)? } else if x.ty.is_integral() {
+            let v = x.big(row)
+            push_int_as(mut out, sp, v.abs(), v.is_neg())?
+        } else if x.ty.k == .UHuge { push_int_as(mut out, sp, flipped(x.big(row)), false)? } else if num { push_float_as(mut out, sp, x.f[x.at(row)])? } else { push_text_as(mut out, sp, x.str_at(row))? }
+    }
+}
+fn is_align(b: u8) -> bool { b == '<' || b == '>' || b == '^' || b == '=' }
+fn format_spec(mut sp: Spec, f: [u8], mut i: u64, mut next: i64, ty: Type, vals: Vec<Val>, c: Chunk, row: u64) fails { Err } {
+    let num = ty.is_number() || ty.k == .Bool
+    if i + 1 < f.len && is_align(f[i + 1]) {
+        if f[i] == '{' { fail bad_input("invalid fill character '{'") }
+        sp.fill = f[i]
+        sp.align = f[i + 1]
+        i += 2
+    } else if is_align(f[i]) {
+        sp.align = f[i]
+        i += 1
+    }
+    if sp.align == '=' && !num { fail bad_input("format specifier requires numeric argument") }
+    if i >= f.len { return }
+    match f[i] {
+        '+' | '-' | ' ' => {
+            if !num { fail bad_input("format specifier requires numeric argument") }
+            if ty.k == .Bool || ty.k == .UHuge || ty.is_integral() && (ty.k == .Huge || ty.s == 0) { fail bad_input("format specifier requires signed argument") }
+            sp.sign = f[i]
+            i += 1
+        }
+        ',' | '_' | '\'' => {
+            sp.sep = f[i]
+            i += 1
+        }
+        't' => {
+            i += 1
+            if i >= f.len { return }
+            sp.sep = f[i]
+            i += 1
+        }
+        _ => {}
+    }
+    if i < f.len && f[i] == '#' {
+        if !num { fail bad_input("format specifier requires numeric argument") }
+        sp.alt = true
+        i += 1
+    }
+    if i < f.len && f[i] == '0' {
+        if !num { fail bad_input("format specifier requires numeric argument") }
+        sp.align = '='
+        sp.fill = '0'
+        i += 1
+    }
+    if i >= f.len { return }
+    if dig(f[i]) { sp.width = spec_int(f, mut i)?.to_u64() } else if f[i] == '{' { sp.width = format_star(f, mut i, mut next, vals, c, row, "width")?.to_u64() }
+    if i >= f.len { return }
+    if f[i] == '.' {
+        i += 1
+        if i < f.len && dig(f[i]) { sp.prec = spec_int(f, mut i)? } else if i < f.len && f[i] == '{' { sp.prec = format_star(f, mut i, mut next, vals, c, row, "precision")? } else { fail bad_input("missing precision specifier") }
+        if ty.k == .Bool || whole_number(ty) { fail bad_input("precision not allowed for this argument type") }
+    }
+    if i < f.len && f[i] != '}' {
+        sp.ty = f[i]
+        i += 1
+    }
+}

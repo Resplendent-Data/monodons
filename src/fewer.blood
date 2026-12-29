@@ -1,0 +1,213 @@
+namespace monodons
+
+// Grouping joined rows by as few keys as tell the groups apart. A stored input whose join key is there once has one row for each
+// key, so `GROUP BY c.id, c.name, c.address` has the groups of `GROUP BY c.id`. The other columns are looked up once for each
+// group in the inputs that are stored anyway, and nobody has to hash, compare and keep them along the way.
+
+/// How to group instead, the star that brings the other keys back, and where to find what was asked for in what that gives.
+/// Operator `op` still has what that star's steps store; `from` are its numbers for them.
+struct Fewer { p: Plan, back: Star, outs: Vec<Expr>, op: u64, from: Vec<u64> }
+
+/// Where each slot of a star can be had once some are known, `NOWHERE` if it cannot, and the steps that takes with their keys.
+struct Told { at: Vec<u64>, steps: Vec<(u64, Vec<Expr>)> }
+const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// `known` are pairs of a slot and where it is.
+fn Star.tells(s: Star, p: Plan, known: Vec<(u64, u64)>) -> Told {
+    let t = Told { at: Vec.filled(s.types.len(), NOWHERE), steps: [] }
+    for (k, to) in known { t.at[k] = to }
+    let took: Vec<bool> = Vec.filled(s.steps.len(), false)
+    let more = true
+    while more {
+        more = false
+        for i in 0..s.steps.len() {
+            if took[i] || !s.steps[i].one_row() { continue }
+            let q = p.steps[i]
+            let keys: Vec<Expr> = []
+            for z in 0..q.keys.len() {
+                // The other side of the equality is as good to look with.
+                let own = if q.rkeys[z].k == .Ref { t.at[q.at + q.rkeys[z].idx] } else { NOWHERE }
+                if own != NOWHERE { keys.push(e_ref(own, q.rkeys[z].ty)) } else if t.has(q.keys[z]) { keys.push(t.moved(q.keys[z])) }
+            }
+            if keys.len() < q.keys.len() { continue }
+            took[i] = true
+            more = true
+            for c in 0..s.steps[i].j.rows.cols.len() { if t.at[q.at + c] == NOWHERE { t.at[q.at + c] = q.at + c } }
+            if q.jk == .Inner { for z in 0..q.keys.len() {
+                let a = q.keys[z].idx
+                let same = q.keys[z].k == .Ref && q.rkeys[z].k == .Ref && q.keys[z].ty.same(q.rkeys[z].ty) && !loose(q.keys[z].ty)
+                if same && t.at[a] == NOWHERE { t.at[a] = t.at[q.at + q.rkeys[z].idx] }
+            } }
+            t.steps.push((i, move keys))
+        }
+    }
+    t
+}
+/// Whether the values of its keys lead to one stored row, or for a left join to none, whatever else a row holds.
+fn StarStep.one_row(t: StarStep) -> bool {
+    let p = t.j.p
+    if (p.jk != .Inner && p.jk != .Left) || p.mark || p.single || p.null_aware || p.rkeys.len() == 0 || t.j.ways.len() > 0 || t.j.near.len() > 0 { return false }
+    t.j.rows.n > 0 && t.j.distinct == t.j.rows.n && (p.jk == .Inner || p.cond.len() == 0)
+}
+fn Told.has(t: Told, e: Expr) -> bool {
+    let f = facts(e)
+    if f.refs.len() == 0 || f.volatile || f.sub || f.unnest || f.outers.len() > 0 || has_lambda(e) { return false }
+    for k in f.refs { if t.at[k] == NOWHERE { return false } }
+    true
+}
+fn Told.moved(t: Told, e: Expr) -> Expr {
+    let x = e.clone()
+    remap(mut x, t.at)
+    x
+}
+
+/// Grouping by `p`, whose rows come from the star that ends each of `ps`, with fewer keys. The star then leaves out what only the
+/// others needed.
+fn Run.fewer(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Option<Fewer> {
+    if ps.len() == 0 || p.exprs.len() < 2 || p.sets.len() > 0 || r.g.pids > 0 || p.kids[0].k != .Star || ps[0].ops.len() == 0 { return .None }
+    for a in p.aggs { if a.name == "grouping" || a.name == "grouping_id" { return .None } }
+    let id = ps[0].ops[ps[0].ops.len() - 1]
+    for q in ps { if q.ops.len() == 0 || q.ops[q.ops.len() - 1] != id { return .None } }
+    let .Star(s) = r.ops[id] else { return .None }
+    let below = p.kids[0]
+    let w = s.types.len()
+    if below.steps.len() != s.steps.len() { return .None }
+    // Text goes first, since that is the most to hash and to keep.
+    let order = identity(p.exprs.len())
+    std.slice.sort_by(mut order, { a, b => if weight(p.exprs[a].ty) == weight(p.exprs[b].ty) { cmp_i(b.to_i64(), a.to_i64()) } else { cmp_i(weight(p.exprs[b].ty), weight(p.exprs[a].ty)) } })
+    let keep: Vec<bool> = Vec.filled(p.exprs.len(), true)
+    let left = p.exprs.len()
+    for i in order {
+        if left == 1 { break }
+        keep[i] = false
+        let t = s.tells(below, kept_slots(p.exprs, keep, w))
+        // Two zeros are one key, and which of them it was the group does not say.
+        let sure = t.has(p.exprs[i])
+        for k in facts(p.exprs[i]).refs { if sure && t.at[k] >= w && loose(s.types[k]) { sure = false } }
+        if sure { left -= 1 } else { keep[i] = true }
+    }
+    // The inputs stay stored until all groups are out, which a number or two is not worth.
+    let less: i64 = 0
+    for i in 0..p.exprs.len() { if !keep[i] { less += weight(p.exprs[i].ty) } }
+    if less < WORTH { return .None }
+    let told = s.tells(below, kept_slots(p.exprs, keep, w))
+    let q = p.clone()
+    q.exprs = []
+    q.fields = []
+    let outs: Vec<Expr> = []
+    for i in 0..p.exprs.len() {
+        if !keep[i] {
+            outs.push(told.moved(p.exprs[i]))
+            continue
+        }
+        outs.push(e_ref(w + q.exprs.len(), p.exprs[i].ty))
+        q.exprs.push(p.exprs[i].clone())
+        q.fields.push(p.fields[i].clone())
+    }
+    for z in 0..p.aggs.len() {
+        outs.push(e_ref(w + left + z, p.fields[p.exprs.len() + z].ty))
+        q.fields.push(p.fields[p.exprs.len() + z].clone())
+    }
+    // Only the steps that bring something somebody asks for, from the last one back.
+    let want: Vec<bool> = Vec.filled(w + left + p.aggs.len(), false)
+    for e in outs { for k in facts(e).refs { want[k] = true } }
+    let all = want.clone()
+    let use: Vec<(u64, Vec<Expr>)> = []
+    let k = told.steps.len()
+    while k > 0 {
+        k -= 1
+        let i = told.steps[k].0
+        let any = false
+        for c in 0..s.steps[i].j.rows.cols.len() { if all[s.steps[i].at + c] { any = true } }
+        if !any { continue }
+        for x in facts_in(told.steps[k].1).refs { all[x] = true }
+        use.push((i, told.steps[k].1.clone()))
+    }
+    let types = s.types.clone()
+    for f in q.fields { types.push(f.ty.clone()) }
+    let back = Star { steps: [], filters: [], at: w, w: left + p.aggs.len(), types, outs: move want, from: Vec.filled(w + left + p.aggs.len(), 0), waits: [], fixed: [] }
+    for z in 0..use.len() { for c in 0..s.steps[use[z].0].j.rows.cols.len() { back.from[s.steps[use[z].0].at + c] = z + 1 } }
+    let from: Vec<u64> = []
+    for z in 0..use.len() {
+        let t = s.steps[use[z].0]
+        // What it stores follows once nobody else needs that.
+        let j = Join { p: t.j.p.clone(), rows: Chunk { n: 0, cols: [] }, keys: [] }
+        j.p.cond = []
+        from.push(use[z].0)
+        let (keys, kslots) = compact(use[z].1, back.types.len())
+        let needs = back.needs_of(kslots)
+        back.steps.push(StarStep { j, keys, kslots, cond: [], cslots: [], at: t.at, flag: t.flag, needs, uniq: true, fan: 1.0 })
+    }
+    let reads = facts_in(q.exprs)
+    gather_all(q.aggs, mut reads)
+    gather_all(q.cond, mut reads)
+    let none = Op.Filter([])
+    if move std.mem.replace(mut r.ops[id], move none) is .Star(first) {
+        for k in 0..w { first.outs[k] = first.outs[k] && reads.refs.contains(k) }
+        r.ops[id] = Op.Star(move first)
+    }
+    .Some(Fewer { p: move q, back: move back, outs: move outs, op: id, from: move from })
+}
+/// Groups the rows of a star that ends each of `ps`, which is done with then.
+fn Run.group_star(mut r: Run, ps: Vec<Pipe>, move x: Fewer) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    // What the keys left out are looked up in stays as it is.
+    let held: Vec<bool> = Vec.filled(x.p.kids[0].outs.len(), false)
+    for k in 0..held.len() { held[k] = x.back.outs[k] }
+    for t in x.back.steps { for k in t.kslots { if k < held.len() { held[k] = true } } }
+    for t in x.back.steps { for e in t.j.p.rkeys { for k in facts(e).refs { held[t.at + k] = true } } }
+    let out = r.grouped(ps, x.p, held)?
+    if move std.mem.replace(mut r.ops[x.op], Op.Filter([])) is .Star(s) {
+        let was = s.bytes()
+        let back = move x.back
+        for z in 0..x.from.len() {
+            let p = back.steps[z].j.p.clone()
+            back.steps[z].j = std.mem.replace(mut s.steps[x.from[z]].j, Join { p: p.clone(), rows: Chunk { n: 0, cols: [] }, keys: [] })
+            back.steps[z].j.p = move p
+        }
+        r.part_with(was - back.bytes().min_with(was))
+        r.add_op(mut out, 0, Op.Star(move back))
+        r.add_op(mut out, 0, Op.Project(move x.outs))
+    }
+    out
+}
+/// Lets go of what the operators of these pipes store and of what their rows are from, all of which have been read.
+fn Run.used_up(mut r: Run, ps: Vec<Pipe>) {
+    let ids: Vec<u64> = []
+    for p in ps { for i in p.ops { if !ids.contains(i) { ids.push(i) } } }
+    for i in ids {
+        let n: u64 = match r.ops[i] { .Star(s) => s.bytes(), .Probe(j) => j.bytes(), .Back(b) => b.bytes(), .Answers(a) => a.bytes(), _ => 0 }
+        if n == 0 { continue }
+        r.ops[i] = Op.Filter([])
+        r.part_with(n)
+    }
+    r.read_out(ps)
+}
+/// Puts back a star that had `was` bytes when it was counted.
+fn Run.star_back(mut r: Run, id: u64, was: u64, move s: Star) fails { Err } {
+    let now = s.bytes()
+    if now > was { r.kept += r.grown(0, now - was)? } else { r.part_with(was - now) }
+    r.ops[id] = Op.Star(move s)
+}
+/// Counts `n` bytes less among what stays until the end.
+fn Run.part_with(mut r: Run, n: u64) {
+    r.give_back(n)
+    r.kept -= n.min_with(r.kept)
+}
+fn Star.bytes(s: Star) -> u64 {
+    let n: u64 = 0
+    for t in s.steps { n += t.j.bytes() }
+    n
+}
+fn kept_slots(keys: Vec<Expr>, keep: Vec<bool>, w: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n: u64 = 0
+    for i in 0..keys.len() { if keep[i] {
+        if keys[i].k == .Ref { out.push((keys[i].idx, w + n)) }
+        n += 1
+    } }
+    out
+}
+/// What has to be saved of `weight`: one text, or a few numbers.
+const WORTH: i64 = 4
+/// How much there is to hash, compare and keep in a key.
+fn weight(ty: Type) -> i64 { match ty.phys() { .B | .I | .F | .H => 1, .S => 4, _ => 5 } }

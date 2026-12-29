@@ -1,0 +1,756 @@
+namespace monodons
+
+// Reads a column of a row group a stretch of rows at a time, so that only that much of it is in memory as values. A page is
+// unpacked once a wanted row is in it.
+
+/// Numbers written as runs and packed bits: where the next one is.
+struct Rle { at: u64 = 0, width: u64 = 0, left: u64 = 0, packed: bool = false, val: u32 = 0, bit: u64 = 0 }
+@overflow(wrap)
+fn Rle.run(mut r: Rle, b: [u8]) fails { parquet.Error } {
+    let (h, p) = parquet.read_uleb128(b, r.at)?
+    r.at = p
+    r.packed = h & 1 == 1
+    if h >> 1 == 0 || h >> 1 > 0xFFFFFFFF { fail .InvalidRle }
+    if r.packed {
+        // The last bytes may be missing when nobody needs them.
+        let size = (h >> 1) * r.width
+        let have = size.min_with(b.len - r.at)
+        r.left = if r.width == 0 { (h >> 1) * 8 } else { have * 8 / r.width }
+        r.bit = r.at * 8
+        r.at += have
+        if r.left == 0 { fail .Truncated }
+        return
+    }
+    let n = (r.width + 7) / 8
+    if n > b.len - r.at { fail .Truncated }
+    r.val = 0
+    for k in 0..n { r.val = r.val | (b[r.at + k].to_u32() << (8 * k).to_u32()) }
+    r.at += n
+    r.left = h >> 1
+}
+fn Rle.pass(mut r: Rle, b: [u8], count: u64) fails { parquet.Error } {
+    let n = count
+    while n > 0 {
+        if r.left == 0 { r.run(b)? }
+        let k = n.min_with(r.left)
+        if r.packed { r.bit += k * r.width }
+        r.left -= k
+        n -= k
+    }
+}
+fn Rle.take(mut r: Rle, b: [u8], mut to: [u32]) fails { parquet.Error } {
+    let i: u64 = 0
+    while i < to.len {
+        if r.left == 0 { r.run(b)? }
+        let k = (to.len - i).min_with(r.left)
+        if r.packed {
+            unbits(b, r.bit, r.width, mut to[i..i + k])
+            r.bit += k * r.width
+        } else { std.slice.fill(mut to[i..i + k], r.val) }
+        r.left -= k
+        i += k
+    }
+}
+/// Numbers of `w` bits each from bit `at` on.
+@overflow(wrap)
+fn unbits(b: [u8], at: u64, w: u64, mut to: [u32]) {
+    if w == 0 {
+        std.slice.fill(mut to, 0)
+        return
+    }
+    if w == 8 && at & 7 == 0 {
+        let s = b[at / 8..at / 8 + to.len]
+        for i in 0..to.len { to[i] = s[i].to_u32() }
+        return
+    }
+    let done = if w <= 25 && to.len >= 16 { unbits_by_8(b, at, w, mut to) } else { 0 }
+    let mask: u64 = (1u64 << w) - 1
+    // Eight bytes at a time are there but for the last few.
+    let safe: u64 = if b.len < 8 { 0 } else { (((b.len - 8) * 8 + 7).saturating_sub(at) / w).min_with(to.len) }
+    let bit = at + done * w
+    for i in done..safe {
+        to[i] = ((std.bytes.load_u64_le(b, bit >> 3) >> (bit & 7)) & mask).to_u32()
+        bit += w
+    }
+    for i in safe.max_with(done)..to.len {
+        let x: u64 = 0
+        for k in 0..8u64 { if (bit >> 3) + k < b.len { x = x | (b[(bit >> 3) + k].to_u64() << (8 * k)) } }
+        to[i] = ((x >> (bit & 7)) & mask).to_u32()
+        bit += w
+    }
+}
+/// Eight numbers of up to 25 bits at a time, as far as sixteen bytes can be read for each half of them, and how many that were.
+/// The four bytes that hold a number come into a lane each, which is then shifted by its own count: that is the same for all eights,
+/// since eight numbers take whole bytes.
+@overflow(wrap)
+fn unbits_by_8(b: [u8], at: u64, w: u64, mut to: [u32]) -> u64 {
+    let pick: [u8; 32] = [0; 32]
+    let by: [u32; 8] = [0; 8]
+    let half = ((at & 7) + 4 * w) >> 3
+    for k in 0..8u64 {
+        let bit = (at & 7) + k * w
+        let from = (bit >> 3) - (if k < 4 { 0 } else { half })
+        for j in 0..4u64 { pick[k * 4 + j] = (from + j).to_u8() }
+        by[k] = (bit & 7).to_u32()
+    }
+    let (pick0, pick1) = (std.simd.u8x16.load(pick, 0), std.simd.u8x16.load(pick, 16))
+    let (by0, by1) = (std.simd.u32x4.load_slice(by, 0), std.simd.u32x4.load_slice(by, 4))
+    let mask = std.simd.u32x4.splat((1u32 << w.to_u32()) - 1)
+    let p = at >> 3
+    let i: u64 = 0
+    while i + 8 <= to.len && p + half + 16 <= b.len {
+        let x = std.simd.u32x4.load(std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(b, p), pick0)), 0)
+        let y = std.simd.u32x4.load(std.simd.u8x16.to_array(std.simd.u8x16.swizzle(std.simd.u8x16.load(b, p + half), pick1)), 0)
+        std.simd.u32x4.store_slice((x >> by0) & mask, mut to, i)
+        std.simd.u32x4.store_slice((y >> by1) & mask, mut to, i + 4)
+        p += w
+        i += 8
+    }
+    i
+}
+
+/// How a page has its values: numbers one after another, texts one after another, bits, numbers of dictionary entries,
+/// numbers written the same way that are the values, or worked out beforehand.
+@derive(Copy, Eq)
+enum Coded { Numbers, Decimals, Texts, Bits, Codes, Runs, Side }
+
+pub struct ColRead {
+    lf: Leaf
+    ty: Type
+    codec: parquet.CompressionCodec
+    /// The node's levels, and whether they are kept for a nested column.
+    def: u64
+    rep: u64
+    keep: bool
+    rows: u64
+    /// Where it is in the file, and how long its text is.
+    span: Stretch
+    plain: u64
+    raw: Vec<u8> = []
+    have: bool = false
+    /// How much of it is here. When only rows before `upto` are asked for, that may be less than all, and pages are unpacked
+    /// as far as those rows should go. Anything that then turns out to be missing is an error.
+    got: u64 = 0
+    upto: u64 = 0
+    /// How long its dictionary is.
+    words: u64 = 0
+    /// Where the next page starts, and the next row to give.
+    at: u64 = 0
+    row: u64 = 0
+    /// The rows of this page, and whether it is unpacked.
+    first: u64 = 0
+    end: u64 = 0
+    open: bool = false
+    head: Option<parquet.PageHeader> = .None
+    body: u64 = 0
+    page: Vec<u8> = []
+    /// What unpacks more of it, where few of its rows are wanted: then it has no more than those need, and nothing that was read.
+    flow: Option<parquet.Flow> = .None
+    /// The longest page it had. A longer one gets memory of its own, since growing would take twice as much as it needs.
+    fits: u64 = 0
+    how: Coded = .Numbers
+    /// Where the next value is in the page, how many there are and how many went by.
+    vat: u64 = 0
+    good: u64 = 0
+    seen: u64 = 0
+    /// Which rows of the page have a value, unless all do.
+    ok: Vec<u8> = []
+    rle: Rle = Rle {}
+    dict: Dict = Dict {}
+    vals: Dict = Dict {}
+    defs: Vec<u8> = []
+    reps: Vec<u8> = []
+}
+fn ColRead.new(fm: FileMeta, g: u64, n: Node, keep: bool) -> ColRead fails { parquet.Error } {
+    let cm = fm.meta.groups[g].parts[n.leaf.to_u64()]
+    if n.odd != "" { fail .UnsupportedSchema { msg: "column ${fm.meta.schema[n.el].name} has the type ${n.odd}, which cannot be read" } }
+    if cm.shut != "" { fail .UnsupportedSchema { msg: cm.shut.clone() } }
+    if n.rep == 0 && cm.values != fm.group_rows(g) { fail .UnsupportedSchema { msg: "metadata is corrupt. Column has ${cm.values} values but row group has ${fm.group_rows(g)} rows" } }
+    ColRead {
+        lf: leaf_of(fm.meta.schema[n.el]), ty: n.ty.clone(), codec: parquet.codec_from_i32(cm.codec.to_i32())?, def: n.def, rep: n.rep, keep,
+        rows: if keep { cm.values } else { fm.group_rows(g) }, span: cm.span(fm.size)?, plain: if cm.plain > 0 { cm.plain.to_u64() } else { 0 },
+        words: if cm.dict_at > 0 && cm.dict_at < cm.data_at { (cm.data_at - cm.dict_at).to_u64() } else { 0 },
+    }
+}
+
+/// Goes to the next page of values.
+fn ColRead.turn(mut c: ColRead, mut sc: Scratch) fails { parquet.Error } {
+    loop {
+        let (h, body) = parquet.parse_page_header(c.raw.view_range(0, c.got), c.at)?
+        let clen = h.compressed_page_size.to_u64()
+        if clen > c.span.len - body { fail .Truncated }
+        // A damaged header should not ask for more memory than the whole column takes.
+        if h.uncompressed_page_size.to_u64() > c.plain.max_with(67108864) { fail .SizeLimit }
+        c.at = body + clen
+        if h.page_type == .IndexPage { continue }
+        if h.page_type == .DictionaryPage {
+            let .Some(dh) = h.dictionary else { fail .InvalidDictionary }
+            if c.at > c.got { fail .Truncated }
+            let b = std.mem.take(mut sc.page)
+            parquet.decompress_page_into(c.codec, c.raw.view_range(body, c.at), h.uncompressed_page_size.to_u64(), mut sc.zstd, mut b)?
+            let n = dh.num_values.to_u64()
+            if c.ty.phys() == .S && c.lf.p == .ByteArray {
+                // The words move together where they are.
+                if b.len() / 4 < n { fail .Truncated }
+                c.dict = Dict { n, off: Vec.filled(n + 1, 0) }
+                let len = b.len()
+                b.truncate(text_here(mut b.slice_mut(0, len), 0, [], true, n, 0xFFFFFFFFFFFFFFFF, mut c.dict.off.slice_mut(1, n + 1))?)
+                c.dict.b = move b
+                continue
+            }
+            read_plain(b, n, c.lf, c.ty, mut c.dict)?
+            sc.page = move b
+            continue
+        }
+        let n: u64 = if h.data_v1 is .Some(d) { d.num_values.to_u64() } else if h.data_v2 is .Some(d) { d.num_values.to_u64() } else { 0 }
+        // pyarrow closes some chunks with a page of no values.
+        if n == 0 { continue }
+        if c.end + n > c.rows { fail .InvalidPage }
+        c.first = c.end
+        c.end += n
+        c.open = false
+        c.body = body
+        c.head = .Some(h)
+        return
+    }
+}
+/// How the values of a page lie that has them one after another.
+fn ColRead.plain_how(c: ColRead) -> Coded {
+    let p = c.ty.phys()
+    if p == .B && c.lf.p == .Boolean { .Bits } else if p == .S && !c.lf.uuid { .Texts } else if (p == .I && (c.lf.p == .Int32 || c.lf.p == .Int64)) || (p == .F && (c.lf.p == .Float || c.lf.p == .Double)) { .Numbers } else if c.ty.k == .Dec && c.lf.p == .FixedLenByteArray && c.lf.width > 0 { .Decimals } else { .Side }
+}
+/// From how many bytes on a page of which few rows are wanted is unpacked no further than those need.
+const FLOWS: u64 = 262144
+/// Of how many rows the last one is likely to lie so far from the page's end that this saves more than it costs: up to an eighth, when they are not.
+const FEW: u64 = 8
+fn ColRead.begin(mut c: ColRead, len: u64) {
+    c.page.clear()
+    c.flow = .Some(parquet.Flow.new(c.codec, len))
+}
+/// Makes the page at least `want` bytes long, and says how many went away at its start.
+fn ColRead.fill(mut c: ColRead, want: u64) -> u64 fails { parquet.Error } {
+    let .Some(f) = std.mem.replace(mut c.flow, .None) else { return 0 }
+    let gone = f.fill(c.raw.view_range(c.body, c.at.min_with(c.got)), want, c.vat, mut c.page)?
+    c.vat -= gone
+    c.flow = .Some(move f)
+    gone
+}
+/// The same until the next `n` values are in it, and says where these end.
+fn ColRead.reach(mut c: ColRead, n: u64) -> u64 fails { parquet.Error } {
+    let each = match c.how { .Numbers => c.lf.bytes(), .Decimals => c.lf.width, .Texts => if c.lf.p == .FixedLenByteArray { c.lf.width } else { 0 }, _ => return c.page.len() }
+    let at = c.vat + n * each
+    if each == 0 { for _ in 0..n {
+        if c.page.len() < at + 4 { at -= c.fill(at + 4)? }
+        at += 4 + std.bytes.load_u32_le(c.page, at).to_u64()
+    } }
+    if c.page.len() < at { at -= c.fill(at)? }
+    at
+}
+/// Unpacks the page: levels, then what the values need. With `few`, hardly any of its rows are wanted.
+fn ColRead.unfold(mut c: ColRead, few: bool, mut sc: Scratch) fails { parquet.Error } {
+    let .Some(h) = std.mem.replace(mut c.head, .None) else { fail .InvalidPage }
+    let n = c.end - c.first
+    let ulen = h.uncompressed_page_size.to_u64()
+    let enc: parquet.Encoding = .Plain
+    let optional = c.def > 0
+    if ulen > c.fits {
+        if ulen > 1048576 { c.page = [] }
+        c.fits = ulen
+    }
+    c.ok.clear()
+    c.good = n
+    c.seen = 0
+    let from: u64 = 0
+    // Rows of this page that are asked for, when they are not all.
+    let upto = if c.upto > 0 && c.upto < c.end { c.upto - c.first } else { n }
+    let plain = if h.data_v1 is .Some(d) { d.encoding == .Plain } else if h.data_v2 is .Some(d) { d.encoding == .Plain && d.is_compressed } else { false }
+    let how = c.plain_how()
+    let flows = plain && c.rep == 0 && parquet.stops_early(c.codec) && (upto < n || few && ulen > FLOWS && how != .Bits && how != .Side)
+    if !flows && c.at > c.got { fail .Truncated }
+    c.vat = 0
+    c.flow = .None
+    if h.page_type == .DataPage {
+        let .Some(d) = h.data_v1 else { fail .InvalidPage }
+        enc = d.encoding
+        if flows { c.begin(ulen) } else { parquet.decompress_page_into(c.codec, c.raw.view_range(c.body, c.at), ulen, mut sc.zstd, mut c.page)? }
+        if c.rep > 0 {
+            let len = level_bytes(c.page, 0)?
+            read_many(c.page.view_range(4, 4 + len), n, c.rep, mut sc.codes, mut c.ok)?
+            c.reps.append_copy(c.ok)
+            from = 4 + len
+        }
+        if optional {
+            let _ = c.fill(from + 4)?
+            if flows { let _ = c.fill(from + 4 + std.bytes.load_u32_le(c.page, from).to_u64())? }
+            let len = level_bytes(c.page, from)?
+            c.good = if c.def == 1 { read_levels(c.page.view_range(from + 4, from + 4 + len), n, mut c.ok)? } else {
+                read_many(c.page.view_range(from + 4, from + 4 + len), n, c.def, mut sc.codes, mut c.ok)?
+                keep_present(mut c.ok, c.def, mut c.defs)
+            }
+            if c.def == 1 && c.keep { if c.good == n { c.defs.resize_u8(c.defs.len() + n, 1) } else { c.defs.append_copy(c.ok) } }
+            from += 4 + len
+        }
+    } else {
+        let .Some(d) = h.data_v2 else { fail .InvalidPage }
+        enc = d.encoding
+        let rlen = d.rep_levels_byte_length.to_u64()
+        let len = rlen + d.def_levels_byte_length.to_u64()
+        if len > c.at - c.body || len > ulen || c.body + len > c.got { fail .Truncated }
+        let mid = c.body + rlen
+        if c.rep > 0 {
+            read_many(c.raw.view_range(c.body, mid), n, c.rep, mut sc.codes, mut c.ok)?
+            c.reps.append_copy(c.ok)
+        }
+        if optional && len > rlen {
+            c.good = if c.def == 1 { read_levels(c.raw.view_range(mid, c.body + len), n, mut c.ok)? } else {
+                read_many(c.raw.view_range(mid, c.body + len), n, c.def, mut sc.codes, mut c.ok)?
+                keep_present(mut c.ok, c.def, mut c.defs)
+            }
+            if c.def == 1 && c.keep { if c.good == n { c.defs.resize_u8(c.defs.len() + n, 1) } else { c.defs.append_copy(c.ok) } }
+        } else if c.keep && optional { for _ in 0..n { c.defs.push(c.def.to_u8()) } }
+        // Without values some writers leave out even what a compressed nothing takes.
+        c.body += len
+        ulen -= len
+        if ulen == 0 && c.at == c.body { c.page.clear() } else if flows { c.begin(ulen) } else if d.is_compressed { parquet.decompress_page_into(c.codec, c.raw.view_range(c.body, c.at), ulen, mut sc.zstd, mut c.page)? } else {
+            if c.at - c.body != ulen { fail .InvalidPage }
+            c.page.clear()
+            c.page.push_bytes(c.raw.view_range(c.body, c.at))
+        }
+    }
+    if c.good == n { c.ok.clear() }
+    // The last page: what is in the file is no longer needed.
+    if c.end >= c.rows && !flows { sc.raw = std.mem.take(mut c.raw) }
+    c.open = true
+    c.vat = from
+    if c.good == 0 || c.ty.k == .Null { return }
+    if enc == .DeltaLengthByteArray || enc == .DeltaByteArray || enc == .ByteStreamSplit {
+        as_plain(enc, c.page.view_range(from, c.page.len()), c.good, c.lf, mut sc.ints, mut sc.more, mut sc.plain)?
+        std.mem.swap(mut c.page, mut sc.plain)
+        from = 0
+        c.vat = 0
+        enc = .Plain
+    }
+    // How many values have to be there.
+    let must = if upto == n { c.good } else if c.ok.len() == 0 { upto } else { count_ok(c.ok.view_range(0, upto)).to_u64() }
+    if flows {
+        c.how = how
+        if how != .Bits && how != .Side { return }
+        // These are not read a few at a time.
+        from -= c.fill(from + (if how == .Bits { (must + 7) / 8 } else if c.lf.p == .ByteArray { ulen - from } else { must * c.lf.wide() }))?
+        c.flow = .None
+    }
+    if from > c.page.len() { fail .Truncated }
+    let b = c.page.view_range(from, c.page.len())
+    let p = c.ty.phys()
+    match enc {
+        .PlainDictionary | .RleDictionary => {
+            if b.len < 1 || b[0] > 32 { fail .Truncated }
+            c.how = .Codes
+            c.rle = Rle { width: b[0].to_u64() }
+            c.vat = from + 1
+        }
+        .Plain => {
+            c.how = how
+            let short = match how { .Bits => b.len * 8 < must, .Numbers => b.len / c.lf.bytes() < must, .Decimals => b.len / c.lf.width < must, _ => false }
+            if short { fail .Truncated }
+            if how == .Side { read_plain(b, must, c.lf, c.ty, mut c.vals)? }
+        }
+        .Rle => {
+            if p != .B || b.len < 4 { fail .Truncated }
+            c.how = .Runs
+            c.rle = Rle { width: 1 }
+            c.vat = from + 4
+        }
+        .DeltaBinaryPacked => {
+            if p == .S || p == .F || c.lf.p != .Int32 && c.lf.p != .Int64 { fail .UnsupportedEncoding { code: parquet.encoding_code(enc) } }
+            c.how = .Side
+            c.vals.hi.clear()
+            parquet.decode_delta_binary_packed_i64(b, c.good, c.lf.p == .Int32, mut c.vals.i)?
+            if c.lf.p == .Int32 && c.ty.k == .Int && c.ty.s == 0 { for v in mut c.vals.i { v = v & 0xFFFFFFFF } }
+            if c.lf.mul != 1 { for v in mut c.vals.i { v = in_micros(v, c.lf.mul)? } }
+        }
+        _ => fail .UnsupportedEncoding { code: parquet.encoding_code(enc) },
+    }
+}
+/// Bytes of a number in a page.
+fn Leaf.bytes(f: Leaf) -> u64 { if f.p == .Int32 || f.p == .Float { 4 } else { 8 } }
+/// Bytes of a value that is no text.
+fn Leaf.wide(f: Leaf) -> u64 { match f.p { .Int32 | .Float => 4, .Int64 | .Double => 8, .Int96 => 12, _ => f.width } }
+
+/// How many of the next `k` rows of the page have a value.
+fn ColRead.count(c: ColRead, k: u64) -> u64 {
+    if c.ok.len() == 0 { return k }
+    let at = c.row - c.first
+    count_ok(c.ok.view_range(at, at + k)).to_u64()
+}
+/// Leaves out values of the page.
+fn ColRead.pass(mut c: ColRead, n: u64) fails { parquet.Error } {
+    if n == 0 { return }
+    c.seen += n
+    if c.flow is .Some(_) {
+        // A few at a time, so that what went by need not be kept.
+        for k in 0..(n + 4095) / 4096 { c.vat = c.reach((n - k * 4096).min_with(4096))? }
+        return
+    }
+    match c.how {
+        .Numbers => { c.vat += n * c.lf.bytes() }
+        .Decimals => { c.vat += n * c.lf.width }
+        .Codes | .Runs => { c.rle.pass(c.page.view_range(c.vat, c.page.len()), n)? }
+        .Texts => {
+            if c.lf.p == .FixedLenByteArray { c.vat += n * c.lf.width } else { for _ in 0..n {
+                if c.vat > c.page.len() || c.page.len() - c.vat < 4 { fail .Truncated }
+                c.vat += 4 + std.bytes.load_u32_le(c.page, c.vat).to_u64()
+            } }
+        }
+        _ => {}
+    }
+}
+/// Goes on to a row without looking at those before.
+fn ColRead.go_to(mut c: ColRead, row: u64, mut sc: Scratch) fails { parquet.Error } {
+    while c.row < row {
+        if c.row == c.end { c.turn(mut sc)? }
+        let k = (row - c.row).min_with(c.end - c.row)
+        if c.open {
+            let n = c.count(k)
+            c.pass(n)?
+        }
+        c.row += k
+    }
+}
+
+/// The next `n` rows from `from` on, nulls where there is no value. With `some`, only those that `pick` names, which counts
+/// from `from` and ascends.
+fn ColRead.next(mut c: ColRead, from: u64, n: u64, some: bool, pick: [u32], mut sc: Scratch) -> Col fails { parquet.Error } {
+    let p = c.ty.phys()
+    let total = if some { pick.len } else { n }
+    let out = Col { ty: c.ty.clone(), n: total }
+    match p {
+        .I => { out.i = Vec.filled(total, 0) }
+        .H | .V => {
+            out.i = Vec.filled(total, 0)
+            out.hi = Vec.filled(total, 0)
+        }
+        .F => { out.f = Vec.filled(total, 0.0) }
+        .B => { out.b = Vec.filled(total, 0) }
+        _ => {}
+    }
+    c.go_to(from, mut sc)?
+    let begun = false
+    let none: [u32] = []
+    let to0: u64 = 0
+    // Nobody looks past the last row that is wanted.
+    let stop = if !some { from + n } else if pick.len == 0 { from } else { from + pick[pick.len - 1].to_u64() + 1 }
+    while c.row < stop {
+        if c.row == c.end { c.turn(mut sc)? }
+        let k = (stop - c.row).min_with(c.end - c.row)
+        let base = c.row - from
+        let to1 = to0 + k
+        if some {
+            to1 = to0
+            while to1 < pick.len && pick[to1].to_u64() < base + k { to1 += 1 }
+        }
+        if to1 == to0 {
+            if c.open {
+                let m = c.count(k)
+                c.pass(m)?
+            }
+            c.row += k
+            continue
+        }
+        if !c.open {
+            // Rows of this page that went by before anybody wanted one.
+            let row = c.row
+            // Were it like this to its end, `FEW` rows of it would be wanted.
+            let few = some && pick.len * (c.end - c.first) <= FEW * (from + n - c.first)
+            c.unfold(few, mut sc)?
+            c.row = c.first
+            let m = c.count(row - c.first)
+            c.pass(m)?
+            c.row = row
+        }
+        if p == .S && !begun {
+            begun = true
+            // A dictionary comes along when it is small next to the rows, or when they are all it was made for.
+            if c.how == .Codes && (n == c.rows && !some || c.dict.n * 2 <= total) {
+                out.dict = true
+                out.codes = Vec.filled(total, 0)
+            } else { out.off = Vec.filled(total + 1, 0) }
+        }
+        c.part(mut out, to0, to1, k, some, if some { pick[to0..to1] } else { none }, base, mut sc)?
+        c.row += k
+        to0 = to1
+    }
+    if out.dict {
+        if c.row >= c.rows {
+            out.off = std.mem.take(mut c.dict.off)
+            out.b = std.mem.take(mut c.dict.b)
+        } else {
+            out.off = c.dict.off.clone()
+            out.b = c.dict.b.clone()
+        }
+        // Rows that are all null still need one entry for their codes to name.
+        while out.off.len() < 2 { out.off.push(0) }
+    }
+    if p == .S && out.off.len() == 0 { out.off = Vec.filled(total + 1, 0) }
+    // A file can hold numbers that are too large for the type it states. Only their lowest bits count then.
+    let bits: i64 = if c.lf.p != .Int32 && c.lf.p != .Int64 { 64 } else if c.ty.k == .Int { c.ty.p.to_i64() } else if c.ty.k == .Dec && c.ty.p < 10 { if c.ty.p < 5 { 16 } else { 32 } } else { 64 }
+    if bits < 32 || bits == 32 && c.lf.p == .Int64 {
+        let low: i64 = if c.ty.k == .Int && c.ty.s == 0 { 0 } else { 0 - (1 << (bits - 1)) }
+        cut_to(mut out.i, low, (1i64 << bits) - 1)
+    }
+    if c.ty.k == .Time || c.ty.k == .TimeNs { for i in 0..total { if out.is_ok(i) && !in_day(out.i[i], c.ty) { fail .UnsupportedSchema { msg: "Invalid TIME value ${out.i[i]} in Parquet file - TIME values must be within a day" } } } }
+    out
+}
+/// Takes numbers outside `low..=low + most` for what their lowest bits say.
+@overflow(wrap)
+fn cut_to(mut to: [i64], low: i64, most: i64) {
+    let bad: i64 = 0
+    for v in to { bad = bad | (v - low) }
+    if bad < 0 || bad > most { for v in mut to { v = ((v - low) & most) + low } }
+}
+/// The next `k` rows, all in this page, to rows `to0..to1` of `out`.
+@overflow(wrap)
+fn ColRead.part(mut c: ColRead, mut out: Col, to0: u64, to1: u64, k: u64, some: bool, pick: [u32], base: u64, mut sc: Scratch) fails { parquet.Error } {
+    let at = c.row - c.first
+    let good = c.count(k)
+    let all = good == k
+    let m = to1 - to0
+    let total = out.n
+    if !all && good == 0 || c.ty.k == .Null {
+        // Nothing but nulls.
+        if out.ok.len() == 0 { out.ok = Vec.filled(total, 1) }
+        std.slice.fill(mut out.ok.slice_mut(to0, to1), 0)
+        if c.ty.phys() == .S && !out.dict { std.slice.fill(mut out.off.slice_mut(to0 + 1, to1 + 1), place(out.b.len())) }
+        return
+    }
+    let none: [u8] = []
+    let ok: [u8] = if all { none } else { c.ok.view_range(at, at + k) }
+    if some { places(pick, base, ok, all, mut sc.from) } else if !all { places_all(ok, mut sc.from) }
+    // `sc.from` says which value each row has, but when all rows are wanted and have one.
+    let straight = !some && all
+    if !all {
+        if out.ok.len() == 0 { out.ok = Vec.filled(total, 1) }
+        let mask = out.ok.slice_mut(to0, to1)
+        if some { let from = sc.from[0..m]
+            for i in 0..m { mask[i] = if from[i] == SKIP { 0 } else { 1 } }
+        } else { let _ = std.slice.copy_from(mut mask, ok) }
+    }
+    let p = c.ty.phys()
+    if c.flow is .Some(_) { let _ = c.reach(good)? }
+    let rest = c.page.view_range(c.vat, c.page.len())
+    if c.how == .Codes && p == .S && out.dict && straight {
+        {
+            let to = out.codes.slice_mut(to0, to1)
+            c.rle.take(rest, mut to)?
+        }
+        c.seen += good
+        codes_fit(out.codes[to0..to1], c.dict.n)?
+        return
+    }
+    if c.how == .Codes || c.how == .Runs {
+        if sc.codes.len() < good { sc.codes = Vec.filled(good, 0) }
+        c.rle.take(rest, mut sc.codes.slice_mut(0, good))?
+        c.seen += good
+        let codes: [u32] = sc.codes[0..good]
+        if c.how == .Codes { codes_fit(codes, c.dict.n)? }
+        match p {
+            .S => {
+                if out.dict {
+                    let to = out.codes.slice_mut(to0, to1)
+                    pick_up(codes, sc.from, mut to, 0)
+                    return
+                }
+                let size: u64 = 0
+                for i in 0..m {
+                    let x = if straight { i } else { sc.from[i].to_u64() }
+                    if x < good { size += (c.dict.off[codes[x].to_u64() + 1] - c.dict.off[codes[x].to_u64()]).to_u64() }
+                }
+                out.b.reserve_u8(size)
+                for i in 0..m {
+                    let x = if straight { i } else { sc.from[i].to_u64() }
+                    if x < good {
+                        let w = codes[x].to_u64()
+                        out.b.push_bytes(c.dict.b.view_range(c.dict.off[w].to_u64(), c.dict.off[w + 1].to_u64()))
+                    }
+                    out.off[to0 + i + 1] = place(out.b.len())
+                }
+            }
+            .I => { through(c.dict.i, codes, sc.from, straight, mut out.i.slice_mut(to0, to1), 0) }
+            .F => { through(c.dict.f, codes, sc.from, straight, mut out.f.slice_mut(to0, to1), 0.0) }
+            .B => { for i in 0..m {
+                let x = if straight { i } else { sc.from[i].to_u64() }
+                if x < good { out.b[to0 + i] = if c.how == .Runs { codes[x].to_u8() } else { c.dict.i[codes[x].to_u64()].to_u8() } }
+            } }
+            _ => {
+                through(c.dict.i, codes, sc.from, straight, mut out.i.slice_mut(to0, to1), 0)
+                if c.dict.hi.len() > 0 { through(c.dict.hi, codes, sc.from, straight, mut out.hi.slice_mut(to0, to1), 0) } else { for i in to0..to1 { out.hi[i] = out.i[i] >> 63 } }
+            }
+        }
+        return
+    }
+    if out.dict {
+        // The writer gave up on its dictionary part way.
+        out.dict = false
+        let codes = std.mem.take(mut out.codes)
+        out.off = Vec.filled(total + 1, 0)
+        for i in 0..to0 {
+            let w = codes[i].to_u64()
+            if out.ok.len() == 0 || out.ok[i] != 0 { out.b.push_bytes(c.dict.b.view_range(c.dict.off[w].to_u64(), c.dict.off[w + 1].to_u64())) }
+            out.off[i + 1] = place(out.b.len())
+        }
+    }
+    let seen = c.seen
+    c.seen += good
+    match c.how {
+        .Numbers => {
+            let w = c.lf.bytes()
+            if p == .F {
+                let to = out.f.slice_mut(to0, to1)
+                if straight { floats_in(rest, c.lf, mut to)? } else { for i in 0..m {
+                    let x = sc.from[i].to_u64()
+                    to[i] = if x >= good { 0.0 } else if w == 4 { std.f32.from_bits(std.bytes.load_u32_le(rest, x * 4)).to_f64() } else { std.f64.from_bits(std.bytes.load_u64_le(rest, x * 8)) }
+                } }
+            } else {
+                let to = out.i.slice_mut(to0, to1)
+                if straight { ints_in(rest, c.lf, c.ty, mut to)? } else {
+                    let uns = c.ty.k == .Int && c.ty.s == 0
+                    for i in 0..m {
+                        let x = sc.from[i].to_u64()
+                        to[i] = if x >= good { 0 } else if w == 8 { std.bytes.load_i64_le(rest, x * 8) } else if uns { std.bytes.load_u32_le(rest, x * 4).to_i64() } else { std.bytes.load_i32_le(rest, x * 4).to_i64() }
+                    }
+                    if c.lf.mul != 1 { for i in 0..m { to[i] = in_micros(to[i], c.lf.mul)? } }
+                }
+            }
+            c.vat += good * w
+        }
+        .Decimals => {
+            let w = c.lf.width
+            let room = dec_room(c.ty)
+            let to = out.i.slice_mut(to0, to1)
+            if p == .I { for i in 0..m {
+                let x = if straight { i } else { sc.from[i].to_u64() }
+                if x < good { to[i] = dec_at(rest, x * w, w, room)?.lo.to_i64() }
+            } } else {
+                let up = out.hi.slice_mut(to0, to1)
+                for i in 0..m {
+                    let x = if straight { i } else { sc.from[i].to_u64() }
+                    if x < good {
+                        let v = dec_at(rest, x * w, w, room)?
+                        to[i] = v.lo.to_i64()
+                        up[i] = v.hi
+                    }
+                }
+            }
+            c.vat += good * w
+        }
+        .Texts => {
+            let width = if c.lf.p == .FixedLenByteArray { c.lf.width } else { 0xFFFFFFFFFFFFFFFF }
+            if !some && k == c.rows && c.vat < c.page.len() {
+                // All there is, in one page: the page becomes the column.
+                let b = std.mem.take(mut c.page)
+                let len = b.len()
+                let end = text_here(mut b.slice_mut(0, len), c.vat, ok, all, good, width, mut out.off.slice_mut(1, total + 1))?
+                b.truncate(end)
+                out.b = move b
+                return
+            }
+            if out.b.len() == 0 && !some && k < total { out.b.reserve_u8(((c.plain / c.rows.max_with(1) + 1) * total).min_with(1 << 26)) }
+            c.vat += if some { text_at(rest, sc.from, good, width, mut out.off.slice_mut(to0 + 1, to1 + 1), mut out.b)? } else { text_in(rest, ok, all, good, width, mut out.off.slice_mut(to0 + 1, to1 + 1), mut out.b)? }
+        }
+        .Bits => {
+            let to = out.b.slice_mut(to0, to1)
+            if straight { bits_in(rest, seen, mut to) } else {
+                let bytes: Vec<u8> = Vec.filled(good, 0)
+                bits_in(rest, seen, mut bytes.slice_mut(0, good))
+                let from = sc.from[0..m]
+                let last = (good - 1).to_u32()
+                // As in `through`.
+                for i in 0..m {
+                    let j = if from[i] <= last { from[i] } else { last }
+                    let v = bytes[j.to_u64()]
+                    to[i] = if from[i] <= last { v } else { 0 }
+                }
+            }
+        }
+        _ => { for i in 0..m {
+            let x = if straight { i } else { sc.from[i].to_u64() }
+            if x < good { match p {
+                .S => { out.b.push_bytes(c.vals.b.view_range(c.vals.off[seen + x].to_u64(), c.vals.off[seen + x + 1].to_u64())) }
+                .F => { out.f[to0 + i] = c.vals.f[seen + x] }
+                .B => { out.b[to0 + i] = c.vals.i[seen + x].to_u8() }
+                .I => { out.i[to0 + i] = c.vals.i[seen + x] }
+                _ => {
+                    out.i[to0 + i] = c.vals.i[seen + x]
+                    out.hi[to0 + i] = if c.vals.hi.len() > 0 { c.vals.hi[seen + x] } else { c.vals.i[seen + x] >> 63 }
+                }
+            } }
+            if p == .S { out.off[to0 + i + 1] = place(out.b.len()) }
+        } }
+    }
+}
+/// Bits from bit `at` on, each to a byte of its own.
+@overflow(wrap)
+fn bits_in(b: [u8], at: u64, mut to: [u8]) {
+    let shift = at & 7
+    let i: u64 = 0
+    while i + 8 <= to.len {
+        let p = (at + i) >> 3
+        let w = b[p].to_u64() >> shift
+        if shift != 0 { w = w | (b[p + 1].to_u64() << (8 - shift)) }
+        let x = (((((w & 255) * 0x0101010101010101) & 0x8040201008040201) + 0x7F7F7F7F7F7F7F7F) >> 7) & 0x0101010101010101
+        std.bytes.store_u64_le_slice(mut to, i, x)
+        i += 8
+    }
+    for k in i..to.len { to[k] = (b[(at + k) >> 3] >> ((at + k) & 7).to_u8()) & 1 }
+}
+/// `to[k] = from[codes[at[k]]]`, or without `at` when `straight`; `zero` for the rows that have no value.
+@inline(always)
+fn through<T: Copy>(from: [T], codes: [u32], at: [u32], straight: bool, mut to: [T], zero: T) {
+    if straight {
+        pick_up(from, codes, mut to, zero)
+        return
+    }
+    // Without a branch, which nobody could foresee: rows that have no value look one up all the same.
+    if codes.len == 0 {
+        std.slice.fill(mut to, zero)
+        return
+    }
+    let ix = at[0..to.len]
+    let last = (codes.len - 1).to_u32()
+    for k in 0..to.len {
+        let j = if ix[k] <= last { ix[k] } else { last }
+        let v = from[codes[j.to_u64()].to_u64()]
+        to[k] = if ix[k] <= last { v } else { zero }
+    }
+}
+/// Which value each wanted row has, all ones where it is null. The rows start at `first`.
+@overflow(wrap)
+fn places(pick: [u32], first: u64, ok: [u8], all: bool, mut out: Vec<u32>) {
+    let base = first.to_u32()
+    if out.len() < pick.len { out = Vec.filled(pick.len, 0) }
+    let to = out.slice_mut(0, pick.len)
+    if all {
+        for k in 0..to.len { to[k] = pick[k] - base }
+        return
+    }
+    let at: u64 = 0
+    let seen: u32 = 0
+    for k in 0..to.len {
+        let i = (pick[k] - base).to_u64()
+        for x in ok[at..i] { seen += x.to_u32() }
+        at = i
+        to[k] = if ok[i] != 0 { seen } else { SKIP }
+    }
+}
+/// The same for all rows.
+@overflow(wrap)
+fn places_all(ok: [u8], mut out: Vec<u32>) {
+    if out.len() < ok.len { out = Vec.filled(ok.len, 0) }
+    let to = out.slice_mut(0, ok.len)
+    let seen: u32 = 0
+    for k in 0..ok.len {
+        let o = ok[k].to_u32()
+        to[k] = seen | (o - 1)
+        seen += o
+    }
+}

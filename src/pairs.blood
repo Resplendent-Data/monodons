@@ -1,0 +1,600 @@
+namespace monodons
+
+// Counting different values by group. A table of all pairs of a group and a value soon outgrows the caches, every row is looked
+// up in it, and each thread has most of the values once more. So once there are many, pairs go to piles that all threads
+// share, by the hash of the value and without looking for them. A pile that is full loses what it has twice, which takes a
+// small table for a moment. At the end each pile is counted by itself.
+
+/// Pairs on their way to the piles. Without keys there is one group, and it goes unsaid.
+@derive(std.Default)
+struct Queue {
+    xs: Vec<u64> = []
+    gs: Vec<u32> = []
+    texts: Vec<Texts> = []
+    /// The value met last for each of some hashes, and its group.
+    met: Vec<u64> = []
+    whose: Vec<u32> = []
+}
+/// Texts, their hashes and the group of each.
+struct Texts { c: Col, hs: Vec<u64> = [], gs: Vec<u32> = [] }
+@derive(std.Default)
+struct Pile {
+    /// The values, or the hashes of texts, and the group of each. The first `sure` are all different.
+    xs: Vec<u64> = []
+    gs: Vec<u32> = []
+    /// Where texts end, after a zero, and the texts.
+    off: Vec<u32> = []
+    b: Vec<u8> = []
+    sure: u64 = 0
+    /// How many were put here, those that went since included.
+    came: u64 = 0
+}
+/// What all workers share for one set of keys.
+struct Pool {
+    /// The groups of all workers, by which piles know them.
+    book: std.sync.Mutex<Vec<Latest>>
+    /// The piles of each aggregate, of which those that cannot use any have none, and a bit for each that has got some.
+    piles: Vec<Vec<std.sync.Mutex<Pile>>>
+    came: std.sync.Atomic<u64>
+    /// How many pairs all workers sent to them.
+    dealt: std.sync.Atomic<u64>
+    alone: bool
+}
+/// Tables for finding what is there twice: of the words themselves, or of where they are.
+@derive(std.Default)
+struct Tables { words: Vec<u64> = [], slots: Vec<u32> = [] }
+/// What a worker needs for it: the numbers its groups have in the book, and room to work in.
+struct Dealing { to: Vec<u32> = [], tables: Tables = Tables {}, ws: Vec<u64> = [], of: Vec<u32> = [], at: u64 = 0 }
+
+/// Different pairs of a group and a number, in the order they came. `slots` tells where they are, after a zero for none.
+@derive(std.Default)
+struct Pairs { xs: Vec<u64> = [], gs: Vec<u32> = [], slots: Vec<u32> = [], by: u64 = 64 }
+@inline
+@overflow(wrap)
+fn Pairs.add(mut p: Pairs, v: u64, g: u32) {
+    if p.xs.len() * 3 >= p.slots.len() * 2 { p.widen() }
+    let mask = p.slots.len() - 1
+    let h = ((spread(v) + g.to_u64()) * SPREAD) >> p.by
+    let s = p.slots[h].to_u64()
+    while s != 0 && (p.xs[s - 1] != v || p.gs[s - 1] != g) {
+        h = (h + 1) & mask
+        s = p.slots[h].to_u64()
+    }
+    if s != 0 { return }
+    p.xs.push(v)
+    p.gs.push(g)
+    p.slots[h] = p.xs.len().to_u32()
+}
+/// Which of the pairs from `from` on is the first that is not there yet, and the free place it belongs into.
+@inline(always)
+@overflow(wrap)
+fn Pairs.first_new(p: Pairs, xs: [i64], g: [u32], from: u64, alone: bool) -> (u64, u64) {
+    let (slots, vs, gs): ([u32], [u64], [u32]) = (p.slots, p.xs, p.gs)
+    let (mask, by) = (slots.len - 1, p.by)
+    let i = from
+    while i < xs.len {
+        let v = xs[i].to_u64()
+        let k: u32 = if alone { 0 } else { g[i] }
+        let h = ((spread(v) + k.to_u64()) * SPREAD) >> by
+        let s = slots[h].to_u64()
+        while s != 0 && (vs[s - 1] != v || !alone && gs[s - 1] != k) {
+            h = (h + 1) & mask
+            s = slots[h].to_u64()
+        }
+        if s == 0 { return (i, h) }
+        i += 1
+    }
+    (i, 0)
+}
+/// Adds a value of each row. Most are there already, and those are only looked up. Without `g` there is one group.
+fn Pairs.add_all(mut p: Pairs, xs: [i64], g: [u32]) {
+    if p.slots.len() == 0 { p.widen() }
+    let i: u64 = 0
+    while true {
+        let (at, h) = if g.len == 0 { p.first_new(xs, g, i, true) } else { p.first_new(xs, g, i, false) }
+        if at == xs.len { return }
+        p.xs.push(xs[at].to_u64())
+        p.gs.push(if g.len > 0 { g[at] } else { 0 })
+        p.slots[h] = p.xs.len().to_u32()
+        if p.xs.len() * 3 >= p.slots.len() * 2 { p.widen() }
+        i = at + 1
+    }
+}
+/// Makes room for more. Where there are few, for four times as many: all are put in their places again each time.
+fn Pairs.widen(mut p: Pairs) { p.widen_to(p.slots.len() * (if p.slots.len() < 65536 { 4 } else { 2 })) }
+/// Makes room for so many at once.
+fn Pairs.expect(mut p: Pairs, n: u64) { if n * 3 >= p.slots.len() * 2 { p.widen_to(n * 3 / 2 + 1) } }
+@overflow(wrap)
+fn Pairs.widen_to(mut p: Pairs, least: u64) {
+    let size: u64 = 64
+    p.by = 58
+    while size < least {
+        size *= 2
+        p.by -= 1
+    }
+    p.slots = Vec.filled(size, 0)
+    for i in 0..p.xs.len() {
+        let h = ((spread(p.xs[i]) + p.gs[i].to_u64()) * SPREAD) >> p.by
+        while p.slots[h] != 0 { h = (h + 1) & (size - 1) }
+        p.slots[h] = (i + 1).to_u32()
+    }
+}
+/// The words of a column that has no NULL, if they are not in `x.i` as they are.
+fn Col.own_words(x: Col, n: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if x.ty.phys() == .F { for i in 0..n { out.push(f_bits(x.f[x.at(i)]).to_i64()) } } else if x.konst { out = Vec.filled(n, x.i[0]) }
+    out
+}
+
+const PILES: u64 = 256
+/// How many different pairs a worker finds in a table of its own before they go to piles.
+const FEW_PAIRS: u64 = 8192
+/// How many pairs are dealt at a time.
+const HANDFUL: u64 = 32768
+/// How many pairs a queue remembers.
+const MET: u64 = 4096
+/// How many bytes a pile has at least when what is there twice goes.
+const THICK: u64 = 16384
+const SPREAD: u64 = 0x9E3779B97F4A7C15
+
+@inline(always)
+@overflow(wrap)
+fn spread(v: u64) -> u64 { (v ^ (v >> 32)) * SPREAD }
+
+/// Whether an aggregate can count that way, and whether what it counts are texts.
+fn Agg.may_pair(st: Agg) -> bool {
+    if !st.distinct || st.timed || st.a.name != "count" || st.a.kids.len() != 1 { return false }
+    let p = st.a.kids[0].ty.phys()
+    p == .I || p == .F || p == .S && st.a.kids[0].ty.k != .Json
+}
+/// Goes over from a table of different values to a queue.
+fn Agg.line_up(mut st: Agg, alone: bool) {
+    if st.pairs.len() > 0 {
+        let p = std.mem.take(mut st.pairs[0])
+        st.queue.push(Queue { xs: move p.xs, gs: if alone { [] } else { move p.gs } })
+        return
+    }
+    let s = std.mem.replace(mut st.set[0], Groups.new([t_big(), st.a.kids[0].ty.clone()], []))
+    let q = Queue {}
+    let gs: Vec<u32> = []
+    if !alone { for x in s.keys[0].i { gs.push(x.to_u32()) } }
+    q.add_texts(s.keys[1], s.n, gs)
+    st.queue.push(move q)
+}
+fn Agg.pairs_texts(st: Agg) -> bool { st.a.kids[0].ty.phys() == .S }
+
+fn Pool.new(aggs: Vec<Expr>, types: Vec<Type>) -> Pool {
+    let g = Groups.new(types, [])
+    g.placed = false
+    let p = Pool { book: std.sync.Mutex.new([Latest { g }]), piles: [], came: std.sync.Atomic.new(0u64), dealt: std.sync.Atomic.new(0u64), alone: types.len() == 0 }
+    for a in aggs {
+        let mine: Vec<std.sync.Mutex<Pile>> = []
+        if p.piles.len() < 64 && Agg.new(a).may_pair() { for _ in 0..PILES { mine.push(std.sync.Mutex.new(Pile {})) } }
+        p.piles.push(move mine)
+    }
+    p
+}
+fn Pool.has(p: Pool, k: u64) -> bool { p.came.load(.Relaxed) >> k & 1 == 1 }
+/// Gives up the piles, and hands out the book.
+fn Pool.end(move p: Pool) -> Vec<Latest> {
+    for ps in move p.piles { for x in move ps { let _ = std.sync.Mutex.into_inner(move x) } }
+    std.sync.Mutex.into_inner(move p.book)
+}
+fn add_words(mut to: Vec<u64>, xs: [u64]) { for x in xs { to.push(x) } }
+
+/// Adds values, none of them NULL, of the groups `g`, but few that are there twice.
+@overflow(wrap)
+fn Queue.add(mut q: Queue, x: Col, n: u64, g: [u32]) {
+    if q.met.len() == 0 {
+        q.met = Vec.filled(MET, 0)
+        // Zero belongs into the first place, which must not seem to have it.
+        q.met[0] = 1
+        q.whose = Vec.filled(MET, SKIP)
+    }
+    q.xs.reserve(n)
+    q.gs.reserve(g.len)
+    let met = q.met.slice_mut(0, MET)
+    let own = x.own_words(n)
+    let xs: [i64] = if own.len() > 0 { own } else { x.i[0..n] }
+    if g.len == 0 {
+        for w in xs {
+            let v = w.to_u64()
+            let at = (spread(v) >> 32) % MET
+            if met[at] == v { continue }
+            met[at] = v
+            q.xs.push(v)
+        }
+        return
+    }
+    let whose = q.whose.slice_mut(0, MET)
+    for i in 0..n {
+        let (v, k) = (xs[i].to_u64(), g[i])
+        let at = (((spread(v) + k.to_u64()) * SPREAD) >> 32) % MET
+        if met[at] == v && whose[at] == k { continue }
+        met[at] = v
+        whose[at] = k
+        q.xs.push(v)
+        q.gs.push(k)
+    }
+}
+fn Col.has_words(x: Col) -> bool { x.dict && !x.konst && x.kids.len() == 0 }
+/// Which words of the dictionary a row has that is not NULL, one byte each.
+fn Col.seen_words(x: Col) -> Vec<u8> {
+    let seen: Vec<u8> = Vec.filled(x.off.len() - 1, 0)
+    if x.ok.len() == 0 { for k in x.codes { seen[k.to_u64()] = 1 } } else {
+        let codes = x.codes[0..x.n]
+        let ok = x.ok[0..x.n]
+        for i in 0..codes.len {
+            let k = codes[i].to_u64()
+            seen[k] = seen[k] | ok[i]
+        }
+    }
+    seen
+}
+/// Each word of the dictionary that is in use once.
+fn Col.words_used(x: Col) -> Col {
+    let many = x.off.len() - 1
+    let seen = x.seen_words()
+    let which: Vec<u32> = []
+    for k in 0..many { if seen[k] != 0 { which.push(k.to_u32()) } }
+    let words = Col { ty: x.ty.clone(), n: many, off: x.off.clone(), b: x.b.clone() }
+    if which.len() < many { words.take(which) } else { move words }
+}
+/// Adds texts, none of them NULL, of the groups `g`, but few that are there twice.
+@overflow(wrap)
+fn Queue.add_texts(mut q: Queue, x: Col, n: u64, g: [u32]) {
+    if n == 0 { return }
+    let rows: Vec<u32> = []
+    if g.len == 0 && x.has_words() {
+        let words = x.words_used()
+        let hs: Vec<u64> = Vec.filled(words.n, 0)
+        hash_col(words, mut hs)
+        q.texts.push(Texts { c: move words, hs })
+        return
+    }
+    // Empty ones are often most, and one of them will do.
+    let some: Vec<u32> = []
+    if g.len == 0 && !x.dict && !x.konst && x.kids.len() == 0 && x.ok.len() == 0 {
+        let off = x.off[0..n + 1]
+        let k: u64 = 0
+        some = Vec.filled(n + 1, 0)
+        {
+            let to = some.slice_mut(0, n + 1)
+            for i in 0..n {
+                to[k] = i.to_u32()
+                k += if off[i + 1] != off[i] { 1 } else { 0 }
+            }
+        }
+        // Where that is none less, all stay in their order.
+        some.truncate(if k + 1 < n { k } else { 0 })
+        if k + 1 < n { for i in 0..n { if off[i] == off[i + 1] {
+            some.push(i.to_u32())
+            break
+        } } }
+    }
+    let t = Texts { c: Col { ty: x.ty.clone() } }
+    let hs: Vec<u64> = Vec.filled(if some.len() > 0 { 0 } else { n }, 0)
+    // The same as `hash_col` gives.
+    if some.len() > 0 { for i in some { hs.push(mix(0, hash_bytes(x.str_at(i.to_u64())))) } } else { hash_col(x, mut hs) }
+    // The row met last for each of some hashes.
+    let bits: u64 = 6
+    while bits < 13 && 1u64 << bits < n { bits += 1 }
+    let met: Vec<u32> = Vec.filled(1u64 << bits, 0)
+    for z in 0..hs.len() {
+        let i = if some.len() > 0 { some[z].to_u64() } else { z }
+        let k = if g.len > 0 { g[i] } else { 0 }
+        let at = ((hs[z] + k.to_u64()) * SPREAD) >> (64 - bits)
+        if met[at] > 0 && hs[met[at].to_u64() - 1] == hs[z] {
+            let j = met[at].to_u64() - 1
+            if some.len() > 0 { j = some[j].to_u64() }
+            if (g.len == 0 || g[j] == k) && (x.konst || (x.dict && x.codes[i] == x.codes[j]) || x.str_at(i) == x.str_at(j)) { continue }
+        }
+        met[at] = (z + 1).to_u32()
+        rows.push(i.to_u32())
+        t.hs.push(hs[z])
+        if g.len > 0 { t.gs.push(k) }
+    }
+    t.c = if rows.len() == n && !x.dict && !x.konst { x.clone() } else { x.take(rows).flat() }
+    q.texts.push(move t)
+}
+fn Queue.n(q: Queue) -> u64 {
+    let n = q.xs.len()
+    for t in q.texts { n += t.hs.len() }
+    n
+}
+
+/// Sends what a worker's aggregates have to the piles, once it is enough or if `now`.
+fn Run.deal_pairs(r: Run, pool: Pool, mut g: Groups, mut d: Dealing, now: bool) fails { Err } {
+    for k in 0..pool.piles.len() {
+        if pool.piles[k].len() == 0 { continue }
+        if g.aggs[k].queue.len() == 0 || g.aggs[k].queue[0].n() < (if now { 1u64 } else { HANDFUL / 2 }) { continue }
+        let q = std.mem.take(mut g.aggs[k].queue[0])
+        r.deal_queue(pool, k, g, q, mut d)?
+        // Its room is used again.
+        q.xs.clear()
+        q.gs.clear()
+        q.texts.clear()
+        g.aggs[k].queue[0] = move q
+    }
+}
+fn Run.deal_queue(r: Run, pool: Pool, k: u64, g: Groups, q: Queue, mut d: Dealing) fails { Err } {
+    if q.xs.len() > 0 { r.deal_some(pool, k, g, q.xs, q.gs, [], mut d)? }
+    for z in 0..q.texts.len() { r.deal_some(pool, k, g, q.texts[z].hs, q.texts[z].gs, q.texts[z..z + 1], mut d)? }
+}
+/// Deals pairs: the words `xs` of the worker's groups `gs`, or the texts that have these hashes.
+@overflow(wrap)
+fn Run.deal_some(r: Run, pool: Pool, k: u64, g: Groups, xs: [u64], gs: [u32], texts: [Texts], mut d: Dealing) fails { Err } {
+    if !pool.alone && d.to.len() < g.n {
+        // Groups that are new here get their numbers.
+        let new: Vec<u32> = []
+        for i in d.to.len()..g.n { new.push(i.to_u32()) }
+        let ids = std.sync.Mutex.with(pool.book, { mut b => Groups.join_keys(mut b[0].g, g, new, []) })
+        d.to.append_copy(ids)
+    }
+    pool.came.fetch_or(1u64 << k, .Relaxed)
+    let _ = pool.dealt.fetch_add(xs.len, .Relaxed)
+    let whole = texts.len > 0
+    let done: u64 = 0
+    while done < xs.len {
+        let n = (xs.len - done).min_with(HANDFUL)
+        let some = xs[done..done + n]
+        let from: Vec<u32> = Vec.filled(PILES + 1, 0)
+        for v in some { from[((if whole { v } else { spread(v) }) >> 56) + 1] += 1 }
+        for p in 0..PILES { from[p + 1] += from[p] }
+        let next = from.clone()
+        // Which row goes where, or the words themselves with their groups.
+        while d.ws.len() < n { d.ws.push(0) }
+        while d.of.len() < n { d.of.push(0) }
+        let ws = d.ws.slice_mut(0, n)
+        let of = d.of.slice_mut(0, if pool.alone && !whole { 0 } else { n })
+        for i in 0..n {
+            let v = some[i]
+            let p = (if whole { v } else { spread(v) }) >> 56
+            let at = next[p].to_u64()
+            next[p] += 1
+            ws[at] = v
+            if whole { of[at] = (done + i).to_u32() } else if !pool.alone { of[at] = d.to[gs[done + i].to_u64()] }
+        }
+        done += n
+        d.at += 1
+        // Workers go through the piles in orders of their own, and come back to those somebody else is busy with.
+        let by = (xs[0] >> 40) * 2 + 1
+        let left: Vec<u64> = Vec.with_capacity(PILES)
+        for z in 0..PILES {
+            let p = (d.at * 37 + z * by) % PILES
+            if from[p] < from[p + 1] { left.push(p) }
+        }
+        let idle: u64 = 0
+        while left.len() > 0 {
+            let wait: Vec<u64> = []
+            for p in left {
+                let (a, b) = (from[p].to_u64(), from[p + 1].to_u64())
+                let mine: [u32] = if of.len() > 0 { of[a..b] } else { [] }
+                let got = if idle < 2000 { std.sync.Mutex.try_with(pool.piles[k][p], { mut x => x.take_in(ws[a..b], mine, texts, d.to, mut d.tables) }) } else { Option.Some(std.sync.Mutex.with(pool.piles[k][p], { mut x => x.take_in(ws[a..b], mine, texts, d.to, mut d.tables) })) }
+                if got is .Some((was, is)) {
+                    idle = 0
+                    let _ = r.grown(was, is)?
+                } else { wait.push(p) }
+            }
+            if wait.len() == left.len() { idle += 1 }
+            left = move wait
+        }
+    }
+}
+
+fn Pile.bytes(p: Pile) -> u64 { p.xs.cap() * 8 + (p.gs.cap() + p.off.cap()) * 4 + p.b.cap() }
+/// Adds words with their groups, or texts by where they are in `texts`, and says how many bytes there were and are.
+fn Pile.take_in(mut p: Pile, xs: [u64], of: [u32], texts: [Texts], to: [u32], mut t: Tables) -> (u64, u64) {
+    let was = p.bytes()
+    p.came += xs.len
+    if texts.len > 0 { p.add_texts(xs, of, texts[0], to, mut t) } else { p.add(xs, of, mut t) }
+    (was, p.bytes())
+}
+/// Adds words and their groups.
+fn Pile.add(mut p: Pile, xs: [u64], gs: [u32], mut t: Tables) {
+    p.make_room(xs.len, mut t)
+    add_words(mut p.xs, xs)
+    for g in gs { p.gs.push(g) }
+}
+/// Adds the texts at `of` in `t`, whose hashes are `hs`.
+fn Pile.add_texts(mut p: Pile, hs: [u64], of: [u32], t: Texts, to: [u32], mut tables: Tables) {
+    p.make_room(hs.len, mut tables)
+    add_words(mut p.xs, hs)
+    if p.off.len() == 0 { p.off.push(0) }
+    for i in of {
+        if t.gs.len() > 0 { p.gs.push(to[t.gs[i.to_u64()].to_u64()]) }
+        p.b.push_bytes(t.c.b[t.c.off[i.to_u64()].to_u64()..t.c.off[i.to_u64() + 1].to_u64()])
+        p.off.push(place(p.b.len()))
+    }
+}
+/// Before more is added than there is room for, what is there twice goes from a thick pile. It has to be moved to another
+/// processor's cache for that, so it is not done all the time.
+fn Pile.make_room(mut p: Pile, n: u64, mut t: Tables) {
+    if p.xs.len() + n <= p.xs.cap() { return }
+    if p.xs.len() * 8 + p.gs.len() * 4 + p.b.len() >= THICK { p.thin(mut t) }
+    // At least a third of the room is free then, so a pair is only moved a few times.
+    if p.xs.len() / 2 * 3 + n <= p.xs.cap() { return }
+    let more = (p.xs.len() / 2 + n).max_with(128)
+    p.xs.reserve(more)
+    if p.gs.len() > 0 || p.gs.cap() > 0 { p.gs.reserve(more) }
+}
+/// Leaves each pair there once.
+fn Pile.thin(mut p: Pile, mut t: Tables) {
+    if p.sure == p.xs.len() { return }
+    let m = if p.off.len() > 0 { p.once_texts(mut t.slots) } else if p.gs.len() > 0 { once_by(mut p.xs, mut p.gs, p.sure, mut t.slots) } else { once(mut p.xs, p.sure, mut t.words) }
+    p.xs.truncate(m)
+    p.gs.truncate(m)
+    if p.off.len() > 0 {
+        p.off.truncate(m + 1)
+        p.b.truncate(p.off[m].to_u64())
+    }
+    p.sure = m
+}
+/// How many bits number the places of a table for `n` rows.
+fn bits_for(n: u64) -> u64 {
+    let bits: u64 = 4
+    while 1u64 << bits < n + n / 2 { bits += 1 }
+    bits
+}
+/// A table for `n` rows with nothing in it, and by how much to shift a hash for it.
+fn cleared(mut slots: Vec<u32>, n: u64) -> u64 {
+    let bits = bits_for(n)
+    slots.clear()
+    slots.reserve(1u64 << bits)
+    for _ in 0..1u64 << bits { slots.push(0) }
+    64 - bits
+}
+/// Moves the different words to the front and says how many there are. The first `sure` are.
+@overflow(wrap)
+fn once(mut xs: Vec<u64>, sure: u64, mut words: Vec<u64>) -> u64 {
+    // All words of a pile agree in the upper bits that `spread` gives, so one with others says that there is none.
+    let none: u64 = if spread(xs[0]) >> 56 == 0 { 1 } else { 0 }
+    let bits = bits_for(xs.len())
+    let (by, mask) = (64 - bits, (1u64 << bits) - 1)
+    words.clear()
+    words.reserve(mask + 1)
+    for _ in 0..mask + 1 { words.push(none) }
+    for i in 0..sure {
+        let h = (spread(xs[i]) << 8) >> by
+        while words[h] != none { h = (h + 1) & mask }
+        words[h] = xs[i]
+    }
+    let m = sure
+    for i in sure..xs.len() {
+        let v = xs[i]
+        let h = (spread(v) << 8) >> by
+        while words[h] != v && words[h] != none { h = (h + 1) & mask }
+        if words[h] == v { continue }
+        words[h] = v
+        xs[m] = v
+        m += 1
+    }
+    m
+}
+/// The same for words that belong to groups.
+@overflow(wrap)
+fn once_by(mut xs: Vec<u64>, mut gs: Vec<u32>, sure: u64, mut slots: Vec<u32>) -> u64 {
+    let by = cleared(mut slots, xs.len())
+    let mask = slots.len() - 1
+    for i in 0..sure {
+        let h = ((spread(xs[i]) + gs[i].to_u64()) * SPREAD) >> by
+        while slots[h] != 0 { h = (h + 1) & mask }
+        slots[h] = (i + 1).to_u32()
+    }
+    let m = sure
+    for i in sure..xs.len() {
+        let (v, g) = (xs[i], gs[i])
+        let h = ((spread(v) + g.to_u64()) * SPREAD) >> by
+        let s = slots[h].to_u64()
+        while s != 0 && (xs[s - 1] != v || gs[s - 1] != g) {
+            h = (h + 1) & mask
+            s = slots[h].to_u64()
+        }
+        if s != 0 { continue }
+        xs[m] = v
+        gs[m] = g
+        m += 1
+        slots[h] = m.to_u32()
+    }
+    m
+}
+/// The same for texts.
+@overflow(wrap)
+fn Pile.once_texts(mut p: Pile, mut slots: Vec<u32>) -> u64 {
+    let by = cleared(mut slots, p.xs.len())
+    let mask = slots.len() - 1
+    let keyed = p.gs.len() > 0
+    let m: u64 = 0
+    for i in 0..p.xs.len() {
+        let (v, g) = (p.xs[i], if keyed { p.gs[i] } else { 0 })
+        let (from, to) = (p.off[i].to_u64(), p.off[i + 1].to_u64())
+        let h = ((spread(v) + g.to_u64()) * SPREAD) >> by
+        let s = slots[h].to_u64()
+        if i < p.sure { while s != 0 {
+            h = (h + 1) & mask
+            s = slots[h].to_u64()
+        } } else { while s != 0 && (p.xs[s - 1] != v || (keyed && p.gs[s - 1] != g) || !same_text(p.b, p.off[s - 1].to_u64(), p.off[s].to_u64(), p.b, from, to)) {
+            h = (h + 1) & mask
+            s = slots[h].to_u64()
+        } }
+        if s != 0 { continue }
+        if m < i {
+            p.xs[m] = v
+            if keyed { p.gs[m] = g }
+            let at = p.off[m].to_u64()
+            std.slice.copy_within(mut p.b, at, from, to - from)
+            p.off[m + 1] = (at + to - from).to_u32()
+        }
+        m += 1
+        slots[h] = m.to_u32()
+    }
+    m
+}
+
+/// How many pairs each of `n` groups has in the piles, which are empty afterwards.
+fn count_piles(piles: Vec<std.sync.Mutex<Pile>>, n: u64, threads: u64, mut came: u64) -> Vec<i64> needs { std.tasks.Tasks } {
+    let got = par_map(lanes(threads, PILES), { ks =>
+        at_work()
+        let sums: Vec<i64> = Vec.filled(n, 0)
+        let all: u64 = 0
+        let t = Tables {}
+        for k in ks {
+            let p = std.sync.Mutex.with(piles[k], { mut x => std.mem.take(mut x) })
+            all += p.came
+            p.thin(mut t)
+            if p.gs.len() == 0 { sums[0] += p.xs.len().to_i64() } else { for g in p.gs { sums[g.to_u64()] += 1 } }
+        }
+        (sums, all)
+    })
+    let out: Vec<i64> = Vec.filled(n, 0)
+    for (sums, all) in got {
+        came += all
+        for i in 0..n { out[i] += sums[i] }
+    }
+    out
+}
+/// Takes the pairs as its table of different values, for those who go on with it.
+fn Agg.list_piles(mut st: Agg, piles: Vec<std.sync.Mutex<Pile>>, mut came: u64) {
+    let t = Tables {}
+    for z in 0..piles.len() {
+        let p = std.sync.Mutex.with(piles[z], { mut x => std.mem.take(mut x) })
+        came += p.came
+        p.thin(mut t)
+        for i in 0..p.xs.len() {
+            let g = if p.gs.len() == 0 { 0 } else { p.gs[i] }
+            if st.pairs.len() > 0 { Pairs.add(mut st.pairs[0], p.xs[i], g) } else {
+                Col.push_i(mut st.set[0].keys[0], g.to_i64())
+                Col.push_s(mut st.set[0].keys[1], p.b[p.off[i].to_u64()..p.off[i + 1].to_u64()])
+            }
+        }
+    }
+    if st.set.len() > 0 { st.set[0].n = st.set[0].keys[0].n }
+}
+
+/// What is in the piles as one more worker's table, whose groups others have too. If nothing else is to come and every group's
+/// values are here, it has their numbers instead of them.
+fn Run.settle_pool(r: Run, pool: Pool, mut own: Vec<Latest>, aggs: Vec<Expr>, last: bool, placed: bool) -> Option<Latest> needs { std.tasks.Tasks } fails { Err } {
+    if pool.came.load(.Relaxed) == 0 { return .None }
+    // Workers with few different values still have them.
+    for b in mut own {
+        let d = Dealing {}
+        for k in 0..aggs.len() { if pool.has(k) && b.g.aggs[k].queue.len() == 0 && b.g.aggs[k].kept() > 0 { Agg.line_up(mut b.g.aggs[k], pool.alone) } }
+        r.deal_pairs(pool, mut b.g, mut d, true)?
+    }
+    let b = std.sync.Mutex.with(pool.book, { mut x => std.mem.replace(mut x[0], Latest { g: Groups { keys: [] } }) })
+    if pool.alone { b.g.n = 1 }
+    let n = b.g.n
+    // It has seen no row, so the first of a group is in another table.
+    b.g.placed = placed
+    b.g.first = if placed { Vec.filled(n, 1u64 << 62) } else { [] }
+    b.g.rows = Vec.filled(n, 0)
+    let came: u64 = 0
+    for k in 0..aggs.len() {
+        let a = Agg.new(aggs[k])
+        a.grow(n)
+        if pool.has(k) { if last { a.known = count_piles(pool.piles[k], n, r.threads, mut came) } else { a.list_piles(pool.piles[k], mut came) } }
+        b.g.aggs.push(move a)
+    }
+    balanced("count(DISTINCT)", pool.dealt.load(.Relaxed), came)?
+    .Some(b)
+}

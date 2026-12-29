@@ -1,0 +1,552 @@
+namespace monodons
+
+@derive(Copy, Eq)
+pub enum TK { Word, Quoted, Num, Text, Op, Param, End }
+
+/// `low` is the lower-case text of a word, and the text itself otherwise.
+pub struct Tok { k: TK, text: str, low: str, at: u64, end: u64 }
+
+/// Whether a word is in one of the lists of `about.blood`.
+fn listed(words: str, w: str) -> bool { entry_of(words, w) is .Some(_) }
+/// Where a word stands among `words`, which are in order with a space between two. A `:` ends a word as well, and what is behind
+/// it belongs to that word.
+pub fn entry_of(words: str, w: str) -> Option<u64> {
+    let all: [u8] = words
+    let x: [u8] = w
+    // Both are where a word begins, or the end.
+    let lo: u64 = 0
+    let hi = all.len
+    while lo < hi {
+        let at = (lo + hi) / 2
+        while at > lo && all[at - 1] != ' ' { at -= 1 }
+        let j: u64 = 0
+        while j < x.len && at + j < hi && all[at + j] == x[j] { j += 1 }
+        let done = at + j >= hi || all[at + j] == ' ' || all[at + j] == ':'
+        if done && j == x.len { return .Some(at) }
+        if done || j < x.len && all[at + j] < x[j] {
+            lo = at + j
+            while lo < hi && all[lo] != ' ' { lo += 1 }
+            lo = (lo + 1).min_with(hi)
+        } else { hi = at }
+    }
+    .None
+}
+/// Words that need quotes to name anything.
+const RESERVED: u8 = 1
+/// Words of the grammar that may name a column, but nothing to call unless the grammar has a call with them.
+const NAMES_COLUMN: u8 = 2
+/// Words that may name a type or something to call, but no column or table: those of joins and tests, such as `left` or `like`.
+const NAMES_TYPE: u8 = 4
+/// Which of these a word in lower case is.
+fn class_of(low: str) -> u8 {
+    if low.len() < 2 || low.len() > 13 { return 0 }
+    let .Some(at) = entry_of(CLASSED_WORDS, low) else { return 0 }
+    CLASSED_WORDS.byte(at + low.len() + 1) - '0'
+}
+pub fn is_reserved(name: str) -> bool { class_of(low(name)) & RESERVED != 0 }
+/// Whether a word of this class needs quotes to name a column or a table.
+fn not_a_name(class: u8) -> bool { class & RESERVED != 0 || class & (NAMES_TYPE | NAMES_COLUMN) == NAMES_TYPE }
+/// Words that name a column only after `AS`.
+fn needs_as(low: str) -> bool {
+    not_a_name(class_of(low)) || listed("centuries century day days decade decades escape exclude export_state filter hour hours ignore microsecond microseconds millennia millennium millisecond milliseconds minute minutes month months over precision quarter quarters rename replace respect second seconds varying week weeks within without year years", low)
+}
+
+fn word_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 }
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+/// Where what DuckDB takes for one number ends, whether it is one or not.
+fn number_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len {
+        let c = s[i]
+        let e = i > from && (s[i - 1] == 'e' || s[i - 1] == 'E')
+        let on = digit(c) || c == '.' || c == '_' && i > from && digit(s[i - 1]) && i + 1 < s.len && digit(s[i + 1]) || (c == 'e' || c == 'E') && !e && (digit(s[from]) || digit(s[i - 1])) || (c == '+' || c == '-') && e
+        if !on {
+            while !digit(s[i - 1]) && s[i - 1] != '.' { i -= 1 }
+            return i
+        }
+        i += 1
+    }
+    i
+}
+/// Where the digits from `i` on end, with `_` between any two of them.
+fn digits_end(s: [u8], i0: u64) -> u64 {
+    let i = i0
+    while i < s.len && (digit(s[i]) || s[i] == '_' && i > i0 && digit(s[i - 1]) && i + 1 < s.len && digit(s[i + 1])) { i += 1 }
+    i
+}
+
+pub fn parse_err(msg: str) -> Err { Err { kind: "Parser", msg: msg.clone() } }
+
+/// Where a dollar quote's text starts, if one opens at `at`.
+fn tag_end(s: [u8], at: u64) -> Option<u64> {
+    let i = at + 1
+    while i < s.len && (word_start(s[i]) || (i > at + 1 && digit(s[i]))) { i += 1 }
+    if i < s.len && s[i] == '$' { .Some(i + 1) } else { .None }
+}
+fn same_bytes(s: [u8], a: u64, b: u64, len: u64) -> bool {
+    for k in 0..len { if s[a + k] != s[b + k] { return false } }
+    true
+}
+/// Where the text of the quotes that continue a string starts: after space with a line's end in it, comments included.
+fn next_part(s: [u8], at: u64) -> Option<u64> {
+    let i = at
+    let lines = false
+    while i < s.len {
+        let c = s[i]
+        if c == '\'' { return if lines { .Some(i + 1) } else { .None } }
+        if c == '\n' || c == '\r' { lines = true } else if c == '-' && i + 1 < s.len && s[i + 1] == '-' {
+            while i < s.len && s[i] != '\n' && s[i] != '\r' { i += 1 }
+            continue
+        } else if c != ' ' && c != '\t' && c != 12 && c != 11 { return .None }
+        i += 1
+    }
+    .None
+}
+/// Where a number, or also a word, starts behind the blanks at `at`; 0 for neither.
+fn apart_from(s: [u8], at: u64, word: bool) -> u64 {
+    let i = at
+    while i < s.len && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r') { i += 1 }
+    if i == at || i == s.len { return 0 }
+    if digit(s[i]) || word && word_start(s[i]) || s[i] == '.' && i + 1 < s.len && digit(s[i + 1]) { i } else { 0 }
+}
+fn hex_digit(c: u8) -> Option<u8> {
+    if digit(c) { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+/// The byte an escape in `E'…'` stands for. `at` is after the backslash and moves past the escape.
+fn escaped(s: [u8], mut at: u64) -> u8 fails { Err } {
+    let e = s[at]
+    at += 1
+    let x: u32 = 0
+    let some = false
+    if e == 'x' {
+        while at < s.len {
+            let .Some(d) = hex_digit(s[at]) else { break }
+            x = x * 16 + d.to_u32()
+            at += 1
+            if some { break }
+            some = true
+        }
+        if !some { return e }
+    } else if e >= '0' && e <= '7' {
+        x = (e - '0').to_u32()
+        for _ in 0..2 { if at < s.len && s[at] >= '0' && s[at] <= '7' {
+            x = x * 8 + (s[at] - '0').to_u32()
+            at += 1
+        } else { break } }
+    } else { return match e { 'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => 8, 'f' => 12, _ => e } }
+    let b = (x & 255).to_u8()
+    if b == 0 { fail parse_err("Null character not permitted in escape string literal") }
+    b
+}
+/// The bytes of a space beyond ASCII at `i`, or 0.
+fn wide_space(s: [u8], i: u64) -> u64 {
+    if s[i] < 0xC2 || i + 1 >= s.len { return 0 }
+    if s[i] == 0xC2 { return if s[i + 1] == 0xA0 { 2 } else { 0 } }
+    if i + 2 >= s.len { return 0 }
+    let (a, b) = (s[i + 1], s[i + 2])
+    let it = match s[i] {
+        0xE2 => (a == 0x80 && ((b >= 0x80 && b <= 0x8B) || b == 0xAF)) || (a == 0x81 && (b == 0x9F || b == 0xA0)),
+        0xE3 => a == 0x80 && b == 0x80,
+        0xEF => a == 0xBB && b == 0xBF,
+        _ => false,
+    }
+    if it { 3 } else { 0 }
+}
+/// Swaps every byte of the wider spaces outside quotes for a plain space. Callers check statements before they run by
+/// the rules of DuckDB's own quick look at quotes, so this repeats it exactly: it knows nothing of `\'` or `/*`, and
+/// stops two bytes before the end.
+fn ascii_spaces(sql: str) -> Vec<u8> {
+    let s: [u8] = sql
+    let out = s.to_vec()
+    let n = s.len
+    let i: u64 = 0
+    while i + 2 < n {
+        let c = s[i]
+        let w = wide_space(s, i)
+        if w > 0 {
+            for k in 0..w { out[i + k] = ' ' }
+            i += 1
+        } else if c == '\'' || c == '"' {
+            i += 1
+            while i + 1 < n && !(s[i] == c && s[i + 1] != c) { i += if s[i] == c { 2 } else { 1 } }
+            if i + 1 >= n { break }
+            i += 1
+        } else if c == '$' && (s[i + 1] == '$' || word_start(s[i + 1])) {
+            let from = i
+            i += 1
+            while i + 2 < n && s[i] != '$' && (word_start(s[i]) || digit(s[i])) { i += 1 }
+            if i + 2 >= n { break }
+            if s[i] != '$' { continue }
+            let len = i + 1 - from
+            while i + 2 < n && !(i + len <= n && same_bytes(s, from, i, len)) { i += 1 }
+            if i + 2 >= n { break }
+            i += len - 1
+        } else if c == '-' && s[i + 1] == '-' {
+            while i < n && s[i] != '\n' && s[i] != '\r' { i += 1 }
+        } else { i += 1 }
+    }
+    out
+}
+
+pub fn lex(sql: str) -> Vec<Tok> fails { Err } {
+    let out: Vec<Tok> = []
+    if lex_to(sql, mut out)? { count_windows_first(mut out) }
+    out
+}
+/// Numbers the parameters again where a SELECT has a WINDOW, whose `?` DuckDB counts before all others of that SELECT.
+fn count_windows_first(mut toks: Vec<Tok>) {
+    if toks.find_index({ t => t.k == .Word && t.low == "window" }) is .None { return }
+    // The parameters of a statement as DuckDB comes to them.
+    let order: Vec<u64> = []
+    // At each level of parentheses where the SELECT that is open there begins, and its WINDOW, each as the token behind.
+    let open: Vec<(u64, u64)> = [(0, 0)]
+    for i in 0..toks.len() {
+        let top = open.len() - 1
+        let (from, win) = open[top]
+        match toks[i].k {
+            .Param => { order.push(i) }
+            .Op => match toks[i].text {
+                "(" | "[" | "{" => { open.push((0, 0)) }
+                ")" | "]" | "}" => if top > 0 {
+                    windows_first(mut order, from, win)
+                    open.truncate(top)
+                },
+                ";" => {
+                    windows_first(mut order, from, win)
+                    number_marks(mut toks, order)
+                    order = []
+                    open = [(0, 0)]
+                }
+                _ => {}
+            },
+            .Word => match toks[i].low {
+                "select" | "from" => if from == 0 { open[top].0 = i + 1 },
+                "window" => { open[top].1 = i + 1 }
+                "union" | "except" | "intersect" => {
+                    // `* EXCEPT (a)` and the type UNION(a INT) are no other SELECT.
+                    let j = i + 1
+                    while toks[j].k == .Op && toks[j].text == "(" { j += 1 }
+                    if toks[j].k == .Word && (match toks[j].low { "select" | "from" | "with" | "values" | "table" | "all" | "distinct" | "by" => true, _ => false }) {
+                        windows_first(mut order, from, win)
+                        open[top] = (0, 0)
+                    }
+                }
+                "qualify" | "order" | "limit" | "offset" | "fetch" | "using" => {
+                    windows_first(mut order, from, win)
+                    open[top].1 = 0
+                }
+                _ => {}
+            },
+            .End => {
+                windows_first(mut order, from, win)
+                number_marks(mut toks, order)
+            }
+            _ => {}
+        }
+    }
+}
+/// Puts what comes from the WINDOW on before the rest of its SELECT.
+fn windows_first(mut order: Vec<u64>, from: u64, win: u64) {
+    if from == 0 || win == 0 { return }
+    let first = order.len()
+    while first > 0 && order[first - 1] >= from { first -= 1 }
+    let late = order[first..].to_vec()
+    order.truncate(first)
+    for x in late { if x >= win { order.push(x) } }
+    for x in late { if x < win { order.push(x) } }
+}
+fn number_marks(mut toks: Vec<Tok>, order: Vec<u64>) {
+    let marks: u64 = 0
+    for i in order {
+        if toks[i].end == toks[i].at + 1 {
+            toks[i].text = "${marks + 1}"
+            toks[i].low = toks[i].text.clone()
+        }
+        marks = marks.max_with(std.num.parse_u64(toks[i].text) ?? 0)
+    }
+}
+fn has_wide_space(raw: [u8]) -> bool {
+    for i in 0..raw.len { if raw[i] >= 0xC2 && wide_space(raw, i) > 0 { return true } }
+    false
+}
+/// Whether there is a lone `?`.
+fn lex_to(sql: str, mut out: Vec<Tok>) -> bool fails { Err } {
+    let raw: [u8] = sql
+    let wide = has_wide_space(raw)
+    let plain: Vec<u8> = if wide { ascii_spaces(sql) } else { [] }
+    let s: [u8] = if wide { plain } else { raw }
+    let n = s.len
+    // Estimate one token per five bytes to avoid growing the vector repeatedly.
+    out.reserve(n / 4 + 4)
+    let i: u64 = 0
+    // The highest number of a parameter so far.
+    let marks: u64 = 0
+    let lone = false
+    while i < n {
+        let c = s[i]
+        let next: u8 = if i + 1 < n { s[i + 1] } else { 0 }
+        if c == ';' { marks = 0 }
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 || c == 11 {
+            i += 1
+            continue
+        }
+        if c == '-' && next == '-' {
+            while i < n && s[i] != '\n' && s[i] != '\r' { i += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            let depth: u64 = 1
+            let from = i.to_i64()
+            i += 2
+            while i < n && depth > 0 {
+                if s[i] == '*' && i + 1 < n && s[i + 1] == '/' {
+                    depth -= 1
+                    i += 2
+                } else if s[i] == '/' && i + 1 < n && s[i + 1] == '*' {
+                    depth += 1
+                    i += 2
+                } else { i += 1 }
+            }
+            if depth > 0 { fail parse_err("unterminated /* comment at or near \"${std.text.from_utf8_lossy(s[from.to_u64()..n])}\"").placed(from, from) }
+            continue
+        }
+        let start = i
+        if c == '\'' || ((c == 'e' || c == 'E') && next == '\'') {
+            let esc = c != '\''
+            i += if esc { 2 } else { 1 }
+            let end = i
+            while end < n && s[end] != '\'' { end += 1 }
+            if !esc && end < n && !(end + 1 < n && s[end + 1] == '\'') && next_part(s, end + 1) is .None {
+                let t = std.text.from_utf8_lossy(s[i..end])
+                i = end + 1
+                out.push(Tok { k: .Text, text: t.clone(), low: t, at: start, end: i })
+                continue
+            }
+            let how = esc
+            let b: Vec<u8> = []
+            loop {
+                if i >= n { fail parse_err("unterminated string literal").placed(start.to_i64(), start.to_i64()) }
+                if s[i] == '\'' {
+                    if i + 1 < n && s[i + 1] == '\'' {
+                        b.push_byte('\'')
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    // Text goes on in the next quotes when a line ends in between.
+                    if next_part(s, i) is .Some(j) {
+                        i = j
+                        esc = false
+                        continue
+                    }
+                    break
+                }
+                if esc && s[i] == '\\' && i + 1 < n {
+                    b.push_byte('\\')
+                    i += 1
+                }
+                b.push_byte(s[i])
+                i += 1
+            }
+            // Escapes are read once the parts are together.
+            if how && b.find_index({ x => x == '\\' }) is .Some(_) {
+                let raw = move b
+                b = []
+                let k: u64 = 0
+                while k < raw.len() {
+                    if raw[k] == '\\' && k + 1 < raw.len() {
+                        k += 1
+                        b.push_byte(escaped(raw, mut k)?)
+                    } else {
+                        b.push_byte(raw[k])
+                        k += 1
+                    }
+                }
+            }
+            if how && !std.bytes.is_valid_utf8(b) { fail parse_err("Invalid UTF-8 in escape string literal") }
+            let t = std.text.from_utf8_lossy(b)
+            out.push(Tok { k: .Text, text: t.clone(), low: t, at: start, end: i })
+            continue
+        }
+        if c == '"' || c == '`' {
+            i += 1
+            let end = i
+            while end < n && s[end] != c { end += 1 }
+            if end > i && end < n && !(end + 1 < n && s[end + 1] == c) {
+                let t = std.text.from_utf8_lossy(s[i..end])
+                i = end + 1
+                out.push(Tok { k: .Quoted, text: t.clone(), low: t, at: start, end: i })
+                continue
+            }
+            let b: Vec<u8> = []
+            loop {
+                if i >= n { fail parse_err("unterminated quoted identifier").placed(start.to_i64(), start.to_i64()) }
+                if s[i] == c {
+                    if i + 1 < n && s[i + 1] == c {
+                        b.push_byte(c)
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                b.push_byte(s[i])
+                i += 1
+            }
+            if b.len() == 0 { fail parse_err("zero-length delimited identifier").placed(start.to_i64(), start.to_i64()) }
+            let t = std.text.from_utf8_lossy(b)
+            out.push(Tok { k: .Quoted, text: t.clone(), low: t, at: start, end: i })
+            continue
+        }
+        if c == '$' && tag_end(s, i) is .Some(from) {
+            // Text between two of the same tag, such as `$$` or `$tag$`.
+            let len = from - start
+            i = from
+            while i + len <= n && !same_bytes(s, start, i, len) { i += 1 }
+            if i + len > n { fail parse_err("syntax error at or near \"${std.text.from_utf8_lossy(s[start..n])}\"").placed(start.to_i64(), n.to_i64()) }
+            let t = std.text.from_utf8_lossy(s[from..i])
+            i += len
+            out.push(Tok { k: .Text, text: t.clone(), low: t, at: start, end: i })
+            continue
+        }
+        // The number or the name of a parameter may stand apart from its sign.
+        let apart = if c == '?' || c == '$' && (next == ' ' || next == '\n' || next == '\t' || next == '\r') { apart_from(s, i + 1, c == '$') } else { 0u64 }
+        if (c == '$' && (word_start(next) || digit(next))) || c == '?' || apart > 0 {
+            i += 1
+            if apart > 0 {
+                i = apart
+                next = s[i]
+                if next == '.' { next = '0' }
+            }
+            let from = i
+            let named = c == '$' && word_start(next)
+            if named { while i < n && (word_start(s[i]) || digit(s[i])) { i += 1 } } else if digit(next) { i = number_end(s, i) }
+            let t = std.text.from_utf8_lossy(s[from..i])
+            // A lone `?` is the one after the highest number so far in its statement.
+            if t == "" {
+                t = "${marks + 1}"
+                lone = true
+            }
+            if !named {
+                // `$1.x` is a number with a dot, and no such parameter is there: the parser says so where it meets a 0.
+                let k = std.num.parse_u64(t.replace("_", "")) ?? 0
+                t = "$k"
+                marks = marks.max_with(k)
+            }
+            out.push(Tok { k: .Param, text: t.clone(), low: t, at: start, end: i })
+            continue
+        }
+        if digit(c) || (c == '.' && digit(next)) {
+            i = digits_end(s, i)
+            if i < n && s[i] == '.' { i = digits_end(s, i + 1) }
+            if i < n && (s[i] == 'e' || s[i] == 'E') {
+                let j = i + 1
+                if j < n && (s[j] == '+' || s[j] == '-') { j += 1 }
+                if j < n && digit(s[j]) { i = digits_end(s, j) }
+            }
+            // What goes on like a number and is none, as `1.5.`, is a word nothing knows. At the end of all it still is one.
+            let sound = i
+            if i < n && (s[i] == '.' || s[i] == 'e' || s[i] == 'E') { i = number_end(s, start) }
+            let t = std.text.from_utf8_lossy(s[start..i])
+            out.push(Tok { k: if i == sound || i == n && !digit(s[n - 1]) && s[n - 1] != '.' { .Num } else { .Op }, low: t.replace("_", ""), text: t, at: start, end: i })
+            continue
+        }
+        if word_start(c) {
+            while i < n && (word_start(s[i]) || digit(s[i]) || s[i] == '$') { i += 1 }
+            let t = std.text.from_utf8_lossy(s[start..i])
+            out.push(Tok { k: .Word, low: low(t), text: t, at: start, end: i })
+            continue
+        }
+        i = if is_sign(c) && is_sign(next) { signs_end(s, i) } else if c == ':' && (next == ':' || next == '=') { i + 2 } else { i + 1 }
+        let t = std.text.from_utf8_lossy(s[start..i])
+        out.push(Tok { k: .Op, low: t.clone(), text: t, at: start, end: i })
+    }
+    out.push(Tok { k: .End, text: "", low: "", at: n, end: n })
+    lone
+}
+
+@inline(always)
+fn is_sign(c: u8) -> bool { match c { '+' | '-' | '*' | '/' | '%' | '^' | '<' | '>' | '=' | '~' | '!' | '@' | '&' | '|' => true, _ => false } }
+/// The end of the operator that starts at `from`, which is all the signs up to the next comment. Only one with certain signs in it
+/// ends in `+` or `-`, so that `a>-1` compares and `a||-1` asks for an operator `||-`.
+fn signs_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    let odd = false
+    while i < s.len && is_sign(s[i]) {
+        if i > from && i + 1 < s.len && (s[i] == '-' && s[i + 1] == '-' || s[i] == '/' && s[i + 1] == '*') { break }
+        if match s[i] { '~' | '!' | '@' | '%' | '^' | '&' | '|' => true, _ => false } { odd = true }
+        i += 1
+    }
+    while !odd && i > from + 1 && (s[i - 1] == '+' || s[i - 1] == '-') { i -= 1 }
+    i
+}
+/// Whether `t` is an operator that binds like any other, known or not: neither compares nor matches.
+fn is_plain_sign(t: str) -> bool {
+    for i in 0..t.len() { if !is_sign(t.byte(i)) { return false } }
+    match t { "" | "=" | "<" | ">" | "~" | "->" | "<=" | ">=" | "!=" | "==" | "<>" | "~~" | "~*" | "!~" | "~~*" | "~~~" | "!~~" | "!~*" | "!~~*" => false, _ => true }
+}
+
+/// Lists the comments from `i` on and gives where something else starts.
+fn gap(s: [u8], from: u64, mut out: str) -> u64 {
+    let i = from
+    while i < s.len {
+        let next: u8 = if i + 1 < s.len { s[i + 1] } else { 0 }
+        if s[i] == '-' && next == '-' {
+            out.push("$i comment ")
+            while i < s.len && s[i] != '\n' && s[i] != '\r' { i += 1 }
+        } else if s[i] == '/' && next == '*' {
+            out.push("$i comment ")
+            let depth: u64 = 0
+            loop {
+                if i + 1 >= s.len { return s.len }
+                if s[i] == '/' && s[i + 1] == '*' {
+                    depth += 1
+                    i += 2
+                } else if s[i] == '*' && s[i + 1] == '/' {
+                    depth -= 1
+                    i += 2
+                } else { i += 1 }
+                if depth == 0 { break }
+            }
+        } else if s[i] == ' ' || (s[i] >= 9 && s[i] <= 13) { i += 1 } else { break }
+    }
+    i
+}
+/// Lists each of the quotes that make up a text, and the comments between them.
+fn parts(s: [u8], at: u64, mut out: str) {
+    let esc = s[at] != '\''
+    out.push("$at string_const ")
+    let i = at + (if esc { 2 } else { 1 })
+    while i < s.len {
+        if esc && s[i] == '\\' { i += 2 } else if s[i] != '\'' { i += 1 } else if i + 1 < s.len && s[i + 1] == '\'' { i += 2 } else {
+            let .Some(j) = next_part(s, i + 1) else { return }
+            let _ = gap(s, i + 1, mut out)
+            out.push("${j - 1} string_const ")
+            i = j
+            esc = false
+        }
+    }
+}
+/// Every token's start and kind, comments included, as `start kind` pairs. Text without an end is the last one.
+pub fn token_list(sql: str) -> str {
+    let out = ""
+    let s: [u8] = sql
+    let from: u64 = 0
+    let all: Vec<Tok> = []
+    let _ = try lex_to(sql, mut all)
+    for t in all {
+        let i = gap(s, from, mut out)
+        if t.k == .End { return out }
+        if t.k == .Text && s[t.at] != '$' { parts(s, t.at, mut out) } else {
+            let word = if class_of(t.low) != 0 || listed(OTHER_WORDS, t.low) { "keyword" } else { "identifier" }
+            let kind = match t.k { .Word => word, .Quoted => "identifier", .Num => "numeric_const", .Text => "string_const", _ => "operator" }
+            out.push("${t.at} $kind ")
+            if t.k == .Param && t.end > t.at + 1 { out.push("${t.at + 1} ${if digit(s[t.at + 1]) { "numeric_const" } else { "identifier" }} ") }
+        }
+        from = t.end
+    }
+    let i = gap(s, from, mut out)
+    if i >= s.len { return out }
+    if s[i] == '\'' || ((s[i] == 'e' || s[i] == 'E') && i + 1 < s.len && s[i + 1] == '\'') { parts(s, i, mut out) } else if s[i] == '"' || s[i] == '`' { out.push("$i identifier ") } else if s[i] == '$' { out.push("$i string_const ") }
+    out
+}

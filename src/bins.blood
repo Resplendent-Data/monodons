@@ -1,0 +1,422 @@
+namespace monodons
+
+// What tables and charts of numbers need: bins of equal width whose ends read well, a few points that stand for many, decimals
+// divided without a float, and sizes written with a unit. DuckDB's rules (`binning.cpp`, `lttb.cpp`, `decimal_division.cpp`).
+
+// ---------------------------------------------------------------- bins
+
+/// The greatest power of ten below a step.
+fn ten_below(step: I128) -> I128 fails { Err } {
+    let p = I128.of(1)
+    while p.cmp(step) == .Less { p = p.mul(I128.of(10))? }
+    p.divrem(I128.of(10)).0
+}
+/// The multiple of `n` next to `x`, or with `up` the one that is not below it.
+fn round_to(x: I128, n: I128, up: bool) -> I128 fails { Err } {
+    if n.is_zero() { return x }
+    x.add(if up { n.sub(I128.of(1)) } else { n.divrem(I128.of(2)).0 }).divrem(n).0.mul(n)?
+}
+/// A step that reads well: a multiple of two or of five times the power of ten below it.
+fn nice_step(x: I128) -> I128 fails { Err } {
+    let ten = ten_below(x)?
+    let two = ten.mul(I128.of(if ten.mul(I128.of(3))?.cmp(x) == .Greater { 2 } else { 10 }))?
+    let five = ten.mul(I128.of(if ten.mul(I128.of(2))?.cmp(x) == .Greater { 1 } else { 5 }))?
+    let (a, b) = (round_to(x, two, false)?, round_to(x, five, false)?)
+    if x.sub(a).abs().cmp(x.sub(b).abs()) == .Less { a } else { b }
+}
+/// The upper ends of about `n` bins between two numbers, the last one first. They are worked out in thousandths.
+fn whole_bins(lo: i64, hi: i64, n: i64, nice: bool) -> Vec<i64> fails { Err } {
+    let k = I128.of(1000)
+    let (min, max) = (I128.of(lo).mul(k)?, I128.of(hi).mul(k)?)
+    let most = n.to_u64()
+    let step = max.sub(min).divrem(I128.of(n)).0
+    if step.is_zero() { step = I128.of(1) }
+    if nice {
+        let better = nice_step(step)?
+        let top = round_to(max, better, true)?
+        if top.cmp(min) != .Equal && !better.is_zero() {
+            max = top
+            step = better
+        }
+        most *= 2
+    }
+    let out: Vec<i64> = []
+    let at = max
+    while at.cmp(min) == .Greater {
+        let v = at.divrem(k).0
+        // Only the first can go past the end of BIGINT. It counts as 0 then, and becomes the greatest value in the end.
+        let x = if v.fits_i64() { v.lo.to_i64() } else { 0 }
+        if out.len() > 0 && (x < lo || out.len() >= most) { break }
+        if out.len() == 0 || x != out[out.len() - 1] { out.push(x) }
+        at = at.sub(step)
+    }
+    out
+}
+
+fn ten_below_f(x: f64) -> f64 {
+    let p: f64 = 1.0
+    if x < 1.0 {
+        while p > x { p /= 10.0 }
+        return p
+    }
+    while p < x { p *= 10.0 }
+    p / 10.0
+}
+fn round_to_f(x: f64, n: f64, up: bool) -> f64 {
+    let r = (if up { (x / n).ceil() } else { (x / n).round() }) * n
+    if r.is_finite() { r } else { x }
+}
+fn nice_step_f(x: f64) -> f64 {
+    if x == 0.0 { return 0.0 }
+    let ten = ten_below_f(x)
+    let two = ten * 2.0 * (if ten * 3.0 <= x { 5.0 } else { 1.0 })
+    let five = ten * (if ten * 2.0 <= x { 5.0 } else { 1.0 })
+    let (a, b) = (round_to_f(x, two, false), round_to_f(x, five, false))
+    if (x - a).abs() < (x - b).abs() { a } else { b }
+}
+fn float_bins(lo: f64, hi: f64, n: i64, nice: bool) -> Vec<f64> fails { Err } {
+    let most = n.to_u64()
+    let span = hi - lo
+    let step = if span.is_finite() { span / n.to_f64() } else { hi / n.to_f64() - lo / n.to_f64() }
+    let max = hi
+    // Each end keeps two digits more than the step has.
+    let by = 10.0 / ten_below_f(step)
+    if nice {
+        step = nice_step_f(step)
+        max = round_to_f(hi, step, true)
+        most *= 2
+    }
+    // The two are too close to have anything between them.
+    if max - step >= max || nice && !by.is_finite() { return [max] }
+    let out: Vec<f64> = []
+    let at = max
+    while at > lo {
+        let x = if nice { (at * by).round() / by } else { at }
+        if out.len() == 0 || out[out.len() - 1] != x {
+            if x <= lo || out.len() >= most { break }
+            out.push(x)
+        }
+        if at - step == at { break }
+        at -= step
+    }
+    if out.len() == 0 { [max] } else { out }
+}
+
+/// A length of time that reads well: what is small beside the rest of it goes, or becomes whole hours, quarters, minutes or seconds.
+fn nice_span(v: Iv) -> Iv {
+    if v.mo >= 6 { return Iv { mo: v.mo, d: 0, us: 0 } }
+    if v.mo > 0 || v.d >= 5 { return Iv { mo: v.mo, d: v.d, us: 0 } }
+    let (sec, min, hour) = (SEC_US, 60 * SEC_US, 3600 * SEC_US)
+    let n = if v.d > 0 || v.us >= 6 * hour { hour } else if v.us >= hour { 15 * min } else if v.us >= 10 * min { min } else if v.us >= min { 15 * sec } else if v.us >= 10 * sec { sec } else { 1 }
+    Iv { mo: v.mo, d: v.d, us: (v.us + n / 2) / n * n }
+}
+/// The first moment not before `us` that reads well beside steps of `v`: the start of a month, a day, an hour, a minute or a second.
+fn nice_moment(us: i64, v: Iv) -> i64 fails { Err } {
+    let days = div_floor(us, DAY_US)
+    let rest = us - days * DAY_US
+    if v.mo >= 12 {
+        let c = civil(days)
+        if c.d == 1 && rest == 0 { return us }
+        return day_us(if c.m == 12 { days_of(c.y + 1, 1, 1) } else { days_of(c.y, c.m + 1, 1) })?
+    }
+    let unit = if v.mo > 0 || v.d >= 1 { DAY_US } else if v.us >= 3600 * SEC_US { 3600 * SEC_US } else if v.us >= 60 * SEC_US { 60 * SEC_US } else if v.us >= SEC_US { SEC_US } else { 1 }
+    let up = (rest + unit - 1) / unit * unit
+    day_and(if up == DAY_US { days + 1 } else { days }, up % DAY_US) ?? fail late()
+}
+fn moment_bins(lo: i64, hi: i64, n: i64, nice: bool) -> Vec<i64> fails { Err } {
+    if lo == INF_US || lo == 0 - INF_US || hi == INF_US || hi == 0 - INF_US { fail not_finite() }
+    if !nice { return whole_bins(lo, hi, n, false)? }
+    let (a, b) = (civil(div_floor(lo, DAY_US)), civil(div_floor(hi, DAY_US)))
+    // Months, days and the time are apart, so that all but the first can be below zero. What is left of a month goes to the days, and of a day to the time.
+    let months = ((b.y - a.y) * 12 + b.m - a.m).to_f64() / n.to_f64()
+    let days = (b.d - a.d).to_f64() / n.to_f64()
+    let us = (mod_floor(hi, DAY_US) - mod_floor(lo, DAY_US)).to_f64() / n.to_f64()
+    if months > 0.0 { days += (months - months.floor()) * 30.0 }
+    if days > 0.0 { us += (days - days.floor()) * DAY_US.to_f64() }
+    let step = nice_span(Iv { mo: months.to_i32(), d: days.to_i32(), us: us.to_i64() })
+    let at = nice_moment(hi, step)?
+    if step.mo <= 0 && step.d <= 0 && step.us <= 0 { step = Iv { mo: 0, d: 0, us: 1 } }
+    let out: Vec<i64> = []
+    while at >= lo && out.len() < n.to_u64() {
+        out.push(at)
+        at = add_iv(at, step, -1)?
+    }
+    out
+}
+fn not_finite() -> Err { bad_input("equi_width_bucket does not support infinite or nan as min/max value") }
+
+fn small_whole(t: Type) -> bool { t.k == .Int && !(t.p == 64 && t.s == 0) }
+fn plain_moment(t: Type) -> bool { t.k == .Date || t.k == .Ts || t.k == .TsNs }
+/// `equi_width_bins(min, max, bin_count, nice_rounding)`. They are worked out as BIGINT, DOUBLE or TIMESTAMP, whichever takes both, and have the type of `max`.
+fn bind_bins(move kids: Vec<Expr>) -> Expr fails { Err } {
+    let (a, b) = (kids[0].ty.clone(), kids[1].ty.clone())
+    if kids.find_index({ k => k.ty.k == .Null }) is .Some(_) { return e_null() }
+    let lits = (is_str_literal(kids[0]), is_str_literal(kids[1]))
+    if lits.0 && lits.1 { fail unclear("equi_width_bins", kids) }
+    let ty = if (lits.0 || small_whole(a)) && (lits.1 || small_whole(b)) { t_big() } else if (lits.0 || a.is_num()) && (lits.1 || b.is_num()) { t_f64() } else if (lits.0 || plain_moment(a)) && (lits.1 || plain_moment(b)) { t_k(.Ts) } else { t_null() }
+    let to = t_list(if b.k == .Dec { t_f64() } else { b.clone() })
+    kids[2] = cast_to(kids[2].clone(), t_big())?
+    kids[3] = cast_to(kids[3].clone(), t_bool())?
+    // DuckDB says so where a row asks for it, which `histogram` counts on.
+    if ty.k == .Null { return call("equi_width_bins", move kids, to) }
+    kids[0] = cast_to(kids[0].clone(), ty)?
+    kids[1] = cast_to(kids[1].clone(), ty)?
+    cast_to(call("equi_width_bins", move kids, t_list(ty.clone())), to)?
+}
+fn push_bins(mut r: Col, x: Col, y: Col, i: u64, n: i64, nice: bool) fails { Err } {
+    let f = x.ty.phys() == .F
+    let k = x.ty.k
+    if !(f || k == .Int || k == .Ts) || !x.ty.same(y.ty) || !r.ty.kids[0].same(x.ty) { fail bind_err("Unsupported type \"${x.ty.show()}\" for equi_width_bins") }
+    let (p, q) = (x.at(i), y.at(i))
+    if f { if y.f[q] < x.f[p] { fail upside_down() } } else if y.i[q] < x.i[p] { fail upside_down() }
+    if n <= 0 { fail bad_input("Invalid input for bin function - there must be > 0 bins") }
+    if n > 1000000 { fail bad_input("Invalid input for bin function - max bin count of 1000000 exceeded") }
+    if f {
+        let (lo, hi) = (x.f[p], y.f[q])
+        let one = lo == hi
+        if !one && !(lo.is_finite() && hi.is_finite()) { fail not_finite() }
+        let ends: Vec<f64> = if one { [hi] } else { float_bins(lo, hi, n, nice)? }
+        if ends[0] < hi { ends[0] = hi }
+        for j in 0..ends.len() { Col.push_f(mut r.kids[0], ends[ends.len() - 1 - j]) }
+    } else {
+        let (lo, hi) = (x.i[p], y.i[q])
+        let ends: Vec<i64> = if lo == hi { [hi] } else if k == .Ts { moment_bins(lo, hi, n, nice)? } else { whole_bins(lo, hi, n, nice)? }
+        if ends[0] < hi { ends[0] = hi }
+        for j in 0..ends.len() { Col.push_i(mut r.kids[0], ends[ends.len() - 1 - j]) }
+    }
+    r.end_list()
+}
+
+// ---------------------------------------------------------------- counts by given bins
+
+/// Marks (in `idx`) a `histogram` with bins that are the same beside every row. Its rows only count, and nothing of them is kept.
+const SAME_BINS: u64 = 29
+/// The bins in a list, in order and each once.
+fn bins_of(l: Col, row: u64) -> Col fails { Err } {
+    if !l.is_ok(row) { fail bind_err("Histogram bin list cannot be NULL") }
+    let bins = l.kids[0]
+    let g = elems(l, row)
+    for k in g.start..g.end { if !bins.is_ok(k) { fail bind_err("Histogram bin entry cannot be NULL") } }
+    let ix = identity32(g.end - g.start)
+    std.slice.sort_unstable_by(mut ix, { p, q => cmp_val(bins, g.start + p.to_u64(), bins, g.start + q.to_u64()) })
+    let out = Col.new(bins.ty)
+    for p in ix { if out.n == 0 || cmp_val(out, out.n - 1, bins, g.start + p.to_u64()) != .Equal { out.push_from(bins, g.start + p.to_u64()) } }
+    out
+}
+/// The bin of a value, the first that is not below it, or how many there are when none is; `exact` takes only its equal. No bin
+/// is below what is no number, as the processor compares.
+fn bin_at(bins: Col, x: Col, row: u64, exact: bool) -> u64 {
+    if x.ty.phys() == .F && x.f[x.at(row)].is_nan() { return if exact { bins.n } else { 0 } }
+    let (lo, hi) = (0u64, bins.n)
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if cmp_val(bins, m, x, row) == .Less { lo = m + 1 } else { hi = m }
+    }
+    if exact && lo < bins.n && cmp_val(bins, lo, x, row) != .Equal { bins.n } else { lo }
+}
+/// The same for a whole chunk of plain numbers.
+@inline(always)
+fn count_by<T: Copy>(x: Col, xs: [T], bins: [T], g: [u32], n: u64, exact: bool, mut to: [i64], below: |T, T| -> bool, same: |T, T| -> bool) {
+    let w = bins.len + 1
+    let most: u64 = 1
+    while most * 2 <= bins.len { most *= 2 }
+    for i in 0..n { if x.is_ok(i) {
+        let v = xs[x.at(i)]
+        // How many bins are below it, bit by bit: always as many steps, and nothing for the processor to guess.
+        let at: u64 = 0
+        let step = most
+        while step > 0 {
+            let next = at + step
+            at = if next <= bins.len && below(bins[next - 1], v) { next } else { at }
+            step /= 2
+        }
+        if exact && at < bins.len && !same(bins[at], v) { at = bins.len }
+        to[grp(g, i) * w + at] += 1
+    } }
+}
+/// Counts a chunk's rows, each group's by bin in `i`. Without a value there is nothing to count and nobody looks at the bins.
+fn Agg.count_bins(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32]) fails { Err } {
+    let x = vals[0].col(c)
+    if st.rows.len() == 0 {
+        let first: u64 = 0
+        while first < c.n && !x.is_ok(first) { first += 1 }
+        if first == c.n { return }
+        st.rows.push(bins_of(vals[1].col(c), 0)?)
+        fill_i(mut st.i, st.n * (st.rows[0].n + 1), 0)
+    }
+    let bins = st.rows[0]
+    let exact = st.a.name == "histogram_exact"
+    let m = st.i.len()
+    let to = st.i.slice_mut(0, m)
+    let t = x.ty
+    if t.phys() == .I && !(t.k == .Int && t.s == 0 && t.p == 64) { count_by(x, x.i, bins.i, g, c.n, exact, mut to, { p, q => p < q }, { p, q => p == q }) } else if t.phys() == .F { count_by(x, x.f, bins.f, g, c.n, exact, mut to, { p, q => p < q }, { p, q => p == q }) } else { for i in 0..c.n { if x.is_ok(i) { to[grp(g, i) * (bins.n + 1) + bin_at(bins, x, i, exact)] += 1 } } }
+}
+/// Adds the map from bins to how many each has, and what is in none of them if that is anything.
+fn push_counts(mut r: Col, t: Type, bins: Col, counts: [i64]) fails { Err } {
+    for k in 0..counts.len {
+        if k == bins.n {
+            if counts[k] == 0 || !has_other(t) { continue }
+            let other = Col.new(t)
+            push_other(mut other, t)
+            // Look the sentinel up among the sorted bins: a NaN bin can sort past +infinity.
+            if bins.n > 0 && bin_at(bins, other, 0, true) < bins.n { fail bad_input("Histogram bin ${as_literal(other, 0)} collides with the key of the \"other values\" bucket, which has entries - use a different bin value") }
+            Col.push_from(mut r.kids[0].kids[0], other, 0)
+        } else { Col.push_from(mut r.kids[0].kids[0], bins, k) }
+        Col.push_i(mut r.kids[0].kids[1], counts[k])
+        Col.end_struct(mut r.kids[0])
+    }
+    r.end_list()
+}
+/// A value the way DuckDB writes it in SQL.
+fn as_literal(c: Col, i: u64) -> str {
+    let t = c.ty
+    if t.k == .Struct {
+        let parts: Vec<str> = []
+        for k in 0..c.kids.len() { parts.push("${e_text(t.names[k])}: ${as_literal(c.kids[k], i)}") }
+        return "{${std.text.join(parts, ", ")}}"
+    }
+    if !c.is_ok(i) { return "NULL::${t.show()}" }
+    let out: Vec<u8> = []
+    push_val(mut out, c, i, Env.utc())
+    let s = std.text.from_utf8_lossy(out)
+    match t.k {
+        .Str => e_text(s),
+        .Float if c.f[c.at(i)].is_infinite() && t.p == 64 => if c.f[c.at(i)] > 0.0 { "1e1000" } else { "-1e1000" },
+        .Float if !c.f[c.at(i)].is_finite() => "'$s'::${t.show()}",
+        .Int | .Huge | .UHuge | .Dec | .Float | .Bool | .List => s,
+        _ => "'$s'::${t.show()}",
+    }
+}
+fn upside_down() -> Err { bad_input("Invalid input for bin function - max value is smaller than min value") }
+
+// ---------------------------------------------------------------- points
+
+fn stretch_at(i: u64, width: f64) -> u64 { (i.to_f64() * width).floor().to_u64() + 1 }
+/// Which `n` of the points `rows` show the shape of the line through all of them: the first, the last, and from each stretch between the one that makes the largest
+/// triangle with the one chosen before it and the middle of the next stretch.
+fn few_points(x: Col, y: Col, rows: [u32], n: u64) -> Vec<u32> {
+    let m = rows.len
+    if m <= n { return rows.to_vec() }
+    if n < 3 { return [rows[0], rows[m - 1]] }
+    // Moments are too long for a DOUBLE and count from the first one.
+    let from = if x.ty.phys() == .F { 0 } else { x.i[x.at(rows[0].to_u64())] }
+    let xs: Vec<f64> = Vec.with_capacity(m)
+    let ys: Vec<f64> = Vec.with_capacity(m)
+    for p in rows {
+        let at = x.at(p.to_u64())
+        xs.push(if x.ty.phys() == .F { x.f[at] } else { I128.of(x.i[at]).sub(I128.of(from)).to_f() })
+        ys.push(y.f[y.at(p.to_u64())])
+    }
+    let width = (m - 2).to_f64() / (n - 2).to_f64()
+    let out: Vec<u32> = [rows[0]]
+    let last: u64 = 0
+    for i in 1..n - 1 {
+        let (a, b) = (stretch_at(i, width), stretch_at(i + 1, width).min_with(m))
+        let (bx, by): (f64, f64) = (0.0, 0.0)
+        for j in a..b {
+            bx += xs[j]
+            by += ys[j]
+        }
+        bx /= (b - a).to_f64()
+        by /= (b - a).to_f64()
+        let (ax, ay) = (xs[last], ys[last])
+        let most: f64 = -1.0
+        let best = stretch_at(i - 1, width)
+        for j in best..a.min_with(m) {
+            let size = ((ax - bx) * (ys[j] - ay) - (ax - xs[j]) * (by - ay)).abs() * 0.5
+            if size > most {
+                most = size
+                best = j
+            }
+        }
+        out.push(rows[best])
+        last = best
+    }
+    out.push(rows[m - 1])
+    out
+}
+
+// ---------------------------------------------------------------- decimals
+
+/// `a / b`, to the nearest whole number and between two of them to the even one.
+fn div_even(a: I128, b: I128) -> I128 {
+    let (q, rest) = a.abs().divrem(b.abs())
+    // How far it is to the next one. The rest is smaller than `b`, so nothing goes over here.
+    let far = b.abs().sub(rest)
+    let up = match rest.cmp(far) { .Greater => true, .Equal => q.lo & 1 == 1, .Less => false }
+    let r = if up { q.add(I128.of(1)) } else { q }
+    if a.is_neg() != b.is_neg() { r.neg() } else { r }
+}
+fn is_exact(t: Type) -> bool { t.k == .Int || t.k == .Huge || t.k == .Dec }
+fn digits_after(t: Type) -> i64 { if t.k == .Dec { t.s.to_i64() } else { 0 } }
+/// `decimal_division(x, y[, scale])`: exact as far as the scale goes, which has room for every digit of a division by a whole number unless it is given.
+fn bind_division(move kids: Vec<Expr>) -> Expr fails { Err } {
+    let name = "decimal_division"
+    if kids.len() == 3 && !settled(kids[2]) { fail must_be_constant("scale", name) }
+    if kids.find_index({ k => k.ty.k == .Null }) is .Some(_) { return e_null() }
+    let (a, b) = (kids[0].ty.clone(), kids[1].ty.clone())
+    if !is_exact(a) || !is_exact(b) { fail no_match(name, kids) }
+    let (p1, p2) = (if a.k == .Huge { 38 } else { digits_of(a).to_i64() }, if b.k == .Huge { 38 } else { digits_of(b).to_i64() })
+    let (s1, s2) = (digits_after(a), digits_after(b))
+    let s = i_max(6, s1 + p2 + 1)
+    if kids.len() == 3 {
+        let v = eval_const(cast_to(kids[2].clone(), t_i32())?)?
+        if !v.is_ok(0) { return e_null() }
+        s = v.i[0]
+        if s < 0 || s > 38 { fail bad_input("$name: scale must be between 0 and 38, got $s") }
+    }
+    let p = p1 - s1 + s2 + s
+    if p < 1 { fail bad_input("$name: scale $s produces a zero-width result for these input types") }
+    let hint = "could not perform an accurate division. Either add a cast to DOUBLE, or add an explicit cast to a decimal with a lower scale."
+    if s > 38 { fail out_of("Needed scale $s to accurately represent the division result, but this is out of range of the DECIMAL type. Max scale is 38; $hint") }
+    if p > 38 { fail out_of("Needed width $p to accurately represent the division result, but this is out of range of the DECIMAL type. Max width is 38; $hint") }
+    call(name, [kids[0].clone(), kids[1].clone()], t_dec(p.to_u8(), s.to_u8()))
+}
+fn divided(a: I128, b: I128, more: i64, to: Type) -> I128 fails { Err } {
+    if b.is_zero() { fail bad_input("decimal_division: division by zero") }
+    let k = pow10((if more < 0 { 0 - more } else { more }).to_u64())
+    let r = if more >= 0 { div_even(a.mul(k)?, b) } else { div_even(a, (try b.mul(k)).ok() ?? fail out_of("decimal_division: scaled divisor overflowed DECIMAL range")) }
+    if !big_fits(r, to) { fail out_of("decimal_division: result out of range for result type") }
+    r
+}
+
+// ---------------------------------------------------------------- sizes
+
+/// How many bytes a text such as `1.5 GiB` names.
+fn bytes_named(s: [u8]) -> u64 fails { Err } {
+    let at: u64 = 0
+    while at < s.len && space(s[at]) { at += 1 }
+    let from = at
+    while at < s.len && (dig(s[at]) || s[at] == '.' || s[at] | 32 == 'e' || s[at] == '-') { at += 1 }
+    if at == from { fail bad_input("Memory must have a number (e.g. 1GB)") }
+    let word = s[from..at]
+    let .Some(x) = parse_double(word) else { fail bad_input("Invalid memory limit: '${std.text.from_utf8_lossy(word)}'") }
+    while at < s.len && space(s[at]) { at += 1 }
+    from = at
+    while at < s.len && !space(s[at]) { at += 1 }
+    if x < 0.0 { fail bad_input("Memory cannot be negative") }
+    let unit = low(std.text.from_utf8_lossy(s[from..at]))
+    let by: u64 = match unit {
+        "byte" | "bytes" | "b" => 1,
+        "kilobyte" | "kilobytes" | "kb" | "k" => 1000,
+        "megabyte" | "megabytes" | "mb" | "m" => 1000000,
+        "gigabyte" | "gigabytes" | "gb" | "g" => 1000000000,
+        "terabyte" | "terabytes" | "tb" | "t" => 1000000000000,
+        "kib" => 1024,
+        "mib" => 1048576,
+        "gib" => 1073741824,
+        "tib" => 1099511627776,
+        _ => fail bad_input("Unknown unit for memory: '$unit' (expected: KB, MB, GB, TB for 1000^i units or KiB, MiB, GiB, TiB for 1024^i units)"),
+    }
+    let many = bad_input("Memory value out of range: value is too large")
+    if word.find_index({ c => !dig(c) }) is .None {
+        // Digits alone are exact.
+        let n: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(word))
+        let w = (n ?? fail many).mul_wide(by)
+        if w.hi != 0 { fail many }
+        return w.lo
+    }
+    let all = by.to_f64() * x
+    if !(all < 18446744073709551616.0) { fail many }
+    all.to_u64()
+}

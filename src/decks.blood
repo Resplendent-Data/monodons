@@ -1,0 +1,435 @@
+namespace monodons
+
+// Rows put by partition, a chunk or so at a time. Where groups are many and have few rows each, looking every row up in tables
+// that all threads share means fetching most of them from far away, over and over. Rows that are dealt out first are looked up
+// one partition at a time, by one thread, in a table that stays in its cache. A deck is as small as its rows allow and never
+// grows, so all of them often take less than the tables would.
+
+/// A column of whole numbers in as few bytes as their range needs, or any other column as it is.
+struct Slim {
+    as_is: Vec<Col> = []
+    /// Texts that repeat, once each. The numbers say which one a row has.
+    words: Vec<Col> = []
+    /// The least of the numbers, and how many bytes what each has on top takes.
+    lo: i64 = 0
+    wide: u64 = 0
+    w1: Vec<u8> = []
+    w2: Vec<u16> = []
+    w4: Vec<u32> = []
+    w8: Vec<i64> = []
+    ok: Vec<u8> = []
+}
+struct Deck {
+    n: u64
+    cols: Vec<Slim>
+    /// Where each partition begins.
+    from: Vec<u64>
+    /// The number of each row among those the deck was made of, unless nobody asks where rows came. `runs` has the numbers at
+    /// which a chunk began, and the places of those rows.
+    at: Vec<u32>
+    runs: Vec<(u64, u64)>
+    /// The hashes of the keys by partition, if they are wanted again.
+    hs: Vec<u64> = []
+    /// Whether the rows of `cols` have stayed where they were, so that `at` says which ones are of a partition.
+    plain: bool = false
+    /// Whether somebody asks where rows came.
+    placed: bool = true
+}
+/// Whether some of its rows can be NULL.
+fn Slim.may_lack(s: Slim) -> bool { s.ok.len() > 0 || s.as_is.any({ c => c.ok.len() > 0 }) }
+/// A chunk with this many rows makes a deck; smaller ones wait until there are twice as many.
+const HAND: u64 = 8192
+
+/// A column in as few bytes as it needs.
+@overflow(wrap)
+fn slim(move x: Col) -> Slim {
+    let n = x.n
+    if x.dict && !x.konst && x.kids.len() == 0 && x.off.len() * 2 < n {
+        let many = x.off.len() - 1
+        let codes: [u32] = x.codes[0..n]
+        let s = Slim { ok: x.ok.clone() }
+        s.wide = if many <= 256 { 1 } else if many <= 65536 { 2 } else { 4 }
+        match s.wide {
+            1 => {
+                s.w1 = Vec.filled(n, 0)
+                let to = s.w1.slice_mut(0, n)
+                for i in 0..n { to[i] = codes[i].to_u8() }
+            }
+            2 => {
+                s.w2 = Vec.filled(n, 0)
+                let to = s.w2.slice_mut(0, n)
+                for i in 0..n { to[i] = codes[i].to_u16() }
+            }
+            _ => { s.w4 = codes.to_vec() }
+        }
+        s.words.push(Col { ty: x.ty.clone(), n: many, off: std.mem.take(mut x.off), b: std.mem.take(mut x.b) })
+        return s
+    }
+    if x.ty.phys() != .I || x.konst { return Slim { as_is: [x.undict()] } }
+    let (lo, hi) = least_most(x)
+    let s = Slim { ok: std.mem.take(mut x.ok) }
+    if lo > hi { return s }
+    s.lo = lo
+    let d = hi.to_u64() - lo.to_u64()
+    s.wide = if d == 0 { 0 } else if d < 256 { 1 } else if d < 65536 { 2 } else if d < 0x100000000 { 4 } else { 8 }
+    if s.wide == 8 {
+        s.w8 = std.mem.take(mut x.i)
+        return s
+    }
+    let xs: [i64] = x.i[0..n]
+    match s.wide {
+        1 => {
+            s.w1 = Vec.filled(n, 0)
+            let to = s.w1.slice_mut(0, n)
+            for i in 0..n { to[i] = (xs[i] - lo).to_u8() }
+        }
+        2 => {
+            s.w2 = Vec.filled(n, 0)
+            let to = s.w2.slice_mut(0, n)
+            for i in 0..n { to[i] = (xs[i] - lo).to_u16() }
+        }
+        4 => {
+            s.w4 = Vec.filled(n, 0)
+            let to = s.w4.slice_mut(0, n)
+            for i in 0..n { to[i] = (xs[i] - lo).to_u32() }
+        }
+        _ => {}
+    }
+    s
+}
+/// Puts its rows in the order `sel`.
+fn Slim.deal(mut s: Slim, sel: [u32]) {
+    for c in mut s.as_is { c = c.take(sel) }
+    if s.w1.len() > 0 { s.w1 = take_from(s.w1, sel, 0) }
+    if s.w2.len() > 0 { s.w2 = take_from(s.w2, sel, 0) }
+    if s.w4.len() > 0 { s.w4 = take_from(s.w4, sel, 0) }
+    if s.w8.len() > 0 { s.w8 = take_from(s.w8, sel, 0) }
+    if s.ok.len() > 0 { s.ok = take_b(s.ok, sel) }
+}
+fn push_all<T: Copy>(xs: [T], mut to: Vec<T>) {
+    to.reserve(xs.len)
+    for x in xs { to.push(x.clone()) }
+}
+/// Adds the rows `a..b` of one column to another.
+@overflow(wrap)
+fn add_rows(mut to: Col, x: Col, a: u64, b: u64) {
+    let p = x.ty.phys()
+    if x.konst && !to.dict {
+        to.append_same(x, b - a)
+        return
+    }
+    if p == .L || p == .T || x.dict || x.kids.len() > 0 || to.dict {
+        Col.append(mut to, x.slice(a, b))
+        return
+    }
+    if x.ok.len() > 0 || to.ok.len() > 0 {
+        if to.ok.len() == 0 { to.ok = Vec.filled(to.n, 1) }
+        if x.ok.len() > 0 { to.ok.push_bytes(x.ok[a..b]) } else { for _ in a..b { to.ok.push(1) } }
+    }
+    match p {
+        .B => { to.b.push_bytes(x.b[a..b]) }
+        .I => { push_all(x.i[a..b], mut to.i) }
+        .F => { push_all(x.f[a..b], mut to.f) }
+        .H | .V => {
+            push_all(x.i[a..b], mut to.i)
+            push_all(x.hi[a..b], mut to.hi)
+        }
+        _ => {
+            let ends = x.off[a..b + 1]
+            let on = place(to.b.len()) - ends[0]
+            to.b.push_bytes(x.b[ends[0].to_u64()..ends[b - a].to_u64()])
+            let _ = place(to.b.len())
+            to.off.reserve(b - a)
+            for e in ends[1..b - a + 1] { to.off.push(e + on) }
+        }
+    }
+    to.n += b - a
+}
+/// Adds the rows `a..b` to a column.
+@overflow(wrap)
+fn Slim.put(s: Slim, a: u64, b: u64, mut to: Col) {
+    if s.as_is.len() > 0 {
+        add_rows(mut to, s.as_is[0], a, b)
+        return
+    }
+    if s.ok.len() > 0 || to.ok.len() > 0 {
+        if to.ok.len() == 0 { to.ok = Vec.filled(to.n, 1) }
+        if s.ok.len() > 0 { to.ok.push_bytes(s.ok[a..b]) } else { for _ in a..b { to.ok.push(1) } }
+    }
+    if s.words.len() > 0 {
+        to.off.reserve(b - a)
+        for i in a..b {
+            if s.ok.len() == 0 || s.ok[i] != 0 { to.b.push_bytes(s.word(i)) }
+            to.off.push(place(to.b.len()))
+        }
+        to.n += b - a
+        return
+    }
+    let lo = s.lo
+    to.i.reserve(b - a)
+    match s.wide {
+        0 => { for _ in a..b { to.i.push(lo) } }
+        1 => { for x in s.w1[a..b] { to.i.push(lo + x.to_i64()) } }
+        2 => { for x in s.w2[a..b] { to.i.push(lo + x.to_i64()) } }
+        4 => { for x in s.w4[a..b] { to.i.push(lo + x.to_i64()) } }
+        _ => { for x in s.w8[a..b] { to.i.push(x) } }
+    }
+    to.n += b - a
+}
+/// Adds the rows `sel` to a column.
+fn Slim.put_sel(s: Slim, sel: [u32], mut to: Col) {
+    if s.as_is.len() > 0 {
+        Col.append_sel(mut to, s.as_is[0], sel)
+        return
+    }
+    if s.words.len() == 0 {
+        Col.append(mut to, s.take(sel, to.ty))
+        return
+    }
+    if s.ok.len() > 0 || to.ok.len() > 0 {
+        if to.ok.len() == 0 { to.ok = Vec.filled(to.n, 1) }
+        for i in sel { to.ok.push(if s.ok.len() > 0 { s.ok[i.to_u64()] } else { 1 }) }
+    }
+    for i in sel {
+        if s.ok.len() == 0 || s.ok[i.to_u64()] != 0 { to.b.push_bytes(s.word(i.to_u64())) }
+        to.off.push(place(to.b.len()))
+    }
+    to.n += sel.len
+}
+/// The text of a row, if it repeats.
+@inline
+fn Slim.word(s: Slim, i: u64) -> [u8] from s {
+    let k = match s.wide {
+        1 => s.w1[i].to_u64(),
+        2 => s.w2[i].to_u64(),
+        _ => s.w4[i].to_u64(),
+    }
+    s.words[0].b[s.words[0].off[k].to_u64()..s.words[0].off[k + 1].to_u64()]
+}
+/// The rows `a..b` as a column.
+fn Slim.rows(s: Slim, a: u64, b: u64, ty: Type) -> Col {
+    if s.as_is.len() > 0 { return s.as_is[0].slice(a, b) }
+    if s.words.len() > 0 { return s.take(shifted32(b - a, a), ty) }
+    let c = Col.new(ty)
+    s.put(a, b, mut c)
+    c
+}
+/// The rows `sel` as a column.
+@overflow(wrap)
+fn Slim.take(s: Slim, sel: [u32], ty: Type) -> Col {
+    if s.as_is.len() > 0 { return s.as_is[0].take(sel) }
+    let n = sel.len
+    let c = Col { ty: ty.clone(), n, ok: if s.ok.len() > 0 { take_b(s.ok, sel) } else { [] } }
+    if s.words.len() > 0 {
+        c.dict = true
+        c.off = s.words[0].off.clone()
+        c.b = s.words[0].b.clone()
+        c.codes.reserve(n)
+        match s.wide {
+            1 => { for i in sel { c.codes.push(s.w1[i.to_u64()].to_u32()) } }
+            2 => { for i in sel { c.codes.push(s.w2[i.to_u64()].to_u32()) } }
+            _ => { for i in sel { c.codes.push(s.w4[i.to_u64()]) } }
+        }
+        return c
+    }
+    let lo = s.lo
+    c.i.reserve(n)
+    match s.wide {
+        0 => { for _ in sel { c.i.push(lo) } }
+        1 => { for i in sel { c.i.push(lo + s.w1[i.to_u64()].to_i64()) } }
+        2 => { for i in sel { c.i.push(lo + s.w2[i.to_u64()].to_i64()) } }
+        4 => { for i in sel { c.i.push(lo + s.w4[i.to_u64()].to_i64()) } }
+        _ => { for i in sel { c.i.push(s.w8[i.to_u64()]) } }
+    }
+    c
+}
+fn Slim.bytes(s: Slim) -> u64 {
+    let n = s.w1.len() + s.w2.len() * 2 + s.w4.len() * 4 + s.w8.len() * 8 + s.ok.len()
+    for c in s.as_is { n += c.bytes() }
+    for c in s.words { n += c.bytes() }
+    n
+}
+
+/// What to do about hashes if `some` are of use, if `nearly` every row is a group, and if there is room for them.
+fn Dealer.keep_hashes(mut d: Dealer, some: bool, nearly: bool, room: bool) {
+    d.hashed = room && (some || nearly)
+    d.plain = room && nearly
+}
+/// Deals out the first `w` columns of a chunk, `hs` being the hashes of its keys, which stay if `hashed`.
+fn deck_of(mut c: Chunk, w: u64, hs: [u64], runs: Vec<(u64, u64)>, placed: bool, hashed: bool, plain: bool) -> Deck {
+    let (sel, from) = by_part(hs)
+    let cols: Vec<Slim> = Vec.with_capacity(w)
+    for k in 0..w {
+        let none = Col.new(c.cols[k].ty)
+        let s = slim(std.mem.replace(mut c.cols[k], none))
+        if !plain { s.deal(sel) }
+        cols.push(move s)
+    }
+    let own: Vec<u64> = []
+    if hashed {
+        own.reserve(sel.len())
+        for i in sel { own.push(hs[i.to_u64()]) }
+    }
+    Deck { n: c.n, cols, from, at: if placed || plain { move sel } else { [] }, runs: runs.clone(), hs: own, plain, placed }
+}
+/// Adds the rows of partition `m` to a chunk, and their places.
+fn Deck.put(d: Deck, m: u64, mut c: Chunk, mut seqs: Vec<i64>) { d.put_from(0, m, mut c, mut seqs) }
+/// The same without the first `z` columns.
+fn Deck.put_from(d: Deck, z: u64, m: u64, mut c: Chunk, mut seqs: Vec<i64>) {
+    let (a, b) = (d.from[m], d.from[m + 1])
+    if a == b { return }
+    for k in z..d.cols.len() { d.put_col(k, m, mut c.cols[k]) }
+    c.n += b - a
+    if d.placed { d.places(d.at[a..b], mut seqs) }
+}
+/// Adds what column `k` has in the rows of partition `m`.
+fn Deck.put_col(d: Deck, k: u64, m: u64, mut to: Col) {
+    let (a, b) = (d.from[m], d.from[m + 1])
+    if a == b { return }
+    if d.plain { Slim.put_sel(d.cols[k], d.at[a..b], mut to) } else { Slim.put(d.cols[k], a, b, mut to) }
+}
+/// Adds the places of rows that the deck was made of, which go up.
+fn Deck.places(d: Deck, rows: [u32], mut seqs: Vec<i64>) {
+    let r: u64 = 0
+    let end = if d.runs.len() > 1 { d.runs[1].0 } else { d.n }
+    let on = (d.runs[0].1 - d.runs[0].0).to_i64()
+    seqs.reserve(rows.len)
+    for x in rows {
+        let i = x.to_u64()
+        while i >= end {
+            r += 1
+            end = if r + 1 < d.runs.len() { d.runs[r + 1].0 } else { d.n }
+            on = d.runs[r].1.to_i64() - d.runs[r].0.to_i64()
+        }
+        seqs.push(on + i.to_i64())
+    }
+}
+fn Deck.bytes(d: Deck) -> u64 {
+    let n = d.at.len() * 4 + d.hs.len() * 8 + d.from.len() * 8 + d.runs.len() * 16
+    for s in d.cols { n += s.bytes() }
+    n
+}
+
+/// A worker's decks, and the rows it has not dealt out yet.
+struct Dealer {
+    on: bool = false
+    /// Whether the decks keep the hashes, and whether they leave the rows where they are.
+    hashed: bool = false
+    plain: bool = false
+    decks: Vec<Deck> = []
+    wait: Chunk = Chunk { n: 0, cols: [] }
+    hs: Vec<u64> = []
+    runs: Vec<(u64, u64)> = []
+    size: u64 = 0
+}
+fn Dealer.bytes(d: Dealer) -> u64 { d.size + d.wait.bytes() + d.hs.len() * 8 }
+/// Takes in the first columns of a chunk, one for each of `types`.
+fn Dealer.add(mut d: Dealer, mut c: Chunk, types: [Type], hs: [u64], seq: u64, placed: bool) {
+    if c.n >= HAND {
+        d.keep(deck_of(mut c, types.len, hs, [(0, seq)], placed, d.hashed, d.plain))
+        return
+    }
+    if d.wait.cols.len() == 0 { for t in types { d.wait.cols.push(Col.new(t)) } }
+    for k in 0..types.len { Col.append(mut d.wait.cols[k], c.cols[k]) }
+    d.runs.push((d.wait.n, seq))
+    d.hs.reserve(hs.len)
+    for h in hs { d.hs.push(h) }
+    d.wait.n += c.n
+    if d.wait.n >= HAND * 2 { d.deal(placed) }
+}
+fn Dealer.keep(mut d: Dealer, move x: Deck) {
+    d.size += x.bytes()
+    d.decks.push(move x)
+}
+/// Deals out what waits.
+fn Dealer.deal(mut d: Dealer, placed: bool) {
+    if d.wait.n == 0 { return }
+    let x = deck_of(mut d.wait, d.wait.cols.len(), d.hs, d.runs, placed, d.hashed, d.plain)
+    d.keep(move x)
+    for c in mut d.wait.cols { c.cut(0) }
+    d.wait.n = 0
+    d.hs.clear()
+    d.runs.clear()
+}
+/// The decks of all workers, in the order of their first rows.
+fn all_decks(move ds: Vec<Dealer>) -> Vec<Deck> {
+    let out: Vec<Deck> = []
+    for d in move ds { for x in move d.decks { out.push(move x) } }
+    std.slice.sort_unstable_by(mut out, { a, b => if a.runs[0].1 < b.runs[0].1 { .Less } else if a.runs[0].1 == b.runs[0].1 { .Equal } else { .Greater } })
+    out
+}
+fn deck_rows(ds: Vec<Deck>, m: u64) -> u64 {
+    let n: u64 = 0
+    for d in ds { n += d.from[m + 1] - d.from[m] }
+    n
+}
+fn any_decks(ds: Vec<Dealer>) -> bool { ds.find_index({ d => d.decks.len() > 0 }) is .Some(_) }
+
+/// How many bytes a value of a column takes in a deck, and in a table of groups.
+fn both_widths(x: Col) -> (f64, f64) {
+    if x.ty.phys() == .I {
+        let (lo, hi) = least_most(x)
+        let d = if lo > hi { 0 } else { hi.to_u64().wrapping_sub(lo.to_u64()) }
+        return (if d == 0 { 0.0 } else if d < 256 { 1.0 } else if d < 65536 { 2.0 } else if d < 0x100000000 { 4.0 } else { 8.0 }, 8.0)
+    }
+    let w = mean_width(x) + (if x.ty.phys() == .S { 4.0 } else { 0.0 })
+    (w, w)
+}
+/// Whether `rows` rows like those of `c`, of which the first `w` columns count and the first `keys` are the keys, had better be
+/// dealt out than looked up right away: when they take no more room than tables with their `groups` groups, in which
+/// aggregates keep `kept` bytes of each row.
+fn Run.deals(r: Run, c: Chunk, w: u64, keys: u64, placed: bool, rows: f64, groups: f64, kept: f64) -> bool {
+    let row: f64 = if placed { 4.0 } else { 0.0 }
+    let group: f64 = if keys == 1 && c.cols[0].ty.phys() == .I { 24.0 } else { 16.0 }
+    if placed { group += 8.0 }
+    for k in 0..w {
+        let (a, b) = both_widths(c.cols[k])
+        row += a
+        group += if k < keys { b } else { 8.0 }
+    }
+    rows * row < (groups * group + rows * kept) * 1.25 && (r.lim.memory == 0 || r.used.load(.Relaxed).to_f64() + rows * row < r.room().to_f64() / 3.0)
+}
+
+/// Whether there is room for `n` bytes that only save time.
+fn Run.spares(r: Run, n: f64) -> bool { r.lim.memory == 0 || r.used.load(.Relaxed).to_f64() + n < r.room().to_f64() / 4.0 }
+
+/// How many rows of a partition are looked up together.
+const PLAY: u64 = 8192
+/// Takes in partition `m` of all decks, and says how many rows that were.
+fn Run.play(r: Run, mut g: Groups, decks: Vec<Deck>, m: u64, vals: Vec<Val>, types: [Type], flat: Vec<Expr>, timed: bool) -> u64 needs { Store } fails { Err } {
+    let left = deck_rows(decks, m)
+    if left == 0 { return 0 }
+    g.widen_to(g.n + left.min_with(PLAY))
+    let c = Chunk { n: 0, cols: [] }
+    for t in types { c.cols.push(Col.new(t)) }
+    let seqs: Vec<i64> = []
+    let ids: Vec<u32> = []
+    let seen: u64 = 0
+    let told = false
+    let grown = Growth {}
+    let last: u64 = 0
+    for i in 0..decks.len() {
+        r.g.env.hear(mut last)?
+        decks[i].put(m, mut c, mut seqs)
+        if c.n == 0 || c.n < PLAY && i + 1 < decks.len() { continue }
+        // After the first rows it is known about how many groups there will be.
+        if g.n > 0 && ids.len() > 0 && !told {
+            told = true
+            let some = grown.among(left.to_f64())
+            let all = (some + 3.0 * some.sqrt()).min(left.to_f64()).to_u64()
+            // Texts take about as much room as those there are.
+            for k in mut g.keys { if k.ty.phys() == .S && k.n > 0 && all > k.n { k.b.reserve((all - k.n) * k.b.len() / k.n) } }
+            g.widen_to(all)
+        }
+        seen += c.n
+        g.assign_rows(vals, c, [], true, true, hashes(vals, c), 0, seqs, mut ids)
+        if !told { grown.note(ids, g.n) }
+        let none: Vec<i64> = []
+        let when: [i64] = if timed { seqs } else { none }
+        if flat.len() > 0 { feed(mut g, flat, c, ids, 0, when, r.g.env)? }
+        for x in mut c.cols { x.cut(0) }
+        c.n = 0
+        seqs.clear()
+    }
+    seen
+}

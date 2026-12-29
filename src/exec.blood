@@ -1,0 +1,2340 @@
+namespace monodons
+
+// Running plans. Work streams through a pipeline one chunk at a time; what must see every row collects first.
+
+pub struct Table { types: Vec<Type>, chunks: Vec<Chunk>, n: u64 }
+
+enum Src {
+    Scan { path: str, meta: u64, groups: Vec<u64>, cols: Vec<u64>, filters: Vec<Expr>, outs: u64 }
+    /// A table by its number in `Run.tables`.
+    Tab(u64)
+    /// Work by its number in `Run.late`, done a partition at a time.
+    Late(u64)
+    /// `n` numbers in a row, `each` at a time.
+    Count { from: i64, step: i64, n: u64, each: u64 }
+    /// The stored rows of a join, by the number of its operator, that have no match, once all morsels before are through.
+    Rest(u64)
+    /// The pieces of a CSV or JSON file, or the whole of any other.
+    Csv { e: Expr, text: Vec<u8> }
+}
+/// Few, since what a query makes of each number can be large.
+const COUNTED: u64 = 8192
+fn count_out(from: i64, step: i64, n: u64, each: u64, k: u64) -> Chunk {
+    let at = k * each
+    let m = (n - at).min_with(each)
+    let c = Col.new(t_big())
+    // A step can be large enough that going past the last number would not fit.
+    let x = from + at.to_i64() * step
+    for i in 0..m {
+        c.push_i(x)
+        if i + 1 < m { x += step }
+    }
+    let cols: Vec<Col> = []
+    cols.push(move c)
+    Chunk { n: m, cols }
+}
+
+enum Op {
+    Filter(Vec<Expr>)
+    Project(Vec<Expr>)
+    /// Columns that come after the first `w`, each made of those before it.
+    More { w: u64, es: Vec<Expr> }
+    Probe(Join)
+    Unnest { lists: Vec<Expr>, outer: bool, outs: Vec<bool> }
+    Star(Star)
+    Known(Known)
+    Beside(Beside)
+    Back(Back)
+    Fetch(Fetch)
+    Answers(Answers)
+    Top(TopRows)
+    /// Only chunks with all rows of their partitions get here.
+    Win(WinOn)
+}
+
+/// A source and the operators, by number, its chunks pass through.
+/// `skip` morsels of the source are already accounted for elsewhere. A scan of a table in memory has each row group `cut` times in a row.
+/// `keys` as in `Plan`. With `pick` a scan, which has no conditions then, reads only the rows of its file in that one of `Run.picks`.
+/// It starts at row `from` of its first row group, and stops before row `to` of its last one if that is not 0.
+/// Of each it reads `soon` rows by themselves, since those may do.
+/// `tells` are the joins that want to know when a morsel is through, and where its first one counts there.
+/// `left` is among how many rows of a stored table those are that it looks for, if the sieves of its columns say that these are few.
+/// `far` is the number in `Run.scans` of one that reads a distant file.
+struct Pipe { src: Src, ops: Vec<u64>, morsels: u64, skip: u64 = 0, pid: u64 = 0, keys: u64 = 0, cut: u64 = 1, pick: Option<u64> = .None, from: u64 = 0, to: u64 = 0, soon: u64 = 0, tells: Vec<(u64, u64)> = [], far: Option<u64> = .None, left: Option<u64> = .None, lens: Vec<bool> = [] }
+
+/// State of one execution.
+pub struct Run {
+    g: Program
+    ops: Vec<Op> = []
+    tables: Vec<Table> = []
+    late: Vec<Late> = []
+    /// Shared results that had no room: which, the number in `late`, and how many pieces.
+    far: Vec<(u64, u64, u64)> = []
+    /// Inputs of joins that had no room, by the number a plan has for them.
+    shelved: Vec<(u64, Vec<Shelf>)> = []
+    /// Tables that windows take whole, by the number a plan has for them.
+    plain: Vec<u64> = []
+    /// Results of shared queries, as table number plus one.
+    done: Vec<u64> = []
+    threads: u64 = 1
+    lim: Limits
+    /// Places of rows that are wanted, ascending.
+    picks: Vec<Vec<u64>> = []
+    /// Bytes held now, the most so far, and the part of them that stays until the end.
+    used: std.sync.Atomic<u64>
+    /// How many workers are at a partition that had to have room.
+    busy: std.sync.Atomic<u64>
+    peak: std.sync.Atomic<u64>
+    kept: u64 = 0
+    /// Whether the rows of the plan whose pipes are asked for next are the query's.
+    ends: bool = false
+    /// How many of its rows somebody takes, or 0 for all.
+    few: u64 = 0
+    /// Its rows go to a table as they are, which wants whole groups of them.
+    to_table: bool = false
+    /// Who takes the rows of the star below.
+    taker: Taker = .Any
+    /// The star that was left as it is for that.
+    left_as: Option<Plan> = .None
+    /// What the rows take that workers have in hand, which nobody counts, as far as it is a large part of the limit.
+    hands: u64 = 0
+    /// What other queries on the same database hold, when a worker last asked.
+    others: std.sync.Atomic<u64>
+    /// Which step of the plan each of `ops` is.
+    pids: Vec<u64> = []
+    prof: Prof
+    /// What was asked for of distant files.
+    scans: Vec<FarScan> = []
+}
+
+fn empty_table(types: Vec<Type>) -> Table { Table { types: types.clone(), chunks: [], n: 0 } }
+fn table_of(types: Vec<Type>, move c: Chunk) -> Table {
+    let n = c.n
+    let chunks: Vec<Chunk> = []
+    if n > 0 { chunks.push(move c) }
+    Table { types: types.clone(), chunks, n }
+}
+fn table_in(types: Vec<Type>, move chunks: Vec<Chunk>) -> Table {
+    let n: u64 = 0
+    for c in chunks { n += c.n }
+    Table { types: types.clone(), chunks, n }
+}
+/// A table as one chunk, gathering columns on several threads when there is enough to do.
+fn Run.whole(r: Run, move t: Table) -> Chunk needs { std.tasks.Tasks } fails { Err } { r.whole_but(move t, [])? }
+/// The same, but large text columns, which `far` marks, may stay in pieces.
+fn Run.whole_but(r: Run, move t: Table, far: Vec<bool>) -> Chunk needs { std.tasks.Tasks } fails { Err } {
+    if t.chunks.len() < 2 || t.n < 20000 { return t.whole() }
+    let flag = r.g.env.flag
+    let types = move t.types
+    if r.threads < 2 || types.len() < 2 {
+        let one = merged(move t.chunks, types, flag)
+        r.g.env.check(0)?
+        return one
+    }
+    // Each column's pieces, which go as soon as they are copied.
+    let pieces: Vec<std.sync.Mutex<Vec<Col>>> = []
+    let cs = apart_cols(move t.chunks, types.len())
+    for x in move cs { pieces.push(std.sync.Mutex.new(move x)) }
+    let cols = unlace(par_map(lanes(r.threads, types.len()), { ks =>
+        at_work()
+        let out: Vec<Col> = []
+        for k in ks {
+            let xs = std.sync.Mutex.with(pieces[k], { mut x => std.mem.take(mut x) })
+            out.push(if k < far.len() && far[k] { in_pieces(move xs, types[k], flag) } else { in_a_row(move xs, types[k], flag) })
+        }
+        out
+    }))
+    for m in move pieces { let _ = std.sync.Mutex.into_inner(move m) }
+    r.g.env.check(0)?
+    for c in cols { balanced("rows that are put in one piece", t.n, c.n)? }
+    Chunk { n: t.n, cols }
+}
+/// The rows of a table in this order, `MORSEL` at a time.
+fn Run.in_that_order(r: Run, move t: Table, order: Vec<u32>) -> Vec<Chunk> needs { std.tasks.Tasks } {
+    let types = move t.types
+    let pieces: Vec<std.sync.Mutex<Vec<Col>>> = []
+    for x in move apart_cols(move t.chunks, types.len()) { pieces.push(std.sync.Mutex.new(move x)) }
+    let cols = unlace(par_map(lanes(if order.len() < 20000 { 1 } else { r.threads }, types.len()), { ks =>
+        at_work()
+        let out: Vec<Vec<Col>> = []
+        for k in ks {
+            let all = end_to_end(std.sync.Mutex.with(pieces[k], { mut x => std.mem.take(mut x) }), types[k])
+            let own: Vec<Col> = []
+            let from: u64 = 0
+            while from < order.len() {
+                let to = (from + MORSEL).min_with(order.len())
+                own.push(all.take(order[from..to]))
+                from = to
+            }
+            out.push(move own)
+        }
+        out
+    }))
+    for m in move pieces { let _ = std.sync.Mutex.into_inner(move m) }
+    let out: Vec<Chunk> = []
+    for i in 0..slices_of(order.len()) { out.push(Chunk { n: (order.len() - i * MORSEL).min_with(MORSEL), cols: Vec.with_capacity(types.len()) }) }
+    for xs in move cols {
+        let i: u64 = 0
+        for x in move xs {
+            out[i].cols.push(move x)
+            i += 1
+        }
+    }
+    out
+}
+fn Table.whole(move t: Table) -> Chunk {
+    let types = move t.types
+    let cs = move t.chunks
+    if cs.len() == 0 {
+        let cols: Vec<Col> = []
+        for ty in types { cols.push(Col.new(ty)) }
+        return Chunk { n: 0, cols }
+    }
+    merge_chunks(move cs, types)
+}
+
+const SKIP: u32 = 0xFFFFFFFF
+
+// ---------------------------------------------------------------- pipelines
+
+fn Run.add_op(mut r: Run, mut pipes: Vec<Pipe>, pid: u64, move op: Op) {
+    r.ops.push(move op)
+    r.pids.push(pid)
+    let id = r.ops.len() - 1
+    for p in mut pipes { p.ops.push(id) }
+}
+
+fn Run.add_table(mut r: Run, move t: Table) -> u64 {
+    r.kept += t.bytes()
+    r.tables.push(move t)
+    r.tables.len() - 1
+}
+fn tab_pipe(id: u64, morsels: u64) -> Vec<Pipe> {
+    let out: Vec<Pipe> = []
+    out.push(Pipe { src: Src.Tab(id), ops: [], morsels })
+    out
+}
+
+/// The streams that produce a plan's rows, running whatever has to finish first.
+fn Run.pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let ends = std.mem.replace(mut r.ends, false)
+    let few = std.mem.replace(mut r.few, 0)
+    let taker = std.mem.replace(mut r.taker, .Any)
+    match p.k {
+        .Scan => {
+            let m: u64 = 0
+            for i in 0..r.g.paths.len() { if r.g.paths[i] == p.path { m = i } }
+            let groups: Vec<u64> = []
+            let texts = text_tests(r.g.metas[m], p.cols, p.exprs)
+            let some: u64 = 0
+            for g in 0..r.g.metas[m].groups() { if !p.skip.contains(g) && r.g.metas[m].says_all(g, p.cols, p.exprs) != .Never {
+                let rows = r.g.metas[m].group_rows(g)
+                for t in texts { rows = Store.sifted(p.path, r.g.metas[m].mem[p.cols[t.col]].at[g], rows, t) }
+                if rows > 0 || texts.len() == 0 { groups.push(g) }
+                some += rows
+            } }
+            // A text that is a key seems to be in one or two places. One that many rows have is in more.
+            let most: u64 = 0
+            for t in texts { most = most.max_with((t.len.len().max_with(1) * 2 + 2) * SIEVE_ROWS) }
+            let left: Option<u64> = if texts.len() > 0 && some <= most.min_with(MORSEL) { .Some(some) } else { .None }
+            let cut = if p.exprs.len() == 0 && r.g.metas[m].inside || left is .Some(_) || few_left(r.g.metas[m], groups, p.cols, p.exprs) { 1 } else { group_cuts(p.path, r.g.metas[m], groups, p.cols, r.threads) }
+            if cut > 1 {
+                let each: Vec<u64> = []
+                for g in groups { for _ in 0..cut { each.push(g) } }
+                groups = move each
+            }
+            let n = groups.len()
+            let out: Vec<Pipe> = []
+            let far: Option<u64> = .None
+            if Store.far(p.path) {
+                far = .Some(r.scans.len())
+                r.scans.push(FarScan { how: std.Vec.zeroed_atomic_u32(n), seen: std.sync.Atomic.new(0u64), hit: std.sync.Atomic.new(0u64) })
+            }
+            out.push(Pipe { src: Src.Scan { path: p.path.clone(), meta: m, groups, cols: p.cols.clone(), filters: p.exprs.clone(), outs: p.width() }, ops: [], morsels: n, pid: p.pid, keys: p.keys, cut, far, left })
+            return out
+        }
+        .Filter => {
+            if p.top == 0 && top_of(p) is .Some(k) {
+                let q = p.clone()
+                q.top = k
+                q.kids[0].top = k
+                return r.pipes(q)?
+            }
+            if p.kids[0].k == .Star {
+                let by: Vec<Sort> = []
+                let tops: Vec<Vec<Expr>> = []
+                r.few = few
+                return r.layers(p, mut by, mut tops)?
+            }
+            let late = r.late_rows(p)?
+            if move late is .Some(ps) { return ps }
+            r.taker = taker
+            let ps = r.pipes(p.kids[0])?
+            r.add_op(mut ps, p.pid, Op.Filter(p.exprs.clone()))
+            return ps
+        }
+        .Project | .Star => {
+            r.ends = ends
+            r.few = few
+            r.taker = taker
+            let by: Vec<Sort> = []
+            let tops: Vec<Vec<Expr>> = []
+            return r.layers(p, mut by, mut tops)?
+        }
+        .Unnest => {
+            if counted(p) is .Some(s) {
+                let out: Vec<Pipe> = []
+                out.push(Pipe { src: Src.Count { from: s.0, step: s.1, n: s.2, each: COUNTED }, ops: [], morsels: (s.2 + COUNTED - 1) / COUNTED, pid: p.pid })
+                return out
+            }
+            if reads_csv(p) { return [Pipe { src: Src.Csv { e: p.exprs[0].clone(), text: csv_unpacked(p.exprs[0])? }, ops: [], morsels: csv_pieces(p.exprs[0]), pid: p.pid }] }
+            if reads_json(p) {
+                let (e, text) = json_ready(p.exprs[0])?
+                let morsels = json_pieces(e)
+                return [Pipe { src: Src.Csv { e: move e, text: move text }, ops: [], morsels, pid: p.pid }]
+            }
+            if reads_file(p) { return [Pipe { src: Src.Csv { e: p.exprs[0].clone(), text: [] }, ops: [], morsels: 1, pid: p.pid }] }
+            let ps = r.pipes(p.kids[0])?
+            r.add_op(mut ps, p.pid, Op.Unnest { lists: p.exprs.clone(), outer: p.outer, outs: p.outs.clone() })
+            return ps
+        }
+        .Join => {
+            if in_step(p) {
+                let used = r.used.load(.Relaxed)
+                let kept = r.kept
+                let ps = r.beside(p)?
+                r.settle_at(used, kept)
+                return ps
+            }
+            let given = p.kids[0].clone()
+            let ready: Vec<Shelf> = if p.kids[1].k == .CteScan { r.take_shelved(p.kids[1].id) } else { [] }
+            let wide = p.jk == .Right || p.jk == .Full
+            let none: Vec<Expr> = []
+            let keys: view Vec<Expr> = if splits(p) { p.rkeys } else { none }
+            let (build, right) = if ready.len() > 0 { (empty_table([]), move ready) } else { r.stored(p.kids[1], keys, false)? }
+            if right.len() == 0 && wide && splits(p) && r.lim.temp != 0 && build.bytes() > r.room() / 8 {
+                r.give_back(build.bytes() + build.n * INDEX)
+                right = r.shelve_table(std.mem.replace(mut build, empty_table([])), p.rkeys)?
+                r.hold(shelf_bytes(right))?
+            }
+            if right.len() > 0 {
+                let (_, left) = r.stored(p.kids[0], p.exprs, true)?
+                return r.pair(p, move left, move right)?
+            }
+            // With nothing stored no left row can survive, so the left side need not run at all.
+            if build.n == 0 && !p.mark && (p.jk == .Inner || p.jk == .Cross || p.jk == .Semi || p.jk == .Right) { return [] }
+            // A row of the left side that finds nothing is dropped, so its scans may as well know what there is to find.
+            if p.jk == .Right && !p.asof && !p.mark && !p.single && !p.null_aware && build.n.to_f64() * 10.0 < est(r.g, given) {
+                let most = (est(r.g, given) / 2.0).to_u64().max_with(KEYS).min_with(MOST_KEYS)
+                for q in 0..p.rkeys.len() { if r.keys_for(build, p.rkeys[q], given, p.exprs[q], most)? is .Some(v) { keep_keys(mut given, p.exprs[q], v) } }
+            }
+            let was = build.bytes() + (if splits(p) { build.n * INDEX } else { 0 })
+            let lap = r.lap()
+            let jp = join_plan(p)
+            jp.first_tie = r.first_tie(p)
+            let j = r.with_two(r.join_of(move jp, move build)?, p.kids[0].width())?
+            if p.cond.len() > 0 && j.near.len() == 0 {
+                let w = p.kids[0].width()
+                r.ways_of(mut j, p.cond, w, Vec.filled(w, true), est(r.g, p.kids[0]))?
+            }
+            r.lap_end(lap, p.pid, 0)
+            r.kept += r.grown(was, j.bytes())?
+            let ps = r.pipes(given)?
+            if j.tracks() { return r.with_unmatched(move ps, move j, p.pid) }
+            r.add_op(mut ps, p.pid, Op.Probe(move j))
+            return ps
+        }
+        .CteScan => {
+            for (k, id, m) in r.far { if k == p.id {
+                let one: Vec<Pipe> = []
+                one.push(Pipe { src: Src.Late(id), ops: [], morsels: m, pid: p.pid })
+                return one
+            } }
+            if r.done[p.id] == 0 {
+                let q = r.g.shared[p.id].clone()
+                // A nested WITH taking sequence numbers can ask for the working table before recursion starts.
+                if q.k == .Single { fail nextval_err() }
+                let used = r.used.load(.Relaxed)
+                let kept = r.kept
+                let ps = r.pipes(q)?
+                if r.own_table(ps) is .None { ps = r.stash(ps, q.types(), q.pid)? }
+                r.settle_at(used, kept)
+                if ps[0].src is .Late(id) {
+                    r.far.push((p.id, id, ps[0].morsels))
+                    ps[0].pid = p.pid
+                    return ps
+                }
+                if ps[0].src is .Tab(id) {
+                    r.done[p.id] = id + 1
+                    if p.id < r.g.sizes.len() {
+                        r.g.sizes[p.id] = r.tables[id].n.to_f64()
+                        r.g.costs[p.id] = 0.0
+                    }
+                }
+            }
+            let id = r.done[p.id] - 1
+            let ps = tab_pipe(id, slices(r.tables[id]))
+            ps[0].pid = p.pid
+            return ps
+        }
+        .RecCte => return r.recursive(p)?,
+        .Apply => {
+            let used = r.used.load(.Relaxed)
+            let kept = r.kept
+            let lap = r.lap()
+            let ps = r.apply_sub(p)?
+            // Those that come by a piece at a time are counted then.
+            let n: u64 = 0
+            for q in ps { if q.src is .Tab(id) { if q.ops.len() == 0 { n += r.tables[id].n } } }
+            r.lap_end(lap, p.pid, n)
+            r.settle_at(used, kept)
+            return ps
+        }
+        .Agg | .Distinct | .SetOp | .Sort | .Window => {
+            if p.k == .SetOp && p.setop == .Union && p.all {
+                let a = r.pipes(p.kids[0])?
+                for x in move r.pipes(p.kids[1])? { a.push(move x) }
+                return a
+            }
+            if p.k == .Distinct && p.sorts.len() > 0 {
+                if best_alone(p) is .Some(q) { return r.pipes(q)? }
+                if r.g.first_by_window(p) is .Some(q) { return r.pipes(q)? }
+            }
+            let used = r.used.load(.Relaxed)
+            let kept = r.kept
+            let lap = r.lap()
+            let ps = r.gathered(p)?
+            let n: u64 = 0
+            for q in ps { if q.src is .Tab(id) { n += r.tables[id].n } }
+            r.lap_end(lap, p.pid, n)
+            // What is left of the work is what was stored along the way.
+            r.settle_at(used, kept)
+            return ps
+        }
+        .Limit if p.fail == "" && p.offset == 0 && p.limit > 0 && p.limit <= FIRST_ROWS && p.kids[0].k == .Sort && p.kids[0].sorts.len() > 0 => {
+            // The rows go on as they are sorted, not as a table of all of them.
+            let used = r.used.load(.Relaxed)
+            let kept = r.kept
+            let lap = r.lap()
+            let ps = r.first_pipes(p.kids[0], p.limit.to_u64())?
+            let n: u64 = 0
+            for q in ps { if q.src is .Tab(id) { n += r.tables[id].n } }
+            r.lap_end(lap, p.pid, n)
+            r.settle_at(used, kept)
+            return ps
+        }
+        _ => {}
+    }
+    r.table_pipe(r.exec(p)?)
+}
+/// The pipes that give a finished table.
+fn Run.table_pipe(mut r: Run, move t: Table) -> Vec<Pipe> {
+    let n = slices(t)
+    tab_pipe(r.add_table(move t), n)
+}
+
+/// The pipes of `p`, and of the projections and conditions over a star. `by` is what somebody sorts its rows by, and empty
+/// afterwards when they come in that order. `tops` are the projections right above, the lowest last, which may change below.
+fn Run.layers(mut r: Run, p: Plan, mut by: Vec<Sort>, mut tops: Vec<Vec<Expr>>) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let ends = std.mem.replace(mut r.ends, false)
+    let few = std.mem.replace(mut r.few, 0)
+    let taker = std.mem.replace(mut r.taker, .Any)
+    match p.k {
+        .Filter if p.kids[0].k != .Window => {
+            if p.kids[0].k == .Star { if r.single_first(p)? is .Some(q) { return r.layers(q, mut by, mut tops)? } }
+            r.few = few
+            r.taker = taker
+            let none: Vec<Vec<Expr>> = []
+            let ps = r.layers(p.kids[0], mut by, mut none)?
+            r.add_op(mut ps, p.pid, Op.Filter(p.exprs.clone()))
+            ps
+        }
+        .Project => {
+            r.ends = ends && p.exprs.find_index({ e => e.k != .Ref }) is .None
+            r.few = few
+            r.taker = taker
+            let none: Vec<Sort> = []
+            let known = by.find_index({ s => swells(s.e, p.exprs) }) is .None
+            if known { for s in mut by { inline_refs(mut s.e, p.exprs) } }
+            tops.push(p.exprs.clone())
+            let ps = if known { r.layers(p.kids[0], mut by, mut tops)? } else { r.layers(p.kids[0], mut none, mut tops)? }
+            r.add_op(mut ps, p.pid, Op.Project((try tops.pop()).ok() ?? p.exprs.clone()))
+            ps
+        }
+        .Star => {
+            if r.single_inside(p)? is .Some(q) {
+                r.ends = ends
+                r.few = few
+                r.taker = taker
+                return r.layers(q, mut by, mut tops)?
+            }
+            let q = p.clone()
+            let (ps, builds, other, outs) = r.star_inputs(mut q, ends)?
+            if other.len() > 0 {
+                r.taker = taker
+                return r.pipes(other[0])?
+            }
+            if builds.len() < p.steps.len() { return [] }
+            // Who groups the rows need not know: slots stay, and an input that joins without keys tells no groups apart.
+            if few == 0 && (by.len() > 0 || taker is .Groups) { if r.turn(mut ps, mut builds, outs, p, by)? is .Some(q) {
+                return r.over_star(q, move ps, move builds, move outs, mut by, mut tops, few, taker, true)?
+            } }
+            r.over_star(p, move ps, move builds, move outs, mut by, mut tops, few, taker, false)?
+        }
+        _ => {
+            r.ends = ends
+            r.few = few
+            r.taker = taker
+            r.pipes(p)?
+        }
+    }
+}
+
+/// The pipes of star `p` over stream `ps`, now that its other inputs are stored.
+fn Run.over_star(mut r: Run, p: Plan, move ps: Vec<Pipe>, move builds: Vec<Table>, move outs: Vec<Option<Outside>>, mut by: Vec<Sort>, mut tops: Vec<Vec<Expr>>, few: u64, taker: Taker, turned: bool) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let was: u64 = 0
+    for i in 0..builds.len() { was += builds[i].bytes() + (if p.steps[i].splits() { builds[i].n * INDEX } else { 0 }) }
+    let lap = r.lap()
+    let s = r.star_of_inputs(p, move builds, ps)?
+    for i in 0..outs.len() { s.steps[i].out = std.mem.replace(mut outs[i], .None) }
+    r.lap_end(lap, p.pid, 0)
+    let size: u64 = 0
+    for x in s.steps { size += x.j.bytes() }
+    r.kept += r.grown(was, size)?
+    if p.often { ps = r.stream_once(move ps, p, s)? }
+    // What many rows come of is dealt out in pieces. Of a stream that changed places it is known how many it has.
+    s.comes = if turned { (r.source_rows(ps) ?? 0).to_f64() } else { est(r.g, p.kids[0]) }
+    let most = s.comes
+    for x in s.steps { most = most * x.fan }
+    if few > 0 { most = most.min(few.to_f64()) }
+    if !p.adds && most >= DEALT_FROM { s.grows = r.growth(mut s, ps) }
+    if by.len() > 0 && r.sort_first(mut ps, p, mut s, by) { by = [] } else if turned { r.deal_out(mut ps, s.rows_made(1.0)) }
+    if taker is .Weights { r.left_as = .Some(p.clone()) } else { r.work_ahead(mut ps, mut s, p, mut tops, few)? }
+    r.add_op(mut ps, p.pid, Op.Star(move s))
+    ps
+}
+
+/// The rows of a step that has to see all of its input before it can say anything.
+fn Run.gathered(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    if p.k == .SetOp { return r.set_pipes(p)? }
+    if p.k == .Window { return r.win_pipes(p)? }
+    if p.k == .Sort && p.any_order { return r.pipes(p.kids[0])? }
+    if r.sorts_lean(p) is .Some((q, f)) {
+        let ps = r.pipes(q)?
+        r.add_op(mut ps, 0, Op.Fetch(f))
+        return ps
+    }
+    if p.k == .Distinct { if r.latest_first(p)? is .Some(ps) { return r.soon(ps, p.types())? } }
+    let by = p.sorts.clone()
+    let tops: Vec<Vec<Expr>> = []
+    r.taker = taker_of(p)
+    r.left_as = .None
+    let ps = if p.k == .Sort { r.layers(p.kids[0], mut by, mut tops)? } else { r.pipes(p.kids[0])? }
+    match p.k {
+        .Agg => {
+            let left_as = std.mem.replace(mut r.left_as, .None)
+            let heavy = r.weighed(mut ps, p)?
+            if heavy is .None { if left_as is .Some(s) { r.work_late(mut ps, s)? } }
+            r.deal_wide(mut ps, p)
+            let own: view Plan = if heavy is .Some(x) { x.p } else { p }
+            let few = r.fewer(ps, own)
+            let out: Vec<Pipe> = []
+            if move few is .Some(x) { out = r.group_star(ps, move x)? } else {
+                out = if r.lengths(mut ps, own) is .Some(q) { r.grouped(ps, q, [])? } else { r.grouped(ps, own, [])? }
+                r.used_up(ps)
+            }
+            if move heavy is .Some(x) { if out.len() > 0 { r.add_op(mut out, 0, Op.Project(move x.outs)) } }
+            out
+        }
+        .Sort => if by.len() > 0 { r.sort_pipes(ps, p, true, std.u64.MAX)? } else { ps },
+        _ => r.distinct(ps, p)?,
+    }
+}
+
+/// Which pipe and which of its morsels a position in the whole sequence means.
+fn locate(ps: Vec<Pipe>, at: u64) -> (u64, u64) {
+    let k = at
+    for i in 0..ps.len() {
+        if k < ps[i].morsels { return (i, k + ps[i].skip) }
+        k -= ps[i].morsels
+    }
+    (0, 0)
+}
+/// Which part of a scan's rows its conditions should leave.
+fn Run.part_left(r: Run, p: Plan) -> f64 {
+    if p.k == .Project { return r.part_left(p.kids[0]) }
+    if p.k != .Scan { return 0.0 }
+    let all = p.clone()
+    all.exprs = []
+    est(r.g, p) / est(r.g, all).max(1.0)
+}
+/// Leaves out what a scan of whole files would read before the rows `skip..skip + n` and after them. Says how many before them
+/// are gone.
+/// `few` is the part of its rows that a scan with conditions should give.
+fn Run.only_some(r: Run, mut ps: Vec<Pipe>, skip: u64, n: u64, few: f64) -> u64 {
+    if ps.len() != 1 || ps[0].skip > 0 || !(ps[0].pick is .None) { return 0 }
+    if ps[0].src is .Scan { path: _, meta, groups: _, cols: _, filters, outs: _ } {
+        if r.g.metas[meta].inside { return 0 }
+        // Pieces of row groups are for those who read much.
+        if ps[0].cut > 1 && (n > MORSEL || filters.len() > 0) { return 0 }
+    } else { return 0 }
+    for id in ps[0].ops { if !(r.ops[id] is .Project(_)) && !(r.ops[id] is .Known(_)) && !(r.ops[id] is .Beside(_)) && !(r.ops[id] is .Back(_)) { return 0 } }
+    ps[0].uncut()
+    let gone: u64 = 0
+    if ps[0].src is .Scan { path: _, meta, groups, cols, filters, outs: _ } {
+        let fm = r.g.metas[meta]
+        let before: u64 = 0
+        let (a, b, from, to) = (0u64, 0u64, 0u64, 0u64)
+        let sure = true
+        for k in 0..groups.len() { for e in filters { if fm.says(groups[k], cols, e) != .Always { sure = false } } }
+        if !sure {
+            // The first rows of a group are read by themselves, so many that twice as many as needed should be among them.
+            let most = (PART * 4).to_f64()
+            let guess = ((skip + n) * 2).to_f64() / few.max(0.000001)
+            if guess <= most { ps[0].soon = guess.to_u64().max_with(PART / 8) }
+            return 0
+        }
+        for k in 0..groups.len() {
+            let rows = fm.group_rows(groups[k])
+            if before + rows <= skip { a = k + 1 } else if before <= skip { from = skip - before }
+            b = k + 1
+            if before + rows >= skip + n {
+                to = skip + n - before
+                break
+            }
+            before += rows
+        }
+        gone = skip
+        if a == groups.len() {
+            // There are not that many.
+            ps[0].morsels = 0
+            return before
+        }
+        ps[0].skip = a
+        ps[0].morsels = b - a
+        ps[0].from = from
+        ps[0].to = to
+    }
+    gone
+}
+fn total(ps: Vec<Pipe>) -> u64 {
+    let n: u64 = 0
+    for p in ps { n += p.morsels }
+    n
+}
+
+/// How many rows of a stored table one worker takes at a time.
+const MORSEL: u64 = 122880
+
+fn slices_of(n: u64) -> u64 { (n + MORSEL - 1) / MORSEL }
+fn slices(t: Table) -> u64 {
+    let n: u64 = 0
+    for c in t.chunks { n += slices_of(c.n) }
+    n
+}
+/// The `k`th piece of a stored table.
+fn slice_at(t: Table, k: u64) -> Chunk {
+    let left = k
+    for c in t.chunks {
+        let m = slices_of(c.n)
+        if left >= m {
+            left -= m
+            continue
+        }
+        if m == 1 { return c.clone() }
+        let from = left * MORSEL
+        let to = (from + MORSEL).min_with(c.n)
+        let cols: Vec<Col> = Vec.with_capacity(c.cols.len())
+        for x in c.cols { cols.push(x.slice(from, to)) }
+        return Chunk { n: to - from, cols }
+    }
+    Chunk { n: 0, cols: [] }
+}
+
+/// A chunk on its way through a pipe. A star works on it in pieces, kept in `frames`.
+struct Item {
+    op: u64
+    c: Chunk
+    /// Columns of it that a join before the end passes on from where they are.
+    raw: Option<Unread> = .None
+    frames: Vec<Frame> = []
+    begun: bool = false
+    /// Where a join goes on in the chunk, and how many rows it takes at a time.
+    from: u64 = 0
+    step: u64 = 0
+    /// What UNNEST takes apart: the lists of rows `base` up to `end`, those rows when they are not all, how many elements of
+    /// row `from` are out, and how many of these rows.
+    lists: Vec<Val> = []
+    own: Vec<Chunk> = []
+    base: u64 = 0
+    end: u64 = 0
+    skip: u64 = 0
+    made: u64 = 0
+}
+/// How many rows to look up at a time, so that no join makes far more than this many rows at once.
+const AT_ONCE: u64 = 262144
+fn Join.step(j: Join) -> u64 {
+    if j.near.len() > 0 || j.ways.len() > 0 { return AT_ONCE }
+    let each = if j.p.rkeys.len() == 0 { j.rows.n } else { j.rows.n / j.distinct.max_with(1) }
+    (AT_ONCE / each.max_with(1)).max_with(1)
+}
+/// The step to go on with after `n` of the `asked` rows made `made`.
+fn Join.next_step(j: Join, step: u64, asked: u64, n: u64, made: u64) -> u64 {
+    if n < asked { return n.max_with(1) }
+    let most = if j.p.rkeys.len() == 0 && j.ways.len() == 0 { AT_ONCE * 16 / j.rows.n.max_with(1) } else { AT_ONCE }
+    if made < AT_ONCE / 4 && step * 2 <= most { step * 2 } else { step }
+}
+/// Keep the original batches where a draw or an error before LIMIT can reveal their boundaries.
+fn Run.pair_bytes(r: Run, few: bool) -> u64 {
+    if few || r.lim.numbered || r.g.env.rolls != 0 { MADE_AT_ONCE } else { r.made_most() }
+}
+/// How many pairs with rows of `c` to make at once: fewer when they are wide.
+fn Join.most(j: Join, c: Chunk, bytes: u64) -> u64 { (bytes / (j.rows.bytes() / j.rows.n.max_with(1) + c.bytes() / c.n.max_with(1)).max_with(1)).min_with(AT_ONCE).max_with(1) }
+/// Whether a left row can have several matches.
+fn Join.many(j: Join) -> bool { j.p.rkeys.len() == 0 || j.rows.n > j.distinct }
+
+/// One worker's place in the morsels.
+struct Walk {
+    stack: Vec<Item> = []
+    pipe: u64 = 0
+    morsel: u64 = 0
+    /// Rows already handed out from this morsel, and the first row number of the chunk just handed out.
+    off: u64 = 0
+    seq: u64 = 0
+    /// The row group being read.
+    group: Option<GroupRead> = .None
+    /// How many morsels it has read; a part of a row group counts as that part.
+    did: f64 = 0.0
+    /// Rows in and out of each star step, by operator.
+    tally: Vec<Vec<u64>> = []
+    /// What it remembers for each `Top`.
+    tops: Vec<TopSeen> = []
+    sc: Scratch
+    /// Whether somebody else asks for morsels ahead of time.
+    quiet: bool = false
+    /// How many morsels to ask for ahead, once that is known.
+    ahead: Option<u64> = .None
+    /// Morsels whose rows wait for more of their columns, oldest first.
+    parked: Vec<Parked> = []
+    /// Whether to come back without a chunk, and with the morsel in `due`, instead of waiting for room.
+    hasty: bool = false
+    /// A LIMIT is all that takes its rows, and may have enough at any time.
+    few: bool = false
+    /// An inner LIMIT collects batches, without the cursor's short pieces for a star.
+    limited: bool = false
+    /// The others stand still until it has made its rows, with whatever room they were given.
+    only: bool = false
+    due: Option<u64> = .None
+    /// The joins to tell when the morsel is through, and which one it is there.
+    tells: Vec<(u64, u64)> = []
+    /// The partition of a join being handed out, if any.
+    open: Vec<PairAt> = []
+    /// The session that takes the finished rows as Arrow arrays, if one does, and whether it gets texts as views.
+    whose: u64 = 0
+    views: bool = false
+    books: Books = Books {}
+}
+/// The share of its rows that a step is through with.
+fn Item.done(it: Item) -> f64 {
+    let at = it.from
+    if it.frames.len() > 0 {
+        let f = it.frames[0]
+        at = if f.whole { f.next } else if f.n > 0 { f.idx[0][f.next.min_with(f.n - 1)].to_u64() } else { 0 }
+    }
+    at.to_f64() / it.c.n.max_with(1).to_f64()
+}
+/// Whether all rows of the morsel it took last are out.
+fn Walk.idle(w: Walk) -> bool { w.stack.len() == 0 && w.group is .None && w.open.len() == 0 }
+fn Walk.new() -> Walk { Walk { sc: Scratch.new() } }
+/// What share of `n` morsels it has read.
+fn Walk.share(w: Walk, n: u64) -> f64 { (w.did / n.max_with(1).to_f64()).max(1.0e-6).min(1.0) }
+
+/// The next finished chunk of the pipes, taking morsels from `next` up to `end`. Whoever stops before the end calls `let_go`.
+fn Run.pull(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Option<Chunk> needs { Store } fails { Err } {
+    let got = try r.pull_on(ps, next, end, mut w)
+    if got is .Err(_) { r.let_go(mut w) }
+    got?
+}
+fn Run.pull_on(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Option<Chunk> needs { Store } fails { Err } {
+    if !w.books.on { w.begins(next, r.ops.len()) }
+    loop {
+        r.check()?
+        if w.stack.len() == 0 && w.open.len() > 0 {
+            let t0 = r.now()
+            let some = r.pair_next(mut w.open[0], r.pair_bytes(w.few || w.limited))?
+            r.note(ps[w.pipe].pid, if some is .Some(c) { c.n } else { 0 }, t0)
+            if move some is .Some(c) {
+                w.sends(first_step(ps[w.pipe].ops), c.n)
+                w.stack.push(Item { op: 0, c })
+            } else { r.shut(mut w) }
+            continue
+        }
+        if w.stack.len() == 0 {
+            if std.mem.replace(mut w.group, .None) is .Some(q) { if ps[w.pipe].src is .Scan { path, meta, groups: _, cols, filters, outs } {
+                let t0 = r.now()
+                if w.sc.pipe != w.pipe || w.sc.pass.len() != filters.len() {
+                    w.sc.pipe = w.pipe
+                    w.sc.pass = Vec.filled(filters.len(), 0)
+                }
+                let was = q.row
+                let c = q.scan(path, r.g.metas[meta], cols, filters, outs, r.g.env, mut w.sc)?
+                let raw: Option<Unread> = if q.raw.len() > 0 && c.n > 0 { .Some(Unread { path: path.clone(), at: q.raw.clone(), from: was, n: q.row - was, rows: std.mem.replace(mut q.here, .None) }) } else { .None }
+                if q.waits {
+                    q.waits = false
+                    let bytes: u64 = 0
+                    for x in q.owed { bytes += long_of(x) }
+                    if q.held is .Some(h) { bytes += h.c.bytes() }
+                    w.parked.push(Parked { pipe: w.pipe, morsel: w.morsel, off: w.off, group: q, tells: std.mem.take(mut w.tells), path: path.clone(), bytes })
+                    r.note(ps[w.pipe].pid, 0, t0)
+                    continue
+                }
+                q.any = q.any || c.n > 0
+                w.books.read += q.row - was
+                w.did += ((q.row - was) * ps[w.pipe].cut).to_f64() / q.rows.max_with(1).to_f64()
+                if q.row < q.end { w.group = .Some(q) } else if q.more {
+                    let rest = GroupRead.new(path, r.g.metas[meta], q.g, cols, true, ps[w.pipe].keys, ps[w.pipe].lens, r.made_most())
+                    rest.asks = q.asks.clone()
+                    rest.raw = q.raw.clone()
+                    rest.looked = q.looked.clone()
+                    rest.row = q.end
+                    if q.far {
+                        rest.make_far()
+                        let (first, _) = far_cols(r.g.metas[meta], q.g, cols, filters, outs)
+                        let _ = rest.lend(path, r.g.metas[meta], cols, first, true)
+                        q.settle(path)
+                    }
+                    w.group = .Some(move rest)
+                } else {
+                    if q.wanted is .Some(ws) { if q.end == q.rows { balanced("rows picked beforehand", ws.len(), q.got)? } }
+                    if ps[w.pipe].far is .Some(z) {
+                        q.settle(path)
+                        r.scans[z].learn(q.any)
+                    }
+                    w.sc.trim()
+                }
+                r.note(ps[w.pipe].pid, c.n, t0)
+                if c.n > 0 {
+                    w.sends(first_step(ps[w.pipe].ops), c.n)
+                    w.stack.push(Item { op: 0, c, raw })
+                }
+                continue
+            } }
+            if w.parked.len() > 0 && r.unpark(ps, w.due ?? next.at.load(.Relaxed), end, mut w, false) { continue }
+            if w.tells.len() > 0 { r.tell(mut w, true) }
+            let k = if w.due is .Some(x) { x } else { next.at.fetch_add(1, .Relaxed) }
+            if k >= end {
+                if r.unpark(ps, k, end, mut w, true) { continue }
+                r.walk_ends(mut w, next)?
+                return .None
+            }
+            if !w.quiet {
+                let far = w.ahead ?? r.ahead(ps)
+                w.ahead = .Some(far)
+                if far > 0 && k + far < end { r.ask(ps, k + far) }
+            }
+            let (i, m) = locate(ps, k)
+            if r.lim.temp != 0 { r.others.store(Store.share(r.lim.temp, r.used.load(.Relaxed) + r.hands), .Relaxed) }
+            let got: u64 = 0
+            if ps[i].src is .Late(id) {
+                let need = r.part_need(r.late[id], m)
+                if need > 0 {
+                    got = if w.hasty { r.enter(need, w.only) } else { r.wait_in(need)? }
+                    if got == 0 {
+                        w.due = .Some(k)
+                        return .None
+                    }
+                }
+            }
+            if ps[i].src is .Rest(id) { if !r.all_seen(id, w.hasty)? {
+                w.due = .Some(k)
+                return .None
+            } }
+            w.due = .None
+            w.books.morsels += 1
+            w.books.places += k
+            if ps[i].tells.len() > 0 { w.tells = ps[i].places(m) }
+            w.pipe = i
+            w.morsel = k
+            w.off = 0
+            let t0 = r.now()
+            let c = match ps[i].src {
+                .Scan { path, meta, groups, cols, filters, outs } => {
+                    let asks: Vec<u64> = []
+                    for k in 0..filters.len() { if r.g.metas[meta].says(groups[m], cols, filters[k]) != .Always { asks.push(k) } }
+                    let q = GroupRead.new(path, r.g.metas[meta], groups[m], cols, true, if asks.len() > 0 { 0 } else { ps[i].keys }, ps[i].lens, r.made_most())
+                    if ps[i].pick is .Some(z) {
+                        let own = r.picked(z, r.g.metas[meta], groups[m])
+                        if own.len() == 0 {
+                            // None of its rows is wanted.
+                            let (row, end, _, _) = ps[i].span(m, q.rows)
+                            w.books.took += end - row
+                            w.books.read += end - row
+                            r.unask_one(ps[i], m)
+                            continue
+                        }
+                        // Few rows make one chunk.
+                        if own.len() * 4 < q.rows && q.step >= MORSEL.min_with(q.rows) { q.step = q.rows }
+                        q.wanted = .Some(move own)
+                    }
+                    q.asks = move asks
+                    if w.whose > 0 && t0 == 0 && q.wanted is .None && r.g.metas[meta].inside && ps[i].ops.len() > 0 {
+                        let (raw, looked) = r.unread(ps[i].ops, path, r.g.metas[meta], groups[m], cols, filters, q.asks, outs)
+                        q.raw = move raw
+                        q.looked = move looked
+                    }
+                    q.words = ps[i].keys > 0
+                    let (row, end, brief, more) = ps[i].span(m, q.rows)
+                    q.row = row
+                    q.end = end
+                    q.brief = brief
+                    q.more = more
+                    w.books.took += end - row + (if more { q.rows - end } else { 0 })
+                    if brief { q.step = end - row }
+                    if r.to_table && q.asks.len() == 0 && q.wanted is .None && r.g.metas[meta].inside && ps[i].ops.all({ o => if r.ops[o] is .Project(es) { es.all({ e => e.k == .Ref }) } else { false } }) {
+                        let size: u64 = 0
+                        for at in cols { if !r.g.metas[meta].is_made(at) { size += r.g.metas[meta].mem[at].len[groups[m]] } }
+                        if size <= WIDE / 2 { q.step = q.rows }
+                    }
+                    if ps[i].far is .Some(z) {
+                        q.make_far()
+                        let all = r.ask_for(ps[i], z, m, true)
+                        let (first, later) = far_cols(r.g.metas[meta], groups[m], cols, filters, outs)
+                        if all { first.append_copy(later) }
+                        let _ = q.lend(path, r.g.metas[meta], cols, first, false)
+                    }
+                    if q.row < q.end { w.group = .Some(move q) }
+                    continue
+                },
+                .Tab(id) => slice_at(r.tables[id], m),
+                .Late(id) => {
+                    if r.late[id].pair.len() > 0 && r.late[id].pair[0].p.k != .SetOp {
+                        let begun = try r.pair_open(id, m, got)
+                        if begun is .Ok(.Some(_)) { got = 0 }
+                        r.leave(got)
+                        if move begun? is .Some(a) { w.open.push(a) }
+                        r.note(ps[i].pid, 0, t0)
+                        continue
+                    }
+                    let made = try r.do_part(r.late[id], m, got)
+                    // Others may wait for the room.
+                    if made is .Err(_) { r.leave(got) }
+                    let (c, at) = (move made)?
+                    // Which worker had a group first is chance: by where it was first seen it is not.
+                    let c = if at.len() != c.n || climbs(at) { move c } else { c.take(order_of(at, 0)) }
+                    r.leave(got)
+                    c
+                }
+                .Count { from, step, n, each } => count_out(from, step, n, each, m),
+                .Rest(id) => if r.ops[id] is .Probe(j) { j.unmatched_in(m)? } else { Chunk { n: 0, cols: [] } },
+                .Csv { e, text } => if e.name == "file_rows" { whole_file(e)? } else if e.name == "json_file_rows" { json_piece(e, text, m, r.g.env)? } else { csv_piece(e, text, m)? },
+            }
+            r.note(ps[i].pid, c.n, t0)
+            w.did += 1.0
+            if ps[i].src is .Tab(_) || ps[i].src is .Count { .. } {
+                w.books.took += c.n
+                w.books.read += c.n
+            }
+            if c.n > 0 {
+                w.sends(first_step(ps[i].ops), c.n)
+                w.stack.push(Item { op: 0, c })
+            }
+            continue
+        }
+        let ops = ps[w.pipe].ops
+        let .Some(it) = (try w.stack.pop()).ok() else { continue }
+        if it.op == ops.len() {
+            w.seq = (w.morsel << 32) + w.off
+            w.off += it.c.n
+            w.books.steps[1] += it.c.n
+            return .Some(it.c)
+        }
+        let id = ops[it.op]
+        let op = it.op + 1
+        let to: Option<u64> = if op < ops.len() { .Some(ops[op]) } else { .None }
+        let t0 = r.now()
+        if r.ops[id] is .Star(s) {
+            while w.tally.len() <= id { w.tally.push([]) }
+            if w.tally[id].len() == 0 { w.tally[id] = Vec.filled(s.steps.len() * 2 + 2, 0) }
+            if !it.begun {
+                it.begun = true
+                it.frames.push(s.begin(it.c.n))
+                w.tally[id][s.steps.len() * 2] += it.c.n
+            }
+            let was: Vec<u64> = if t0 != 0 { w.tally[id].clone() } else { [] }
+            // What the join is the last to work on goes out without a stop.
+            let slots: Vec<u64> = if w.whose > 0 && t0 == 0 { r.star_slots(s, ops, op) } else { [] }
+            let made = s.step(mut it.frames, mut it.c, mut it.raw, mut w.tally[id], r.g.env, slots, w.whose, w.views, w.few)?
+            if was.len() > 0 { for i in 0..s.steps.len() {
+                r.count(r.pids[id] + 1 + s.steps[i].no, w.tally[id][2 * i + 1] - was[2 * i + 1], w.tally[id][2 * i] - was[2 * i])
+            } }
+            r.note(r.pids[id], if made is .Some(c) && !s.part { c.n } else { 0 }, t0)
+            w.did_step(id, if it.frames.len() == 0 { it.c.n } else { 0 }, 0)
+            if move made is .Some(c) {
+                if it.frames.len() > 0 { w.stack.push(move it) }
+                if c.n > 0 {
+                    if c.out > 0 { w.sends(.None, c.n) } else { w.sends(to, c.n) }
+                    w.stack.push(Item { op: if c.out > 0 { ops.len() } else { op }, c })
+                }
+            }
+            continue
+        }
+        if r.ops[id] is .Probe(j) {
+            let step = if it.step > 0 { it.step } else { j.step() }
+            let most = if j.exists_only() { AT_ONCE } else { j.most(it.c, r.pair_bytes(w.few || w.limited)) }
+            if it.from > 0 || it.c.n > step || it.c.n > most || j.many() {
+                let end = (it.from + step).min_with(it.c.n)
+                let none: Vec<u8> = []
+                let (c, n) = if end - it.from == it.c.n { j.probe_some(it.c, r.g.env, mut none, most)? } else { j.probe_some(it.c.rows(it.from, end), r.g.env, mut none, most)? }
+                r.note(r.pids[id], c.n, t0)
+                w.did_step(id, n, c.n)
+                if it.from + n < it.c.n {
+                    it.step = j.next_step(step, end - it.from, n, c.n)
+                    it.from += n
+                    w.stack.push(move it)
+                }
+                if c.n > 0 {
+                    w.sends(to, c.n)
+                    w.stack.push(Item { op, c })
+                }
+                continue
+            }
+        }
+        if r.ops[id] is .Fetch(f) {
+            if it.step == 0 { it.step = (r.made_most().min_with(RANGE_BYTES) / f.wide.max_with(1)).max_with(1024) }
+            let n = it.c.n
+            let end = (it.from + it.step).min_with(n)
+            // Pieces of a few rows are put together later, for which their columns have to be here.
+            let slots: Vec<u64> = if w.whose > 0 && t0 == 0 && end - it.from >= FEW_ROWS { r.last_slots(f.types, ops, op) } else { [] }
+            let some = if end - it.from < n { it.c.rows(it.from, end) } else { std.mem.replace(mut it.c, Chunk { n: 0, cols: [] }) }
+            let c = Chunk { n: 0, cols: [] }
+            if slots.len() == 0 { c = f.add(move some) } else if f.hand_out(some, slots, w.whose, w.views)? is .Some(x) { c = move x } else { c = f.add(move some) }
+            r.note(r.pids[id], c.n, t0)
+            w.did_step(id, end - it.from, c.n)
+            it.from = end
+            if end < n { w.stack.push(move it) }
+            if c.n > 0 {
+                if c.out > 0 { w.sends(.None, c.n) } else { w.sends(to, c.n) }
+                w.stack.push(Item { op: if c.out > 0 { ops.len() } else { op }, c })
+            }
+            continue
+        }
+        if r.ops[id] is .Answers(a) {
+            let k = it.c.cols[0].i[0].to_u64()
+            if !it.begun {
+                it.begun = true
+                let (i, done) = a.cuts[k]
+                it.from = i
+                it.step = done
+            }
+            let c = a.piece(k, mut it.from, mut it.step, r.g.env)?
+            let more = (it.from, it.step) < a.ends(k)
+            r.note(r.pids[id], c.n, t0)
+            w.did_step(id, if more { 0 } else { it.c.n }, c.n)
+            if more { w.stack.push(move it) }
+            if c.n > 0 {
+                w.sends(to, c.n)
+                w.stack.push(Item { op, c })
+            }
+            continue
+        }
+        if r.ops[id] is .Top(q) {
+            let z: u64 = 0
+            while z < w.tops.len() && w.tops[z].id != id { z += 1 }
+            if z == w.tops.len() { w.tops.push(TopSeen.new(id, q)) }
+            let came = it.c.n
+            let c = if w.tops[z].pick(q, it.c, w.morsel, r.g.env)? is .Some(s) { it.c.take(s) } else { move it.c }
+            w.did_step(id, came, c.n)
+            r.note(r.pids[id], c.n, t0)
+            if c.n > 0 {
+                w.sends(to, c.n)
+                w.stack.push(Item { op, c })
+            }
+            continue
+        }
+        if r.ops[id] is .Unnest { lists, outer, outs } {
+            if it.from == it.end && it.skip == 0 {
+                // Lists that have to be made are made for a few rows at a time.
+                let made = lists.find_index({ e => e.k != .Ref }) is .Some(_)
+                it.step = if !made { it.c.n } else if it.end == 0 { few_long(lists, it.c) } else if it.made * 8 < AT_ONCE { it.step * 4 } else if it.made > AT_ONCE { (it.step * AT_ONCE / it.made).max_with(1) } else { it.step }
+                it.base = it.end
+                it.end = (it.base + it.step).min_with(it.c.n)
+                it.made = 0
+                it.own = if made && it.end - it.base < it.c.n { [it.c.rows(it.base, it.end)] } else { [] }
+                it.lists = []
+                let c: view Chunk = if it.own.len() > 0 { it.own[0] } else { it.c }
+                let made: Vec<Val> = []
+                for e in lists { made.push(eval(e, c, r.g.env)?) }
+                it.lists = move made
+            }
+            // Every element takes the row's other columns along.
+            let wide: u64 = 0
+            for i in 0..it.c.cols.len() { if outs.len() == 0 || outs[i] { wide += it.c.cols[i].bytes() / it.c.n.max_with(1) } }
+            let most = (MADE_AT_ONCE / wide.max_with(1)).min_with(AT_ONCE).max_with(1)
+            let own: view Chunk = if it.own.len() > 0 { it.own[0] } else { it.c }
+            let (c, at, k) = unnest(it.lists, outer, outs, it.c, own, it.base, it.from, it.end, it.skip, most)
+            r.note(r.pids[id], c.n, t0)
+            it.made += c.n
+            w.did_step(id, at - it.from, c.n)
+            it.from = at
+            it.skip = k
+            if at < it.c.n { w.stack.push(move it) }
+            if c.n > 0 {
+                w.sends(to, c.n)
+                w.stack.push(Item { op, c })
+            }
+            continue
+        }
+        // Rows that get much wider here go through a few at a time.
+        if it.from == 0 { if r.ops[id] is .Project(es) {
+            it.step = few_wide(es, it.c)
+            // Windows above it want whole partitions.
+            if it.step > 0 { for k in ops[op..ops.len()] { if r.ops[k] is .Win(_) { it.step = 0 } } }
+        } }
+        if it.step > 0 {
+            let end = (it.from + it.step).min_with(it.c.n)
+            let c = apply(r.ops[id], it.c.rows(it.from, end), r.g.env)?
+            r.note(r.pids[id], c.n, t0)
+            w.did_step(id, end - it.from, c.n)
+            if end < it.c.n {
+                // What these rows came to says how many to take next.
+                it.step = (r.made_most() / (c.bytes() / c.n.max_with(1)).max_with(1)).min_with(it.step * 16).max_with(1)
+                it.from = end
+                w.stack.push(move it)
+            }
+            if c.n > 0 {
+                w.sends(to, c.n)
+                w.stack.push(Item { op, c })
+            }
+            continue
+        }
+        let came = it.c.n
+        let c = if r.ops[id] is .Win(q) { r.win_on(q, move it.c)? } else { apply(r.ops[id], move it.c, r.g.env)? }
+        r.note(r.pids[id], c.n, t0)
+        w.did_step(id, came, c.n)
+        if c.n > 0 {
+            w.sends(to, c.n)
+            w.stack.push(Item { op, c })
+        }
+    }
+}
+
+/// Those of `picks[z]` in a row group, counted from its first row.
+fn Run.picked(r: Run, z: u64, fm: FileMeta, g: u64) -> Vec<u32> {
+    let from = fm.first_row(g).to_u64()
+    let out: Vec<u32> = []
+    for x in lower_place(r.picks[z], from)..lower_place(r.picks[z], from + fm.group_rows(g)) { out.push((r.picks[z][x] - from).to_u32()) }
+    out
+}
+/// The next rows a scan gives of a row group. Conditions come one after another: a column is read once a condition needs it,
+/// and then only for the rows that are left.
+fn GroupRead.scan(mut r: GroupRead, path: str, fm: FileMeta, cols: Vec<u64>, filters: Vec<Expr>, outs: u64, env: Env, mut sc: Scratch) -> Chunk needs { Store } fails { Err } {
+    if std.mem.replace(mut r.held, .None) is .Some(h) {
+        let Waiting { c, have, base, sel, size } = move h
+        return r.finish(path, fm, cols, outs, size, move base, move sel, move c, move have, mut sc)?
+    }
+    let asks = r.asks.clone()
+    let c = Chunk { n: r.step.min_with(r.end - r.row), cols: [] }
+    let size = c.n
+    for i in cols { c.cols.push(Col.new(t_null())) }
+    let have: Vec<bool> = Vec.filled(cols.len(), false)
+    if r.wanted is .Some(ws) {
+        let own: Vec<u32> = []
+        while r.got + own.len() < ws.len() {
+            let x = ws[r.got + own.len()].to_u64()
+            if x >= r.row + size { break }
+            own.push((x - r.row).to_u32())
+        }
+        let m = own.len()
+        r.got += m
+        if m > 0 { r.read(path, fm, cols, identity(outs), size, .Some(move own), mut c, mut have, mut sc)? }
+        r.row += size
+        return Chunk { n: m, cols: if m > 0 { std.mem.take(mut c.cols) } else { [] } }
+    }
+    // The rows of this part that `c` holds, and those of them that are left.
+    let base: Option<Vec<u32>> = .None
+    let sel: Option<Vec<u32>> = .None
+    let k: u64 = 0
+    // Hardly a row is good enough once some are known, so numbers are compared first. A text takes longer than most conditions, and where many
+    // rows are left it is quicker to test all of them.
+    let barred = false
+    if sc.bar is .Some(t) { if t.text is .None && asks.len() > 0 {
+        barred = r.keep_good(path, fm, cols, size, size / 32, mut sel, mut sc)
+        if r.none_left(sel, size) { return Chunk { n: 0, cols: [] } }
+    } }
+    while k < asks.len() {
+        // Keys a join passed down only save work. Where nearly all rows have one, reading all of them is less of it, so then
+        // just one part in eight is tested.
+        if sc.pass[asks[k]] > 0 {
+            sc.pass[asks[k]] -= size.min_with(sc.pass[asks[k]])
+            k += 1
+            continue
+        }
+        let need = missing(filters[asks[k]], have)
+        if fm.inside && need.len() == 1 && base is .None { if settled_here(filters[asks[k]]) is .Some(first) { if r.cuts[first.col] == .Apart {
+            // Looked at where it is; what is left of the column may never be needed. All that is asked of it is asked at once.
+            let t = first.clone()
+            let rest: Vec<u64> = []
+            for j in 0..k + 1 { rest.push(asks[j]) }
+            for j in k + 1..asks.len() { if !(if settled_here(filters[asks[j]]) is .Some(x) { t.meet(x) } else { false }) { rest.push(asks[j]) } }
+            let at = fm.mem[cols[t.col]].at[r.g]
+            // Where nothing else is asked and no column wanted, their number will do.
+            let last = outs == 0 && rest.len() == k + 1
+            let to = if last { [] } else { std.mem.take(mut sc.rows) }
+            if !last && to.len() < size { to = Vec.filled(size, 0) }
+            let found = if sel is .Some(s) { Store.hits(path, at, r.row, size, t, s, mut to) } else { Store.hits(path, at, r.row, size, t, [], mut to) }
+            if !last { sc.rows = move to }
+            if found == 0 || last && found > 0 {
+                r.row += size
+                return Chunk { n: found.to_u64(), cols: [] }
+            }
+            if found > 0 {
+                let had = if sel is .Some(s) { s.len() } else { size }
+                if found.to_u64() * 4 > had * 3 && had >= 4096 && filters[asks[k]].name == "in_set" { sc.pass[asks[k]] = size * 7 }
+                if found.to_u64() < size { sel = .Some(sc.rows[0..found.to_u64()].to_vec()) }
+                asks = move rest
+                k += 1
+                continue
+            }
+        } } }
+        if need.len() > 0 {
+            if sel is .Some(s) { if s.len() * 2 < c.n {
+                let still: Vec<bool> = Vec.filled(cols.len(), false)
+                for x in k..asks.len() { for i in facts(filters[asks[x]]).refs { still[i] = true } }
+                for i in 0..cols.len() { if have[i] { c.cols[i] = if still[i] || i < outs { c.cols[i].take(s) } else { Col.new(t_null()) } } }
+                c.n = s.len()
+                base = .Some(rows_among(base, s))
+                sel = .None
+            } }
+            let was = r.words
+            r.words = true
+            r.read(path, fm, cols, need, size, base, mut c, mut have, mut sc)?
+            r.words = was
+        }
+        let j = k
+        while j < asks.len() && (j == k || (sc.pass[asks[j]] == 0 && missing(filters[asks[j]], have).len() == 0)) {
+            let had = if sel is .Some(s) { s.len() } else { c.n }
+            sel = select_one(filters[asks[j]], c, move sel, env)?
+            let left = if sel is .Some(s) { s.len() } else { c.n }
+            if left * 4 > had * 3 && had >= 4096 && filters[asks[j]].name == "in_set" { sc.pass[asks[j]] = size * 7 }
+            j += 1
+        }
+        if sel is .Some(s) { if s.len() == 0 {
+            r.row += size
+            return Chunk { n: 0, cols: [] }
+        } }
+        k = j
+    }
+    if sc.bar is .Some(t) { if !barred && base is .None && !have[t.col] {
+        let _ = r.keep_good(path, fm, cols, size, size, mut sel, mut sc)
+        if r.none_left(sel, size) { return Chunk { n: 0, cols: [] } }
+    } }
+    if r.far && !r.asked {
+        // The other columns of these rows are asked for all at once.
+        r.asked = true
+        let rest: Vec<u64> = []
+        for i in 0..outs { if !have[i] { rest.push(i) } }
+        if r.lend(path, fm, cols, rest, true) > 0 && asks.len() > 0 {
+            r.held = .Some(Waiting { c, have, base, sel, size })
+            r.waits = true
+            return Chunk { n: 0, cols: [] }
+        }
+    }
+    r.finish(path, fm, cols, outs, size, move base, move sel, move c, move have, mut sc)?
+}
+/// Leaves in `sel` the rows of a part that `sc.bar` lets through, if that can be told where they lie and they are no more than `most`.
+fn GroupRead.keep_good(r: GroupRead, path: str, fm: FileMeta, cols: Vec<u64>, size: u64, most: u64, mut sel: Option<Vec<u32>>, mut sc: Scratch) -> bool needs { Store } {
+    let .Some(t) = sc.bar.clone() else { return false }
+    if !fm.inside || r.cuts[t.col] != .Apart { return false }
+    if sc.rows.len() < size { sc.rows = Vec.filled(size, 0) }
+    let at = fm.mem[cols[t.col]].at[r.g]
+    let found = if sel is .Some(s) { Store.hits(path, at, r.row, size, t, s, mut sc.rows) } else { Store.hits(path, at, r.row, size, t, [], mut sc.rows) }
+    if found < 0 || found.to_u64() > most { return false }
+    if found.to_u64() < size { sel = .Some(sc.rows[0..found.to_u64()].to_vec()) }
+    true
+}
+/// Whether no row of this part is left, and then goes on to the next.
+fn GroupRead.none_left(mut r: GroupRead, sel: Option<Vec<u32>>, size: u64) -> bool {
+    if !(if sel is .Some(s) { s.len() == 0 } else { false }) { return false }
+    r.row += size
+    true
+}
+/// How many bytes each text of a column has.
+fn lens_of(x: Col) -> Col {
+    let r = Col { ty: t_big(), n: x.n, konst: x.konst, ok: x.ok.clone(), i: Vec.filled(x.stored(), 0) }
+    if x.dict { for i in 0..r.i.len() { if x.is_ok(i) { r.i[i] = x.str_at(i).len.to_i64() } } } else { byte_lens(x.off, mut r.i) }
+    r
+}
+/// Whether aggregates look at input column `i` only for how long its texts are.
+fn only_long(e: Expr, i: u64) -> bool {
+    if e.k == .Ref { return e.idx != i }
+    if is_long(e) { return true }
+    if e.x.len() > 0 && facts(e).refs.contains(i) {
+        for s in e.x[0].order { if !only_long(s.e, i) { return false } }
+        for f in e.x[0].filter { if !only_long(f, i) { return false } }
+    }
+    e.kids.find_index({ k => !only_long(k, i) }) is .None
+}
+fn is_long(e: Expr) -> bool { e.k == .Func && e.name == "strlen" && e.kids.len() == 1 && e.kids[0].k == .Ref }
+fn take_long(mut e: Expr, lens: Vec<bool>) {
+    if is_long(e) && lens[e.kids[0].idx] {
+        e = e_ref(e.kids[0].idx, t_big())
+        return
+    }
+    for k in mut e.kids { take_long(mut k, lens) }
+    for x in mut e.x {
+        for s in mut x.order { take_long(mut s.e, lens) }
+        for f in mut x.filter { take_long(mut f, lens) }
+    }
+}
+fn has_long(e: Expr) -> bool { is_long(e) || e.kids.find_index({ k => has_long(k) }) is .Some(_) }
+/// The plan of a grouping that takes the lengths of texts from the scan below it, where those are known without reading the texts: where the table is in
+/// memory and nothing else is asked of them. Or nothing, if there are none.
+fn Run.lengths(r: Run, mut ps: Vec<Pipe>, p: Plan) -> Option<Plan> {
+    if ps.len() != 1 || ps[0].ops.len() > 0 || ps[0].pick is .Some(_) || p.aggs.find_index({ a => has_long(a) }) is .None { return .None }
+    let .Scan { path: _, meta, groups: _, cols, filters: _, outs } = ps[0].src else { return .None }
+    let fm = r.g.metas[meta]
+    if !fm.inside { return .None }
+    let f = Facts {}
+    gather_all(p.exprs, mut f)
+    gather_all(p.cond, mut f)
+    let lens: Vec<bool> = []
+    let some = false
+    for i in 0..outs {
+        let k = !fm.is_made(cols[i]) && fm.fields[cols[i]].ty.phys() == .S && !f.refs.contains(i) && p.aggs.find_index({ a => !only_long(a, i) }) is .None
+        some = some || k
+        lens.push(k)
+    }
+    if !some { return .None }
+    let q = p.clone()
+    for a in mut q.aggs { take_long(mut a, lens) }
+    ps[0].lens = move lens
+    .Some(q)
+}
+/// The rest of `scan`: the other columns, for the rows `sel` of those in `c`, which are the rows `base` of this part.
+fn GroupRead.finish(mut r: GroupRead, path: str, fm: FileMeta, cols: Vec<u64>, outs: u64, size: u64, move base: Option<Vec<u32>>, move sel: Option<Vec<u32>>, move c: Chunk, move have: Vec<bool>, mut sc: Scratch) -> Chunk needs { Store } fails { Err } {
+    let later: Vec<u64> = []
+    for i in 0..outs { if !have[i] { if r.raw.len() == 0 || r.raw[i] == 0 || r.looked[i] { later.push(i) } } else if sel is .Some(s) { c.cols[i] = c.cols[i].take(s) } }
+    if later.len() > 0 || r.raw.len() > 0 {
+        let rows: Option<Vec<u32>> = if sel is .Some(s) { .Some(rows_among(base, s)) } else { base }
+        if r.raw.len() > 0 { r.here = rows.clone() }
+        for i in 0..r.lens.len() { if r.lens[i] && !have[i] && r.cuts[i] == .Apart {
+            let at = fm.mem[cols[i]].at[r.g]
+            let x = if rows is .Some(s) { Store.lens(path, at, r.row, size, true, s) } else { Store.lens(path, at, r.row, size, false, []) }
+            if move x is .Some(x) {
+                c.cols[i] = x
+                have[i] = true
+                later.retain({ k => k != i })
+            }
+        } }
+        r.read(path, fm, cols, later, size, rows, mut c, mut have, mut sc)?
+    }
+    r.row += size
+    for i in 0..r.lens.len() { if r.lens[i] && c.cols[i].ty.phys() == .S { c.cols[i] = lens_of(c.cols[i]) } }
+    let out = Chunk { n: if sel is .Some(s) { s.len() } else { c.n }, cols: [] }
+    for i in 0..outs { out.cols.push(std.mem.replace(mut c.cols[i], Col.new(t_null()))) }
+    out
+}
+/// A comparison of a column with a constant that need not read the column.
+fn settled_here(e: Expr) -> Option<Here> {
+    if e.name == "in" && e.k == .Func && e.kids.len() < 66 && e.kids[0].k == .Ref {
+        let cs: Vec<Col> = []
+        for k in e.kids[1..] {
+            if k.k != .Const { return .None }
+            cs.push(k.lit[0].clone())
+        }
+        return is_one_of(e.kids[0], cs)
+    }
+    if e.k != .Func || e.kids.len() != 2 || e.kids[0].k != .Ref || e.kids[1].k != .Const { return .None }
+    let c = e.kids[1].lit[0]
+    // A large set may have no values, only bits.
+    if e.name == "in_set" { return if c.n <= 64 { is_one_of(e.kids[0], [c.clone()]) } else { .None } }
+    if c.n == 0 || !c.is_ok(0) || !c.ty.same(e.kids[0].ty) { return .None }
+    let col = e.kids[0].idx
+    let not = e.name == "<>"
+    let part = e.name == "contains" || e.name == "starts_with" || e.name == "ends_with"
+    if c.ty.k == .Str && (part || e.name == "~~" || e.name == "!~~") {
+        let p = Parts { before: e.name != "starts_with", after: e.name != "ends_with" }
+        if part { if c.str_at(0).len > 0 { p.all.push(c.str_at(0).to_vec()) } } else {
+            let .Some(x) = like_parts(c.str_at(0)) else { return .None }
+            p = move x
+        }
+        if p.all.len() == 0 { return .None }
+        let t = Here { col, not: e.name == "!~~", before: p.before, after: p.after }
+        let x: Vec<u8> = []
+        for y in p.all {
+            x.append_copy(y)
+            t.len.push(y.len().to_u32())
+        }
+        t.text = .Some(move x)
+        return .Some(t)
+    }
+    if c.ty.k == .Str { return if not || e.name == "=" { .Some(Here { col, text: .Some(c.str_at(0).to_vec()), not }) } else { .None } }
+    if !signed(c) { return .None }
+    let x = c.i[c.at(0)]
+    let least = std.i64.MIN
+    let most = std.i64.MAX
+    // Nothing is below the least number or above the greatest: from 1 to 0 there is nothing.
+    .Some(match e.name {
+        "=" | "<>" => Here { col, lo: x, hi: x, not },
+        "<" => if x == least { Here { col, lo: 1, hi: 0 } } else { Here { col, lo: least, hi: x - 1 } },
+        "<=" => Here { col, lo: least, hi: x },
+        ">" => if x == most { Here { col, lo: 1, hi: 0 } } else { Here { col, lo: x + 1, hi: most } },
+        ">=" => Here { col, lo: x, hi: most },
+        _ => return .None,
+    })
+}
+/// The condition that the column `x` has one of the values in `cs`, of which there are no more than 64.
+fn is_one_of(x: Expr, cs: Vec<Col>) -> Option<Here> {
+    let t = Here { col: x.idx, any: x.ty.k == .Str }
+    if x.ty.picky() { return .None }
+    let all: Vec<u8> = []
+    for c in cs {
+        let m = c.stored()
+        if m == 0 || !c.ty.same(x.ty) || !(t.any || signed(c)) || (if !t.any { c.i.len() } else if c.dict { c.codes.len() } else { c.off.len() - 1 }) < m { return .None }
+        for i in 0..m {
+            if !c.is_ok(i) { return .None }
+            if !t.any {
+                t.among.push(c.i[c.at(i)])
+                continue
+            }
+            all.append_copy(c.str_at(i).to_vec())
+            t.len.push(c.str_at(i).len.to_u32())
+        }
+    }
+    if t.any { t.text = .Some(move all) } else {
+        std.slice.sort(mut t.among)
+        let _ = once_each(mut t.among)
+    }
+    if t.any || t.among.len() > 0 { .Some(t) } else { .None }
+}
+/// The columns a condition needs that are not there yet.
+fn missing(e: Expr, have: Vec<bool>) -> Vec<u64> {
+    let need: Vec<bool> = Vec.filled(have.len(), false)
+    for r in facts(e).refs { need[r] = true }
+    let out: Vec<u64> = []
+    for i in 0..need.len() { if need[i] && !have[i] { out.push(i) } }
+    out
+}
+/// Rows `s` of the rows `base`, or of all.
+fn rows_among(base: Option<Vec<u32>>, s: Vec<u32>) -> Vec<u32> { if base is .Some(b) { take_from(b, s, 0) } else { s.clone() } }
+fn GroupRead.read(mut r: GroupRead, path: str, fm: FileMeta, cols: Vec<u64>, which: Vec<u64>, n: u64, rows: Option<Vec<u32>>, mut c: Chunk, mut have: Vec<bool>, mut sc: Scratch) needs { Store } fails { Err } {
+    for k in which {
+        c.cols[k] = if rows is .Some(s) { r.get(path, fm, cols, k, n, true, s, mut sc)? } else { r.get(path, fm, cols, k, n, false, [], mut sc)? }
+        balanced("a column of a file", if rows is .Some(s) { s.len() } else { n }, c.cols[k].n)?
+        have[k] = true
+        // Read to the end: nothing of it is needed any more.
+        if r.row + n >= r.rows { r.flat[k] = .None }
+    }
+}
+/// The counter that hands out morsels `from..end`, once the first of them are asked for.
+fn Run.feed(r: Run, ps: Vec<Pipe>, from: u64, end: u64) -> Feed needs { Store } {
+    for k in from..end.min_with(from + r.ahead(ps)) { r.ask(ps, k) }
+    r.prof.wide.store(r.threads.min_with((end - from).max_with(1)), .Relaxed)
+    Feed.new(from)
+}
+/// The first of a pipe's operators, if it has any.
+@inline
+fn first_step(ops: Vec<u64>) -> Option<u64> { if ops.len() > 0 { .Some(ops[0]) } else { .None } }
+
+/// Rows every condition accepts, or `.None` for all of them.
+fn select_rows(es: Vec<Expr>, c: Chunk, env: Env) -> Option<Vec<u32>> needs { Store } fails { Err } {
+    let sel: Option<Vec<u32>> = .None
+    for e in es { sel = select_one(e, c, move sel, env)? }
+    sel
+}
+/// The rows one more condition leaves of those that are left already.
+fn select_one(e: Expr, c: Chunk, move sel: Option<Vec<u32>>, env: Env) -> Option<Vec<u32>> needs { Store } fails { Err } {
+    let keep: Vec<u32> = []
+    let left = if sel is .Some(s) { s.len() } else { c.n }
+    if left == 0 { return sel }
+    // Few rows left, or a condition that fails on dropped ones: look only at what remains.
+    let narrow = sel is .Some(_) && left * 4 < c.n
+    if !narrow {
+        match (try eval(e, c, env)) {
+            .Ok(v) => {
+                let x = v.col(c)
+                keep = if sel is .Some(s) { true_among(x, s) } else { true_rows(x) }
+            }
+            .Err(err) => { if of_keys(e) { return sel } else if sel is .None { fail err.clone() } else { narrow = true } }
+        }
+    }
+    if narrow && sel is .Some(s) {
+        let sub = rows_subset(c, s, e, c.cols.len())
+        match (try eval(e, sub, env)) {
+            .Ok(v) => { for j in true_rows(v.col(sub)) { keep.push(s[j.to_u64()]) } }
+            .Err(err) => { if of_keys(e) { return sel } else { fail err.clone() } }
+        }
+    }
+    if keep.len() == c.n { sel } else { .Some(keep) }
+}
+
+fn Chunk.rows(c: Chunk, from: u64, to: u64) -> Chunk {
+    if from == 0 && to == c.n { return c.clone() }
+    let out = Chunk { n: to - from, cols: [] }
+    for x in c.cols { out.cols.push(x.slice(from, to)) }
+    out
+}
+
+/// How much text a projection may make at a time.
+const MADE_AT_ONCE: u64 = 67108864
+fn Run.made_most(r: Run) -> u64 { if r.lim.memory > 0 { MADE_AT_ONCE.min_with(r.lim.memory / (8 * r.threads)).max_with(1048576) } else { MADE_AT_ONCE } }
+/// Whether text can come out of an expression many times as long as what went in.
+fn multiplies(e: Expr) -> bool {
+    if e.k == .Ref || e.k == .Const { return false }
+    match e.name {
+        "lpad" | "rpad" if pads_few(e) => {}
+        "repeat" | "lpad" | "rpad" | "replace" | "regexp_replace" | "translate" | "array_to_string" | "list_aggregate" | "format" | "printf" | "bar" => { return true }
+        _ => {}
+    }
+    e.kids.find_index({ k => multiplies(k) }) is .Some(_)
+}
+/// How many rows of a chunk to compute text for at a time, or 0 for all of them.
+fn few_wide(es: Vec<Expr>, c: Chunk) -> u64 {
+    if c.n > 64 && es.find_index({ e => multiplies(e) }) is .Some(_) { return 64 }
+    if c.n <= 4096 { return 0 }
+    let each: f64 = 0.0
+    let widths: Vec<f64> = []
+    for e in es {
+        if e.k == .Ref || e.k == .Const || e.ty.phys() != .S { continue }
+        if widths.len() == 0 { for x in c.cols { widths.push(mean_width(x)) } }
+        each += width_of(e, c, widths)
+    }
+    if each * c.n.to_f64() < MADE_AT_ONCE.to_f64() * 2.0 { return 0 }
+    (MADE_AT_ONCE.to_f64() / each).to_u64().max_with(1024)
+}
+/// How many rows to unnest first; how many come of them says how to go on.
+fn few_long(ls: Vec<Expr>, c: Chunk) -> u64 {
+    let step: u64 = 2048
+    for e in ls { if e.k == .Const && e.lit.len() > 0 && e.ty.k == .List && e.lit[0].is_ok(0) {
+        let g = elems(e.lit[0], 0)
+        step = step.min_with((AT_ONCE / (g.end - g.start).max_with(1)).max_with(1))
+    } }
+    step
+}
+fn mean_width(c: Col) -> f64 {
+    if c.ty.phys() != .S || c.off.len() < 2 { return 8.0 }
+    c.b.len().to_f64() / (c.off.len() - 1).to_f64()
+}
+/// About how many bytes a row's text takes, counting everything that goes into it.
+fn width_of(e: Expr, c: Chunk, widths: Vec<f64>) -> f64 {
+    match e.k {
+        .Ref => widths[e.idx],
+        .Const => if e.lit.len() > 0 { mean_width(e.lit[0]) } else { 0.0 },
+        _ => {
+            if e.ty.phys() == .B { return 0.0 }
+            let n: f64 = 0.0
+            for k in e.kids { n += width_of(k, c, widths) }
+            n
+        }
+    }
+}
+
+/// Which columns of these types are the finished rows, when the operators `ops` do nothing from `from` on but choose among them.
+fn Run.last_slots(r: Run, types: Vec<Type>, ops: Vec<u64>, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if from == ops.len() { out = identity(types.len()) } else if from + 1 == ops.len() { if r.ops[ops[from]] is .Project(es) { for e in es {
+        if e.k != .Ref { return [] }
+        let ty = types[e.idx]
+        if e.ty.k != ty.k || e.ty.p != ty.p || e.ty.s != ty.s { return [] }
+        out.push(e.idx)
+    } } }
+    out
+}
+fn Run.star_slots(r: Run, s: Star, ops: Vec<u64>, from: u64) -> Vec<u64> {
+    let out = r.last_slots(s.types, ops, from)
+    if out.all({ k => s.outs[k] }) { out } else { [] }
+}
+/// Where the columns of a scan are that go through the joins after it to the end as they are, or nothing when there are none,
+/// and which of them something looks at, so that they have to be read too.
+fn Run.unread(r: Run, ops: Vec<u64>, path: str, fm: FileMeta, g: u64, cols: Vec<u64>, filters: Vec<Expr>, asks: Vec<u64>, outs: u64) -> (Vec<u64>, Vec<bool>) needs { Store } {
+    let .Star(s) = r.ops[ops[0]] else { return ([], []) }
+    let slots = r.star_slots(s, ops, 1)
+    let out: Vec<u64> = Vec.filled(outs, 0)
+    for x in slots { if s.from[x] == 0 { out[x - s.at] = 1 } }
+    let looked: Vec<u64> = []
+    for t in s.steps {
+        looked.append_copy(t.kslots)
+        looked.append_copy(t.cslots)
+        looked.append_copy(t.wslots)
+    }
+    for f in s.filters { looked.append_copy(f.slots) }
+    let read: Vec<bool> = Vec.filled(outs, false)
+    for x in looked { if s.from[x] == 0 { read[x - s.at] = true } }
+    for k in asks { for i in facts(filters[k]).refs { if i < outs { read[i] = true } } }
+    let some = false
+    let rows = fm.group_rows(g).max_with(1)
+    for i in 0..outs { if out[i] != 0 {
+        out[i] = 0
+        if fm.is_place(cols[i]) || fm.is_made(cols[i]) { continue }
+        // Rows are handed on by how wide they are, and nobody sees how wide these would be.
+        let at = fm.mem[cols[i]].at[g]
+        if fm.mem[cols[i]].len[g] / rows > 100 || !Store.passes(path, at) { continue }
+        out[i] = at
+        some = true
+    } }
+    if some { (out, read) } else { ([], []) }
+}
+fn apply(op: Op, move c: Chunk, env: Env) -> Chunk needs { Store } fails { Err } {
+    match op {
+        .Star(_) => c,
+        .More { w, es } => {
+            while c.cols.len() < w { c.cols.push(Col.nulls(t_null(), c.n)) }
+            for e in es { c.cols.push(eval_col(e, c, env)?) }
+            c
+        }
+        .Known(k) => k.add(move c, env)?,
+        .Beside(b) => b.add(move c)?,
+        .Back(b) => b.add(move c),
+        .Fetch(f) => f.add(move c),
+        // Made some rows at a time, by `pull_on`.
+        .Answers(_) => { fail Err { kind: "INTERNAL", msg: "a piece of a subquery's rows is out of its place" } }
+        .Top(q) => {
+            let t = TopSeen.new(0, q)
+            if t.pick(q, c, 0, env)? is .Some(s) { c.take(s) } else { c }
+        }
+        .Filter(es) => if select_rows(es, c, env)? is .Some(s) { c.take(s) } else { c },
+        .Project(es) => {
+            // Computed columns first, so plain ones can move out afterwards.
+            let made: Vec<Option<Col>> = Vec.with_capacity(es.len())
+            let uses: Vec<u32> = Vec.filled(c.cols.len(), 0)
+            for e in es { if e.k == .Ref { uses[e.idx] += 1 } }
+            for e in es { made.push(if e.k == .Ref { .None } else { .Some(eval_col(e, c, env)?) }) }
+            let n = c.n
+            let cols: Vec<Col> = Vec.with_capacity(es.len())
+            let i: u64 = 0
+            for m in move made {
+                let k = es[i].idx
+                if move m is .Some(x) { cols.push(x) } else if uses[k] == 1 { cols.push(std.mem.replace(mut c.cols[k], Col { ty: t_null() })) } else {
+                    uses[k] -= 1
+                    cols.push(c.cols[k].clone())
+                }
+                i += 1
+            }
+            Chunk { n, cols }
+        }
+        .Probe(j) => {
+            let seen: Vec<u8> = []
+            j.probe(c, env, mut seen)?
+        }
+        .Unnest { lists: _, outer: _, outs: _ } => c,
+        .Win(q) => windowed(move c, q.p, q.specs, false, env)?,
+    }
+}
+
+/// Rows of `c` from `from` up to `end`, each once for every element of its lists `ls`, until there are `most`. The first row
+/// goes on at its element `skip`. `ls` begin with row `base`. Returns where to go on. Columns not in `outs` are left out,
+/// unless that is empty.
+fn unnest(ls: Vec<Val>, outer: bool, outs: Vec<bool>, c: Chunk, own: Chunk, base: u64, from: u64, end: u64, skip: u64, most: u64) -> (Chunk, u64, u64) {
+    // How many come of each row: as many as the longest of its lists has. No more rows than may be needed are looked at.
+    let many: Vec<u32> = Vec.filled((end - from).min_with(most), if outer { 1 } else { 0 })
+    let b = from - base
+    for v in ls {
+        let l = v.col(own)
+        if l.ty.k == .List { for i in 0..many.len() {
+            let len = if l.is_ok(b + i) { l.off[l.at(b + i) + 1] - l.off[l.at(b + i)] } else { 0 }
+            if len > many[i] { many[i] = len }
+        } }
+    }
+    let n: u64 = 0
+    let at: u64 = 0
+    let k = skip
+    while at < many.len() && n < most {
+        let now = (many[at].to_u64() - k).min_with(most - n)
+        n += now
+        k += now
+        if k < many[at].to_u64() { break }
+        at += 1
+        k = 0
+    }
+    let row: Vec<u32> = []
+    if outs.len() == 0 || outs.contains(true) {
+        row.reserve(n)
+        for i in 0..many.len() { push_same((from + i).to_u32(), (many[i].to_u64() - (if i == 0 { skip } else { 0 })).min_with(n - row.len()), mut row) }
+    }
+    let out = Chunk { n, cols: [] }
+    for i in 0..c.cols.len() { out.cols.push(if outs.len() == 0 || outs[i] { take_run(c.cols[i], row) } else { Col.nulls(c.cols[i].ty, n) }) }
+    for v in ls {
+        let l = v.col(own)
+        if l.ty.k != .List {
+            out.cols.push(Col.nulls(t_null(), n))
+            continue
+        }
+        // Where every row takes all of its list, the elements are wanted just as they lie.
+        let other: u32 = if l.konst || l.dict { 1 } else { 0 }
+        if other == 0 { for i in 0..many.len() { other = other | (many[i] ^ (l.off[b + i + 1] - l.off[b + i])) } }
+        // Below a null may lie anything, as many as another list of the row has too.
+        if other == 0 && l.has_nulls() { for i in 0..many.len() { if !l.is_ok(b + i) { other = other | many[i] } } }
+        if other == 0 {
+            let first = l.off[b].to_u64() + skip
+            out.cols.push(Col.slice(l.kids[0], first, first + n))
+            continue
+        }
+        let sel: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..many.len() {
+            let done = if i == 0 { skip } else { 0 }
+            let now = (many[i].to_u64() - done).min_with(n - sel.len())
+            let g = if l.is_ok(b + i) { elems(l, b + i) } else { Span { start: 0, end: 0 } }
+            let a = (g.start + done).min_with(g.end)
+            let have = (g.end - a).min_with(now)
+            push_run(a.to_u32(), (a + have).to_u32(), mut sel)
+            push_same(SKIP, now - have, mut sel)
+        }
+        out.cols.push(take_or_null(l.kids[0], sel, true))
+    }
+    (out, from + at, k)
+}
+
+// ---------------------------------------------------------------- driving workers
+
+/// Workers take the next morsel from one counter, so a slow one never holds the others up.
+fn Run.workers(r: Run, n: u64) -> Vec<u64> { identity(if r.threads < n { r.threads } else { n.max_with(1) }) }
+/// The same for the morsels of pipes, of which no more are taken at once than there is room for.
+/// `more` is about what is done with each row that comes out of them, see `effort`.
+fn Run.crew(r: Run, ps: Vec<Pipe>, n: u64, more: u64) -> Vec<u64> {
+    let most = r.threads.min_with(n).max_with(1)
+    if most < 2 || r.little(ps, more) { return identity(1) }
+    if r.lim.memory == 0 { return identity(most) }
+    let one: u64 = 1
+    for p in ps { one = one.max_with(r.morsel_bytes(p)) }
+    identity(most.min_with((r.lim.memory / 4 * 3 / one).max_with(1)))
+}
+/// A condition of a scan of a stored table that looks for one or a few whole numbers where they lie.
+fn few_test(fm: FileMeta, cols: Vec<u64>, filters: Vec<Expr>) -> Option<Here> {
+    if !fm.inside { return .None }
+    for e in filters { if settled_here(e) is .Some(t) { if !t.not && t.text is .None && !fm.is_made(cols[t.col]) { return .Some(t) } } }
+    .None
+}
+/// The conditions of a scan of a stored table that look for one text or a few.
+fn text_tests(fm: FileMeta, cols: Vec<u64>, filters: Vec<Expr>) -> Vec<Here> {
+    let out: Vec<Here> = []
+    if fm.inside { for e in filters { if settled_here(e) is .Some(t) { if !t.not && t.text is .Some(_) && (t.any || t.len.len() == 0) && !fm.is_made(cols[t.col]) { out.push(t) } } } }
+    out
+}
+/// Whether there is one group, and few of its rows are left once it is looked through: not worth more than one worker.
+fn few_left(fm: FileMeta, gs: Vec<u64>, cols: Vec<u64>, filters: Vec<Expr>) -> bool {
+    if gs.len() != 1 { return false }
+    if few_test(fm, cols, filters) is .Some(t) { t.about(fm.mem[cols[t.col]], gs[0], fm.group_rows(gs[0])) * 16 < fm.group_rows(gs[0]).min_with(LITTLE_ROWS * 16) } else { false }
+}
+/// About how many of the `rows` rows of group `g` it leaves, if its numbers are spread evenly from the least to the greatest.
+fn Here.about(t: Here, m: MemCol, g: u64, rows: u64) -> u64 {
+    if !m.lo.is_ok(g) || !m.hi.is_ok(g) { return rows }
+    let wide = steps_to(m.lo.i[g], m.hi.i[g])
+    let few = t.among.len()
+    if few == 0 {
+        let lo = if t.lo > m.lo.i[g] { t.lo } else { m.lo.i[g] }
+        let hi = if t.hi < m.hi.i[g] { t.hi } else { m.hi.i[g] }
+        if hi >= lo && steps_to(lo, hi) >= 64 { return rows }
+        few = if hi >= lo { steps_to(lo, hi) + 1 } else { 1 }
+    }
+    if wide / 64 < few { return rows }
+    (rows / (wide / few)).max_with(few).min_with(rows)
+}
+/// The same where next to nothing is done with each row: from tables in memory only as many workers as have something to do, since each one more
+/// takes time to wake up and room of its own.
+fn Run.light_crew(r: Run, ps: Vec<Pipe>, n: u64, more: u64) -> Vec<u64> {
+    let all = r.crew(ps, n, more)
+    if all.len() < 3 { return all }
+    let work: u64 = 0
+    for p in ps {
+        let .Scan { path: _, meta, groups, cols, filters, outs } = p.src else { return all }
+        let fm = r.g.metas[meta]
+        if !fm.inside { return all }
+        let rows: u64 = 0
+        for g in groups { rows += fm.group_rows(g) / p.cut }
+        let size: Vec<u64> = Vec.filled(cols.len(), 0)
+        for k in 0..cols.len() { if !fm.is_made(cols[k]) { for g in groups { size[k] += fm.mem[cols[k]].len[g] / p.cut } } }
+        // What is compared where it is costs a fraction of a number that is read, and a text that is looked through its bytes.
+        for f in filters { work += if settled_here(f) is .Some(t) { if t.len.len() > 0 { size[t.col] / 8 } else { rows / 4 } } else if quick(f) { rows * (1 + toil(f).to_u64()) } else { return all } }
+        // Of a text whose length is all that is wanted only its place is read.
+        for k in 0..outs { work += if k < p.lens.len() && p.lens[k] { rows / 4 } else { size[k] / 16 } }
+        for id in p.ops { match r.ops[id] {
+            .Filter(es) | .Project(es) => { work += rows * effort(es) }
+            _ => return all,
+        } }
+        if outs > 0 { work += rows * more }
+    }
+    all.truncate((work / LITTLE_WORK + 1).min_with(all.len()))
+    all
+}
+/// Whether all of this is surely done sooner than another thread wakes up: few rows of few bytes, with nothing done to them that can take long with one
+/// or make many of it.
+fn Run.little(r: Run, ps: Vec<Pipe>, more: u64) -> bool {
+    if more >= ENDLESS { return false }
+    let all: u64 = 0
+    let bytes: u64 = 0
+    let work: u64 = 0
+    let seen: u64 = 0
+    for p in ps {
+        if p.far is .Some(_) { return false }
+        let n: u64 = 0
+        match p.src {
+            .Scan { path: _, meta, groups, cols, filters, outs: _ } => {
+                let fm = r.g.metas[meta]
+                if p.left is .Some(some) {
+                    // What seems to be there may not be, and what is there is as a rule one row.
+                    n = some / 16
+                    if all + n > LITTLE_ROWS { return false }
+                    for g in groups { for at in cols { bytes += (if fm.is_made(at) { 0 } else { fm.mem[at].len[g] }) * n / fm.group_rows(g).max_with(1) } }
+                    work += some
+                }
+                let look = few_test(fm, cols, filters)
+                for g in groups {
+                    if p.left is .Some(_) { break }
+                    let rows = fm.group_rows(g) / p.cut
+                    let left = if look is .Some(t) { t.about(fm.mem[cols[t.col]], g, rows) } else { rows }
+                    if left < rows {
+                        // The numbers are looked through where they lie, several at once.
+                        seen += rows
+                        if seen > MORSEL { return false }
+                        work += rows / 2
+                    }
+                    n += left
+                    if all + n > LITTLE_ROWS { return false }
+                    for at in cols { bytes += (if fm.is_made(at) { 0 } else if fm.inside { fm.mem[at].len[g] / p.cut } else { fm.plain(g, at) / p.cut }) * left / rows.max_with(1) }
+                }
+                work += n * effort(filters)
+            }
+            .Tab(id) => {
+                n = r.tables[id].n
+                if all + n > LITTLE_ROWS { return false }
+                bytes += r.tables[id].bytes()
+            }
+            _ => return false,
+        }
+        all += n
+        if bytes > LITTLE_BYTES { return false }
+        for id in p.ops {
+            match r.ops[id] {
+                .Filter(es) | .Project(es) => { work += n * effort(es) }
+                .More { w: _, es } => { work += n * effort(es) }
+                .Probe(j) => {
+                    n *= j.most_for_one()
+                    work += n * (4 + effort(j.p.exprs) + effort(j.p.cond))
+                }
+                .Star(s) => {
+                    for x in s.steps {
+                        n *= x.j.most_for_one()
+                        if n > LITTLE_ROWS * 4 { return false }
+                        work += n * (4 + effort(x.keys) + effort(x.cond))
+                    }
+                    for x in s.filters { work += n * effort(x.es) }
+                }
+                _ => return false,
+            }
+            if n > LITTLE_ROWS * 4 || work > LITTLE_WORK { return false }
+        }
+        work += n * more
+    }
+    work <= LITTLE_WORK
+}
+const LITTLE_ROWS: u64 = 8192
+const LITTLE_BYTES: u64 = 262144
+/// In numbers added.
+const LITTLE_WORK: u64 = 400000
+/// About what these cost for a row, and endless with anything in them that is not known to be quick whatever it is given.
+fn effort(es: Vec<Expr>) -> u64 {
+    let n: u64 = 0
+    for e in es {
+        if !quick(e) { return ENDLESS }
+        n += toil(e).to_u64()
+    }
+    n
+}
+fn effort_of(sorts: Vec<Sort>) -> u64 {
+    let n: u64 = 0
+    for s in sorts { n += if quick(s.e) { toil(s.e).to_u64() } else { return ENDLESS } }
+    n
+}
+fn effort_aggs(aggs: Vec<Expr>) -> u64 {
+    let n: u64 = 0
+    for a in aggs { n += 2 + effort(a.kids.filter({ k => k.k != .Star })) + (if a.x.len() > 0 { effort(a.x[0].filter) } else { 0 }) }
+    n
+}
+fn quick(e: Expr) -> bool {
+    let flat = match e.ty.k { .List | .Struct | .Map | .Json => false, _ => true }
+    let own = match e.k {
+        .Const | .Ref | .Case => true,
+        .Cast | .TryCast => flat,
+        .Func => match e.name {
+            "=" | "<>" | "<" | "<=" | ">" | ">=" | "and" | "or" | "not" | "isnull" | "isnotnull" | "is_same" | "is_distinct" | "between" | "in" | "in_set" | "coalesce" | "nullif" | "+" | "-" | "*" | "/"
+                | "//" | "%" | "fdiv" | "neg" | "abs" | "round" | "floor" | "ceil" | "greatest" | "least" | "sign" | "trim" | "ltrim" | "rtrim" | "upper" | "lower" | "||" | "concat" | "substr" | "left" | "right" | "length"
+                | "date_trunc" | "date_part" | "year" | "month" | "day" | "date_add" | "date_diff" | "strftime" | "starts_with" | "ends_with" | "contains" | "~~" | "!~~"
+                | "trunc" | "strlen" | "split_part" | "concat_ws" | "strptime" | "try_strptime" | "epoch" | "last_day" | "make_date" | "date_sub" | "timezone" => true,
+            "lpad" | "rpad" => pads_few(e),
+            _ => false,
+        },
+        _ => false,
+    }
+    own && e.kids.len() < 64 && e.kids.find_index({ x => !quick(x) }) is .None
+}
+const ENDLESS: u64 = 1000000
+/// How many stored rows one row can find at most.
+fn Join.most_for_one(j: Join) -> u64 {
+    if j.exists_only() || j.near.len() > 0 { return 1 }
+    if j.rows.n < 2 { return 1 }
+    if j.p.rkeys.len() == 0 || j.rows.n > LITTLE_ROWS * 8 { return j.rows.n }
+    let most: u64 = 1
+    for d in j.dense { most = most.max_with(longest(d.start)) }
+    for s in j.shares { most = most.max_with(longest(s.start)) }
+    most
+}
+fn longest(start: [u32]) -> u64 {
+    let n: u32 = 0
+    for k in 1..start.len {
+        let m = start[k] - start[k - 1]
+        if m > n { n = m }
+    }
+    n.to_u64().max_with(1)
+}
+/// About how much the first morsel of a pipe takes, where that is easily told.
+fn Run.morsel_bytes(r: Run, p: Pipe) -> u64 {
+    match p.src {
+        .Scan { path: _, meta, groups, cols, filters: _, outs: _ } => {
+            if groups.len() == 0 { return 0 }
+            let fm = r.g.metas[meta]
+            let n: u64 = 0
+            for at in cols {
+                if fm.is_made(at) { continue }
+                if fm.inside {
+                    n += fm.mem[at].len[groups[0]] / p.cut
+                    continue
+                }
+                n = n.saturating_add(fm.plain(groups[0], at))
+            }
+            n
+        }
+        .Tab(id) => if r.tables[id].chunks.len() > 0 { r.tables[id].bytes() / slices(r.tables[id]) } else { 0 },
+        _ => 0,
+    }
+}
+
+/// Deals the numbers below `n` out to at most `threads` workers.
+fn lanes(threads: u64, n: u64) -> Vec<Vec<u64>> {
+    let w = threads.min_with(n)
+    let out: Vec<Vec<u64>> = []
+    for j in 0..w {
+        let l: Vec<u64> = []
+        let k = j
+        while k < n {
+            l.push(k)
+            k += w
+        }
+        out.push(move l)
+    }
+    out
+}
+/// Puts what the workers of `lanes` made back in order.
+fn unlace<U>(move got: Vec<Vec<U>>) -> Vec<U> {
+    let w = got.len()
+    let slots: Vec<Option<U>> = []
+    for l in got { for _ in l { slots.push(.None) } }
+    let j: u64 = 0
+    for l in move got {
+        let k = j
+        for x in move l {
+            slots[k] = .Some(move x)
+            k += w
+        }
+        j += 1
+    }
+    let out: Vec<U> = Vec.with_capacity(slots.len())
+    for x in move slots { if move x is .Some(y) { out.push(move y) } }
+    out
+}
+
+struct Part { at: u64, c: Chunk, bytes: u64 = 0 }
+
+/// Runs the pipes and keeps every chunk, in order. With `limit`, stops once that many rows are certain.
+fn Run.collect(r: Run, ps: Vec<Pipe>, types: Vec<Type>, limit: i64) -> Table needs { Store, std.tasks.Tasks } fails { Err } {
+    let from: u64 = 0
+    r.read_some(ps, types, limit, mut from, 0)?
+}
+/// Reads on from morsel `from`, which moves past what was read. With `stop` the caller goes on from there, so no morsel may
+/// be left before its end. Past `stop` bytes held it gives up the sample instead.
+fn Run.read_some(r: Run, ps: Vec<Pipe>, types: Vec<Type>, limit: i64, mut from: u64, stop: u64) -> Table needs { Store, std.tasks.Tasks } fails { Err } {
+    let more = stop > 0
+    let n = total(ps)
+    if limit < 0 && from == 0 { if r.apart(ps, r.no_more(n), true)? is .Some(cs) {
+        from = n
+        return table_in(types, move cs)
+    } }
+    let chunks: Vec<Chunk> = []
+    let rows: u64 = 0
+    // Each round of a distant scan waits for its last answer, so there should be few.
+    let step = r.threads
+    let most = if limit < 0 { 0 } else { r.ahead(ps) }
+    let (first, did) = (from, 0u64)
+    while from < n {
+        // A limited read goes in rounds, so it stops near where it has enough.
+        let to = if limit < 0 { n } else { (from + step).min_with(n) }
+        if most > 0 { step = (step * 2).min_with(most) }
+        let next = r.feed(ps, from, to)
+        let got = par_map(r.light_crew(ps, to - from, 0), { _ =>
+            at_work()
+            let out: Vec<Part> = []
+            let rows: u64 = 0
+            let w = Walk.new()
+            w.limited = !more && limit > 0
+            let bad = try { loop {
+                let .Some(c) = r.pull(ps, next, to, mut w)? else { break }
+                r.hold(c.bytes())?
+                if more && r.used.load(.Relaxed) > stop { fail out_of_room(r.lim.memory) }
+                rows += c.n
+                out.push(Part { at: w.seq, c })
+                // Its own rows are enough, and nobody asks for those after them.
+                if !more && limit >= 0 && rows >= limit.to_u64() { break }
+            } }
+            r.quit(ps, mut w)
+            r.let_go(mut w)
+            (out, bad)
+        })
+        let parts: Vec<Part> = []
+        for (out, bad) in move got {
+            if bad is .Err(e) { fail e.clone() }
+            for x in move out { parts.push(move x) }
+        }
+        let mine = parts_rows(parts)
+        // Whoever has as many rows as are wanted stops, so then nobody knows.
+        if limit < 0 && from == 0 { r.all_in(next, ps, "a table of all rows", mine)? } else if limit < 0 || more || rows + mine < limit.to_u64() { r.some_in(next, to, "the rows below a LIMIT", mine)? }
+        did += next.morsels.load(.Relaxed)
+        std.slice.sort_by(mut parts, { a, b => cmp_i(a.at.to_i64(), b.at.to_i64()) })
+        for x in move parts {
+            rows += x.c.n
+            chunks.push(move x.c)
+        }
+        from = to
+        if limit >= 0 && rows >= limit.to_u64() { return Table { types: types.clone(), chunks, n: rows } }
+    }
+    balanced("the pieces of the input", n - first, did)?
+    Table { types: types.clone(), chunks, n: rows }
+}
+
+// ---------------------------------------------------------------- plans that need every row
+
+/// Runs a plan to completion.
+pub fn Run.exec(mut r: Run, p: Plan) -> Table needs { Store, std.tasks.Tasks } fails { Err } {
+    let used = r.used.load(.Relaxed)
+    let kept = r.kept
+    let lap = r.lap()
+    let t = r.exec_all(p)?
+    // The rows of steps that pass chunks along are counted as they go by.
+    let passed = match p.k { .Scan | .Filter | .Project | .Unnest | .Join | .Star | .CteScan | .Agg | .Distinct | .SetOp | .Sort | .Window | .Apply => true, _ => false }
+    r.lap_end(lap, p.pid, if passed { 0 } else { t.n })
+    // What is left of the work is the result and whatever was stored along the way.
+    r.settle_at(used, kept)
+    r.hold(t.bytes())?
+    t
+}
+fn Run.exec_all(mut r: Run, p: Plan) -> Table needs { Store, std.tasks.Tasks } fails { Err } {
+    let types = p.types()
+    match p.k {
+        .Single => table_of(types, Chunk { n: 1, cols: [] }),
+        .Values => {
+            let one = Chunk { n: 1, cols: [] }
+            let cols: Vec<Col> = []
+            for t in types { cols.push(Col.new(t)) }
+            for row in p.rows { for k in 0..row.len() { Col.push_from(mut cols[k], eval_col(row[k], one, r.g.env)?, 0) } }
+            table_of(types, Chunk { n: p.rows.len(), cols })
+        }
+        .Limit => {
+            if p.fail != "" {
+                let ps = r.pipes(p.kids[0])?
+                let t = r.collect(ps, types, 1)?
+                if t.n > 0 { fail Err { kind: "Conversion", msg: p.fail.clone() }.placed(p.fail_at, p.fail_to) }
+                return t
+            }
+            if p.kids[0].k == .Sort && p.kids[0].sorts.len() > 0 && p.limit >= 0 && p.limit + p.offset <= FIRST_ROWS {
+                let ps = r.first_pipes(p.kids[0], (p.limit + p.offset).to_u64())?
+                return slice_table(r.finished(ps, types)?, p.offset.to_u64(), p.limit)?
+            }
+            if p.limit > 0 && p.kids[0].k == .Distinct { if r.first_new(p.kids[0], (p.limit + p.offset).to_u64())? is .Some(t) { return slice_table(move t, p.offset.to_u64(), p.limit)? } }
+            if p.limit > 0 { r.few = (p.limit + p.offset).to_u64() }
+            let ps = r.pipes(p.kids[0])?
+            let from = p.offset.to_u64()
+            if p.limit > 0 { from -= r.only_some(mut ps, from, p.limit.to_u64(), r.part_left(p.kids[0])) }
+            let t = r.collect(ps, types, if p.limit < 0 { -1 } else { p.limit + from.to_i64() })?
+            slice_table(move t, from, p.limit)?
+        }
+        .RecCte => {
+            let ps = r.recursive(p)?
+            r.finished(ps, types)?
+        }
+        .Scan | .Filter | .Project | .Unnest | .Star | .CteScan => {
+            let ps = r.pipes(p)?
+            r.collect(ps, types, -1)?
+        }
+        .Join | .Agg | .Distinct | .SetOp | .Sort | .Window | .Apply => {
+            let ps = r.pipes(p)?
+            r.finished(ps, types)?
+        }
+    }
+}
+/// All rows of pipes nobody else reads. A finished table read as it is needs no copy.
+fn Run.finished(mut r: Run, ps: Vec<Pipe>, types: Vec<Type>) -> Table needs { Store, std.tasks.Tasks } fails { Err } {
+    if r.own_table(ps) is .Some(id) {
+        let t = std.mem.replace(mut r.tables[id], empty_table(types))
+        r.kept -= t.bytes().min_with(r.kept)
+        return t
+    }
+    let t = r.collect(ps, types, -1)?
+    r.used_up(ps)
+    t
+}
+/// The table that is all of the pipes, unless others may read it too.
+fn Run.own_table(r: Run, ps: Vec<Pipe>) -> Option<u64> {
+    if ps.len() != 1 || ps[0].ops.len() > 0 || ps[0].skip > 0 { return .None }
+    if ps[0].src is .Tab(id) {
+        for k in 0..r.g.shared.len() { if r.done[k] == id + 1 { return .None } }
+        return if ps[0].morsels == slices(r.tables[id]) { .Some(id) } else { .None }
+    }
+    .None
+}
+
+fn slice_table(move t: Table, offset: u64, limit: i64) -> Table fails { Err } {
+    let out = empty_table(t.types)
+    let all = t.n - offset.min_with(t.n)
+    let skip = offset
+    let left = limit
+    for c in move t.chunks {
+        if left == 0 { break }
+        if skip >= c.n {
+            skip -= c.n
+            continue
+        }
+        let n = c.n - skip
+        if left >= 0 && left.to_u64() < n { n = left.to_u64() }
+        if left >= 0 { left -= n.to_i64() }
+        out.n += n
+        if skip == 0 && n == c.n { out.chunks.push(move c) } else {
+            let sel: Vec<u32> = []
+            for i in 0..n { sel.push((skip + i).to_u32()) }
+            out.chunks.push(c.take(sel))
+        }
+        skip = 0
+    }
+    balanced("a LIMIT", if limit < 0 { all } else { all.min_with(limit.to_u64()) }, out.n)?
+    out
+}
+
+fn Run.recursive(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let types = p.types()
+    let seen = Groups.new(types, [])
+    seen.flag = r.g.env.flag
+    let ps = r.pipes(p.kids[0])?
+    let work = r.round(ps, types, p, mut seen)?
+    // What is made: rounds of a few rows are put together as they come, for there may be millions of them, and everything goes
+    // to the temporary file once it is large.
+    let out = empty_table(types)
+    let small: Vec<Chunk> = []
+    let gone: Vec<(u64, Away)> = []
+    let held: u64 = 0
+    let slot = r.add_table(empty_table(types))
+    let used = r.used.load(.Relaxed)
+    let enough: u64 = 0
+    let stays = r.kept
+    let (tables, ops, late, shelved) = (r.tables.len(), r.ops.len(), r.late.len(), r.shelved.len())
+    while work.n > 0 {
+        r.check()?
+        let mine: u64 = 0
+        for c in work.cs { mine += c.bytes() }
+        r.used.store(used, .Relaxed)
+        if r.lim.temp != 0 && r.lim.memory > 0 && (work.away.len() > 0 || held + mine > r.room() / 8) {
+            for c in move std.mem.take(mut out.chunks) { r.put_parts([Part { at: gone.len(), c }], mut gone)? }
+            if small.len() > 0 { r.put_parts([Part { at: gone.len(), c: merge_chunks(std.mem.take(mut small), types) }], mut gone)? }
+            held = 0
+        }
+        held += mine
+        // The step reads this round's rows from a copy.
+        r.hold(held + mine + (if p.all { 0 } else { seen.bytes() }))?
+        for a in work.away { gone.push((gone.len(), a.clone())) }
+        for c in work.cs {
+            // Large ones stay as they are: a value that all of their rows share would be there for each of them.
+            if c.n > 4096 && small.len() > 0 { out.chunks.push(merge_chunks(std.mem.take(mut small), types)) }
+            if c.n > 4096 { out.chunks.push(c.clone()) } else { small.push(c.clone()) }
+        }
+        out.n += work.n
+        // Rows nobody will read need no further rounds, of which there may be no end.
+        if p.limit >= 0 {
+            for c in work.cs { enough += if select_rows(p.exprs, c, r.g.env)? is .Some(s) { s.len() } else { c.n } }
+            for a in work.away {
+                let c = r.fetch(a, types)?
+                enough += if select_rows(p.exprs, c, r.g.env)? is .Some(s) { s.len() } else { c.n }
+            }
+            if enough >= p.limit.to_u64() { break }
+        }
+        if small.len() >= 256 || work.n > 4096 && small.len() > 0 { out.chunks.push(merge_chunks(std.mem.take(mut small), types)) }
+        // Shared results the step builds from the working table are stale after each round.
+        let kept = r.done.clone()
+        let far = r.far.clone()
+        if work.away.len() == 0 {
+            r.tables[slot] = Table { types: types.clone(), n: work.n, chunks: if work.cs.len() > 1 && work.n <= 4096 { [merge_chunks(std.mem.take(mut work.cs), types)] } else { std.mem.take(mut work.cs) } }
+            r.done[p.id] = slot + 1
+        } else {
+            let own: Vec<(u64, Away)> = []
+            for a in move std.mem.take(mut work.away) { own.push((own.len(), move a)) }
+            let ps = r.laid_out(move own, types, p.pid)
+            if ps[0].src is .Late(id) { r.far.push((p.id, id, ps[0].morsels)) }
+        }
+        let ps = r.pipes(p.kids[1])?
+        work = r.round(ps, types, p, mut seen)?
+        // A later round gives the inputs it puts away the same numbers again.
+        r.g.sizes.truncate(r.g.sizes.len() - (r.done.len() - kept.len()))
+        r.g.costs.truncate(r.g.sizes.len())
+        r.done = move kept
+        r.far = move far
+        r.shelved.truncate(shelved)
+        // Nobody needs what a round stored either.
+        r.kept = stays
+        r.tables[slot] = empty_table(types)
+        r.tables.truncate(tables)
+        r.ops.truncate(ops)
+        r.pids.truncate(ops)
+        r.late.truncate(late)
+    }
+    if small.len() > 0 { out.chunks.push(merge_chunks(move small, types)) }
+    r.check()?
+    balanced("a recursive query", out.n, chunk_rows(out.chunks) + gone_rows(gone))?
+    if !p.all { balanced("a recursive query", seen.n, out.n)? }
+    r.settle_at(used, stays)
+    if gone.len() == 0 { return r.tab(move out) }
+    for c in move out.chunks { r.put_parts([Part { at: gone.len(), c }], mut gone)? }
+    r.laid_out(move gone, types, p.pid)
+}
+/// The rows of a round of a recursive CTE, in memory or where the temporary file has them.
+struct Round { cs: Vec<Chunk> = [], away: Vec<Away> = [], n: u64 = 0 }
+fn Run.round(mut r: Run, move ps: Vec<Pipe>, types: Vec<Type>, p: Plan, mut seen: Groups) -> Round needs { Store, std.tasks.Tasks } fails { Err } {
+    let out = Round {}
+    if r.own_table(ps) is .None && r.lim.temp != 0 && r.lim.memory > 0 { ps = r.stash(ps, types, p.pid)? }
+    if r.own_table(ps) is .None && ps.len() == 1 && r.lim.temp != 0 && r.lim.memory > 0 { if ps[0].src is .Late(id) {
+        // Others may read a shared result too.
+        let blocks = if r.far.find_index({ x => x.1 == id }) is .Some(_) { r.late[id].as_is[0].blocks.clone() } else { std.mem.take(mut r.late[id].as_is[0].blocks) }
+        if p.all {
+            for a in blocks { out.n += a.n }
+            out.away = move blocks
+            return out
+        }
+        let gone: Vec<(u64, Away)> = []
+        for a in blocks {
+            let c = seen.fresh(r.fetch(a, types)?)
+            if c.n == 0 { continue }
+            out.n += c.n
+            r.put_parts([Part { at: gone.len(), c }], mut gone)?
+        }
+        for (_, a) in move gone { out.away.push(move a) }
+        return out
+    } }
+    let t = r.finished(ps, types)?
+    for c in move t.chunks {
+        let x = if p.all { move c } else { seen.fresh(c) }
+        if x.n == 0 { continue }
+        out.n += x.n
+        out.cs.push(move x)
+    }
+    out
+}
+
+const ONE_ROW: str = "More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row."
+/// Evaluates a subplan that reads all sets of outer values as a table: `gs` has them, and `ids` which one each row of `c` has.
+fn Run.apply_all(mut r: Run, p: Plan, move c: Chunk, gs: Groups, move ids: Vec<u32>) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let cw = c.cols.len()
+    let sets = Chunk { n: gs.n, cols: [] }
+    for k in gs.keys[0..p.exprs.len()] { sets.cols.push(k.clone()) }
+    let nth = Col.new(t_big())
+    for g in 0..gs.n { nth.push_i(g.to_i64()) }
+    sets.cols.push(move nth)
+    let stypes: Vec<Type> = []
+    for x in sets.cols { stypes.push(x.ty.clone()) }
+    // Shared results made from this table are nobody else's.
+    let kept = r.done.clone()
+    let far = r.far.clone()
+    let shelved = r.shelved.len()
+    let slot = r.add_table(table_of(stypes, move sets))
+    let own = p.each.to_u64()
+    r.done[own] = slot + 1
+    if own < r.g.sizes.len() { r.g.sizes[own] = gs.n.to_f64() }
+    let q = r.g.subs[p.id].clone()
+    let s = r.whole(r.exec(q)?)?
+    r.g.sizes.truncate(r.g.sizes.len() - (r.done.len() - kept.len()))
+    r.g.costs.truncate(r.g.sizes.len())
+    for k in 0..kept.len() { if kept[k] == 0 && r.done[k] != 0 && k != own && k < r.g.shared.len() && r.g.shared[k].k != .RecCte && r.g.shared[k].k != .Single && !reads_shared(r.g, r.g.shared[k], own) { kept[k] = r.done[k] } }
+    r.done = move kept
+    r.far = move far
+    r.shelved.truncate(shelved)
+    r.tables[slot] = empty_table([])
+    // Its rows by set, in the order they came.
+    let sw = s.cols.len() - 1
+    let whose = s.cols[sw].clone().flat()
+    let first: Vec<u32> = Vec.filled(gs.n + 1, 0)
+    for i in 0..s.n { first[whose.i[i].to_u64() + 1] += 1 }
+    for g in 0..gs.n { first[g + 1] += first[g] }
+    let next = first.clone()
+    let order: Vec<u32> = Vec.filled(s.n, 0)
+    for i in 0..s.n {
+        let g = whose.i[i].to_u64()
+        order[next[g].to_u64()] = i.to_u32()
+        next[g] += 1
+    }
+    s.cols.truncate(sw)
+    r.beside_outer(p, Answers { c, s, ids, first, order, outer: p.outer })?
+}
+
+/// What tells values apart that are equal and yet not the same, as a key beside them. `.None` where there are none.
+fn looks_key(x: Col, env: Env) -> Option<Col> fails { Err } {
+    if !loose(x.ty) { return .None }
+    if x.ty.phys() != .F { return .Some(cast_col(x, t_str(), false, env)?) }
+    let r = Col { ty: t_bool() }
+    let some = false
+    for i in 0..x.n {
+        let v = x.f[x.at(i)]
+        let below = (v == 0.0 || v != v) && v.to_bits() >> 63 == 1 && x.is_ok(i)
+        some = some || below
+        r.push_b(below)
+    }
+    if some { .Some(r) } else { .None }
+}
+
+/// Evaluates a subplan once for each distinct set of outer values.
+fn Run.apply_sub(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let types = p.types()
+    let c = r.exec(p.kids[0])?.whole()
+    let cw = c.cols.len()
+    let args: Vec<Col> = []
+    let atypes: Vec<Type> = []
+    for e in p.exprs {
+        args.push(eval_col(e, c, r.g.env)?)
+        atypes.push(e.ty.clone())
+    }
+    // The subplan may look at them: 30 days are a month as a key, and as text they are not.
+    for k in 0..p.exprs.len() { if looks_key(args[k], r.g.env)? is .Some(x) {
+        atypes.push(x.ty.clone())
+        args.push(x)
+    } }
+    let gs = Groups.new(atypes, [])
+    let vals: Vec<Val> = []
+    let ac = Chunk { n: c.n, cols: args }
+    for i in 0..atypes.len() { vals.push(Val { at: i }) }
+    let ids: Vec<u32> = []
+    gs.assign(vals, ac, 0, mut ids)
+    if p.each >= 0 { return r.apply_all(p, move c, gs, move ids)? }
+    let results: Vec<Chunk> = []
+    for g in 0..gs.n {
+        let q = r.g.subs[p.id].clone()
+        let bound: Vec<Expr> = []
+        for k in gs.keys[0..p.exprs.len()] {
+            let one = Col.new(k.ty)
+            one.push_from(k, g)
+            bound.push(e_const(move one))
+        }
+        bind_plan_outer(mut q, bound)
+        fold_plan(mut q, r.g.env)
+        results.push(r.whole(r.exec(q)?)?)
+    }
+    let first: Vec<u32> = [0]
+    let n: u64 = 0
+    for x in results {
+        n += x.n
+        first.push(place(n))
+    }
+    let all = r.whole(table_in(types[cw..types.len()].to_vec(), move results))?
+    r.beside_outer(p, Answers { c, s: all, ids, first, order: [], outer: p.outer })?
+}

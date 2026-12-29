@@ -1,0 +1,256 @@
+namespace monodons
+
+// What the statistics of a row group already say, so that it need not be read.
+
+/// Whether no row of a group meets a condition, some may, or all do.
+@derive(Copy, Eq)
+pub enum Says { Never, Maybe, Always }
+
+/// What is known of a value over all rows of a group: whether it can be null, whether it always is, and what it lies between.
+struct Within { nulls: Option<u64>, lo: Option<Col>, hi: Option<Col> }
+
+fn FileMeta.span(fm: FileMeta, g: u64, cols: Vec<u64>, e: Expr) -> Option<Within> {
+    if e.k == .Const { return if e.lit[0].is_ok(0) { .Some(Within { nulls: .Some(0), lo: .Some(e.lit[0].clone()), hi: .Some(e.lit[0].clone()) }) } else { .Some(Within { nulls: .Some(fm.group_rows(g)), lo: .None, hi: .None }) } }
+    if e.k != .Ref { return .None }
+    let (nulls, lo, hi) = fm.range(g, cols[e.idx])
+    // The largest float may be NaN without the file saying so.
+    .Some(Within { nulls, lo, hi: if fm.fields[cols[e.idx]].ty.k == .Float && !fm.knows_nan() { .None } else { hi } })
+}
+fn ends_cmp(a: Option<Col>, b: Option<Col>) -> Option<Ordering> {
+    if a is .Some(x) { if b is .Some(y) { if x.ty.same(y.ty) { return .Some(cmp_val(x, 0, y, 0)) } } }
+    .None
+}
+
+/// What the statistics of row group `g` say about a condition on the columns `cols`.
+pub fn FileMeta.says(fm: FileMeta, g: u64, cols: Vec<u64>, f: Expr) -> Says {
+    if f.k != .Func || f.kids.len() == 0 { return .Maybe }
+    let rows = fm.group_rows(g)
+    match f.name {
+        "and" => {
+            let all = true
+            for k in f.kids {
+                let s = fm.says(g, cols, k)
+                if s == .Never { return .Never }
+                if s != .Always { all = false }
+            }
+            if all { .Always } else { .Maybe }
+        }
+        "or" => {
+            let none = true
+            for k in f.kids {
+                let s = fm.says(g, cols, k)
+                if s == .Always { return .Always }
+                if s != .Never { none = false }
+            }
+            if none { .Never } else { .Maybe }
+        }
+        "isnull" | "isnotnull" => {
+            let .Some(a) = fm.span(g, cols, f.kids[0]) else { return .Maybe }
+            let .Some(n) = a.nulls else { return .Maybe }
+            if n != 0 && n != rows { .Maybe } else if (n == 0) == (f.name == "isnotnull") { .Always } else { .Never }
+        }
+        "=" | "<>" | "<" | "<=" | ">" | ">=" => {
+            let .Some(a) = fm.span(g, cols, f.kids[0]) else { return .Maybe }
+            let .Some(b) = fm.span(g, cols, f.kids[1]) else { return .Maybe }
+            if a.nulls == .Some(rows) || b.nulls == .Some(rows) { return .Never }
+            // How the least of one side compares with the greatest of the other.
+            let low = ends_cmp(a.lo, b.hi)
+            let high = ends_cmp(a.hi, b.lo)
+            let above = low == .Some(.Greater)
+            let below = high == .Some(.Less)
+            // Both ends agree: there is but one value on either side.
+            let one = low == .Some(.Equal) && high == .Some(.Equal)
+            let (yes, no) = match f.name {
+                "=" => (one, above || below),
+                "<>" => (above || below, one),
+                "<" => (below, above || low == .Some(.Equal)),
+                "<=" => (below || high == .Some(.Equal), above),
+                ">" => (above, below || high == .Some(.Equal)),
+                _ => (above || low == .Some(.Equal), below),
+            }
+            if no { .Never } else if yes && a.nulls == .Some(0) && b.nulls == .Some(0) { .Always } else { .Maybe }
+        }
+        "in" => {
+            let .Some(a) = fm.span(g, cols, f.kids[0]) else { return .Maybe }
+            if a.nulls == .Some(rows) { return .Never }
+            for k in 1..f.kids.len() {
+                let v = f.kids[k]
+                if v.k != .Const { return .Maybe }
+                if !v.lit[0].is_ok(0) { continue }
+                let x: Option<Col> = .Some(v.lit[0].clone())
+                if ends_cmp(x, a.lo) != .Some(.Less) && ends_cmp(x, a.hi) != .Some(.Greater) { return .Maybe }
+            }
+            .Never
+        }
+        "in_set" => {
+            let .Some(a) = fm.span(g, cols, f.kids[0]) else { return .Maybe }
+            if a.nulls == .Some(rows) { return .Never }
+            let v = f.kids[1].lit[0]
+            let .Some(lo) = a.lo else { return .Maybe }
+            if !v.ty.same(lo.ty) { return .Maybe }
+            // Looking at every value of a set for each group takes long, and `ready_set` has made bits of the numbers in it or put them in order.
+            if v.ty.phys() == .I && (v.hi.len() > 0 || v.b.len() > 0) {
+                let .Some(hi) = a.hi else { return .Maybe }
+                let (l, h) = (lo.i[0], hi.i[0])
+                if v.hi.len() > 0 { return if any_bit(v.hi, l, h) { .Maybe } else { .Never } }
+                let from: u64 = 0
+                let to = v.n
+                while from < to {
+                    let mid = (from + to) / 2
+                    if v.i[mid] < l { from = mid + 1 } else { to = mid }
+                }
+                // Numbers without a sign are below zero here from 2^63 on, and so come first: a range over that has two parts.
+                let some = if l > h { from < v.n || v.i[0] <= h } else { from < v.n && v.i[from] <= h }
+                return if some { .Maybe } else { .Never }
+            }
+            if v.n > KEYS { return .Maybe }
+            for k in 0..v.n {
+                if cmp_val(v, k, lo, 0) == .Less { continue }
+                if a.hi is .Some(hi) { if cmp_val(v, k, hi, 0) == .Greater { continue } }
+                return .Maybe
+            }
+            .Never
+        }
+        "~~" | "starts_with" => {
+            let p = f.kids[1]
+            if f.kids.len() != 2 || p.k != .Const || p.ty.phys() != .S || !p.lit[0].is_ok(0) || f.kids[0].ty.phys() != .S { return .Maybe }
+            let .Some(a) = fm.span(g, cols, f.kids[0]) else { return .Maybe }
+            if a.nulls == .Some(rows) { return .Never }
+            let s = p.lit[0].str_at(0)
+            let n = s.len
+            if f.name == "~~" {
+                n = 0
+                while n < s.len && s[n] != 37 && s[n] != 95 && s[n] != 92 { n += 1 }
+            }
+            let .Some(lo) = a.lo else { return .Maybe }
+            let .Some(hi) = a.hi else { return .Maybe }
+            let from = std.bytes.starts_with(lo.str_at(0), s[0..n])
+            let to = std.bytes.starts_with(hi.str_at(0), s[0..n])
+            // What starts with the same letters lies together.
+            if !from && std.bytes.cmp(lo.str_at(0), s[0..n]) == .Greater || std.bytes.cmp(hi.str_at(0), s[0..n]) == .Less { return .Never }
+            let open = f.name != "~~" || (n + 1 == s.len && s[n] == 37)
+            if from && to && open && a.nulls == .Some(0) { .Always } else { .Maybe }
+        }
+        _ => .Maybe,
+    }
+}
+/// The same for several conditions that all have to hold.
+pub fn FileMeta.says_all(fm: FileMeta, g: u64, cols: Vec<u64>, fs: Vec<Expr>) -> Says {
+    let all = true
+    for f in fs {
+        let s = fm.says(g, cols, f)
+        if s == .Never { return .Never }
+        if s != .Always { all = false }
+    }
+    if all { .Always } else { .Maybe }
+}
+
+/// The least or greatest value of a group when the file states it, null when all are null.
+fn FileMeta.end_of(fm: FileMeta, g: u64, i: u64, most: bool, ty: Type) -> Option<Col> {
+    if !fm.fields[i].ty.same(ty) { return .None }
+    let (nulls, lo, hi) = fm.range(g, i)
+    if nulls == .Some(fm.group_rows(g)) {
+        let c = Col.new(ty)
+        c.push_null()
+        return .Some(c)
+    }
+    let .Some(c) = if most { hi } else { lo } else { return .None }
+    if !c.is_ok(0) || !c.ty.same(ty) { return .None }
+    match ty.k {
+        .Int | .Bool | .Dec | .Date | .Time | .Ts | .TsTz => {}
+        .Str => { if !fm.exact(g, i) { return .None } }
+        // Zero has two signs, and a file may have either for both.
+        .Float => { if !fm.knows_nan() || c.f[c.at(0)] == 0.0 { return .None } }
+        _ => return .None,
+    }
+    .Some(c)
+}
+
+/// Counts, least and greatest values over all rows of a file: what the statistics tell is not read. Groups they do not
+/// settle are left to the scan, and for a single least or greatest value those that promise most go first.
+fn from_stats(g: Program, mut p: Plan) {
+    for i in 0..p.kids.len() { from_stats(g, mut p.kids[i]) }
+    if p.k != .Agg || p.exprs.len() > 0 || p.sets.len() > 0 || p.aggs.len() == 0 || p.kids.len() != 1 || p.fail != "" { return }
+    let at: Vec<u64> = []
+    for a in p.aggs {
+        if a.distinct && a.name == "count" || (a.x.len() > 0 && (a.x[0].filter.len() > 0 || a.x[0].over)) { return }
+        if a.name == "count_star" { at.push(0) } else if (a.name == "count" || a.name == "min" || a.name == "max") && a.kids.len() == 1 && a.kids[0].k == .Ref { at.push(a.kids[0].idx) } else { return }
+    }
+    // Through what only passes columns on.
+    let s = p.kids[0].clone()
+    while s.k == .Project && s.fail == "" {
+        for i in 0..at.len() { if p.aggs[i].name != "count_star" {
+            let e = s.exprs[at[i]]
+            if e.k != .Ref { return }
+            at[i] = e.idx
+        } }
+        s = kid(mut s)
+    }
+    if s.k != .Scan || s.fail != "" || s.skip.len() > 0 { return }
+    let m = g.paths.len()
+    for i in 0..g.paths.len() { if g.paths[i] == s.path { m = i } }
+    if m == g.paths.len() { return }
+    let fm = g.metas[m]
+    let counts: Vec<i64> = Vec.filled(at.len(), 0)
+    let ends: Vec<Option<Col>> = []
+    for _ in at { ends.push(.None) }
+    let skip: Vec<u64> = []
+    let left: u64 = 0
+    for k in 0..fm.groups() {
+        let says = fm.says_all(k, s.cols, s.exprs)
+        if says == .Never { continue }
+        let one: Vec<Option<Col>> = []
+        if says == .Always { for i in 0..at.len() {
+            match p.aggs[i].name {
+                "count_star" => { one.push(.Some(e_const_i(fm.group_rows(k).to_i64()).lit[0].clone())) }
+                "count" => { if fm.range(k, s.cols[at[i]]).0 is .Some(n) { one.push(.Some(e_const_i((fm.group_rows(k) - n).to_i64()).lit[0].clone())) } }
+                _ => { if fm.end_of(k, s.cols[at[i]], p.aggs[i].name == "max", p.aggs[i].ty) is .Some(c) { one.push(.Some(c)) } }
+            }
+        } }
+        if one.len() < at.len() {
+            left += 1
+            continue
+        }
+        skip.push(k)
+        for i in 0..at.len() { if one[i] is .Some(c) {
+            if p.aggs[i].name.starts_with("count") {
+                counts[i] += c.i[0]
+                continue
+            }
+            if !c.is_ok(0) { continue }
+            if ends[i] is .Some(b) { if cmp_val(c, 0, b, 0) != (if p.aggs[i].name == "max" { .Greater } else { .Less }) { continue } }
+            ends[i] = .Some(c.clone())
+        } }
+    }
+    let known: Vec<Expr> = []
+    for i in 0..at.len() { known.push(if p.aggs[i].name.starts_with("count") { e_const_i(counts[i]) } else if ends[i] is .Some(c) { e_const(c.clone()) } else { typed_null(p.aggs[i].ty) }) }
+    if left == 0 {
+        let rows: Vec<Vec<Expr>> = []
+        rows.push(move known)
+        p = Plan { k: .Values, fields: std.mem.take(mut p.fields), rows, pid: p.pid }
+        return
+    }
+    if at.len() == 1 && !p.aggs[0].name.starts_with("count") && left > 3 && p.aggs[0].ty.phys() != .B && fm.range(0, s.cols[at[0]]).1 is .Some(_) {
+        // One value is the first in an order, and reading for that stops where nothing better can come.
+        let a = p.aggs[0].kids[0].clone()
+        let q = plan_1(.Sort, kid(mut p))
+        let sorts: Vec<Sort> = []
+        sorts.push(Sort { e: a, desc: p.aggs[0].name == "max", nulls_first: false })
+        q.sorts = move sorts
+        q = plan_1(.Limit, move q)
+        q.limit = 1
+        p.kids.push(move q)
+    }
+    if skip.len() == 0 { return }
+    skip_groups(mut p, skip)
+    let fields = p.fields.clone()
+    let outs: Vec<Expr> = []
+    for i in 0..at.len() { outs.push(typed(e_2(if p.aggs[i].name.starts_with("count") { "+" } else if p.aggs[i].name == "max" { "greatest" } else { "least" }, e_ref(i, fields[i].ty), known[i].clone()), fields[i].ty)) }
+    let q = Plan { k: .Project, fields, exprs: outs }
+    q.kids.push(lifted(mut p))
+    p = move q
+}
+fn skip_groups(mut p: Plan, gs: Vec<u64>) {
+    if p.k == .Scan { p.skip = gs.clone() }
+    for k in mut p.kids { skip_groups(mut k, gs) }
+}

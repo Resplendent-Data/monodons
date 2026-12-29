@@ -1,0 +1,229 @@
+namespace monodons
+
+// What an error looks like to the person who wrote the statement: where it is, and what they may have meant.
+
+/// How alike two names are, from 0 to 1: Jaro's measure, with Winkler's bonus for a common start where they are close already.
+fn alike(a: [u8], b: [u8]) -> f64 {
+    if a.len == 0 || b.len == 0 { return 0.0 }
+    let reach = (a.len.max_with(b.len) / 2).max_with(1) - 1
+    let used: Vec<bool> = Vec.filled(b.len, false)
+    let from: Vec<u8> = []
+    for i in 0..a.len {
+        let lo = if i > reach { i - reach } else { 0 }
+        for j in lo..(i + reach + 1).min_with(b.len) { if !used[j] && a[i] == b[j] {
+            used[j] = true
+            from.push(a[i])
+            break
+        } }
+    }
+    let m = from.len()
+    if m == 0 { return 0.0 }
+    let swaps: u64 = 0
+    let k: u64 = 0
+    for j in 0..b.len { if used[j] {
+        if from[k] != b[j] { swaps += 1 }
+        k += 1
+    } }
+    let f = m.to_f64()
+    let jaro = (f / a.len.to_f64() + f / b.len.to_f64() + (f - (swaps / 2).to_f64()) / f) / 3.0
+    if jaro <= 0.7 { return jaro }
+    let start: u64 = 0
+    while start < 4 && start < a.len && start < b.len && a[start] == b[start] { start += 1 }
+    jaro + start.to_f64() * 0.1 * (1.0 - jaro)
+}
+/// Steps from the start of one name to the other, where changing a letter counts as three.
+fn steps(a0: str, b0: str) -> f64 {
+    let b: [u8] = low(b0)
+    let a1: [u8] = low(a0)
+    let a: [u8] = if b.len < a1.len { a1[0..b.len] } else { a1 }
+    let row: Vec<u64> = []
+    for j in 0..b.len + 1 { row.push(j) }
+    for i in 0..a.len {
+        let slant = row[0]
+        row[0] = i + 1
+        for j in 0..b.len {
+            let up = row[j + 1]
+            row[j + 1] = (slant + if a[i] == b[j] { 0 } else { 3 }).min_with(up + 1).min_with(row[j] + 1)
+            slant = up
+        }
+    }
+    row[b.len].to_f64()
+}
+/// The five names with the highest scores of at least `least`, and the best one in any case, as an error lists them.
+fn best_named(lead: str, move found: Vec<(f64, str)>, least: f64) -> str {
+    std.slice.sort_by(mut found, { a, b => if a.0 != b.0 { cmp_f(b.0, a.0) } else { std.bytes.cmp(low(a.1), low(b.1)) } })
+    let out: Vec<str> = []
+    for (s, n) in found { if !out.contains("\"$n\"") && (out.len() == 0 || out.len() < 5 && s >= least) { out.push("\"$n\"") } }
+    if out.len() == 0 { "" } else { "\n$lead: ${std.text.join(out, ", ")}" }
+}
+/// Names that look like `name`. What is shown may say more than the name, after the byte 0.
+fn suggest(lead: str, names: Vec<str>, name: str) -> str {
+    let found: Vec<(f64, str)> = []
+    for n in names {
+        let p = n.split("\0")
+        found.push((alike(p[0], name), p[p.len() - 1].clone()))
+    }
+    best_named(lead, move found, 0.5)
+}
+/// Names few steps from `name`.
+fn suggest_near(lead: str, names: Vec<str>, name: str) -> str {
+    let found: Vec<(f64, str)> = []
+    for n in names { found.push((0.0 - steps(n, name), n.clone())) }
+    best_named(lead, move found, -5.0)
+}
+/// The names most like `name`, best first.
+fn likely(names: Vec<str>, name: str, most: u64) -> Vec<str> {
+    let found: Vec<(f64, str)> = []
+    for n in names {
+        let s = alike(low(n), low(name))
+        if s >= 0.5 && found.find_index({ x => x.1 == n }) is .None { found.push((s, n.clone())) }
+    }
+    std.slice.sort_by(mut found, { a, b => cmp_f(b.0, a.0) })
+    let out: Vec<str> = []
+    for (_, n) in found { if out.len() < most { out.push(n.clone()) } }
+    out
+}
+fn did_you_mean(names: Vec<str>, name: str) -> str {
+    let best = likely(names, name, 1)
+    if best.len() == 0 { "" } else { "\nDid you mean \"${best[0]}\"?" }
+}
+
+/// The functions people can call.
+fn function_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for w in ARITY.split(" ") { out.push(w.split(":")[0].clone()) }
+    out
+}
+/// How many arguments operators and what is made of them here take, 0 for all others. A query can write each of them as a function.
+fn hands(name: str) -> u64 {
+    match name {
+        "between" => 3,
+        "=" | "<>" | "<" | "<=" | ">" | ">=" | "is_same" | "is_distinct" | "list_any" | "list_push_front" | "~~" | "!~~" | "~~*" | "!~~*" | "glob" | "&" | "|" | "<<" | ">>" | "^" | "**" | "||" | "->" | "->>" => 2,
+        "collate" | "isnull" | "isnotnull" | "is_nan" | "bool_not" | "bit_not" | "initcap" => 1,
+        _ => 0,
+    }
+}
+/// Refuses a call with more or fewer arguments than the function takes.
+fn check_count(name: str, kids: Vec<Expr>) fails { Err } {
+    let need = hands(name)
+    if need > 0 && kids.len() != need || name == "collate" {
+        match name {
+            "between" | "is_same" | "is_distinct" | "list_any" | "collate" | "isnull" | "isnotnull" | "is_nan" | "bool_not" | "bit_not" | "initcap" => fail Err { kind: "Catalog", msg: "Scalar Function with name $name does not exist!" },
+            _ => fail no_match(name, kids),
+        }
+    }
+    let .Some(at) = entry_of(ARITY, name) else { return }
+    let from = at + name.len() + 1
+    let all: [u8] = ARITY
+    let lim: [i64; 2] = [0, 0]
+    let k: u64 = 0
+    for i in from..all.len {
+        if all[i] == ' ' { break }
+        if all[i] == ':' { k += 1 } else { lim[k] = lim[k] * 10 + (all[i] - '0').to_i64() }
+    }
+    let n = kids.len().to_i64()
+    let least = lim[0]
+    let most = lim[1]
+    if n < least || (n > most && most < 99) { fail no_match(name, kids) }
+}
+
+/// How much of a long line is shown on each side.
+const SIDE: u64 = 60
+/// The character of a line where it is best cut near the `i`th: at a space or a sign within four of it.
+fn cut_near(b: [u8], at: Vec<u64>, i: u64, lo: u64, hi: u64) -> u64 {
+    for k in lo..hi {
+        let c = b[at[k]]
+        if c == ' ' || c >= 9 && c <= 13 || c != '_' && (c >= '!' && c <= '/' || c >= ':' && c <= '@' || c >= '[' && c <= '`' || c >= '{' && c <= '~') { return k }
+    }
+    i
+}
+/// The line of `sql` that byte `at` is on and what of it to show, with a mark under the bytes up to `to`.
+fn pointer(sql: str, at: u64, to: u64) -> str {
+    let all: [u8] = sql
+    if at > all.len { return "" }
+    let line: u64 = 1
+    let from: u64 = 0
+    for i in 0..at { if all[i] == '\n' {
+        line += 1
+        from = i + 1
+    } }
+    let end = at
+    while end < all.len && all[end] != '\n' && all[end] != '\r' { end += 1 }
+    let b = all[from..end]
+    // Where each character starts; the last entry is the end.
+    let spots = graphemes(b)
+    let n = spots.len() - 1
+    let here: u64 = 0
+    while here < n && spots[here] < at - from { here += 1 }
+    let first: u64 = 0
+    let last = n
+    let room: u64 = 0
+    let i = here.min_with(if n > 0 { n - 1 } else { 0 })
+    while i > 0 {
+        room += wide(b, spots[i])
+        if room >= SIDE {
+            first = cut_near(b, spots, i, if i > 4 { i - 4 } else { 0 }, (i + 4).min_with(here))
+            break
+        }
+        i -= 1
+    }
+    room = 0
+    for k in here..n {
+        room += wide(b, spots[k])
+        if room >= SIDE {
+            last = cut_near(b, spots, k, if k > here + 4 { k - 4 } else { here }, (k + 4).min_with(n))
+            break
+        }
+    }
+    let head = "LINE $line: ${if first > 0 { "..." } else { "" }}"
+    let out: Vec<u8> = []
+    out.push_bytes(head)
+    out.push_bytes(b[spots[first]..spots[last]])
+    if last < n { out.push_bytes("...") }
+    out.push('\n')
+    let before = head.len()
+    let marks: u64 = 0
+    for k in first..last { if k < here { before += wide(b, spots[k]) } else if from + spots[k] < to { marks += wide(b, spots[k]) } }
+    for _ in 0..before { out.push(' ') }
+    for _ in 0..marks.max_with(1) { out.push('^') }
+    std.text.from_utf8_lossy(out)
+}
+/// The places a character takes on screen.
+fn wide(b: [u8], i: u64) -> u64 { if b[i] < 32 { 0 } else if b[i] >= 0xF0 || (b[i] >= 0xE3 && b[i] <= 0xED) { 2 } else { 1 } }
+
+/// The error of a statement that was `made` out of pieces of `sql`: it is about the same words there, wherever they stand first.
+fn Err.among(e: Err, made: str, sql: str) -> Err {
+    let r = e.clone()
+    r.at = -1
+    r.to = -1
+    if e.at < 0 || e.to <= e.at || e.to.to_u64() > made.len() { return r }
+    let word: [u8] = made[e.at.to_u64()..e.to.to_u64()]
+    let all: [u8] = sql
+    for i in 0..all.len + 1 {
+        if i + word.len > all.len { break }
+        if all[i..i + word.len] != word || i > 0 && wordy(word[0]) && wordy(all[i - 1]) || i + word.len < all.len && wordy(word[word.len - 1]) && wordy(all[i + word.len]) { continue }
+        r.at = i.to_i64()
+        r.to = (i + word.len).to_i64()
+        break
+    }
+    r
+}
+fn wordy(b: u8) -> bool { b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 128 }
+
+/// The error as callers get it: its text with the line it is about, or JSON for those who asked for that.
+pub fn Err.told(e: Err, sql: str, json: bool) -> Err {
+    let r = Err { kind: e.kind.clone(), msg: e.msg.clone() }
+    if json {
+        let b: Vec<u8> = []
+        b.push_bytes("{\"exception_type\":")
+        json_quote(mut b, e.kind)
+        b.push_bytes(",\"exception_message\":")
+        json_quote(mut b, e.msg)
+        if e.at >= 0 { b.push_bytes(",\"location\":\"[${e.at},${if e.to > e.at { e.to - e.at } else { 0 }}]\",\"position\":\"${e.at}\"") }
+        let sort = if e.kind == "Parser" { "SYNTAX_ERROR" } else if e.msg.starts_with("Referenced column") { "COLUMN_NOT_FOUND" } else if e.kind == "Catalog" { "MISSING_ENTRY" } else { "" }
+        if sort != "" { b.push_bytes(",\"error_subtype\":\"$sort\"") }
+        b.push('}')
+        r.msg = std.text.from_utf8_lossy(b)
+    } else if e.at >= 0 { r.msg = "${e.msg}\n\n${pointer(sql, e.at.to_u64(), e.to.to_u64())}" }
+    r
+}

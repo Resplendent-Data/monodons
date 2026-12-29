@@ -1,0 +1,552 @@
+namespace monodons
+
+// What a database holds besides rows: names, settings, and how a statement finds them.
+
+/// `at` is the next value to give, or the last one once there are no more (`over`). `kept` is the last one given where `at` does not tell.
+pub struct Sequence { db: str = "main", name: str, oid: i64 = 0, at: i64 = 1, step: i64 = 1, first: i64 = 1, used: bool = false, min: i64 = 1, max: i64 = 9223372036854775807, cycle: bool = false, over: bool = false, note: str = "", kept: Option<i64> = .None }
+/// The next value.
+fn Sequence.take(mut s: Sequence) -> i64 fails { Err } {
+    let up = s.step > 0
+    if s.over {
+        if !s.cycle { fail Err { kind: "Sequence", msg: "nextval: reached ${if up { "maximum" } else { "minimum" }} value of sequence \"${s.name}\" (${if up { s.max } else { s.min }})" } }
+        s.at = if up { s.min } else { s.max }
+        s.over = false
+    }
+    let v = s.at
+    // Whether another step stays within bounds, asked so that nothing overflows.
+    s.over = if up { if s.max < 0 || v >= 0 { s.step > s.max - v } else { v + s.step > s.max } } else { if s.min >= 0 || v < 0 { s.step < s.min - v } else { v + s.step < s.min } }
+    if !s.over { s.at = v + s.step }
+    s.used = true
+    s.kept = .None
+    v
+}
+/// Goes on after `v`, or with it when it was not `given` yet.
+fn Sequence.put(mut s: Sequence, v: i64, given: bool) fails { Err } {
+    if v < s.min || v > s.max { fail Err { kind: "Sequence", msg: "setval: value $v is out of bounds for sequence \"${s.name}\" (${s.min}..${s.max})" } }
+    if s.used && s.kept is .None { s.kept = .Some(s.last()) }
+    s.at = v
+    s.over = false
+    if given { let _ = Sequence.take(mut s)? }
+}
+/// Numbers belong to no transaction: keep the snapshot's definition but take the current position.
+fn Sequence.follow(mut x: Sequence, y: Sequence) {
+    x.at = y.at
+    x.over = y.over
+    x.used = y.used
+    x.kept = y.kept
+}
+fn go_on(from: Catalog, mut to: Catalog) {
+    if from.seqs.len() == 0 { return }
+    // An attached file can replace another with the same names while a transaction still sees the first one.
+    for x in mut to.seqs { for y in from.seqs { if y.oid == x.oid { x.follow(y) } } }
+}
+/// What it goes by inside a plan, whatever else has its name.
+fn Sequence.key(s: Sequence) -> str { "${s.db}\0${low(s.name)}" }
+fn Sequence.last(s: Sequence) -> i64 { if s.kept is .Some(v) { v } else if s.over { s.at } else { s.at - s.step } }
+/// An attached database. `id` is where the columns of a file are; one in memory has no path.
+pub struct DbFile { name: str, path: str, id: u64, read_only: bool, oid: i64 = 0, home: i64 = 0, drew: bool = false }
+
+pub struct Catalog { tabs: Vec<Tab> = [], views: Vec<View> = [], macros: Vec<Macro> = [], types: Vec<UserType> = [], seqs: Vec<Sequence> = [], files: Vec<DbFile> = [],
+    /// Where ARRAY[...] finds a macro instead of the scalar list_value, even when the SQL never spells its name.
+    array_shadows: Vec<str> = [],
+    /// What the database that is not attached goes by: "memory", or the name of its file.
+    own: str = "memory", schemas: Vec<Schema> = [],
+    /// The numbers of that database, or of `temp`, and of its main schema. Everything in a catalog has one from `Db.oid`, that people see
+    /// and join by: it stays through ALTER and is nobody else's afterwards. The `id` of a table or a file is an address and is for us alone.
+    oid: i64 = 0, home: i64 = 0 }
+/// Gives a number to what a database file brought along.
+fn Catalog.number(mut c: Catalog, mut last: i64) {
+    for x in mut c.schemas { x.oid = one_up(mut last) }
+    for x in mut c.types { x.oid = one_up(mut last) }
+    for x in mut c.seqs { x.oid = one_up(mut last) }
+    for x in mut c.tabs {
+        x.oid = one_up(mut last)
+        for y in mut x.idx { y.oid = one_up(mut last) }
+    }
+    for x in mut c.views { x.oid = one_up(mut last) }
+    for x in mut c.macros { x.oid = one_up(mut last) }
+}
+fn one_up(mut n: i64) -> i64 {
+    n += 1
+    n
+}
+/// A schema that is not a database's main one. What is in it knows it by its key: the name of its database, then in lower
+/// case those of the schemas on the way to it, each behind a zero byte. Of the main schema the key is the database's name.
+pub struct Schema { key: str, name: str, oid: i64 = 0 }
+
+fn schema_key(base: str, path: Vec<str>) -> str {
+    let r = base.clone()
+    if path.len() != 1 || !eq_ci(path[0], "main") { for p in path { r = "$r\0${low(p)}" } }
+    r
+}
+/// The database in the key of a schema.
+fn base_of(db: str) -> str { if (try db.find("\0")) is .Ok(i) { db[0..i].clone() } else { db.clone() } }
+fn is_schema(db: str) -> bool { (try db.find("\0")) is .Ok(_) }
+/// Whether `db` is `key` or in it.
+fn inside_of(db: str, key: str) -> bool { db == key || db.starts_with("$key\0") }
+fn Catalog.has(c: Catalog, key: str) -> bool { c.schemas.find_index({ x => x.key == key }) is .Some(_) }
+
+/// Every name a statement mentions, in lower case.
+fn words_of(sql: str) -> Vec<str> fails { Err } { words_in(lex(sql)?) }
+fn words_in(toks: [Tok]) -> Vec<str> {
+    let seen: std.Set<str> = std.Set.new()
+    let out: Vec<str> = []
+    // Tables may stand in single quotes, but not where values do.
+    let tables = false
+    for t in toks {
+        if t.k != .Word && t.k != .Quoted && !(t.k == .Text && tables) { continue }
+        let w = low(t.text)
+        if t.k == .Quoted && w == OLD_ARRAY { w = "construct_array" }
+        if t.k == .Word { match w {
+            "from" | "join" | "pivot" | "unpivot" | "describe" | "desc" | "summarize" | "show" => { tables = true }
+            "select" | "where" | "values" | "on" | "set" | "by" => { tables = false }
+            _ => {}
+        } }
+        if seen.insert(w.clone()) { out.push(move w) }
+    }
+    out
+}
+
+/// Whether something with these names in it may look at everything there is.
+fn wants_all(names: std.Set<str>) -> bool {
+    for (_, w, _) in OWN_VIEWS { if names.contains_str(w) { return true } }
+    for w in ["query", "query_table", "histogram", "histogram_values", "pg_get_viewdef", "pg_get_constraintdef", "format_type", "show", "describe", "desc", "duckdb_memory", "table_info", "pragma_table_info", "show_tables", "show_tables_expanded", "database_list"] { if names.contains_str(w) { return true } }
+    false
+}
+/// The part of the catalog a statement can reach: what it mentions, and what that mentions in turn.
+fn Catalog.pick(c: Catalog, mut names: std.Set<str>, mut into: Catalog) {
+    let taken: Vec<bool> = Vec.filled(c.views.len(), false)
+    let taken_m: Vec<bool> = Vec.filled(c.macros.len(), false)
+    let more = true
+    let all = (c.views.len() > 0 || c.tabs.len() > 0) && wants_all(names)
+    while more {
+        more = false
+        for i in 0..c.views.len() {
+            // These may name any of them.
+            if taken[i] || !(all || names.contains_str(low(c.views[i].name))) { continue }
+            taken[i] = true
+            more = true
+            for w in c.views[i].words { if !names.contains_str(w) { let _ = names.insert(w.clone()) } }
+            all = all || wants_all(names)
+        }
+        for i in 0..c.macros.len() {
+            if taken_m[i] || !(names.contains_str(low(c.macros[i].name)) || names.contains_str("duckdb_functions")) { continue }
+            taken_m[i] = true
+            more = true
+            for w in c.macros[i].words { if !names.contains_str(w) { let _ = names.insert(w.clone()) } }
+            all = all || wants_all(names)
+        }
+    }
+    for i in 0..c.views.len() { if taken[i] { into.views.push(c.views[i].clone()) } }
+    for i in 0..c.macros.len() {
+        let m = c.macros[i]
+        if taken_m[i] { into.macros.push(m.clone()) }
+        if eq_ci(m.name, "list_value") && !m.table() { into.array_shadows.push(m.db.clone()) }
+    }
+    // The rows of a relation in Python are nobody's table.
+    for t in c.tabs { if all && !t.name.starts_with("\x01arrow_") || names.contains_str(low(t.name)) { into.tabs.push(t.clone()) } }
+    if !all && names.contains_str(KIN) { into.tabs.append_move(c.kin(names)) }
+    for s in c.seqs { into.seqs.push(s.clone()) }
+    for t in c.types { into.types.push(t.clone()) }
+    for f in c.files { into.files.push(f.clone()) }
+    for x in c.schemas { into.schemas.push(x.clone()) }
+}
+
+// ---------------------------------------------------------------- settings
+
+/// Settings somebody changed; `known_setting` has the rest.
+pub struct Settings { vals: Vec<(str, Vec<str>)> = [] }
+
+fn known_setting(name: str) -> Option<str> {
+    .Some(match name {
+        "threads" | "worker_threads" => "0",
+        "memory_limit" | "max_memory" => "0",
+        "timezone" => "UTC",
+        "temp_directory" => "",
+        "max_temp_directory_size" => "",
+        "lambda_syntax" => "DEFAULT",
+        "error_on_division_by_zero" => "true",
+        "order_by_non_integer_literal" => "false",
+        "pivot_limit" => "100000",
+        "asof_loop_join_threshold" => "64",
+        "enable_external_access" => "true",
+        "allowed_paths" | "allowed_directories" => "",
+        "lock_configuration" => "false",
+        "enable_profiling" | "profiling_mode" | "profiling_output" | "custom_profiling_settings" => "",
+        "preserve_insertion_order" => "true",
+        "allow_community_extensions" | "autoinstall_known_extensions" | "autoload_known_extensions" | "allow_unsigned_extensions" | "allow_persistent_secrets" => "false",
+        "enable_external_file_cache" => "true",
+        "enable_http_metadata_cache" | "enable_object_cache" | "parquet_metadata_cache" => "false",
+        "search_path" | "schema" => "",
+        "enable_optimizer" => "true",
+        "disabled_optimizers" => "",
+        "enable_progress_bar" | "enable_logging" | "errors_as_json" => "false",
+        "default_null_order" | "null_order" => "NULLS_LAST",
+        "default_order" => "ASCENDING",
+        "http_retries" | "http_timeout" | "http_keep_alive" | "http_retry_wait_ms" | "http_retry_backoff" | "secret_directory" | "home_directory" | "extension_directory" => "",
+        "ca_cert_file" | "http_proxy" | "http_proxy_username" | "http_proxy_password" => "",
+        "s3_region" | "s3_access_key_id" | "s3_secret_access_key" | "s3_session_token" | "s3_endpoint" | "s3_url_style" | "s3_use_ssl" => "",
+        "storage_compatibility_version" | "access_mode" | "custom_user_agent" | "duckdb_api" => "",
+        _ => return .None,
+    })
+}
+/// One name for settings that have two.
+fn setting_key(name: str) -> str {
+    let n = low(name)
+    match n {
+        "worker_threads" => "threads",
+        "max_memory" => "memory_limit",
+        "null_order" => "default_null_order",
+        "schema" => "search_path",
+        _ => n,
+    }
+}
+fn Settings.list(s: Settings, name: str) -> Vec<str> {
+    for (n, v) in s.vals { if n == name { return v.clone() } }
+    [known_setting(name) ?? ""]
+}
+fn Settings.get(s: Settings, name: str) -> str {
+    let v = s.list(name)
+    if v.len() > 0 { v[0].clone() } else { "" }
+}
+/// A setting with the type it has.
+fn setting_value(cx: Cx, name: str) -> Expr {
+    let s = cx.set
+    let v = s.get(name)
+    match name {
+        "allowed_paths" | "allowed_directories" => {
+            let l = e_func("list_value", [])
+            let all: Vec<str> = []
+            for x in s.list(name) { if x != "" { all.push(if name == "allowed_paths" || x.ends_with("/") { x.clone() } else { "$x/" }) } }
+            all.sort()
+            for i in 0..all.len() { if i == 0 || all[i] != all[i - 1] { l.kids.push(e_str(all[i])) } }
+            if l.kids.len() == 0 { typed((try bind_fn("list_value", [])).ok() ?? e_null(), t_list(t_str())) } else { (try bind_fn("list_value", l.kids.clone())).ok() ?? e_null() }
+        }
+        "schema" => e_str(schema_text(cx, cx.session_db())),
+        "search_path" => {
+            let all: Vec<str> = []
+            let loose: view Vec<str> = if cx.caller.len() == 0 { cx.loose } else { cx.caller[0].1 }
+            for p in cx.path { all.push("${if loose.contains(p) { "" } else { "${db_label(cx, p)}." }}${schema_text(cx, p)}") }
+            e_str(std.text.join(all, ","))
+        }
+        "timezone" => e_str(cx.tz),
+        "threads" => e_cast(e_int(cx.cores.to_i64()), t_big()),
+        "memory_limit" => e_str(size_text(cx.room)),
+        "asof_loop_join_threshold" | "pivot_limit" => e_cast(e_int(std.num.parse_i64(v) ?? 0), t_uint(64)),
+        _ => if v == "true" || v == "false" { e_bool(v == "true") } else { e_str(v) },
+    }
+}
+fn Settings.on(s: Settings, name: str) -> bool {
+    let v = low(s.get(name))
+    v == "true" || v == "1" || v == "on" || v == "yes" || v == "t"
+}
+fn Settings.changeable(s: Settings, name: str) fails { Err } {
+    if s.on("lock_configuration") { fail Err { kind: "Invalid Input", msg: "Cannot change configuration option \"$name\" - the configuration has been locked" } }
+    if (name == "allowed_paths" || name == "allowed_directories") && !s.on("enable_external_access") { fail Err { kind: "Invalid Input", msg: "Cannot change $name when enable_external_access is disabled" } }
+}
+/// Forgets what a setting was changed to.
+fn Settings.reset(mut s: Settings, name0: str) fails { Err } {
+    let name = setting_key(name0)
+    if known_setting(name) is .None {
+        if listed_setting(name0)? is .Some(_) { return }
+        fail Err { kind: "Catalog", msg: "unrecognized configuration parameter \"$name0\"" }
+    }
+    s.changeable(name)?
+    if name == "enable_external_access" && !s.on(name) { fail Err { kind: "Invalid Input", msg: "Cannot enable external access while database is running" } }
+    s.vals.retain({ x => x.0 != name })
+}
+pub fn Settings.put(mut s: Settings, name0: str, vals: Vec<str>) fails { Err } {
+    let name = setting_key(name0)
+    if known_setting(name) is .None { fail if listed_setting(name0)? is .Some(_) { unsupported("the setting $name0") } else { Err { kind: "Catalog", msg: "unrecognized configuration parameter \"$name0\"" } } }
+    s.changeable(name)?
+    let one = if vals.len() > 0 { vals[0].clone() } else { "" }
+    if name == "pivot_limit" {
+        let n: Option<u64> = try std.num.parse_u64(one)
+        if n is .None { fail Err { kind: "Invalid Input", msg: "Failed to cast value: Could not convert string '$one' to UINT64" } }
+    }
+    if name == "threads" && (std.num.parse_u64(one) ?? 0) == 0 { fail Err { kind: "Invalid Input", msg: "Must have at least 1 thread!" } }
+    let share = name == "memory_limit" && one.ends_with("%")
+    if share && percent_of(one) is .None { fail Err { kind: "Invalid Input", msg: "Unable to parse valid percentage (input: $one)" } }
+    if !share && (name == "memory_limit" || name == "max_temp_directory_size") && byte_size(one) is .None && one != "-1" && !eq_ci(one, "none") { fail parse_err("Unknown unit for $name: '$one' (expected: KB, MB, GB, TB for 1000^i units or KiB, MiB, GiB, TiB for 1024^i units)") }
+    if name == "enable_external_access" && !s.on(name) && low(one) != "false" && one != "0" { fail Err { kind: "Invalid Input", msg: "Cannot enable external access while database is running" } }
+    if (name == "allowed_paths" || name == "allowed_directories") && !s.on("enable_external_access") { fail Err { kind: "Invalid Input", msg: "Cannot change $name when enable_external_access is disabled" } }
+    let vals = vals.clone()
+    if name == "default_order" || name == "default_null_order" { vals = [order_word(name, one)?] }
+    for (n, v) in mut s.vals { if n == name {
+        v = vals.clone()
+        return
+    } }
+    s.vals.push((name, vals.clone()))
+}
+/// The one word each way of writing a sort order stands for.
+fn order_word(name: str, said: str) -> str fails { Err } {
+    let word = low(said)
+    if name == "default_order" {
+        return match word {
+            "asc" | "ascending" => "ASC",
+            "desc" | "descending" => "DESC",
+            _ => fail Err { kind: "Invalid Input", msg: "Unrecognized parameter for option DEFAULT_ORDER \"$word\". Expected ASC or DESC." },
+        }
+    }
+    match word {
+        "nulls_first" | "nulls first" | "null first" | "first" => "NULLS_FIRST",
+        "nulls_last" | "nulls last" | "null last" | "last" => "NULLS_LAST",
+        "nulls_first_on_asc_last_on_desc" | "sqlite" | "mysql" => "NULLS_FIRST_ON_ASC_LAST_ON_DESC",
+        "nulls_last_on_asc_first_on_desc" | "postgres" => "NULLS_LAST_ON_ASC_FIRST_ON_DESC",
+        _ => fail parse_err("Unrecognized parameter for option NULL_ORDER \"$word\", expected either NULLS FIRST, NULLS LAST, SQLite, MySQL or Postgres"),
+    }
+}
+fn Settings.threads(s: Settings) -> u64 needs { Mem, std.tasks.Tasks } {
+    let n = std.num.parse_u64(s.get("threads")) ?? 0
+    if n > 0 { return n }
+    // A container may have a share of the processors only.
+    let some = Mem.cores()
+    let all = std.tasks.Tasks.width()
+    if some > 0 { some.min_with(all) } else { all }
+}
+/// The number of a memory limit in percent, above 0 and up to 100.
+fn percent_of(said: str) -> Option<f64> {
+    if !said.ends_with("%") { return .None }
+    let p = parse_double(std.text.trim(said[0..said.len() - 1])) ?? 0.0
+    if p > 0.0 && p <= 100.0 { .Some(p) } else { .None }
+}
+/// The memory limit in bytes: what was asked for, or most of what there is.
+fn Settings.room(s: Settings) -> u64 needs { Mem } {
+    let said = s.get("memory_limit")
+    if percent_of(said) is .Some(p) { return (Mem.ram().to_f64() * p / 100.0).to_u64() }
+    let n = byte_size(said) ?? 0
+    if n > 0 { n } else { Mem.ram() / 5 * 4 }
+}
+/// Where goes what memory has no room for, or "" when somebody said that nothing may.
+fn Settings.temp_dir(s: Settings) -> str {
+    for (n, v) in s.vals { if n == "temp_directory" && v.len() > 0 { return v[0].clone() } }
+    "/tmp"
+}
+/// The most bytes the files of a query may have there, or 0 for any number.
+fn Settings.temp_said(s: Settings) -> u64 {
+    if byte_size(s.get("max_temp_directory_size")) is .Some(n) { n.max_with(1) } else { 0 }
+}
+/// How many bytes may lie on disk in place of memory, see `c/heap.c`: enough for the text of one chunk, and no more than a disk can keep up with.
+fn Settings.temp_most(s: Settings) -> u64 needs { Mem } {
+    let n = (s.room().min_with(1 << 50) * 4).max_with(1 << 30)
+    if s.temp_dir() == "" { return 0 }
+    let said = s.temp_said()
+    if said == 0 { n } else { n.min_with(said) }
+}
+/// The only paths that may be opened, or none when all may.
+fn Settings.only(s: Settings) -> Vec<str> {
+    if s.on("enable_external_access") { return [] }
+    // Never empty, since that would allow everything. What ends with a slash is a directory, which only the other setting allows.
+    let out = s.list("allowed_paths")
+    out.retain({ p => p != "" && !p.ends_with("/") })
+    for d in s.list("allowed_directories") { if d != "" { out.push(if d.ends_with("/") { d.clone() } else { "$d/" }) } }
+    if out.len() == 0 { out.push("\0") }
+    out
+}
+/// Without external access, a file nobody allowed is refused before anything else is said about it, or about what names it.
+fn Settings.sure_open(s: Settings, paths: Vec<str>) needs { Store } fails { Err } {
+    let only = s.only()
+    if only.len() == 0 { return }
+    for given in paths {
+        let path = if is_far(given) { given.clone() } else { near_path(given) }
+        if only.contains(path) || !has_glob(path) {
+            Store.may(path)?
+            continue
+        }
+        // A pattern may look into the directory it starts in, if that is allowed.
+        let from: u64 = 0
+        let b: [u8] = path
+        for i in 0..b.len {
+            if b[i] == '*' || b[i] == '?' || b[i] == '[' { break }
+            if b[i] == '/' { from = i + 1 }
+        }
+        if path.contains("..") || (try Store.may("${path[0..from]}/")) is .Err(_) { fail not_allowed(path) }
+    }
+}
+/// Settings that say where files go, or which server is asked for them and with which key, stay as they are without external access.
+fn Settings.may_move(s: Settings, name0: str) fails { Err } {
+    if s.on("enable_external_access") { return }
+    let name = setting_key(name0)
+    if name == "temp_directory" || name == "ca_cert_file" || name.starts_with("s3_") || name.starts_with("http_proxy") { fail Err { kind: "Permission", msg: "Modifying the $name has been disabled by configuration" } }
+}
+/// A setting on a line of its own.
+fn Settings.plain(s: Settings, name: str) -> str { std.text.replace(std.text.replace(s.get(name), "\t", " "), "\n", " ") }
+/// How distant files are reached, the way `monodons_web_setup` reads it.
+fn Settings.access(s: Settings) -> str {
+    let tries = s.get("http_retries")
+    let keep = if !s.on("enable_external_file_cache") { "0" } else if s.on("enable_http_metadata_cache") { "2" } else { "1" }
+    let user = s.plain("http_proxy_username")
+    let head = "${if tries == "" { "-1" } else { tries }}\t${s.plain("http_timeout")}\t$keep\t${s.plain("ca_cert_file")}\t${s.plain("http_proxy")}\t${if user == "" { "" } else { "$user:${s.plain("http_proxy_password")}" }}\n"
+    let style = low(s.plain("s3_url_style"))
+    let ssl = s.list("s3_use_ssl")
+    "$head\t${s.plain("s3_endpoint")}\t${s.plain("s3_region")}\t${s.plain("s3_access_key_id")}\t${s.plain("s3_secret_access_key")}\t${s.plain("s3_session_token")}\t${if style == "vhost" { "1" } else if style == "path" { "-1" } else { "0" }}\t${if ssl.len() > 0 && ssl[0] != "" && !s.on("s3_use_ssl") { "1" } else { "0" }}\n"
+}
+/// A size as DuckDB reports one.
+fn size_text(n: u64) -> str {
+    let x = n.to_f64()
+    let units: [(str, f64); 4] = [("TiB", 1099511627776.0), ("GiB", 1073741824.0), ("MiB", 1048576.0), ("KiB", 1024.0)]
+    for (u, m) in units {
+        if x >= m {
+            let t = (x / m * 10.0 + 0.0001).to_u64()
+            return "${t / 10}.${t % 10} $u"
+        }
+    }
+    "$n bytes"
+}
+
+// ---------------------------------------------------------------- finding names
+
+/// The database that `name` is, by the name its tables know it by.
+fn Cx.named_db(cx: Cx, name: str) -> Option<str> {
+    if eq_ci(name, cx.cat.own) { return .Some("main") }
+    if eq_ci(name, "temp") { return .Some("temp") }
+    for f in cx.cat.files { if f.name != "main" && eq_ci(f.name, name) { return .Some(f.name.clone()) } }
+    .None
+}
+/// The schemas a path without a database can mean: those on the search path, or else one of the database that comes first.
+fn Cx.on_path(cx: Cx, path: Vec<str>) -> Vec<str> {
+    // A named catalog owns the rest of the path even when its schema is missing.
+    if path.len() > 1 && (eq_ci(path[0], "system") || cx.named_db(path[0]) is .Some(_)) { return [] }
+    // Which databases come into question goes by the first name alone.
+    let dbs: Vec<str> = []
+    for p in cx.search { if is_schema(p) && p == schema_key(cx.base(p), [path[0].clone()]) { dbs.push(cx.base(p)) } }
+    if dbs.len() == 0 { dbs.push(cx.base(cx.search[1])) }
+    let out: Vec<str> = []
+    for b in dbs {
+        let key = schema_key(b, path)
+        if cx.cat.has(key) { out.push(key) }
+    }
+    out
+}
+/// Fails where `name` is a database, and the schemas `at` have it as well.
+fn Cx.one_of(cx: Cx, name: str, at: Vec<str>) fails { Err } {
+    if at.len() > 0 { fail bind_err("Ambiguous reference to catalog or schema \"$name\" - use a fully qualified path like '${quote_ident(db_label(cx, at[0]))}.${quote_ident(low(name))}'") }
+}
+/// The schemas a possibly qualified name can be in, in the order they are tried.
+fn Cx.places(cx: Cx, quals: Vec<str>, name: str) -> Vec<str> fails { Err } {
+    let n = quals.len()
+    if n == 0 && cx.lost != "" { fail bind_err("Catalog \"${cx.lost}\" does not exist!") }
+    if n == 0 || n == 1 && cx.is_near(quals[0]) { return cx.search.clone() }
+    if n == 2 && cx.is_near(quals[0]) && eq_ci(quals[1], "main") { return cx.places([quals[1].clone()], name)? }
+    if n == 1 && eq_ci(quals[0], "main") {
+        // The main schemas of all databases on the path.
+        let all: Vec<str> = ["temp"]
+        if cx.near != "" { all.push(cx.near.clone()) }
+        for p in cx.search { if cx.base(p) == p && !all.contains(p) { all.push(p.clone()) } }
+        let first = cx.base(cx.search[1])
+        if !all.contains(first) { all.push(first) }
+        return all
+    }
+    let plain = cx.on_path(quals)
+    if n == 1 && eq_ci(quals[0], "system") { cx.one_of(quals[0], plain)? }
+    let known = cx.named_db(quals[0])
+    if known is .Some(b) {
+        if n == 1 {
+            cx.one_of(quals[0], plain)?
+            // Those schemas on the path that were called with the database's name, or else the main one.
+            let all: Vec<str> = []
+            for p in cx.search { if p != "temp" && cx.base(p) == b && !cx.loose.contains(p) { all.push(p.clone()) } }
+            return if all.len() > 0 { all } else { [b.clone()] }
+        }
+        let key = schema_key(b, quals[1..n].to_vec())
+        if !is_schema(key) || cx.cat.has(key) { return [key] }
+    }
+    if plain.len() > 0 { return plain }
+    let at = std.text.join(if known is .Some(_) && n > 1 { quals[1..n].to_vec() } else { quals.clone() }, ".")
+    fail Err { kind: "Catalog", msg: "Table with name \"$at.$name\" does not exist because schema \"$at\" does not exist." }
+}
+/// Whether `name` is the database of the view that is bound.
+fn Cx.is_near(cx: Cx, name: str) -> bool { cx.near != "" && (if cx.near == "main" { eq_ci(name, cx.cat.own) } else { eq_ci(name, cx.near) }) }
+/// The schema an entry of a search path means, and whether it says of which database.
+fn Cx.spot(cx: Cx, part: Vec<str>) -> Option<(str, bool)> {
+    let n = part.len()
+    if n == 1 && eq_ci(part[0], "main") {
+        let mains: Vec<str> = (try cx.places(part, "")).ok() ?? []
+        return .Some((if mains.len() > 1 { mains[1].clone() } else { cx.base(cx.search[1]) }, false))
+    }
+    let plain = cx.on_path(part)
+    if n == 1 && plain.len() > 0 { return .Some((plain[0].clone(), false)) }
+    if cx.named_db(part[0]) is .Some(b) {
+        let key = schema_key(b, part[1..n].to_vec())
+        if !is_schema(key) || cx.cat.has(key) { return .Some((key, true)) }
+    }
+    if plain.len() > 0 { .Some((plain[0].clone(), false)) } else { .None }
+}
+/// The main schema of the database that `db` belongs to.
+fn Cx.base(cx: Cx, db: str) -> str {
+    let b = base_of(db)
+    if b != "main" && cx.cat.files.find_index({ f => f.name == b }) is .Some(_) { b } else { "main" }
+}
+/// Where names without a database are looked for when `path` comes first.
+fn Cx.seek(mut cx: Cx, path: Vec<str>) {
+    let all: Vec<str> = ["temp"]
+    for p in path { if !all.contains(p) { all.push(p.clone()) } }
+    let base = cx.base(if all.len() > 1 { all[1] } else { "main" })
+    if !all.contains(base) {
+        cx.loose.push(base.clone())
+        all.push(base)
+    }
+    cx.search = move all
+}
+/// The same for the text of a view, which looks beside itself first.
+fn Cx.seek_from(mut cx: Cx, db: str) {
+    if db == "temp" { return }
+    let all: Vec<str> = ["temp", db.clone()]
+    for p in cx.search { if !all.contains(p) { all.push(p.clone()) } }
+    cx.search = move all
+    cx.loose.retain({ x => x != db && !cx.path.contains(x) })
+}
+/// The table or, when the flag is set, the view of a name.
+fn Cx.locate(cx: Cx, quals: Vec<str>, name: str) -> Option<(bool, u64)> fails { Err } {
+    for db in cx.places(quals, name)? {
+        for i in 0..cx.cat.tabs.len() { if cx.cat.tabs[i].db == db && eq_ci(cx.cat.tabs[i].name, name) { return .Some((false, i)) } }
+        for i in 0..cx.cat.views.len() { if cx.cat.views[i].db == db && eq_ci(cx.cat.views[i].name, name) { return .Some((true, i)) } }
+    }
+    .None
+}
+/// The sequence a text names.
+fn Cx.sequence(cx: Cx, said: str) -> Sequence fails { Err } {
+    let path = name_parts(said)?
+    let name = path[path.len() - 1].clone()
+    for db in (try cx.places(path[0..path.len() - 1].to_vec(), name)).ok() ?? [] {
+        if cx.cat.seqs.find_index({ x => x.db == db && eq_ci(x.name, name) }) is .Some(i) { return cx.cat.seqs[i].clone() }
+    }
+    fail no_sequence(name)
+}
+fn no_table(name: str) -> Err { Err { kind: "Catalog", msg: "Table with name $name does not exist!" } }
+
+/// The table a statement changes, as FROM has it, and how its columns are reached there.
+fn Cx.aimed(cx: Cx, t: Tab, ch: Change) -> str { "${cx.sql(t)}${if ch.alias == "" { "" } else { " AS ${quote(ch.alias)}" }}" }
+fn Cx.whom(cx: Cx, t: Tab, ch: Change) -> str { if ch.alias == "" { cx.sql(t) } else { quote(ch.alias) } }
+/// A table's name as a query can write it, whatever else has that name.
+fn Cx.sql(cx: Cx, t: Tab) -> str { "${cx.prefix(t.db)}.${quote(t.name)}" }
+fn Cx.prefix(cx: Cx, db: str) -> str { "${quote(db_label(cx, db))}.${std.text.join(schema_path(cx, db).map({ x => quote(x) }), ".")}" }
+fn db_label(cx: Cx, db: str) -> str {
+    let b = base_of(db)
+    if b == "main" { cx.cat.own.clone() } else { b }
+}
+/// The name of a schema, also of one that is gone.
+fn schema_label(cx: Cx, db: str) -> str {
+    for x in cx.cat.schemas { if x.key == db { return x.name.clone() } }
+    if is_schema(db) { last_part(db) } else { "main" }
+}
+fn last_part(key: str) -> str {
+    let all = key.split("\0")
+    all[all.len() - 1].clone()
+}
+/// The names of the schemas on the way to one, and its own.
+fn schema_path(cx: Cx, db: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !is_schema(db) { return ["main"] }
+    let at = base_of(db)
+    for x in db.split("\0")[1..] {
+        at = "$at\0$x"
+        out.push(schema_label(cx, at))
+    }
+    out
+}
+/// What a schema is called where only one name has room for it: several are written as in a query.
+fn schema_text(cx: Cx, db: str) -> str {
+    let l = schema_path(cx, db)
+    if l.len() == 1 { l[0].clone() } else { std.text.join(l.map({ x => quote_ident(x) }), ".") }
+}

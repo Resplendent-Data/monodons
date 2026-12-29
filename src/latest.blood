@@ -1,0 +1,535 @@
+namespace monodons
+
+// "The latest row for each key": `row_number() OVER (PARTITION BY k ORDER BY t DESC) = 1`, answered in one pass by
+// remembering the best row per key instead of sorting everything.
+
+/// Rewrites filters that keep only row number 1 of a window.
+fn first_rows(mut p: Plan) {
+    for k in mut p.kids { first_rows(mut k) }
+    if p.k != .Filter || p.kids[0].k != .Window || p.kids[0].exprs.len() != 1 || p.kids[0].exprs[0].name != "row_number" || p.kids[0].exprs[0].x[0].order.len() > 0 { return }
+    let rn = p.kids[0].width() - 1
+    let at: Option<u64> = .None
+    for i in 0..p.exprs.len() {
+        let e = p.exprs[i]
+        if e.k == .Func && (e.name == "=" || e.name == "<=") && e.kids[0].k == .Ref && e.kids[0].idx == rn && is_one(e.kids[1]) { at = .Some(i) }
+    }
+    let .Some(i) = at else { return }
+    let w = kid(mut p)
+    let x = w.exprs[0].x[0].clone()
+    let base = kid(mut w)
+    let out = slots_at(base, 0)
+    out.push(const_big(1))
+    let d = if x.part.len() == 0 {
+        let s = plan_1(.Sort, move base)
+        s.sorts = x.worder.clone()
+        let l = plan_1(.Limit, move s)
+        l.limit = 1
+        l
+    } else {
+        let q = plan_1(.Distinct, move base)
+        q.exprs = x.part.clone()
+        q.sorts = x.worder.clone()
+        q.top = 1
+        q
+    }
+    let q = Plan { k: .Project, fields: w.fields.clone(), exprs: out }
+    q.kids.push(move d)
+    let rest: Vec<Expr> = []
+    for k in 0..p.exprs.len() { if k != i { rest.push(p.exprs[k].clone()) } }
+    p = with_filters(move q, move rest)
+}
+/// One row for each key, the one with the best value of a column, when that value is all it has besides the key: then it is a
+/// maximum or a minimum.
+fn best_alone(p: Plan) -> Option<Plan> {
+    if p.sorts.len() != 1 || p.sorts[0].e.k != .Ref || p.sorts[0].nulls_first || p.exprs.len() == 0 { return .None }
+    let v = p.sorts[0].e
+    if v.ty.phys() != .I && v.ty.phys() != .F { return .None }
+    for e in p.exprs { if e.k != .Ref { return .None } }
+    let out = Plan { k: .Project, fields: p.fields.clone(), pid: p.pid }
+    let a = Plan { k: .Agg, exprs: p.exprs.clone() }
+    for e in p.exprs { a.fields.push(Field { name: "", ty: e.ty.clone() }) }
+    a.aggs.push(typed(e_1(if p.sorts[0].desc { "max" } else { "min" }, v.clone()), v.ty))
+    a.fields.push(Field { name: "", ty: v.ty.clone() })
+    for i in 0..p.width() {
+        let ty = p.fields[i].ty
+        if p.exprs.find_index({ e => e.idx == i }) is .Some(k) { out.exprs.push(e_ref(k, ty)) } else if i == v.idx { out.exprs.push(e_ref(p.exprs.len(), ty)) } else { return .None }
+    }
+    a.kids.push(p.kids[0].clone())
+    out.kids.push(move a)
+    .Some(out)
+}
+/// Row number 1 of a window as the window again, where that is less work than a table of the best rows: when a thread sees
+/// enough rows of a key to drop most before the window, or when most keys have a row to themselves. How many threads there are
+/// must not count, since the rows come in another order. Not so for text that differs from row to row, which takes the most to
+/// tell apart and is told apart twice there.
+fn Program.first_by_window(g: Program, p: Plan) -> Option<Plan> {
+    if p.top != 1 { return .None }
+    let below = p.kids[0]
+    let n = est(g, below)
+    if n < 30000.0 { return .None }
+    let each = n / groups_of(g, below, p.exprs, n)
+    if each > 3.0 && each < 64.0 { return .None }
+    if each < 8.0 && p.exprs.find_index({ e => e.ty.phys() != .I && e.ty.phys() != .F && e.ty.phys() != .B }) is .Some(_) { return .None }
+    let w = plan_1(.Window, below.clone())
+    let e = typed(e_1("row_number", const_big(1)), t_big())
+    e.kids = []
+    let x = Ext { over: true }
+    x.part = p.exprs.clone()
+    x.worder = p.sorts.clone()
+    e.x.push(move x)
+    w.exprs.push(move e)
+    w.fields.push(Field { name: "", ty: t_big() })
+    let f = plan_1(.Filter, move w)
+    f.exprs.push(typed(e_2("<=", e_ref(p.width(), t_big()), const_big(1)), t_bool()))
+    let q = Plan { k: .Project, fields: p.fields.clone(), exprs: slots_at(p, 0), pid: p.pid }
+    q.kids.push(move f)
+    .Some(q)
+}
+fn is_one(e: Expr) -> bool { e.k == .Const && e.ty.phys() == .I && e.ty.k == .Int && e.lit[0].is_ok(0) && e.lit[0].i[0] == 1 }
+fn const_big(x: i64) -> Expr {
+    let c = Col.new(t_big())
+    c.push_i(x)
+    e_const(move c)
+}
+
+/// What is known of every key seen: its aggregates, or the best row. A row that was beaten stays in `rows` until the next
+/// clean-up.
+struct Latest {
+    g: Groups
+    /// Whether there is more to a key than its group.
+    full: bool = false
+    rows: Vec<Col> = []
+    /// Values to order by; one that is simply a column of the row is read from there.
+    keys: Vec<Col> = []
+    seq: Vec<u64> = []
+    /// Where each group's row is.
+    at: Vec<u32> = []
+    /// The word of that row's first value to order by, which tells most rows from better ones without a look at the row itself.
+    best: Vec<u64> = []
+    /// Whether nulls have a word of their own among these.
+    nullable: bool = false
+}
+
+/// For a step that keeps one row for each key. Where the keys are all there is to a row, the table of keys has it.
+fn Latest.new(types: Vec<Type>, p: Plan) -> Latest {
+    let ts: Vec<Type> = []
+    for e in p.exprs { ts.push(e.ty.clone()) }
+    let b = Latest { g: Groups.new(ts, []), full: !keys_only(p, types.len()) }
+    b.g.placed = !b.full && !p.any_order
+    if !b.full { return b }
+    for t in types { b.rows.push(Col.new(t)) }
+    for s in p.sorts { b.keys.push(Col.new(s.e.ty)) }
+    b
+}
+fn keys_only(p: Plan, width: u64) -> bool {
+    if p.sorts.len() > 0 || p.exprs.len() != width { return false }
+    for k in 0..width { if p.exprs[k].k != .Ref || p.exprs[k].idx != k { return false } }
+    true
+}
+/// For aggregates.
+fn Latest.of(move g: Groups, placed: bool) -> Latest {
+    g.placed = placed
+    g.count_once()
+    Latest { g }
+}
+/// An empty one of the same kind.
+fn Latest.like(b: Latest) -> Latest {
+    let ts: Vec<Type> = []
+    for k in b.g.keys { ts.push(k.ty.clone()) }
+    let as: Vec<Expr> = []
+    for a in b.g.aggs { as.push(a.a.clone()) }
+    let c = Latest { g: Groups.new(ts, as), full: b.full }
+    c.g.placed = b.g.placed
+    c.g.count_once()
+    for x in b.rows { c.rows.push(Col.new(x.ty)) }
+    for x in b.keys { c.keys.push(Col.new(x.ty)) }
+    c
+}
+
+/// Whether row `i` of `c`, at place `x`, sorts before stored row `j`.
+fn Latest.beaten(b: Latest, j: u64, ks: Vec<Val>, c: Chunk, i: u64, x: u64, p: Plan) -> bool {
+    for s in 0..ks.len() {
+        // Naming the stored column first would copy all of it.
+        let o = if p.sorts[s].e.k == .Ref { cmp_sort(ks[s].col(c), i, b.rows[p.sorts[s].e.idx], j, p.sorts[s].desc, p.sorts[s].nulls_first) } else { cmp_sort(ks[s].col(c), i, b.keys[s], j, p.sorts[s].desc, p.sorts[s].nulls_first) }
+        if o != .Equal { return o == .Less }
+    }
+    x < b.seq[j]
+}
+
+/// Makes room for the groups that are new.
+fn Latest.widen(mut b: Latest) {
+    while b.at.len() < b.g.n { b.at.push(SKIP) }
+    while b.best.len() < b.g.n { b.best.push(NO_WORD) }
+}
+/// Gives nulls a word.
+fn Latest.with_nulls(mut b: Latest, p: Plan) {
+    if b.nullable { return }
+    b.nullable = true
+    for w in mut b.best { w = null_too(w, p) }
+}
+fn null_too(w: u64, p: Plan) -> u64 { if p.sorts[0].nulls_first { (w >> 1) | 0x8000000000000000 } else { w >> 1 } }
+
+/// Takes in the rows `mine` of `c`, or all of them if `whole`, whose groups are `ids`. The first one's place is `seq0`.
+fn Latest.settle(mut b: Latest, c: Chunk, mine: [u32], whole: bool, ids: [u32], seq0: u64, p: Plan, env: Env) needs { Store } fails { Err } {
+    let ks: Vec<Val> = []
+    for s in p.sorts { ks.push(eval(s.e, c, env)?) }
+    let from = b.seq.len()
+    let n = ids.len
+    let beaten = false
+    let ws: Vec<u64> = []
+    // Whether equal words are equal rows.
+    let exact = false
+    if ks.len() > 0 {
+        let x = ks[0].col(c)
+        if x.ok.len() > 0 { b.with_nulls(p) }
+        let how = Wording { desc: p.sorts[0].desc, nulls_first: p.sorts[0].nulls_first, nullable: b.nullable, exact: false, skip: [] }
+        ws = if whole { how.words(x, identity32(c.n), true, []) } else { how.words(x, mine, false, []) }
+        exact = ks.len() == 1 && !b.nullable && x.ty.phys() == .I
+    }
+    b.widen()
+    // Which rows were the best of these when they came.
+    let won: Vec<u32> = []
+    let words = ws.len() > 0
+    for j in 0..n {
+        let q = ids[j].to_u64()
+        // A group without a row has the last word there is.
+        if words && ws[j] > b.best[q] {
+            beaten = true
+            continue
+        }
+        let i = if whole { j } else { mine[j].to_u64() }
+        let o = b.at[q].to_u64()
+        if b.at[q] != SKIP {
+            beaten = true
+            let near = !words || ws[j] == b.best[q]
+            if near && exact { if o >= from || seq0 + i >= b.seq[o] { continue } } else if near && o < from { if !b.beaten(o, ks, c, i, seq0 + i, p) { continue } } else if near {
+                // One of these rows, which came earlier.
+                let k = if whole { o - from } else { mine[o - from].to_u64() }
+                let less = false
+                for s in 0..ks.len() {
+                    let x = ks[s].col(c)
+                    let r = cmp_sort(x, i, x, k, p.sorts[s].desc, p.sorts[s].nulls_first)
+                    if r != .Equal {
+                        less = r == .Less
+                        break
+                    }
+                }
+                if !less { continue }
+            }
+        }
+        b.at[q] = (from + j).to_u32()
+        if words { b.best[q] = ws[j] }
+        won.push(j.to_u32())
+    }
+    let all = whole && !beaten
+    let sel: Vec<u32> = []
+    for z in won {
+        let j = z.to_u64()
+        let q = ids[j].to_u64()
+        if b.at[q].to_u64() != from + j { continue }
+        let i = if whole { j } else { mine[j].to_u64() }
+        b.at[q] = place(b.seq.len())
+        b.seq.push(seq0 + i)
+        if !all { sel.push(i.to_u32()) }
+    }
+    if b.seq.len() == from { return }
+    for z in 0..b.rows.len() { if all { Col.append(mut b.rows[z], c.cols[z]) } else { Col.append(mut b.rows[z], c.cols[z].take(sel)) } }
+    for s in 0..ks.len() { if p.sorts[s].e.k != .Ref { if all { Col.append(mut b.keys[s], ks[s].col(c)) } else { Col.append(mut b.keys[s], ks[s].col(c).take(sel)) } } }
+    if b.seq.len() > b.g.n + b.g.n / 2 + 64 { b.clean() }
+}
+
+/// Takes in a chunk of which `vals` are the keys, and says which group each row is of.
+fn Latest.add(mut b: Latest, c: Chunk, vals: Vec<Val>, seq0: u64, p: Plan, env: Env) -> Vec<u32> needs { Store } fails { Err } {
+    let ids: Vec<u32> = []
+    b.g.assign(vals, c, seq0, mut ids)
+    b.g.taken += c.n
+    if b.full { b.settle(c, [], true, ids, seq0, p, env)? }
+    ids
+}
+/// Takes in some of its rows.
+fn Latest.add_rows(mut b: Latest, c: Chunk, vals: Vec<Val>, mine: [u32], hs: [u64], seq0: u64, p: Plan, env: Env) needs { Store } fails { Err } {
+    let ids: Vec<u32> = []
+    b.g.assign_rows(vals, c, mine, false, false, take_u64(hs, mine), seq0, [], mut ids)
+    b.g.taken += mine.len
+    if b.full { b.settle(c, mine, false, ids, seq0, p, env)? }
+}
+
+/// Folds in the groups `js` of another one, `s` being what its aggregates keep by partition. `to` is room for `absorb`, empty at first.
+fn Latest.fold(mut b: Latest, o: Latest, js: [u32], s: Scatter, p: Plan, env: Env, mut to: Vec<u32>) {
+    if !b.full {
+        b.g.absorb(o.g, js, s, env, mut to)
+        return
+    }
+    let sel: Vec<u32> = []
+    let from = b.seq.len()
+    if js.len == 0 { return }
+    let at = b.g.join_keys(o.g, js, s.hs)
+    if o.nullable { b.with_nulls(p) }
+    b.widen()
+    for z in 0..js.len {
+        let j = js[z]
+        let q = at[z].to_u64()
+        let i = o.at[j.to_u64()]
+        let w = if b.nullable && !o.nullable { null_too(o.best[j.to_u64()], p) } else { o.best[j.to_u64()] }
+        if b.at[q] != SKIP {
+            let old = b.at[q].to_u64()
+            let more = if w == b.best[q] { o.seq[i.to_u64()] < b.seq[old] } else { w < b.best[q] }
+            if w == b.best[q] { for s in 0..p.sorts.len() {
+                let r = if p.sorts[s].e.k == .Ref { cmp_sort(o.rows[p.sorts[s].e.idx], i.to_u64(), b.rows[p.sorts[s].e.idx], old, p.sorts[s].desc, p.sorts[s].nulls_first) } else { cmp_sort(o.keys[s], i.to_u64(), b.keys[s], old, p.sorts[s].desc, p.sorts[s].nulls_first) }
+                if r != .Equal {
+                    more = r == .Less
+                    break
+                }
+            } }
+            if !more { continue }
+        }
+        b.at[q] = place(from + sel.len())
+        b.best[q] = w
+        sel.push(i)
+    }
+    for z in 0..b.rows.len() { Col.append(mut b.rows[z], o.rows[z].take(sel)) }
+    for z in 0..b.keys.len() { if o.keys[z].n > 0 { Col.append(mut b.keys[z], o.keys[z].take(sel)) } }
+    for i in sel { b.seq.push(o.seq[i.to_u64()]) }
+}
+
+/// Drops the rows that were beaten.
+fn Latest.clean(mut b: Latest) {
+    if b.seq.len() == b.at.len() { return }
+    for c in mut b.rows { c = c.take(b.at) }
+    for c in mut b.keys { if c.n > 0 { c = c.take(b.at) } }
+    let seq: Vec<u64> = Vec.with_capacity(b.at.len())
+    for i in b.at { seq.push(b.seq[i.to_u64()]) }
+    b.seq = move seq
+    for i in 0..b.at.len() { b.at[i] = i.to_u32() }
+}
+/// Its rows, and the place of each unless nobody asks.
+fn Latest.done(move b: Latest) -> (Chunk, Vec<u64>) {
+    let n = b.g.n
+    if !b.full { return (Chunk { n, cols: move b.g.keys }, move b.g.first) }
+    b.g = Groups.new([], [])
+    b.clean()
+    (Chunk { n, cols: move b.rows }, move b.seq)
+}
+
+/// The best row of each key, when that can be told without the other columns and those are worth reading later.
+fn Run.latest_first(mut r: Run, p: Plan) -> Option<Vec<Pipe>> needs { Store, std.tasks.Tasks } fails { Err } {
+    let from = p.kids[0]
+    let w = from.width()
+    let need: Vec<bool> = Vec.filled(w, false)
+    mark_refs(p.exprs, mut need)
+    for s in p.sorts { mark_refs([s.e.clone()], mut need) }
+    mark_asked(from, mut need)
+    if p.sorts.len() == 0 || !r.leaves_some(from, need) { return .None }
+    let none: Vec<Vec<bool>> = []
+    let slim = r.with_places(from)
+    let m = prune(mut slim, and_place(need), mut none)
+    let q = Plan { k: .Distinct, fields: slim.fields.clone(), exprs: p.exprs.clone(), sorts: p.sorts.clone(), pid: p.pid, any_order: true }
+    remap_all(mut q.exprs, m)
+    for s in mut q.sorts { remap(mut s.e, m) }
+    let used = r.used.load(.Relaxed)
+    let kept = r.kept
+    let ps = r.pipes(slim)?
+    let made = r.distinct(ps, q)?
+    let t = r.finished(made, q.types())?
+    let places = places_in(t.chunks, m[w])
+    let order = order_of(places, r.g.env.flag)
+    r.g.env.check(0)?
+    std.slice.sort_unstable(mut places)
+    // What is known stays, if there is room for it.
+    let bytes = t.bytes()
+    let stays = r.lim.memory == 0 || bytes < r.room() / 4
+    let rest: Vec<bool> = []
+    for x in need { rest.push(!x || !stays) }
+    let left = unasked(r.with_places(from))
+    let at = prune_tight(mut left, and_place(rest), mut none)
+    let b = Beside { places: places.clone(), place: at[w], here: [], starts: [0], cols: [] }
+    for i in 0..w { b.cols.push(if rest[i] { .Late(at[i]) } else { .Here(m[i]) }) }
+    if stays {
+        let a = r.whole(move t)?
+        for c in mut a.cols { c = c.take(order) }
+        b.here.push(move a)
+    }
+    let late = r.only_at(left, places)?
+    r.add_op(mut late, 0, Op.Beside(move b))
+    r.kept += places.len() * 16 + if stays { bytes } else { 0 }
+    r.settle_at(used, kept)
+    .Some(late)
+}
+
+/// One worker's part in keeping one row for each key.
+struct Uniq {
+    /// Its own keys, until they go to the nest.
+    b: Latest
+    shared: bool = false
+    /// How many rows it has, and how many keys to expect in each table of the nest.
+    rows: u64 = 0
+    room: u64 = 0
+    grown: Growth = Growth {}
+    /// Rows that are looked up later, a partition at a time.
+    deal: Dealer = Dealer {}
+    /// Rows there is no room for. `seek` tells whether it is worth looking for their keys first.
+    shelf: Vec<Shelf> = []
+    seek: bool = true
+    types: Vec<Type>
+}
+fn Uniq.new(types: Vec<Type>, p: Plan) -> Uniq { Uniq { b: Latest.new(types, p), types: types.clone() } }
+fn Uniq.bytes(u: Uniq) -> u64 { u.b.bytes() + shelf_bytes(u.shelf) + u.deal.bytes() }
+/// Takes in a chunk of what comes from `share` of the morsels.
+fn Uniq.add(mut u: Uniq, r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, move c: Chunk, seq: u64, share: f64, p: Plan) needs { Store } fails { Err } {
+    let env = r.g.env
+    let look = c.n > FIRST_LOOK * 2 && !u.shared && u.rows == 0 && u.shelf.len() == 0
+    if look {
+        u.add(r, nest, c.rows(0, FIRST_LOOK), seq, share, p)?
+        u.add(r, nest, c.rows(FIRST_LOOK, c.n), seq + FIRST_LOOK, share, p)?
+        return
+    }
+    let vals: Vec<Val> = []
+    for e in p.exprs { vals.push(eval(e, c, env)?) }
+    let full = u.shelf.len() > 0
+    if !u.shared && !full && !u.deal.on && crowded(u.b.g.n, u.grown.line(c.n), r.threads) {
+        let all = (u.rows + c.n).to_f64() / share
+        if !u.b.full && r.deals(c, u.types.len(), u.types.len(), u.b.g.placed, all, u.grown.likely(all), 0.0) { u.deal.on = true } else {
+            u.room = r.modest(share_for(u.grown.among(all)), p.exprs.len() + c.cols.len())
+            r.pour(nest, u.b, p, seq >> 32, u.room)?
+            let was = u.b.g.taken
+            u.b = u.b.like()
+            u.b.g.taken = was
+            u.shared = true
+        }
+    }
+    if !u.shared && !full && !u.deal.on {
+        let ids = u.b.add(c, vals, seq, p, env)?
+        Growth.note(mut u.grown, ids, u.b.g.n)
+        u.rows += c.n
+        return
+    }
+    let hs = hashes(vals, c)
+    if u.deal.on && !full {
+        u.deal.add(mut c, u.types, hs, seq, u.b.g.placed)
+        return
+    }
+    // Rows whose key was there before them are of no use, but which one is best is not known before the end.
+    let some = full && u.seek && p.sorts.len() == 0
+    if full && !some {
+        u.shelf[0].add(with_place(move c, seq), hs)
+        return
+    }
+    let gone: Vec<u32> = []
+    if !u.shared { u.b.unknown(c, vals, identity32(c.n), hs, seq, mut gone) } else { r.share(nest, hs, seq >> 32, { mut x, mine => try {
+        // Memory can run short halfway through a chunk.
+        if !full && !r.short(0, 0) {
+            if x.len() == 0 {
+                x.push(u.b.like())
+                Groups.expect(mut x[0].g, u.room)
+            }
+            x[0].add_rows(c, vals, mine, hs, seq, p, env)?
+        } else if x.len() == 0 || p.sorts.len() > 0 { gone.append_copy(mine.to_vec()) } else { x[0].unknown(c, vals, mine, hs, seq, mut gone) }
+    } })? }
+    if full { u.seek = gone.len() * 8 < c.n * 7 }
+    if gone.len() == 0 { return }
+    if !full { u.shelf.push(u.new_shelf()) }
+    let of: Vec<u64> = Vec.with_capacity(gone.len())
+    for i in gone { of.push(hs[i.to_u64()]) }
+    u.shelf[0].add(with_place(move c, seq).take(gone), of)
+}
+fn Uniq.new_shelf(u: Uniq) -> Shelf {
+    let types = u.types.clone()
+    types.push(t_big())
+    Shelf.new(types)
+}
+/// Puts rows into the temporary file when memory is short.
+fn Uniq.ease(mut u: Uniq, r: Run, short: bool) needs { Store } fails { Err } {
+    if !short { return }
+    if u.shelf.len() == 0 { u.shelf.push(u.new_shelf()) }
+    r.put_away(mut u.shelf[0])?
+}
+/// Adds those of the rows `mine` to `gone` that are not known, or came before the one that is.
+fn Latest.unknown(mut b: Latest, c: Chunk, vals: Vec<Val>, mine: [u32], hs: [u64], seq0: u64, mut gone: Vec<u32>) {
+    let ids: Vec<u32> = []
+    let was = gone.len()
+    b.g.seek(vals, c, mine, hs, mut ids)
+    for j in 0..mine.len {
+        let i = mine[j].to_u64()
+        if ids[j] == SKIP {
+            gone.push(mine[j])
+            continue
+        }
+        let k = ids[j].to_u64()
+        if b.full { if seq0 + i < b.seq[b.at[k].to_u64()] { gone.push(mine[j]) } } else { b.g.before(k, seq0 + i, vals, c, i) }
+    }
+    b.g.taken += mine.len + was - gone.len()
+}
+/// Keeps one row for each key: the first, or the best in the order given.
+fn Run.distinct(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let types = p.types()
+    let n = total(ps)
+    let next = r.feed(ps, 0, n)
+    let nest = new_nest()
+    let got = par_map(r.crew(ps, n, effort(p.exprs)), { _ =>
+        at_work()
+        let u = Uniq.new(types, p)
+        let held: u64 = 0
+        let w = Walk.new()
+        let bad = try { loop {
+            let .Some(c) = r.pull(ps, next, n, mut w)? else { break }
+            u.add(r, nest, move c, w.seq, w.share(n), p)?
+            let size = u.bytes()
+            u.ease(r, r.short(size - held.min_with(size), (u.b.bytes() * 2).max_with(if u.shelf.len() > 0 { r.largest(u.shelf[0]) } else { 0 })))?
+            held = r.grown(held, u.bytes())?
+        }
+        r.put_rest(mut u.shelf)? }
+        r.let_go(mut w)
+        u.deal.deal(u.b.g.placed)
+        (u, bad)
+    })
+    let us: Vec<Uniq> = []
+    let why: Option<Err> = .None
+    for (u, bad) in move got {
+        if bad is .Err(e) { why = .Some(e.clone()) }
+        us.push(move u)
+    }
+    let tables = end_nest(move nest)
+    if why is .Some(e) { fail e.clone() }
+    r.all_in(next, ps, "DISTINCT", uniq_rows(us, tables))?
+    r.used_up(ps)
+    r.one_each(move us, move tables, p, types)?
+}
+
+/// How many rows workers and the tables they share took.
+fn uniq_rows(us: Vec<Uniq>, nest: Vec<Vec<Latest>>) -> u64 {
+    let n: u64 = 0
+    for u in us {
+        n += u.b.g.taken + shelf_rows(u.shelf)
+        for d in u.deal.decks { n += d.n }
+    }
+    for x in nest { for b in x { n += b.g.taken } }
+    n
+}
+/// Makes what the workers have into one row for each key.
+fn Run.one_each(mut r: Run, move us: Vec<Uniq>, move nest: Vec<Vec<Latest>>, p: Plan, types: Vec<Type>) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let own: Vec<Latest> = []
+    let shelves: Vec<Shelf> = []
+    let shared = false
+    let deals: Vec<Dealer> = []
+    for u in move us {
+        if u.shared { shared = true }
+        if u.deal.on { deals.push(move u.deal) }
+        for s in move u.shelf { shelves.push(move s) }
+        if u.b.g.n > 0 { own.push(move u.b) }
+    }
+    if any_rows(shelves) || any_decks(deals) {
+        let bytes = shelf_bytes(shelves)
+        for d in deals { bytes += d.size }
+        let decks = all_decks(move deals)
+        let away: u64 = 0
+        for s in shelves { away += s.all - s.bytes() }
+        for x in nest { bytes += held_by(x) }
+        for b in own { bytes += b.bytes() }
+        let split = par_map(identity(own.len()), { i => at_work(); own[i].g.scatter() })
+        let work = Late { rows: [RowsWork { nest, own, split, shelves, decks, p: p.clone(), types: types.clone() }] }
+        if p.any_order || r.tight(away) { return r.add_late(move work, SPLIT, bytes, p.pid) }
+        return r.all_parts(types, work, p.pid)?
+    }
+    let (made, at) = r.settle_nest(move nest, move own, shared, p, [], [], 0)?
+    r.in_order(move made, move at, types, p.pid)?
+}

@@ -1,0 +1,271 @@
+namespace monodons
+
+// The hash table of a join: which stored rows have a key.
+
+/// Shares of a large table, by the top of the hash, so that threads can build them side by side.
+const SHARES: u64 = 64
+/// Tables with fewer rows are one share.
+const SHARED_FROM: u64 = 100000
+
+/// Open addressing over the hashes of one share: a slot has the hash's upper half and a number above 0. That is one more
+/// than the row when no key comes twice, or else than the key's place in `start`: its rows are
+/// `order[start[k]..start[k + 1]]`.
+struct Share {
+    slots: Vec<u64>
+    start: Vec<u32> = []
+    order: Vec<u32> = []
+    /// The lower half of the hash of each of those. Rows found by number alone go by the upper half, so when two hashes with the same one
+    /// are next to each other the table counts as having keys twice.
+    hs: Vec<u32> = []
+    distinct: u64 = 0
+    /// How many rows are not there: they have no key, or one that is there and one of each is enough.
+    gone: u64 = 0
+    nulls: bool = false
+    /// Whether rows with the same hash are known to have the same keys, so that one of them speaks for all.
+    alike: bool = false
+}
+/// From how many rows for a key on it is worth finding out whether they are all alike.
+const MANY_ALIKE: u64 = 3
+fn Share.bytes(s: Share) -> u64 { s.slots.len() * 8 + (s.hs.len() + s.start.len() + s.order.len()) * 4 }
+
+/// Where to look for a hash first among `n` slots, by its lower half.
+@inline
+fn slot_of(h: u64, n: u64) -> u64 { ((h & 0xFFFFFFFF) * n) >> 32 }
+/// Slots for so many keys: seven for every four.
+fn slots_for(keys: u64) -> u64 { (keys + keys / 2 + keys / 4 + 8).max_with(1024) }
+
+@inline
+fn share_of(h: u64, shares: u64) -> u64 { ((h >> 32) * shares) >> 32 }
+
+/// How many slots to begin with: room for all, if a look at some rows says that most keys differ.
+fn first_room(hs: [u64]) -> u64 {
+    if hs.len < 1024 { return 1024 }
+    let seen: Vec<u64> = Vec.filled(4096, 0)
+    let new: u64 = 0
+    let step = hs.len / 1024
+    for i in 0..1024 {
+        let h = hs[i * step]
+        let p = h & 4095
+        while seen[p] != 0 && seen[p] != h { p = (p + 1) & 4095 }
+        if seen[p] == 0 {
+            seen[p] = h
+            new += 1
+        }
+    }
+    if new < 512 { 1024 } else { slots_for(hs.len) }
+}
+
+/// Builds the share of the rows `ids`, or of all rows when that is empty; `hs` has their hashes. With `once`, a row whose
+/// key was there before is left out.
+fn Share.build(hs: [u64], ids: [u32], null: [u8], once: bool, keys: Vec<Val>, rows: Chunk) -> Share {
+    let n = hs.len
+    let cap = first_room(hs)
+    let slots: Vec<u64> = Vec.filled(cap, 0)
+    let most = if cap > 1024 { n } else { 0 }
+    let whole: Vec<u64> = Vec.with_capacity(most)
+    let first: Vec<u32> = Vec.with_capacity(most)
+    let count: Vec<u32> = Vec.with_capacity(most)
+    let of: Vec<u32> = Vec.with_capacity(n)
+    let nulls = false
+    let repeats = false
+    let twins = false
+    let gone: u64 = 0
+    for i in 0..n {
+        let row = if ids.len == 0 { i.to_u32() } else { ids[i] }
+        if null.len > 0 && null[row.to_u64()] != 0 {
+            nulls = true
+            gone += 1
+            of.push(SKIP)
+            continue
+        }
+        let h = hs[i]
+        let p = slot_of(h, cap)
+        loop {
+            let s = slots[p]
+            if s == 0 {
+                whole.push(h)
+                first.push(row)
+                count.push(1)
+                slots[p] = (h & 0xFFFFFFFF00000000) | whole.len()
+                of.push(whole.len().to_u32() - 1)
+                break
+            }
+            if (s ^ h) >> 32 == 0 {
+                let k = (s & 0xFFFFFFFF) - 1
+                if whole[k] == h {
+                    let again = once
+                    if once { for v in keys { if !same_val(v.col(rows), first[k].to_u64(), v.col(rows), row.to_u64()) { again = false } } }
+                    if again {
+                        gone += 1
+                        of.push(SKIP)
+                    } else {
+                        count[k] += 1
+                        repeats = true
+                        of.push(k.to_u32())
+                    }
+                    break
+                }
+                twins = true
+            }
+            p += 1
+            if p == cap { p = 0 }
+        }
+        if whole.len() * 7 > cap * 4 {
+            cap = (cap * 4).min_with(slots_for(n))
+            slots = Vec.filled(cap, 0)
+            for k in 0..whole.len() {
+                let q = slot_of(whole[k], cap)
+                while slots[q] != 0 {
+                    if (slots[q] ^ whole[k]) >> 32 == 0 { twins = true }
+                    q += 1
+                    if q == cap { q = 0 }
+                }
+                slots[q] = (whole[k] & 0xFFFFFFFF00000000) | (k + 1)
+            }
+        }
+    }
+    let out = Share { slots: [], distinct: whole.len(), gone, nulls, alike: whole.len() == 0 }
+    if repeats || twins {
+        let sum: u32 = 0
+        let next: Vec<u32> = Vec.with_capacity(count.len())
+        for c in count {
+            out.start.push(sum)
+            next.push(sum)
+            sum += c
+        }
+        out.start.push(sum)
+        out.order = Vec.filled(sum.to_u64(), 0)
+        for i in 0..n { if of[i] != SKIP {
+            let k = of[i].to_u64()
+            out.order[next[k].to_u64()] = if ids.len == 0 { i.to_u32() } else { ids[i] }
+            next[k] += 1
+        } }
+        out.hs = Vec.with_capacity(whole.len())
+        for h in whole { out.hs.push((h & 0xFFFFFFFF).to_u32()) }
+        if sum.to_u64() >= whole.len() * MANY_ALIKE {
+            let head: Vec<u32> = Vec.with_capacity(out.order.len())
+            for k in 0..whole.len() { for _ in out.start[k]..out.start[k + 1] { head.push(first[k]) } }
+            out.alike = true
+            for v in keys { if out.alike { out.alike = pairs_same(v.col(rows), out.order, false, v.col(rows), head) } }
+        }
+    } else {
+        for s in mut slots { if s != 0 { s = (s & 0xFFFFFFFF00000000) | (first[(s & 0xFFFFFFFF) - 1].to_u64() + 1) } }
+    }
+    out.slots = move slots
+    out
+}
+
+/// Adds a column's hashes to those of rows `from..to`.
+fn hash_range(ks: Vec<Val>, c: Chunk, from: u64, to: u64) -> Vec<u64> {
+    let hs: Vec<u64> = Vec.filled(to - from, 0)
+    for v in ks { hash_col(v.col(c).slice(from, to), mut hs) }
+    hs
+}
+/// The shares of a table's rows, on as many threads as there are.
+fn shares_of(ks: Vec<Val>, c: Chunk, once: bool, threads: u64) -> Vec<Share> needs { std.tasks.Tasks } {
+    let null = null_rows(ks, c)
+    if c.n < SHARED_FROM { return [one_share(ks, c, null, once)] }
+    let w = threads.min_with(16)
+    let got = par_map(identity(w), { j =>
+        at_work()
+        let from = c.n * j / w
+        let to = c.n * (j + 1) / w
+        let ids: Vec<Vec<u32>> = []
+        let of: Vec<Vec<u64>> = []
+        for _ in 0..SHARES {
+            ids.push(Vec.with_capacity((to - from) / SHARES * 5 / 4))
+            of.push(Vec.with_capacity((to - from) / SHARES * 5 / 4))
+        }
+        let at = from
+        while at < to {
+            let end = (at + 65536).min_with(to)
+            let hs = hash_range(ks, c, at, end)
+            for i in 0..hs.len() {
+                let s = share_of(hs[i], SHARES)
+                ids[s].push((at + i).to_u32())
+                of[s].push(hs[i])
+            }
+            at = end
+        }
+        (ids, of)
+    })
+    // What each thread has for a share, which goes as soon as the share has taken it over.
+    let parts: Vec<Vec<(Vec<u32>, Vec<u64>)>> = []
+    for _ in 0..SHARES { parts.push([]) }
+    for (ids, of) in move got {
+        let hs = move of
+        let s: u64 = 0
+        for x in move ids {
+            parts[s].push((x, std.mem.take(mut hs[s])))
+            s += 1
+        }
+    }
+    let held: Vec<std.sync.Mutex<Vec<(Vec<u32>, Vec<u64>)>>> = []
+    for x in move parts { held.push(std.sync.Mutex.new(move x)) }
+    let out = unlace(par_map(lanes(threads, SHARES), { ss =>
+        at_work()
+        let out: Vec<Share> = []
+        for s in ss {
+            let hs: Vec<u64> = []
+            let ids: Vec<u32> = []
+            for (i, h) in move std.sync.Mutex.with(held[s], { mut x => std.mem.take(mut x) }) {
+                ids.append_copy(i)
+                hs.append_copy(h)
+            }
+            out.push(Share.build(hs, ids, null, once, ks, c))
+        }
+        out
+    }))
+    for m in move held { let _ = std.sync.Mutex.into_inner(move m) }
+    out
+}
+fn one_share(ks: Vec<Val>, c: Chunk, null: Vec<u8>, once: bool) -> Share { Share.build(hash_range(ks, c, 0, c.n), [], null, once, ks, c) }
+
+/// Whether rows with the same key are known to lie next to each other in lists.
+fn Join.in_runs(j: Join) -> bool {
+    if j.dense.len() > 0 { return j.dense[0].start.len() > 0 }
+    j.shares.len() > 0 && j.shares.find_index({ s => !s.alike }) is .None
+}
+/// Leaves out rows that do not `pass`, but for one of a key that has no others. Returns how many are left.
+fn Join.thin(mut j: Join, pass: [u8]) -> u64 {
+    let n: u64 = 0
+    for d in mut j.dense {
+        if d.order.len() == 0 {
+            let all = d.start[d.start.len() - 1]
+            d.order = Vec.with_capacity(all.to_u64())
+            for k in 0..all { d.order.push(k) }
+        }
+        let start = std.mem.take(mut d.start)
+        let order = std.mem.take(mut d.order)
+        n += thinner(mut start, mut order, pass)
+        d.start = move start
+        d.order = move order
+    }
+    for s in mut j.shares { if s.start.len() > 0 {
+        let start = std.mem.take(mut s.start)
+        let order = std.mem.take(mut s.order)
+        n += thinner(mut start, mut order, pass)
+        s.start = move start
+        s.order = move order
+    } }
+    n
+}
+fn thinner(mut start: Vec<u32>, mut order: Vec<u32>, pass: [u8]) -> u64 {
+    let to: u64 = 0
+    let from = start[0].to_u64()
+    for k in 1..start.len() {
+        let end = start[k].to_u64()
+        let own = to
+        for q in from..end {
+            let x = order[q]
+            order[to] = x
+            to += pass[x.to_u64()].to_u64()
+        }
+        // What was written last is a row that did not pass, if any was there at all.
+        if to == own && end > from { to += 1 }
+        start[k] = to.to_u32()
+        from = end
+    }
+    order.truncate(to)
+    to
+}

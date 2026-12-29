@@ -1,0 +1,74 @@
+namespace monodons
+
+/// What `ALTER TABLE t … a.b.c` does to a field within a column: the names after the column's, and what happens to the last.
+pub enum Touch {
+    Add { name: str, ty: Type, value: str }
+    Drop { name: str }
+    Rename { name: str, to: str }
+}
+
+/// The type a column of type `ty` gets, and what is in it then, written over `v`, which is what was there. `path` leads to
+/// the struct, where `element` stands for what is in a list, and `key` and `value` for the two sides of a map.
+fn touched(col: str, ty: Type, v: str, path: Vec<str>, act: Touch, depth: u64) -> (Type, str) fails { Err } {
+    if ty.k == .List || ty.k == .Map {
+        let k: u64 = if ty.k == .Map && path.len() > 0 && low(path[0]) == "value" { 1 } else { 0 }
+        let want = if ty.k == .List { "element" } else if k == 1 { "value" } else { "key" }
+        if path.len() == 0 || low(path[0]) != want { fail bind_err("Sub-field \"${if path.len() == 0 { touch_name(act) } else { path[0].clone() }}\" does not exist in column \"$col\"") }
+        let x = "__x$depth"
+        let out = ty.clone()
+        if ty.k == .List {
+            let (one, e) = touched(col, ty.kids[0], x, path[1..].to_vec(), act, depth + 1)?
+            out.kids[0] = move one
+            return (out, "list_transform($v, lambda $x: $e)")
+        }
+        let (one, e) = touched(col, ty.kids[k], x, path[1..].to_vec(), act, depth + 1)?
+        out.kids[k] = move one
+        let sides = ["map_keys($v)", "map_values($v)"]
+        let parts: Vec<str> = []
+        for i in 0..2 { parts.push(if i == k { "list_transform(${sides[i]}, lambda $x: $e)" } else { sides[i].clone() }) }
+        return (out, "CASE WHEN $v IS NOT NULL THEN map(${parts[0]}, ${parts[1]}) END")
+    }
+    if ty.k != .Struct || unnamed(ty) { fail bind_err("Column \"$col\" is not a nested type, ${match act { .Add { .. } => "ADD", .Drop { .. } => "DROP", .Rename { .. } => "RENAME" }} COLUMN can only be used on nested types") }
+    let names: Vec<str> = []
+    let kids: Vec<Type> = []
+    let vals: Vec<str> = []
+    let at: Option<u64> = .None
+    let last = touch_name(act)
+    for i in 0..ty.names.len() {
+        names.push(ty.names[i].clone())
+        kids.push(ty.kids[i].clone())
+        vals.push("struct_extract($v, ${show_text(ty.names[i])})")
+        if if path.len() > 0 { eq_ci(ty.names[i], path[0]) } else { eq_ci(ty.names[i], last) } { at = .Some(i) }
+    }
+    if path.len() > 0 {
+        let .Some(i) = at else { fail bind_err("Sub-field \"${path[0]}\" does not exist in column \"$col\"") }
+        let (one, e) = touched(col, kids[i], vals[i], path[1..].to_vec(), act, depth)?
+        kids[i] = move one
+        vals[i] = move e
+    } else {
+        match act {
+            .Add { name, ty: new, value } => {
+                if at is .Some(_) { fail Err { kind: "Catalog", msg: "Duplicate field \"$name\" - field already exists in struct \"$col\"" } }
+                names.push(name.clone())
+                kids.push(new.clone())
+                vals.push(value.clone())
+            }
+            .Drop { name } => {
+                let .Some(i) = at else { fail Err { kind: "Catalog", msg: "Cannot drop field \"$name\" - it does not exist" } }
+                if names.len() == 1 { fail Err { kind: "Catalog", msg: "Cannot drop field $name from column $col - it is the last field of the struct" } }
+                let _ = (try names.remove(i)).ok()
+                let _ = (try kids.remove(i)).ok()
+                let _ = (try vals.remove(i)).ok()
+            }
+            .Rename { name, to } => {
+                let .Some(i) = at else { fail Err { kind: "Catalog", msg: "Cannot rename field \"$name\" - it does not exist" } }
+                if names.find_index({ n => eq_ci(n, to) }) is .Some(_) { fail Err { kind: "Catalog", msg: "Cannot rename field \"$name\" from column \"$col\" to $to - a field with this name already exists" } }
+                names[i] = to.clone()
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    for i in 0..names.len() { parts.push("${quote(names[i])} := ${vals[i]}") }
+    (Type { k: .Struct, kids, names }, "CASE WHEN $v IS NOT NULL THEN struct_pack(${std.text.join(parts, ", ")}) END")
+}
+fn touch_name(act: Touch) -> str { match act { .Add { name, .. } => name.clone(), .Drop { name } => name.clone(), .Rename { name, .. } => name.clone() } }

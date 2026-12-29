@@ -1,0 +1,225 @@
+namespace monodons
+
+// COLLATE: what differences between texts do not count. It goes with the type, in its `names`, so that it holds for whatever is
+// made of such a text, as in DuckDB. Comparisons, groups and orders look at the text without those differences; keys do not.
+
+pub fn t_coll(how: str) -> Type { Type { k: .Str, names: [how.clone()] } }
+/// What a text of this type is compared by, or nothing.
+pub fn Type.coll(t: Type) -> str { if t.k == .Str && t.names.len() > 0 { t.names[0].clone() } else { "" } }
+/// Whether there is a COLLATE anywhere in a type.
+pub fn Type.picky(t: Type) -> bool { if t.k == .Str { t.names.len() > 0 } else { t.kids.len() > 0 && t.kids.find_index({ x => x.picky() }) is .Some(_) } }
+/// Whether it is a date, a number or the like.
+fn Type.no_text(t: Type) -> bool { t.k != .Str && t.k != .Enum && t.k != .Null && !t.k.nested() }
+/// The first of two such types with the COLLATE of the other, if that has one. Within rows most that stands beside a text is compared as text.
+fn coll_of_both(a: Type, b: Type) -> Type {
+    if a.k == .Null { return b.clone() }
+    if a.no_text() && b.coll() != "" || b.no_text() && a.coll() != "" {
+        let Some(t) = together(a, b, true) else { return a.clone() }
+        return if t.k != .Str { t.clone() } else if a.no_text() { b.clone() } else { a.clone() }
+    }
+    if !a.k.nested() && b.coll() != "" { return b.clone() }
+    let r = a.clone()
+    if a.kids.len() == b.kids.len() { for i in 0..a.kids.len() { r.kids[i] = coll_of_both(a.kids[i], b.kids[i]) } }
+    r
+}
+/// A type as a table or a file has to know it.
+fn Type.whole(t: Type) -> str { if t.coll() != "" { "${readable(t)} COLLATE ${t.coll()}" } else { readable(t) } }
+
+/// `x`, a value of this type that comes back from Arrow, with its COLLATE again, in SQL. Not within maps and arrays.
+pub fn Type.again(t: Type, x: str) -> str {
+    if !t.picky() { return x.clone() }
+    match t.k {
+        .Str => "($x COLLATE ${t.coll()})",
+        .List => if t.fix == 0 { "list_transform($x, lambda x: ${t.kids[0].again("x")})" } else { x.clone() },
+        .Struct => {
+            let bare = unnamed(t)
+            let parts: Vec<str> = []
+            for i in 0..t.kids.len() {
+                let kid = t.kids[i].again("struct_extract_at($x, ${i + 1})")
+                parts.push(if bare { kid } else { "${quote_ident(t.names[i])} := $kid" })
+            }
+            "CASE WHEN $x IS NOT NULL THEN ${if bare { "row" } else { "struct_pack" }}(${std.text.join(parts, ", ")}) END"
+        }
+        _ => x.clone(),
+    }
+}
+/// What to select from columns c0, c1 … that came back from Arrow, so that they are those of a result with COLLATE.
+pub fn all_again(names: Vec<str>, types: Vec<Type>) -> str {
+    let r: Vec<str> = []
+    for i in 0..names.len() { r.push("${types[i].again("c$i")} AS ${quote(names[i])}") }
+    std.text.join(r, ", ")
+}
+
+/// The names behind COLLATE.
+fn parse_collation(mut s: Parser) -> str fails { Err } {
+    let all: Vec<str> = []
+    loop {
+        all.push(s.label()?)
+        if !s.op(".") { break }
+    }
+    if all.len() == 1 && eq_ci(all[0], "binary") { fail parse_err("syntax error at or near \"${all[0]}\"") }
+    for x in all { if !is_collation(low(x)) { fail Err { kind: "Catalog", msg: "Collation with name $x does not exist!" } } }
+    std.text.join(all, ".")
+}
+/// A type behind which COLLATE stands.
+fn with_collation(mut s: Parser, ty: Type) -> Type fails { Err } {
+    if ty.k == .Str && ty.names.len() > 0 { fail parse_err("multiple COLLATE clauses not allowed") }
+    if ty.k != .Str { fail parse_err("Only VARCHAR columns can have collations!") }
+    t_coll(parse_collation(mut s)?)
+}
+/// `x COLLATE …`
+fn collated(move e: Expr, how: str) -> Expr fails { Err } {
+    if e.ty.k != .Str { fail bind_err("collations are only supported for type varchar") }
+    if eq_ci(how, "binary") { return typed(move e, t_str()) }
+    call("collate", [move e], t_coll(how))
+}
+
+/// What is left of a value without the differences that do not count.
+fn Expr.essence(e: Expr) -> Expr fails { Err } { essence_as(e, e.ty)? }
+/// The same where that is said by the type `ty` of what it is compared with.
+fn essence_as(e: Expr, ty: Type) -> Expr fails { Err } {
+    if !ty.picky() || e.ty.k == .Null { return if e.ty.k == .Str { typed(e.clone(), t_str()) } else { e.clone() } }
+    if ty.k == .Str {
+        let r = if e.k == .Func && e.name == "collate" { e.kids[0].clone() } else { e.clone() }
+        r = if r.ty.k == .Str { typed(move r, t_str()) } else { cast_to(move r, t_str())? }
+        let last = false
+        for x in low(ty.coll()).split(".") { match x {
+            "nocase" => { r = bind_fn("lower", [move r])? }
+            "noaccent" => { r = bind_fn("strip_accents", [move r])? }
+            "nfc" => { last = true }
+            _ => {}
+        } }
+        return if last { bind_fn("nfc_normalize", [move r])? } else { r }
+    }
+    if ty.k != .Struct || !unnamed(ty) || e.ty.k != .Struct || e.ty.kids.len() != ty.kids.len() { fail unsupported("COLLATE within lists, maps and structs with names") }
+    let parts: Vec<Expr> = []
+    for i in 0..ty.kids.len() { parts.push(essence_as(if e.is_row() { Expr.unnamed(e.kids[i]) } else { bind_fn("struct_extract", [e.clone(), e_int(i.to_i64() + 1)])? }, ty.kids[i])?) }
+    let r = bind_fn("row", move parts)?
+    if e.is_row() { return r }
+    bind_fn("if", [bind_fn("isnull", [e.clone()])?, typed_null(r.ty), r.clone()])?
+}
+
+/// Whether a function compares texts, so that COLLATE has a say in it.
+fn looks_close(name: str) -> bool {
+    match name {
+        "=" | "<>" | "<" | "<=" | ">" | ">=" | "is_same" | "is_distinct" | "in" | "between" | "hash" => true,
+        _ => looks_within(name),
+    }
+}
+/// Whether a function looks for values among those of a list.
+fn by_members(name: str) -> bool { match name { "list_any" | "list_contains" | "list_position" | "list_has_any" | "list_has_all" => true, _ => false } }
+/// `contains` of a list is that.
+fn name_among(name: str, kids: Vec<Expr>) -> str { if name == "contains" && kids.len() > 0 && kids[0].ty.k.nested() { "list_contains" } else { name.clone() } }
+/// `e`, a call of such a function with values of the types `kids`, that looks at the texts without the differences that do not count.
+fn essence_of_call(e: Expr, kids: Vec<Expr>) -> Option<Expr> fails { Err } {
+    if !by_members(name_among(canon(low(e.name)), kids)) || kids.len() != e.kids.len() { return .None }
+    let all: Type = t_null()
+    for k in kids {
+        let own = if k.ty.k == .List { k.ty.kids[0].clone() } else { k.ty.clone() }
+        if own.k != .Str && own.k != .Null { return .None }
+        if own.coll() != "" && all.coll() != "" && own.coll() != all.coll() { fail bind_err("Cannot combine types with different collation!") }
+        all = coll_of_both(all, own)
+    }
+    let r = e.clone()
+    for i in 0..kids.len() {
+        r.kids[i] = if kids[i].ty.k == .List {
+            let v = e_of(.Col)
+            v.path = ["x"]
+            e_2("list_transform", r.kids[i].clone(), lambda(["x"], essence_written(v, all.coll())))
+        } else { essence_written(r.kids[i], all.coll()) }
+    }
+    .Some(r)
+}
+/// The essence of a text in words.
+fn essence_written(e: Expr, how: str) -> Expr {
+    let r = as_it_is(e)
+    for x in low(how).split(".") { match x {
+        "nocase" => { r = e_1("lower", move r) }
+        "noaccent" => { r = e_1("strip_accents", move r) }
+        "nfc" => { r = e_1("nfc_normalize", move r) }
+        _ => {}
+    } }
+    as_it_is(r)
+}
+fn as_it_is(e: Expr) -> Expr {
+    let c = e_1("collate", e.clone())
+    c.path = ["binary"]
+    c
+}
+fn looks_within(name: str) -> bool {
+    match name {
+        "~~" | "!~~" | "~~*" | "!~~*" | "like_escape" | "not_like_escape" | "ilike_escape" | "not_ilike_escape" | "glob" | "contains" | "starts_with" | "position" => true,
+        _ => false,
+    }
+}
+/// Whether a function does nothing with the texts within a list or a struct but hand them on.
+fn hands_on(name: str) -> bool {
+    match name {
+        "list_value" | "row" | "struct_pack" | "struct_extract" | "list_extract" | "array_extract" | "list_concat" | "||" | "len" | "length" | "array_length" | "unnest" | "typeof" | "isnull" | "isnotnull" | "coalesce" | "if"
+            | "ifnull" | "list_slice" | "array_slice" | "flatten" | "to_json" | "map_keys" | "map_values" | "cardinality" | "list_append" | "list_prepend" | "array_to_string" | "struct_insert" => true,
+        _ => false,
+    }
+}
+/// A function of values with COLLATE.
+fn bind_picky(name0: str, move kids: Vec<Expr>) -> Expr fails { Err } {
+    let name = name_among(canon(name0), kids)
+    let how = ""
+    let two = false
+    let none = bind_err("Cannot combine types with different collation!")
+    for k in kids {
+        let x = k.ty.coll()
+        two = two || x != "" && how != "" && x != how
+        if x != "" { how = x }
+    }
+    let deep = kids.find_index({ k => k.ty.k != .Str && k.ty.picky() }) is .Some(_)
+    if name == "nullif" && kids.len() == 2 { return bind_fn("if", [bind_fn("=", [kids[0].clone(), kids[1].clone()])?, typed_null(kids[0].ty), kids[0].clone()])? }
+    if by_members(name) { fail unsupported("$name of texts with COLLATE") }
+    if looks_close(name) && low(name0) != "prefix" {
+        if !deep && kids.find_index({ k => k.ty.k.nested() }) is .Some(_) { fail unsupported("$name of lists and texts with COLLATE") }
+        // Beside a date or a number a text is compared as that, and COLLATE has no say.
+        let all = kids[0].ty.clone()
+        for k in kids {
+            if all.coll() != "" && k.ty.coll() != "" && all.coll() != k.ty.coll() { fail none }
+            if !all.no_text() { all = if k.ty.no_text() { k.ty.clone() } else { coll_of_both(all, k.ty) } }
+        }
+        // Where it is about a part of a text, that text is read as it was written.
+        if all.coll() != "" && looks_within(name) {
+            let some: Vec<str> = []
+            for x in how.split(".") { if !eq_ci(x, "nfc") { some.push(x.clone()) } }
+            all = t_coll(if some.len() == 0 { "c" } else { std.text.join(some, ".") })
+        }
+        // Rows that cannot be compared as they are cannot be with COLLATE either.
+        if deep { bind_own_fn(name0, kids.clone())? }
+        for k in mut kids { k = essence_as(k, all)? }
+        return bind_own_fn(name0, move kids)?
+    }
+    if deep && !hands_on(name) { fail unsupported("COLLATE within the lists, maps and structs that $name gets") }
+    let r = bind_own_fn(name0, move kids)?
+    if how == "" || r.ty.k != .Str { return r }
+    match name {
+        "coalesce" | "if" | "ifnull" => return r,
+        "typeof" | "split_part" | "regexp_split_to_table" | "cast_to_type" => return typed(move r, t_str()),
+        _ => { if two { fail none } }
+    }
+    typed(move r, t_coll(how))
+}
+/// An aggregate of values with COLLATE, or nothing when that changes nothing about it.
+fn bind_picky_agg(name: str, kids: Vec<Expr>) -> Option<Expr> fails { Err } {
+    let more = match name { "max" | "min" => kids.len() > 1, "arg_max" | "arg_min" | "max_by" | "min_by" | "argmax" | "argmin" | "arg_max_null" | "arg_min_null" => kids.len() > 2, _ => false }
+    if more { fail unsupported("$name with a number of rows and COLLATE") }
+    match name {
+        "max" | "min" => { if kids.len() == 1 { return .Some(bind_agg("arg_$name", [kids[0].clone(), kids[0].essence()?])?) } }
+        "arg_max" | "arg_min" | "max_by" | "min_by" | "argmax" | "argmin" | "arg_max_null" | "arg_min_null" => { if kids.len() == 2 && kids[1].ty.picky() { return .Some(bind_agg(name, [kids[0].clone(), kids[1].essence()?])?) } }
+        "list" | "array_agg" | "first" | "last" | "any_value" | "arbitrary" | "count" | "count_star" | "grouping" | "grouping_id" => {}
+        _ => { if kids.find_index({ k => k.ty.k != .Str && k.ty.picky() }) is .Some(_) { fail unsupported("COLLATE within the lists, maps and structs that $name gets") } }
+    }
+    .None
+}
+/// What stands for a key with COLLATE elsewhere in the query: the text of the first row of its group.
+fn first_of_group(key: Expr) -> Expr fails { Err } {
+    let e = e_of(.Case)
+    e.kids.push(bind_fn("=", [bind_agg("grouping", [key.clone()])?, e_int(0)])?)
+    e.kids.push(bind_agg("first", [key.clone()])?)
+    e.kids.push(typed_null(key.ty))
+    typed(move e, key.ty)
+}

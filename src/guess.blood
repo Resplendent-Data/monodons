@@ -1,0 +1,712 @@
+namespace monodons
+
+// Guesses at how many rows a plan gives and how many different values a column has, from what files say about their columns.
+
+/// What is known of a file's column over the row groups that count: how many different values, and the range of numbers.
+struct Spread { ndv: f64, sure: bool = false, lo: f64 = 0.0, hi: f64 = 0.0, ranged: bool = false, nulls: f64 = 0.0 }
+
+/// How many row groups to look at. A file with more is told by some of them, spread evenly.
+const LOOK: u64 = 48
+
+fn number_of(c: Col) -> Option<f64> {
+    if c.n == 0 || !c.is_ok(0) { return .None }
+    match c.ty.phys() {
+        .I => .Some(if c.ty.k == .Int && c.ty.s == 0 { c.i[0].to_u64().to_f64() } else { c.i[0].to_f64() }),
+        .F => .Some(c.f[0]),
+        .H => .Some(c.big(0).to_f()),
+        _ => .None,
+    }
+}
+
+fn FileMeta.spread_of(fm: FileMeta, at: u64, gs: [u64]) -> Spread {
+    let all = fm.rows.to_f64().max(1.0)
+    let s = Spread { ndv: all }
+    if gs.len == 0 || fm.is_made(at) {
+        if !fm.is_place(at) { s.ndv = 1.0 }
+        return s
+    }
+    let ty = fm.fields[at].ty
+    let leaf: i64 = if fm.inside { -1 } else { fm.meta.nodes[at].leaf }
+    let ranged = true
+    let seen: f64 = 0.0
+    let nulls: f64 = 0.0
+    let most: f64 = -1.0
+    let sum: f64 = 0.0
+    let widths: f64 = 0.0
+    let n: f64 = 0.0
+    let step = (gs.len + LOOK - 1) / LOOK
+    let k: u64 = 0
+    while k < gs.len {
+        let g = gs[k]
+        k += step
+        n += 1.0
+        seen += fm.group_rows(g).to_f64()
+        let (none, least, top) = fm.range(g, at)
+        if none is .Some(x) { nulls += x.to_f64() }
+        let a: Option<f64> = if least is .Some(c) { number_of(c) } else { .None }
+        let b: Option<f64> = if top is .Some(c) { number_of(c) } else { .None }
+        if a is .Some(x) && b is .Some(y) {
+            if widths == 0.0 && n == 1.0 || x < s.lo { s.lo = x }
+            if widths == 0.0 && n == 1.0 || y > s.hi { s.hi = y }
+            widths += y - x + 1.0
+        } else { ranged = false }
+        if leaf >= 0 {
+            let p = fm.meta.groups[g].parts[leaf.to_u64()]
+            if p.distinct >= 0 {
+                most = most.max(p.distinct.to_f64())
+                sum += p.distinct.to_f64()
+            }
+        }
+    }
+    s.ranged = ranged
+    s.nulls = nulls / seen.max(1.0)
+    if most > 0.0 {
+        // Groups that cover different stretches of numbers have values of their own.
+        let times: f64 = if ranged && ty.phys() == .I { ((s.hi - s.lo + 1.0) / (widths / n).max(1.0)).max(1.0) } else { 1.0 }
+        s.ndv = (most * times).min(sum * step.to_f64())
+        s.sure = true
+    }
+    if ranged && ty.phys() == .I {
+        if s.hi - s.lo + 1.0 < all * 2.0 { s.sure = true }
+        s.ndv = s.ndv.min(s.hi - s.lo + 1.0)
+    }
+    if ty.phys() == .B {
+        s.ndv = 2.0
+        s.sure = true
+    }
+    s.ndv = s.ndv.min(all).max(1.0)
+    s
+}
+
+fn Program.meta_of(g: Program, p: Plan) -> Option<u64> {
+    for i in 0..g.paths.len() { if g.paths[i] == p.path { return .Some(i) } }
+    .None
+}
+/// Row groups whose statistics do not rule a scan's filters out.
+fn live_groups(fm: FileMeta, p: Plan) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..fm.groups() { if p.exprs.len() == 0 || fm.says_all(k, p.cols, p.exprs) != .Never { out.push(k) } }
+    out
+}
+
+/// The rows a scan reads after its filters.
+fn est_scan(g: Program, p: Plan) -> f64 {
+    if p.exprs.len() == 0 { return p.limit.to_f64().max(1.0) }
+    let .Some(i) = g.meta_of(p) else {
+        let n = p.limit.to_f64()
+        for f in p.exprs { n = n * plain_share(f) }
+        return n.max(1.0)
+    }
+    let fm = g.metas[i]
+    if p.share >= 0.0 {
+        return (fm.rows.to_f64() * p.share * pass_rest(p.exprs, g.spreads(i, p, p.exprs, identity(fm.groups())), true)).max(1.0)
+    }
+    let gs = live_groups(fm, p)
+    if gs.len() == 0 { return 0.0 }
+    let n: f64 = 0.0
+    for k in gs { n += fm.group_rows(k).to_f64() }
+    (n * pass_all(p.exprs, g.spreads(i, p, p.exprs, gs))).max(1.0)
+}
+
+/// The share of rows that pass all of these.
+fn pass_all(es: Vec<Expr>, have: Vec<Option<Spread>>) -> f64 { pass_rest(es, have, false) }
+/// The same, with `rest` only for those that no look at some rows can tell of.
+fn pass_rest(es: Vec<Expr>, have: Vec<Option<Spread>>, rest: bool) -> f64 {
+    let n: f64 = 1.0
+    // Bounds on one column cut from both ends, so what they drop adds up.
+    let lost: Vec<f64> = Vec.filled(have.len(), 0.0)
+    // Of `x = 1 AND x IN (1, 2)`, as a query over a filtered view has it, only the strictest counts: the others keep what it keeps.
+    let only: Vec<f64> = Vec.filled(have.len(), 1.0)
+    for e in es {
+        if rest && told(e) { continue }
+        if picks(e) is .Some(k) { if k < only.len() {
+            only[k] = only[k].min(pass_share(e, have))
+            continue
+        } }
+        if e.k == .Func && e.name == "and" {
+            n = n * pass_all(e.kids, have)
+            continue
+        }
+        if cut_off(e, have) is .Some((r, x)) { lost[r] = lost[r] + x } else { n = n * pass_share(e, have) }
+    }
+    for k in 0..lost.len() { n = n * (if only[k] < 1.0 { only[k] } else if lost[k] > 0.0 { (1.0 - lost[k]).max(0.002) } else { 1.0 }) }
+    n
+}
+/// The column of which a condition keeps some values that it names.
+fn picks(e: Expr) -> Option<u64> {
+    if e.k != .Func || (e.name != "=" && e.name != "in") || e.kids.len() < 2 || e.kids[0].k != .Ref || e.kids[1..e.kids.len()].find_index({ k => k.k != .Const }) is .Some(_) { return .None }
+    .Some(e.kids[0].idx)
+}
+/// The column a comparison with a constant bounds, and the share of its range that falls outside.
+fn cut_off(e: Expr, have: Vec<Option<Spread>>) -> Option<(u64, f64)> {
+    if !(e.k == .Func && (e.name == "<" || e.name == "<=" || e.name == ">" || e.name == ">=")) || e.kids[0].k != .Ref || e.kids[1].k != .Const { return .None }
+    let r = e.kids[0].idx
+    if r >= have.len() { return .None }
+    let .Some(s) = have[r] else { return .None }
+    let .Some(x) = number_of(e.kids[1].lit[0]) else { return .None }
+    if !s.ranged || s.hi <= s.lo { return .None }
+    let below = ((x - s.lo) / (s.hi - s.lo)).max(0.0).min(1.0)
+    .Some((r, if e.name.starts_with("<") { 1.0 - below } else { below }))
+}
+fn pass_share(e: Expr, have: Vec<Option<Spread>>) -> f64 {
+    if e.k != .Func { return 0.4 }
+    let s: Option<Spread> = if e.kids.len() > 0 && e.kids[0].k == .Ref && e.kids[0].idx < have.len() { have[e.kids[0].idx].clone() } else { .None }
+    match e.name {
+        "=" => if s is .Some(x) && e.kids[1].k == .Const { (1.0 - x.nulls) / x.ndv } else { 0.05 },
+        "<>" => if s is .Some(x) && e.kids[1].k == .Const { (1.0 - x.nulls) * (1.0 - 1.0 / x.ndv).max(0.1) } else { 0.8 },
+        "in" => if s is .Some(x) { ((e.kids.len() - 1).to_f64() / x.ndv).min(1.0) } else { 0.15 },
+        // Keys of another input may all be found here, or none of them: that these rows were cut down always shows.
+        "in_set" => if s is .Some(x) { (e.kids[1].lit[0].n.to_f64() / x.ndv).min(0.9) } else { 0.15 },
+        "isnotnull" => if s is .Some(x) { (1.0 - x.nulls).max(0.01) } else { 0.9 },
+        "isnull" => if s is .Some(x) { x.nulls.max(0.01) } else { 0.1 },
+        "and" => pass_all(e.kids, have),
+        "or" => {
+            let none: f64 = 1.0
+            for k in e.kids { none = none * (1.0 - (if cut_off(k, have) is .Some((_, x)) { 1.0 - x } else { pass_share(k, have) })) }
+            1.0 - none
+        }
+        "not" => (1.0 - pass_share(e.kids[0], have)).max(0.05),
+        "!~~" | "!~~*" => 0.9,
+        "~~" | "~~*" | "contains" | "starts_with" | "ends_with" | "regexp_matches" => 0.1,
+        _ => 0.4,
+    }
+}
+/// The same where nothing is known of the columns.
+fn plain_share(e: Expr) -> f64 { pass_share(e, []) }
+
+/// `pass_share`, where what only tidies a column up counts as the column.
+fn pass_seen(e: Expr, have: Vec<Option<Spread>>) -> f64 {
+    if e.k != .Func || e.kids.len() == 0 { return 0.5 }
+    let a = e.kids[0]
+    // Where a text can be empty, many are.
+    if (e.name == "=" || e.name == "<>") && a.ty.k == .Str && e.kids[1].k == .Const && e.kids[1].lit[0].is_ok(0) && e.kids[1].lit[0].text(0).len() == 0 { return 0.5 }
+    let tidy = a.k == .Cast || a.k == .TryCast || a.k == .Func && (a.name == "coalesce" || a.name == "nullif" || a.name == "trim" || a.name == "lower" || a.name == "upper")
+    if !tidy { return pass_share(e, have) }
+    if a.ty.k == .Bool { return 0.5 }
+    let rs = facts(a).refs
+    if rs.len() != 1 || !(e.name == "=" || e.name == "in" || e.name == "<>") { return pass_share(e, have) }
+    let x = e.clone()
+    x.kids[0] = e_ref(rs[0], a.ty.clone())
+    pass_share(x, have)
+}
+/// Puts the conditions of every scan in the order that takes the least work: what each costs for a row over the share of rows it drops, as far as
+/// its file tells. Bounds of one column count together. What can fail stays last.
+fn order_tests(g: Program, mut p: Plan) {
+    for k in mut p.kids { order_tests(g, mut k) }
+    if p.k != .Scan || p.exprs.len() < 2 || filter_rank(p.exprs[1]) >= 1000 { return }
+    let .Some(m) = g.meta_of(p) else { return }
+    let gs = live_groups(g.metas[m], p)
+    if gs.len() == 0 { return }
+    let have = g.spreads(m, p, p.exprs, gs)
+    // Numbers of dictionary entries take as many bits as the dictionary needs, so how long a column is tells how many values it can have.
+    // Of texts with a dictionary only its entries are tested, not every row.
+    let words: Vec<bool> = Vec.filled(have.len(), false)
+    // What it takes to read each column for a row: the more bytes, the more.
+    let reads: Vec<f64> = Vec.filled(have.len(), 3.0)
+    for r in 0..have.len() { if have[r] is .Some(s) {
+        let fm = g.metas[m]
+        let most: f64 = 20.0
+        if !fm.inside {
+            let bytes: u64 = 0
+            let rows: u64 = 0
+            for k in gs.len().saturating_sub(4)..gs.len() {
+                bytes += fm.plain(gs[k], p.cols[r])
+                rows += fm.group_rows(gs[k])
+            }
+            let bits = bytes * 8 / rows.max_with(1)
+            most = if bits < 20 { (1u64 << bits).to_f64().max(2.0) } else { s.ndv }
+            words[r] = bits < 20 && fm.fields[p.cols[r]].ty.phys() == .S
+            reads[r] = 2.0 + bits.to_f64() * 0.05
+        } else if fm.fields[p.cols[r]].ty.phys() == .S { reads[r] = 6.0 }
+        if !s.sure {
+            let t = s.clone()
+            t.ndv = t.ndv.min(most)
+            have[r] = .Some(move t)
+        }
+    } }
+    let lost: Vec<f64> = Vec.filled(have.len(), 0.0)
+    for e in p.exprs { if cut_off(e, have) is .Some((r, x)) { lost[r] = lost[r] + x } }
+    let all: Vec<(f64, u64)> = []
+    for i in 0..p.exprs.len() {
+        let e = p.exprs[i]
+        if filter_rank(e) >= 1000 {
+            all.push((1.0e18, i))
+            continue
+        }
+        let rs = facts(e).refs
+        let cost: f64 = if rs.len() == 1 && words[rs[0]] { 1.0 } else { toil(e).to_f64() }
+        // A number is compared with each one of a short list.
+        if e.name == "in" && !(rs.len() == 1 && words[rs[0]]) { cost += (e.kids.len().to_f64() * 0.5).min(8.0) }
+        for r in rs { cost += reads[r] }
+        // Of two bounds the one that drops more goes first, which is what the last bit is for.
+        let own: f64 = 0.0
+        let drops: f64 = 1.0 - pass_seen(e, have)
+        if cut_off(e, have) is .Some((r, x)) {
+            own = x
+            drops = lost[r].min(0.998)
+        }
+        all.push((cost / drops.max(0.001) - own * 0.001, i))
+    }
+    std.slice.sort_by(mut all, { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { cmp_i(a.1.to_i64(), b.1.to_i64()) } })
+    let es: Vec<Expr> = []
+    for (_, i) in all { es.push(p.exprs[i].clone()) }
+    p.exprs = move es
+}
+
+/// How many different values something has, and whether that comes from what a file says rather than from its number of rows.
+@derive(Copy)
+struct Many { n: f64, sure: bool }
+fn ndv(g: Program, p: Plan, e: Expr) -> f64 { many_of(g, p, e, ASK).n }
+/// In place of a plan's rows where nobody counted them yet. Whoever did says so: asking again at each of many nested joins would
+/// double the work each time.
+const ASK: f64 = -1.0
+/// How many different values an expression over a plan's output can have, filters aside. `rows` are the plan's.
+fn many_of(g: Program, p: Plan, e: Expr, rows: f64) -> Many {
+    if e.k == .Const { return Many { n: 1.0, sure: true } }
+    if e.k == .Cast || e.k == .TryCast { return many_of(g, p, e.kids[0], rows) }
+    if e.k != .Ref {
+        // No more than the columns it reads allow together.
+        let refs = facts(e).refs
+        return Many { n: if refs.len() == 0 { 1.0 } else { many_together(g, p, refs, rows).min(whole_of(g, p, rows)) }, sure: false }
+    }
+    let i = e.idx
+    if i >= p.width() { return Many { n: 1.0e18, sure: false } }
+    match p.k {
+        .Scan => if g.meta_of(p) is .Some(m) {
+            let fm = g.metas[m]
+            let s = g.spread(m, p.cols[i], identity(fm.groups()))
+            Many { n: s.ndv, sure: s.sure }
+        } else { Many { n: p.limit.to_f64().max(1.0), sure: false } },
+        .Project => many_of(g, p.kids[0], p.exprs[i], rows),
+        .Sort => many_of(g, p.kids[0], e, rows),
+        .Filter => many_of(g, p.kids[0], e, if rows > 1.0 { rows / 0.3 } else { ASK }),
+        .Limit | .Distinct => many_of(g, p.kids[0], e, ASK),
+        .Window | .Unnest | .Apply => if i < p.kids[0].width() { many_of(g, p.kids[0], e, if p.k == .Window { rows } else { ASK }) } else { Many { n: whole_size(g, p), sure: false } },
+        .Agg => if i < p.exprs.len() { many_of(g, p.kids[0], p.exprs[i], ASK) } else { Many { n: whole_size(g, p), sure: false } },
+        .Join => {
+            let lw = p.kids[0].width()
+            if i < lw { many_of(g, p.kids[0], e, ASK) } else if i < lw + p.kids[1].width() { many_of(g, p.kids[1], e_ref(i - lw, e.ty), ASK) } else { Many { n: 2.0, sure: true } }
+        }
+        .Star => {
+            for k in 0..p.kids.len() {
+                let at = if k == 0 { p.id } else { p.steps[k - 1].at }
+                if i >= at && i < at + p.kids[k].width() { return many_of(g, p.kids[k], e_ref(i - at, e.ty), ASK) }
+            }
+            Many { n: 2.0, sure: true }
+        }
+        .SetOp => {
+            let a = many_of(g, p.kids[0], e, ASK)
+            let b = many_of(g, p.kids[1], e, ASK)
+            Many { n: a.n.max(b.n), sure: a.sure && b.sure }
+        }
+        .CteScan => if p.id < g.shared.len() && g.shared[p.id].k != .Single && g.shared[p.id].k != .RecCte { many_of(g, g.shared[p.id], e, ASK) } else { Many { n: est(g, p).max(1.0), sure: false } },
+        _ => Many { n: est(g, p).max(1.0), sure: false },
+    }
+}
+/// How many different values some columns have together at most: as many as those they are made of below, each of which counts once however
+/// many of them read it.
+fn many_together(g: Program, p: Plan, refs: Vec<u64>, rows: f64) -> f64 {
+    match p.k {
+        .Project => {
+            let below: Vec<u64> = []
+            for r in refs { if r < p.exprs.len() { for x in facts(p.exprs[r]).refs { if !below.contains(x) { below.push(x) } } } }
+            return many_together(g, p.kids[0], below, rows)
+        }
+        .Sort => return many_together(g, p.kids[0], refs, rows),
+        .Filter => return many_together(g, p.kids[0], refs, if rows > 1.0 { rows / 0.3 } else { ASK }),
+        .Limit | .Distinct => return many_together(g, p.kids[0], refs, ASK),
+        _ => {}
+    }
+    let n: f64 = 1.0
+    for r in refs { if r < p.width() { n = n * many_of(g, p, e_ref(r, p.fields[r].ty), rows).n } }
+    n
+}
+/// The rows a plan would give without its filters, as far down as that is simple.
+fn whole_size(g: Program, p: Plan) -> f64 {
+    match p.k {
+        .Scan => p.limit.to_f64().max(1.0),
+        .Filter | .Project | .Sort | .Window => whole_size(g, p.kids[0]),
+        .Agg => if p.exprs.len() == 0 { 1.0 } else { groups_of(g, p.kids[0], p.exprs, whole_size(g, p.kids[0])) },
+        _ => est(g, p).max(1.0),
+    }
+}
+/// The same where `rows` are what `est` said of it. Where nobody asked, a join counts as its larger side.
+fn whole_of(g: Program, p: Plan, rows: f64) -> f64 {
+    match p.k {
+        .Project | .Sort | .Window => whole_of(g, p.kids[0], rows),
+        .Filter => whole_of(g, p.kids[0], ASK),
+        .Scan => whole_size(g, p),
+        .Agg => if p.exprs.len() == 0 { 1.0 } else if rows < 0.0 { whole_of(g, p.kids[0], ASK) } else { whole_size(g, p) },
+        .Join | .Star if rows < 0.0 => {
+            let most: f64 = 1.0
+            for k in p.kids { most = most.max(whole_of(g, k, ASK)) }
+            most
+        }
+        _ => if rows >= 0.0 { rows.max(1.0) } else { whole_size(g, p) },
+    }
+}
+/// How many different keys `n` rows of a plan have.
+fn groups_of(g: Program, p: Plan, keys: Vec<Expr>, n: f64) -> f64 {
+    let d: f64 = 1.0
+    for e in keys { d = d * many_of(g, p, e, n).n.max(1.0) }
+    drawn(d, n)
+}
+/// How many different ones there are among `n` drawn from `d`.
+fn drawn(d: f64, n: f64) -> f64 { if n > d * 20.0 { d } else if n * 20.0 < d { n } else { (d * (1.0 - (-(n / d)).exp())).max(1.0) } }
+
+/// How much of an input its own filters keep.
+fn kept(g: Program, p: Plan) -> f64 {
+    match p.k {
+        .Scan => if p.exprs.len() == 0 { 1.0 } else { (est_scan(g, p) / p.limit.to_f64().max(1.0)).min(1.0) },
+        .Filter => 0.3 * kept(g, p.kids[0]),
+        .Project | .Agg | .Distinct | .Sort | .Window => kept(g, p.kids[0]),
+        // What is left of the stream, and of the inputs that have to have a match.
+        .Star => {
+            let n = kept(g, p.kids[0]) * (if p.exprs.len() > 0 { 0.3 } else { 1.0 })
+            for i in 0..p.steps.len() { if must_match(p.steps[i]) { n = n * kept(g, p.kids[i + 1]) } }
+            n
+        }
+        _ => 1.0,
+    }
+}
+
+/// Whether a plan drops rows by conditions that are not below a join.
+fn sifts(p: Plan) -> bool {
+    match p.k {
+        .Scan => p.exprs.len() > 0,
+        .Filter => true,
+        .Project | .Agg | .Distinct | .Sort | .Window => sifts(p.kids[0]),
+        _ => false,
+    }
+}
+
+/// About how many lines a file has, going by its first ones.
+fn lines_in(s: [u8]) -> f64 {
+    let some = s.len.min_with(65536)
+    let n: u64 = 0
+    for i in 0..some { if s[i] == '\n' || s[i] == '\r' && (i + 1 >= s.len || s[i + 1] != '\n') { n += 1 } }
+    if n == 0 { 1.0 } else { n.to_f64() * s.len.to_f64() / some.to_f64() }
+}
+fn list_len(es: Vec<Expr>) -> f64 {
+    if es.len() == 1 && es[0].k == .Func && es[0].name == "file_rows" { return 1.0 }
+    if es.len() == 1 && es[0].k == .Func && es[0].name == "json_file_rows" { return es[0].kids[2].lit[0].kids[0].i[6].to_f64() }
+    if es.len() == 1 && es[0].k == .Func && es[0].name == "csv_rows" { return es[0].kids[4].lit[0].kids[0].i[0].to_f64() }
+    let n: f64 = 0.0
+    for e in es { n = n.max(if e.k == .Const && e.lit[0].ty.phys() == .L { if e.lit[0].is_ok(0) { (e.lit[0].off[1] - e.lit[0].off[0]).to_f64() } else { 0.0 } } else { 5.0 }) }
+    n.max(1.0)
+}
+fn est(g: Program, p: Plan) -> f64 {
+    match p.k {
+        .Scan => est_scan(g, p),
+        .Values => p.rows.len().to_f64(),
+        .Single => 1.0,
+        .Filter => (est(g, p.kids[0]) * 0.3).max(1.0),
+        .Agg => {
+            if p.exprs.len() == 0 { return 1.0 }
+            let n = est(g, p.kids[0])
+            if p.sets.len() > 0 { n * 0.2 } else { groups_of(g, p.kids[0], p.exprs, n) }
+        }
+        .Distinct => {
+            let n = est(g, p.kids[0])
+            if p.exprs.len() == 0 { n * 0.5 } else { groups_of(g, p.kids[0], p.exprs, n) }
+        }
+        .Limit => { let n = est(g, p.kids[0])
+            if p.limit >= 0 && p.limit.to_f64() < n { p.limit.to_f64() } else { n } }
+        .Join => {
+            let a = est(g, p.kids[0])
+            if p.jk == .Semi || p.jk == .Anti || p.mark || p.single { return a }
+            let b = est(g, p.kids[1])
+            if p.exprs.len() == 0 { return if p.cond.len() > 0 { a * b * 0.3 } else { a * b } }
+            let n = a * fan_of(g, p.kids[1], p.rkeys, b, { k => many_of(g, p.kids[0], p.exprs[k], a).n })
+            match p.jk {
+                .Left => n.max(a),
+                .Right => n.max(b),
+                .Full => n.max(a).max(b),
+                _ => n.max(1.0),
+            }
+        }
+        .Star => {
+            let n = est(g, p.kids[0])
+            for s in p.steps { if s.jk == .Semi || s.jk == .Anti { n = n * 0.6 } else if s.jk == .Inner || s.jk == .Left { n = n * s.fan } }
+            n.max(1.0)
+        }
+        .SetOp => est(g, p.kids[0]) + est(g, p.kids[1]),
+        .Unnest => if counted(p) is .Some(s) { s.2.to_f64() } else { est(g, p.kids[0]) * list_len(p.exprs) },
+        // A number past the shared plans stands for a table made along the way.
+        .CteScan => if p.id < g.sizes.len() && g.sizes[p.id] >= 0.0 { g.sizes[p.id] } else if p.id >= g.shared.len() { 1000000.0 } else if g.shared[p.id].k == .Single { 1000.0 } else { est(g, g.shared[p.id]) },
+        .RecCte => 10000.0,
+        _ => if p.kids.len() > 0 { est(g, p.kids[0]) } else { 1.0 },
+    }
+}
+/// How many of the `rows` rows of a plan a row finds that asks for its `keys`; `other` says how many different values
+/// each key has on the asking side.
+fn fan_of(g: Program, p: Plan, keys: Vec<Expr>, rows: f64, other: |u64| -> f64) -> f64 {
+    let whole = whole_of(g, p, rows)
+    let mine: f64 = 1.0
+    let both: f64 = 1.0
+    for k in 0..keys.len() {
+        let d = many_of(g, p, keys[k], rows).n
+        mine = mine * d
+        both = both * d.max(other(k))
+    }
+    // Several keys together cannot tell more rows apart than there are.
+    if keys.len() > 1 { both = both.min(whole.max(1.0)) }
+    rows / both.max(1.0)
+}
+
+/// A row that passes makes about this many be unpacked with it.
+const UNPACKED: f64 = 500.0
+/// What a plan costs to run, where storing one row in a hash table is 1: as much as unpacking 50 bytes.
+fn work(g: Program, p: Plan) -> f64 {
+    match p.k {
+        .Scan => {
+            let n = est_scan(g, p)
+            let .Some(i) = g.meta_of(p) else { return p.limit.to_f64().max(1.0) * 0.1 * p.cols.len().to_f64() }
+            let fm = g.metas[i]
+            if fm.inside { return p.limit.to_f64().max(1.0) * 0.02 * facts_in(p.exprs).refs.len().to_f64() + n * 0.02 * p.cols.len().to_f64() }
+            // Files are unpacked by the page, whatever part of it counts, but columns no filter looks at only where rows pass.
+            let tested = facts_in(p.exprs).refs
+            let first: f64 = 0.0
+            let rest: f64 = 0.0
+            let rows: f64 = 0.0
+            let gs = live_groups(fm, p)
+            let step = (gs.len() + LOOK - 1) / LOOK
+            let k: u64 = 0
+            while k < gs.len() {
+                rows += fm.group_rows(gs[k]).to_f64()
+                for c in 0..p.cols.len() {
+                    if fm.is_made(p.cols[c]) { continue }
+                    let leaves: Vec<u64> = []
+                    fm.meta.nodes[p.cols[c]].leaves(mut leaves)
+                    for l in leaves {
+                        let b = fm.meta.groups[gs[k]].parts[l].plain.to_f64()
+                        if tested.contains(c) { first += b } else { rest += b }
+                    }
+                }
+                k += step
+            }
+            (first + rest * (n * UNPACKED / (rows * step.to_f64()).max(1.0)).min(1.0)) * step.to_f64() / 50.0 + n * 0.1
+        }
+        .CteScan => if p.id < g.costs.len() && g.costs[p.id] >= 0.0 { g.costs[p.id] } else { est(g, p) },
+        .Filter | .Project | .Limit | .Unnest => work(g, p.kids[0]) + est(g, p.kids[0]) * 0.1,
+        _ => {
+            let n: f64 = 0.0
+            for k in p.kids { n += work(g, k) + est(g, k) }
+            n
+        }
+    }
+}
+
+// ---------------------------------------------------------------- storing less
+
+/// Joins that store at least this many rows are worth a look at what they store.
+const MUCH: f64 = 50000.0
+/// A text column of a stored input that is only ever read through one function is stored as what the function makes of it,
+/// when that is a number or the like: `length(b.note)` keeps a number for each row instead of the note.
+fn stored_small(g: Program, mut p: Plan, env: Env) needs { Store } {
+    for i in 0..p.kids.len() { stored_small(g, mut p.kids[i], env) }
+    if (p.k != .Project && p.k != .Agg) || p.kids.len() != 1 || p.kids[0].k != .Star { return }
+    for i in 0..p.kids[0].steps.len() {
+        let jk = p.kids[0].steps[i].jk
+        if p.kids[0].steps[i].mark || jk == .Semi || jk == .Anti { continue }
+        let at = p.kids[0].steps[i].at
+        let left = jk == .Left
+        for c in 0..p.kids[0].kids[i + 1].width() {
+            let ty = p.kids[0].kids[i + 1].fields[c].ty.clone()
+            if ty.phys() != .S || !p.kids[0].outs[at + c] || star_reads(p.kids[0], i, c) { continue }
+            let uses: Vec<Expr> = []
+            let bare = false
+            for e in p.exprs { reads_through(e, at + c, mut uses, mut bare) }
+            for e in p.aggs { reads_through(e, at + c, mut uses, mut bare) }
+            for e in p.cond { reads_through(e, at + c, mut uses, mut bare) }
+            if bare || uses.len() == 0 { continue }
+            for u in uses { if !same_expr(u, uses[0]) { bare = true } }
+            if bare || (left && !null_of_null(uses[0], at + c, env)) || est(g, p.kids[0].kids[i + 1]) < MUCH { continue }
+            let made = uses[0].clone()
+            made.alias = ""
+            let now = e_ref(at + c, made.ty)
+            for e in mut p.exprs { put_for(mut e, made, now) }
+            for e in mut p.aggs { put_for(mut e, made, now) }
+            for e in mut p.cond { put_for(mut e, made, now) }
+            let below = std.mem.replace(mut p.kids[0].kids[i + 1], Plan { k: .Single })
+            let back: Vec<u64> = Vec.filled(at + c + 1, 0)
+            back[at + c] = c
+            remap(mut made, back)
+            let q = Plan { k: .Project, fields: below.fields.clone(), any_order: below.any_order }
+            for k in 0..below.width() { q.exprs.push(if k == c { made.clone() } else { e_ref(k, below.fields[k].ty) }) }
+            q.fields[c].ty = made.ty.clone()
+            q.kids.push(move below)
+            p.kids[0].kids[i + 1] = move q
+            p.kids[0].fields[at + c].ty = made.ty.clone()
+        }
+    }
+}
+// ---------------------------------------------------------------- working out before joining
+
+/// Joins that make fewer rows are done before it matters.
+const MANY_ROWS: f64 = 10000.0
+/// How many rows joins make of each row of an input before what is worked out from that input alone is done ahead of them.
+const TIMES: f64 = 4.0
+/// About what an expression costs for a row, where taking a value along through a join costs 2 to 3.
+fn toil(e: Expr) -> i64 {
+    if e.k == .Const || e.k == .Ref { return 0 }
+    let n: i64 = match e.k {
+        .Cast | .TryCast => if e.kids[0].ty.phys() == .S { 12 } else { 3 },
+        .Func => match e.name {
+            "=" | "<" | "<=" | ">" | ">=" | "<>" | "in" | "in_set" => if e.kids[0].ty.phys() == .S { 5 } else { 1 },
+            "and" | "or" | "not" | "isnull" | "isnotnull" | "+" | "-" | "neg" | "coalesce" => 1,
+            "*" => 2,
+            "/" | "%" => 3,
+            _ => 10,
+        },
+        _ => 3,
+    }
+    for k in e.kids { n += toil(k) }
+    n
+}
+/// Finds the first of the largest parts of an expression that read only the columns from `from` on and before `to`, and cost enough.
+fn part_of_side(e: Expr, from: u64, to: u64, nulls: bool, env: Env) -> Option<Expr> needs { Store } {
+    if e.k == .Ref || e.k == .Const || e.k == .Lambda { return .None }
+    let call = e.k == .Func || e.k == .Cast || e.k == .TryCast || e.k == .Case
+    let small = match e.ty.phys() { .B | .I | .F => true, _ => false }
+    if call && small {
+        let f = facts(e)
+        if f.refs.len() == 0 { return .None }
+        let own = !f.agg && !f.win && !f.volatile && !f.sub && !f.unnest && f.outers.len() == 0
+        for r in f.refs { if r < from || r >= to { own = false } }
+        if own && sure(e) && !in_lambda(e) && toil(e) > 3 {
+            if !nulls { return .Some(e.clone()) }
+            // A row an outer join found nothing for has nulls there, and so must what is made of them.
+            let x = e.clone()
+            null_out(mut x, from, to)
+            fold(mut x, env)
+            if x.k == .Const && !x.lit[0].is_ok(0) { return .Some(e.clone()) }
+        }
+    }
+    for k in e.kids { if part_of_side(k, from, to, nulls, env) is .Some(x) { return .Some(x) } }
+    .None
+}
+fn part_in(es: Vec<Expr>, from: u64, to: u64, nulls: bool, env: Env) -> Option<Expr> needs { Store } {
+    for e in es { if part_of_side(e, from, to, nulls, env) is .Some(x) { return .Some(x) } }
+    .None
+}
+fn swap_in(mut es: Vec<Expr>, m: Vec<u64>, old: Expr, new: Expr) {
+    remap_all(mut es, m)
+    for e in mut es { put_for(mut e, old, new) }
+}
+/// Where joins make many rows of each row of an input, what is worked out from that input alone is worked out once, ahead of them:
+/// `date_trunc('month', d.day)` for each day, and not for every pair of a day and a sale.
+fn before_joins(g: Program, mut p: Plan, env: Env) needs { Store } {
+    for i in 0..p.kids.len() { before_joins(g, mut p.kids[i], env) }
+    if (p.k != .Project && p.k != .Agg) || p.kids.len() != 1 { return }
+    let sifted = p.kids[0].k == .Filter && p.kids[0].kids.len() == 1
+    if (if sifted { p.kids[0].kids[0].k } else { p.kids[0].k }) != .Star { return }
+    let rows = if sifted { est(g, p.kids[0].kids[0]) } else { est(g, p.kids[0]) }
+    if rows < MANY_ROWS { return }
+    let mid = if sifted { kid(mut p) } else { Plan { k: .Single } }
+    let s = if sifted { kid(mut mid) } else { kid(mut p) }
+    for i in 0..s.kids.len() {
+        if rows < est(g, s.kids[i]) * TIMES { continue }
+        let nulls = i > 0 && (s.steps[i - 1].jk == .Left || s.steps[i - 1].single)
+        loop {
+            let from = if i == 0 { s.id } else { s.steps[i - 1].at }
+            let to = from + s.kids[i].width()
+            let got = part_in(p.exprs, from, to, nulls, env)
+            if got is .None { got = part_in(p.aggs, from, to, nulls, env) }
+            if got is .None { got = part_in(p.cond, from, to, nulls, env) }
+            if got is .None { got = part_in(mid.exprs, from, to, nulls, env) }
+            if got is .None { got = part_in(s.exprs, from, to, nulls, env) }
+            for t in s.steps { if got is .None { got = part_in(t.cond, from, to, nulls, env) } }
+            let .Some(made) = got else { break }
+            made.alias = ""
+            // It becomes the input's last column, and all columns after that move up.
+            let m: Vec<u64> = []
+            for k in 0..s.width() { m.push(if k < to { k } else { k + 1 }) }
+            let now = e_ref(to, made.ty)
+            swap_in(mut p.exprs, m, made, now)
+            swap_in(mut p.aggs, m, made, now)
+            swap_in(mut p.cond, m, made, now)
+            swap_in(mut mid.exprs, m, made, now)
+            swap_in(mut s.exprs, m, made, now)
+            if s.id >= to { s.id += 1 }
+            for t in mut s.steps {
+                swap_in(mut t.keys, m, made, now)
+                swap_in(mut t.cond, m, made, now)
+                if t.at >= to { t.at += 1 }
+                if t.mark { t.flag = m[t.flag] }
+            }
+            let fields: Vec<Field> = []
+            for k in 0..s.width() {
+                if k == to { fields.push(anon(made.ty)) }
+                fields.push(s.fields[k].clone())
+            }
+            if fields.len() == s.width() { fields.push(anon(made.ty)) }
+            s.fields = move fields
+            s.outs = Vec.filled(s.width(), true)
+            if sifted { mid.fields = s.fields.clone() }
+            let below = std.mem.replace(mut s.kids[i], Plan { k: .Single })
+            let back: Vec<u64> = Vec.filled(to, 0)
+            for k in from..to { back[k] = k - from }
+            remap(mut made, back)
+            let plain = below.k == .Project && below.fail == ""
+            if plain { for r in facts(made).refs { if !trivial(below.exprs[r]) { plain = false } } }
+            if plain {
+                inline_refs(mut made, below.exprs)
+                below.fields.push(anon(made.ty))
+                below.exprs.push(move made)
+                s.kids[i] = move below
+            } else {
+                let q = Plan { k: .Project, fields: below.fields.clone(), any_order: below.any_order }
+                for k in 0..below.width() { q.exprs.push(e_ref(k, below.fields[k].ty)) }
+                q.fields.push(anon(made.ty))
+                q.exprs.push(move made)
+                q.kids.push(move below)
+                s.kids[i] = move q
+            }
+        }
+    }
+    if sifted {
+        mid.kids.push(move s)
+        p.kids.push(move mid)
+    } else { p.kids.push(move s) }
+}
+/// Whether a star itself reads column `c` of the input step `i` joins.
+fn star_reads(s: Plan, i: u64, c: u64) -> bool {
+    let slot = s.steps[i].at + c
+    if facts_in(s.exprs).refs.contains(slot) || facts_in(s.steps[i].rkeys).refs.contains(c) { return true }
+    for t in s.steps { if facts_in(t.keys).refs.contains(slot) || facts_in(t.cond).refs.contains(slot) { return true } }
+    false
+}
+/// Collects the largest parts of an expression that read just this column and give something smaller than text. `bare` says
+/// that the column is read in another way too.
+fn reads_through(e: Expr, slot: u64, mut uses: Vec<Expr>, mut bare: bool) {
+    let f = facts(e)
+    if !f.refs.contains(slot) { return }
+    let call = e.k == .Func || e.k == .Cast || e.k == .TryCast || e.k == .Case
+    let small = match e.ty.phys() { .B | .I | .F => true, _ => false }
+    if call && small && f.refs.len() == 1 && !f.agg && !f.win && !f.volatile && !f.sub && !f.unnest && f.outers.len() == 0 && sure(e) && !in_lambda(e) && filter_rank(e) < 30 {
+        uses.push(e.clone())
+        return
+    }
+    if e.k == .Ref || e.k == .Lambda || e.x.len() > 0 {
+        bare = true
+        return
+    }
+    for k in e.kids { reads_through(k, slot, mut uses, mut bare) }
+}
+/// Whether an expression is null when this column is, as it is for rows an outer join found nothing for.
+fn null_of_null(e: Expr, slot: u64, env: Env) -> bool needs { Store } {
+    let x = e.clone()
+    null_out(mut x, slot, slot + 1)
+    fold(mut x, env)
+    x.k == .Const && !x.lit[0].is_ok(0)
+}
+fn put_for(mut e: Expr, old: Expr, new: Expr) {
+    if same_expr(e, old) {
+        let alias = e.alias.clone()
+        e = new.clone()
+        e.alias = alias
+        return
+    }
+    for k in mut e.kids { put_for(mut k, old, new) }
+}

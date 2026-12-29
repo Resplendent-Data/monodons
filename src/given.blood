@@ -1,0 +1,90 @@
+namespace monodons
+
+// Lists that the query itself gives. `x IN (SELECT v FROM (SELECT unnest(['a', 'b']) AS v) WHERE v IS NOT NULL)`, as programs write
+// it that put a list where one value goes, is `x IN ('a', 'b')`: a condition, which can go down to the file, past groupings and into
+// labels, where a join has to stay.
+
+/// How many values such a list has at most.
+const GIVEN_MOST: u64 = 512
+
+/// The rows of a plan that reads nothing.
+fn given_rows(p: Plan, env: Env) -> Option<Chunk> needs { Store } {
+    if p.fail != "" || p.outer { return .None }
+    if p.k == .Single { return .Some(Chunk { n: 1, cols: [] }) }
+    if p.kids.len() != 1 { return .None }
+    for e in p.exprs {
+        let f = facts(e)
+        if f.volatile || f.sub || f.agg || f.win || f.unnest || f.outers.len() > 0 { return .None }
+    }
+    let .Some(c) = given_rows(p.kids[0], env) else { return .None }
+    match p.k {
+        .Unnest => {
+            if p.exprs.len() != 1 || p.kids[0].k != .Single || p.exprs[0].k != .Const { return .None }
+            let x = p.exprs[0].lit[0]
+            if x.ty.k != .List { return .None }
+            if !x.is_ok(0) { return .Some(Chunk { n: 0, cols: [Col.new(p.fields[0].ty)] }) }
+            let (from, to) = (x.off[0].to_u64(), x.off[1].to_u64())
+            if to - from > GIVEN_MOST { return .None }
+            .Some(Chunk { n: to - from, cols: [x.kids[0].slice(from, to)] })
+        }
+        .Filter => {
+            let .Ok(sel) = (try select_rows(p.exprs, c, env)) else { return .None }
+            .Some(if sel is .Some(at) { c.take(at) } else { c })
+        }
+        .Project => {
+            let cols: Vec<Col> = []
+            for e in p.exprs {
+                let .Ok(x) = (try eval_col(e, c, env)) else { return .None }
+                cols.push(if x.konst { x.flat() } else { x })
+            }
+            .Some(Chunk { n: c.n, cols })
+        }
+        _ => .None,
+    }
+}
+/// `x IN (…)` over the values of `v`, NULL as SQL has it if `nulls`, and else false where it would be.
+fn in_given(x: Expr, v: Col, nulls: bool) -> Expr {
+    let e = e_of(.Func)
+    e.name = "in"
+    e.kids.push(x.clone())
+    let gap = false
+    // Not looked for in `e`, whose first part is `x`: that may be a constant and one of them.
+    let all: Vec<Expr> = []
+    for i in 0..v.n { if v.is_ok(i) {
+        let c = Col.new(x.ty)
+        c.push_from(v, i)
+        let one = typed(e_const(move c), x.ty)
+        if v.n > 64 || !has_expr(all, one) { all.push(move one) }
+    } else { gap = true } }
+    if gap && nulls { all.push(typed_null(x.ty)) }
+    if all.len() == 0 { return e_bool(false) }
+    for one in all { e.kids.push(one.clone()) }
+    e = typed(move e, t_bool())
+    if nulls { e } else { typed(e_2("coalesce", move e, e_bool(false)), t_bool()) }
+}
+/// Joins that ask whether a value is in such a list, as conditions.
+fn list_joins(mut p: Plan, env: Env) needs { Store } {
+    for i in 0..p.kids.len() { list_joins(mut p.kids[i], env) }
+    if p.k != .Join || p.kids.len() != 2 || p.asof || p.single || p.fail != "" || p.cond.len() > 0 || p.exprs.len() != 1 || p.rkeys.len() != 1 { return }
+    if p.jk != .Semi && p.jk != .Anti && !(p.jk == .Left && p.mark) { return }
+    let x = p.exprs[0]
+    // What a join takes for equal, other than `=`, is not worth telling apart here.
+    if !x.ty.same(p.rkeys[0].ty) || loose(x.ty) || x.ty.phys() == .L || !steady(x) || p.rkeys[0].k != .Ref && p.rkeys[0].k != .Cast { return }
+    let .Some(c) = given_rows(p.kids[1], env) else { return }
+    let .Ok(got) = (try eval_col(p.rkeys[0], c, env)) else { return }
+    let v = if got.konst { got.flat() } else { got }
+    if p.jk == .Left {
+        let q = Plan { k: .Project, fields: p.fields.clone() }
+        let w = p.kids[0].width()
+        for i in 0..w { q.exprs.push(e_ref(i, p.kids[0].fields[i].ty)) }
+        q.exprs.push(in_given(x, v, p.null_aware))
+        q.kids.push(lifted(mut p.kids[0]))
+        p = move q
+        return
+    }
+    let one = in_given(x, v, p.jk == .Semi || p.null_aware)
+    if p.jk == .Anti { one = typed(e_1("not", move one), t_bool()) }
+    let q = Plan { k: .Filter, fields: p.fields.clone(), exprs: [move one] }
+    q.kids.push(lifted(mut p.kids[0]))
+    p = move q
+}

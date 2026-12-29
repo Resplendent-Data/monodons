@@ -1,0 +1,375 @@
+namespace monodons
+
+// Whether a change kept the keys of a table, worked out from what is new alone: the rows that were there before had different
+// keys. New values are looked for in those groups only between whose least and greatest value they lie, where the column lies.
+// This only ever says that all is well. When it cannot, a query over the whole table decides, and says what is wrong.
+
+/// The most new keys that are looked for one by one, and as many as are looked for each by itself when they are not one number each.
+const NEW_KEYS: u64 = 1048576
+const FEW_KEYS: u64 = 4
+/// The most texts that are looked for one by one in the sieves of a column: with more of them it is as good to look at all it has.
+const SIFTED_KEYS: u64 = 8192
+
+/// Rows that got other keys: their numbers, which ascend, or that nobody can say which.
+struct Fresh { ids: Vec<i64> = [], many: bool = false }
+fn Fresh.note(mut f: Fresh, ids: [i64]) {
+    if f.ids.len() + ids.len > NEW_KEYS { f.many = true }
+    let last = if f.ids.len() > 0 { f.ids[f.ids.len() - 1] } else { std.i64.MIN }
+    for x in ids {
+        if f.many { break }
+        if x <= last { f.many = true }
+        last = x
+        f.ids.push(x)
+    }
+    if f.many { f.ids = [] }
+}
+
+/// Where the whole numbers of a column lie: see `put_col` for the parts of one. `one` is a column with the same value everywhere.
+@derive(Copy) struct Spot { at: u64, ok: u64, w: u32, base: i64, all: u64, mask: u64, one: bool }
+fn Tab.spot(t: Tab, i: u64, g: u64) -> Option<Spot> needs { Mem } {
+    let m = t.meta.mem[i]
+    if is_holed(m.at[g]) && !holed_sound(t.id, m.at[g]) { return .None }
+    let c = holed_or_not(t.id, m.at[g], m.len[g], t.meta.sizes[g])
+    if has_others(c.at) || Mem.sound(t.id, c.at) != 1 { return .None }
+    let h: [i64; 7] = [0; 7]
+    Mem.get_i64(t.id, c.at, 8, 0, mut h)
+    if h[1] > 1 || h[4] == 0 { return .None }
+    let ok = if h[2] > 0 { c.at + HEAD * 8 } else { 0 }
+    .Some(Spot { at: c.at + HEAD * 8 + pad8(h[2].to_u64()), ok, w: h[5].to_u32(), base: h[6], all: c.all, mask: c.mask, one: h[1] == 1 })
+}
+/// The place of a column of whole numbers that go by the order of their 64 bits.
+fn Tab.number_col(t: Tab, name: str) -> Option<u64> {
+    let .Some(i) = t.col(name) else { return .None }
+    let ty = t.cols[i].ty
+    if ty.phys() != .I || ty.k == .Null || ty.k == .Int && ty.s == 0 && ty.p == 64 { return .None }
+    .Some(i)
+}
+/// The place of the column that is all of a key, if it is one of whole numbers.
+fn Tab.one_number(t: Tab, names: Vec<str>) -> Option<u64> { if names.len() == 1 { t.number_col(names[0]) } else { .None } }
+
+/// How many rows of group `g` have a number below `first`, and among how many of all its rows.
+fn Tab.below(t: Tab, g: u64, first: i64) -> Option<(u64, u64)> needs { Mem } {
+    let ids = t.cols.len()
+    if t.meta.mem[ids].lo.i[g] >= first { return .Some((0, 0)) }
+    let .Some(s) = t.spot(ids, g) else { return .None }
+    if s.one { return .Some((t.meta.sizes[g], s.all)) }
+    if t.meta.mem[ids].hi.i[g] < first { return .Some((t.meta.sizes[g], s.all)) }
+    let to: [u64; 1] = [0]
+    let n = Mem.below(t.id, s.at, s.w, s.base, s.all, s.mask, first, mut to)
+    if n > s.all { .None } else { .Some((n, to[0])) }
+}
+/// What the columns `cs` hold in the rows `ids`, which ascend, and in those numbered from `first` on.
+fn Tab.cells(t: Tab, cs: Vec<u64>, ids: [i64], first: i64) -> Option<Vec<Col>> needs { Mem } fails { Err } {
+    let last = t.cols.len()
+    let out: Vec<Col> = []
+    for i in cs { out.push(Col.new(t.cols[i].ty)) }
+    let k: u64 = 0
+    if Mem.ascend(ids) == 0 { return .None }
+    for g in 0..t.meta.sizes.len() {
+        let hi = t.meta.mem[last].hi.i[g]
+        let from = k
+        while k < ids.len && ids[k] <= hi { k += 1 }
+        if from < k {
+            let .Some(s) = t.spot(last, g) else { return .None }
+            let hit: Vec<u32> = Vec.filled(k - from, 0)
+            if s.one { hit[0] = if ids[from] == s.base { 0 } else { 0xFFFFFFFF } } else { let _ = Mem.places(t.id, s.at, s.w, s.base, s.all, s.mask, ids[from..k], mut hit) }
+            hit.retain({ p => p != 0xFFFFFFFF })
+            if hit.len() > 0 { for j in 0..cs.len() { out[j].append(rows_at(t.id, holed_or_not(t.id, t.meta.mem[cs[j]].at[g], 0, s.all).at, t.cols[cs[j]].ty, s.all, hit)?) } }
+        }
+        if hi >= first {
+            let .Some((n, _)) = t.below(g, first) else { return .None }
+            let all = t.meta.sizes[g]
+            for j in 0..cs.len() { out[j].append(if n == 0 { t.read(g, cs[j])? } else { t.read(g, cs[j])?.slice(n, all) }) }
+        }
+    }
+    .Some(out)
+}
+/// The same for one column of whole numbers: those that are there, in ascending order.
+fn Tab.values_in(t: Tab, i: u64, ids: [i64], first: i64) -> Option<Vec<i64>> needs { Mem } fails { Err } {
+    let .Some(cs) = t.cells([i], ids, first)? else { return .None }
+    let out: Vec<i64> = []
+    values_of(cs[0], mut out)
+    let sorted = true
+    for j in 1..out.len() { if out[j] < out[j - 1] { sorted = false } }
+    if !sorted { std.slice.sort(mut out) }
+    .Some(out)
+}
+fn values_of(c: Col, mut out: Vec<i64>) {
+    if c.konst {
+        if c.is_ok(0) { for _ in 0..c.n { out.push(c.i[0]) } }
+        return
+    }
+    out.reserve(c.n)
+    for i in 0..c.n { if c.is_ok(i) { out.push(c.i[i]) } }
+}
+/// Takes out values that come again of those in `v`, which ascend. Returns whether there were any.
+fn once_each(mut v: Vec<i64>) -> bool {
+    let same = false
+    for j in 1..v.len() { if v[j] == v[j - 1] { same = true } }
+    if same {
+        let k: u64 = 1
+        for j in 1..v.len() { if v[j] != v[k - 1] {
+            v[k] = v[j]
+            k += 1
+        } }
+        v.truncate(k)
+    }
+    same
+}
+/// A group in some rows of which there may be one of some values: `from..to` of them, and `below` as `Tab.below` has it.
+@derive(Copy) struct Ask { g: u64, from: u64, to: u64, rows: u64 }
+/// In how many of the rows with numbers below `first` column `i` has one of the values `v`, which ascend and are all different.
+fn Tab.count_of(t: Tab, i: u64, v: Vec<i64>, first: i64, threads: u64) -> Option<u64> needs { Mem, std.tasks.Tasks } fails { Err } {
+    if v.len() == 0 { return .Some(0) }
+    let asks: Vec<Ask> = []
+    let rows: u64 = 0
+    let m = t.meta.mem[i]
+    for g in 0..t.meta.sizes.len() {
+        if m.nulls[g] == t.meta.sizes[g] || t.meta.mem[t.cols.len()].lo.i[g] >= first { continue }
+        if !m.lo.is_ok(g) || !m.hi.is_ok(g) { return .None }
+        if v[0] > m.hi.i[g] || v[v.len() - 1] < m.lo.i[g] { continue }
+        let (from, to) = (place_in(v, m.lo.i[g]), if m.hi.i[g] == std.i64.MAX { v.len() } else { place_in(v, m.hi.i[g] + 1) })
+        if from == to { continue }
+        let .Some((_, below)) = t.below(g, first) else { return .None }
+        asks.push(Ask { g, from, to, rows: below })
+        rows += below
+    }
+    let n: u64 = 0
+    let none = false
+    if threads < 2 || asks.len() < 2 || rows < 524288 { for a in asks { if t.count_in(i, a, v) is .Some(k) { n += k } else { none = true } } } else {
+        for l in std.tasks.par_map(lanes(threads, asks.len()), { ks =>
+            at_work()
+            let out: Vec<Option<u64>> = []
+            for k in ks { out.push(t.count_in(i, asks[k], v)) }
+            out
+        }) { for x in l { if x is .Some(k) { n += k } else { none = true } } }
+    }
+    if none { .None } else { .Some(n) }
+}
+fn Tab.count_in(t: Tab, i: u64, a: Ask, v: Vec<i64>) -> Option<u64> needs { Mem } {
+    let .Some(s) = t.spot(i, a.g) else { return .None }
+    // All rows have its only value, unless it is null, or some are new.
+    if s.one { return if a.rows == s.all && s.ok == 0 { .Some(t.meta.sizes[a.g]) } else { .None } }
+    let (no_rows, no_places): (Vec<u32>, Vec<u32>) = ([], [])
+    let n = Mem.meet(t.id, s.at, s.w, s.base, s.all, s.ok, s.mask, 0, a.rows, v[a.from..a.to], mut no_rows, mut no_places)
+    if n == 0xFFFFFFFFFFFFFFFF { .None } else { .Some(n) }
+}
+/// Before how many of the ascending values `v` the first one is that is not less than `x`.
+fn place_in(v: Vec<i64>, x: i64) -> u64 {
+    let (lo, hi) = (0u64, v.len())
+    while lo < hi { if v[(lo + hi) / 2] < x { lo = (lo + hi) / 2 + 1 } else { hi = (lo + hi) / 2 } }
+    lo
+}
+/// Whether no two rows of the table have the same value in column `i`, if that is easy to see: because they ascend, group after
+/// group in some order, or because they lie so close that a bit for each is not much.
+fn Tab.all_apart(t: Tab, i: u64) -> bool needs { Mem } {
+    let m = t.meta.mem[i]
+    let gs: Vec<u64> = []
+    for g in 0..t.meta.sizes.len() { if m.nulls[g] < t.meta.sizes[g] {
+        if !m.lo.is_ok(g) || !m.hi.is_ok(g) { return false }
+        gs.push(g)
+    } }
+    if gs.len() == 0 { return true }
+    std.slice.sort_by(mut gs, { a, b => cmp_i(m.lo.i[a], m.lo.i[b]) })
+    let rising = true
+    let hi = m.hi.i[gs[0]]
+    for k in 1..gs.len() {
+        if m.lo.i[gs[k]] <= hi { rising = false }
+        if m.hi.i[gs[k]] > hi { hi = m.hi.i[gs[k]] }
+    }
+    let spots: Vec<Spot> = []
+    for g in gs {
+        let .Some(s) = t.spot(i, g) else { return false }
+        if s.one { return false }
+        spots.push(s)
+    }
+    if rising && spots.all({ s => Mem.rising(t.id, s.at, s.w, s.all, s.ok, s.mask) != 0 }) { return true }
+    let lo = m.lo.i[gs[0]]
+    let wide = steps_to(lo, hi)
+    if wide / 32 > t.meta.rows { return false }
+    let bits: Vec<u64> = Vec.filled(wide / 64 + 1, 0)
+    for s in spots { if Mem.apart(t.id, s.at, s.w, s.base, s.all, s.ok, s.mask, lo, mut bits) == 0 { return false } }
+    true
+}
+/// The places of the columns of a key, unless some compare in a way of their own.
+fn Tab.key_cols(t: Tab, names: Vec<str>) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for n in names {
+        let .Some(i) = t.col(n) else { return .None }
+        if t.cols[i].ty.picky() { return .None }
+        out.push(i)
+    }
+    .Some(out)
+}
+/// Leaves out the rows of a key that is not all there.
+fn whole_keys(mut cs: Vec<Col>) {
+    if cs.find_index({ c => c.has_nulls() }) is .None { return }
+    let keep: Vec<u32> = []
+    for i in 0..cs[0].n { if cs.find_index({ c => !c.is_ok(i) }) is .None { keep.push(i.to_u32()) } }
+    for c in mut cs { c = c.take(keep) }
+}
+/// In how many of the rows with numbers below `first` the columns `cs` hold one of the keys `v`. It may be too many, but never too few.
+fn Tab.count_like(t: Tab, cs: Vec<u64>, v: Vec<Col>, first: i64, threads: u64) -> Option<u64> needs { Mem, std.tasks.Tasks } fails { Err } {
+    let n = v[0].n
+    if n == 0 { return .Some(0) }
+    let ends: Vec<(Col, Col)> = []
+    for c in v { ends.push(col_range(c.clone().flat())) }
+    let asks: Vec<Ask> = []
+    for g in 0..t.meta.sizes.len() {
+        if t.meta.mem[t.cols.len()].lo.i[g] >= first { continue }
+        let in_it = true
+        for j in 0..cs.len() {
+            let m = t.meta.mem[cs[j]]
+            // Without a range, as with NaN, nothing is known.
+            if ends[j].0.n > 0 && m.lo.is_ok(g) && m.hi.is_ok(g) { if cmp_val(ends[j].1, 0, m.lo, g) == .Less || cmp_val(ends[j].0, 0, m.hi, g) == .Greater { in_it = false } }
+        }
+        if !in_it { continue }
+        let .Some((rows, _)) = t.below(g, first) else { return .None }
+        asks.push(Ask { g, from: 0, to: n, rows })
+    }
+    let hs: Vec<i64> = []
+    if n > FEW_KEYS {
+        for h in row_hashes(v) { hs.push(h.to_i64()) }
+        std.slice.sort(mut hs)
+        let _ = once_each(mut hs)
+    }
+    let found: u64 = 0
+    // Where texts are looked for by a sieve, there is not enough to do for several workers.
+    let one = cs.len() == 1 && v[0].ty.phys() == .S && n <= SIFTED_KEYS
+    if one { for a in asks { if t.texts_in_group(cs[0], a, v[0], hs)? is .Some(k) { found += k } else {
+        one = false
+        found = 0
+        break
+    } } }
+    if one { return .Some(found) }
+    for l in std.tasks.par_map(lanes(threads, asks.len()), { ks =>
+        at_work()
+        let out: Vec<std.Result<u64, Err>> = []
+        for k in ks { out.push(try t.like_in(cs, asks[k], v, hs)) }
+        out
+    }) { for x in l { match x {
+        .Ok(k) => { found += k }
+        .Err(e) => fail e.clone(),
+    } } }
+    .Some(found)
+}
+fn row_hashes(cs: Vec<Col>) -> Vec<u64> {
+    let hs: Vec<u64> = Vec.filled(cs[0].n, 0)
+    for c in cs { hash_col(c, mut hs) }
+    hs
+}
+/// `like_in` for a column of texts with a sieve, which most often says that none of these is there. `hs` is empty for few.
+fn Tab.texts_in_group(t: Tab, i: u64, a: Ask, v: Col, hs: Vec<i64>) -> Option<u64> needs { Mem } fails { Err } {
+    let id = t.id
+    let at = t.meta.mem[i].at[a.g]
+    if is_lent(at) || is_holed(at) && !holed_sound(id, at) { return .None }
+    let h = holed_or_not(id, at, 0, t.meta.sizes[a.g])
+    if !lies_sound(id, h.at) { return .None }
+    let base = if has_others(h.at) { others_of(id, h.at).at } else { h.at }
+    if flags_of(id, base) != 0 { return .None }
+    let (from, end, gone) = h.gone(id, 0, a.rows)
+    let (ok, texts, offs) = text_parts(id, base)
+    let plain: Option<Col> = plainly(v)
+    let v: view Col = if plain is .Some(x) { x } else { v }
+    let hits: Vec<u32> = Vec.filled(v.n * 2 + 64, 0)
+    let k = Mem.texts_meet(id, base, offs, texts, ok, end, v.off, v.b, mut hits)
+    if k > hits.len() { return .None }
+    hits.truncate(k)
+    std.slice.sort(mut hits)
+    for g in mut gone { g += from.to_u32() }
+    let which: Vec<u32> = Vec.filled(k, 0)
+    let _ = Mem.rows_which(hits, gone, mut which)
+    let left: Vec<u32> = []
+    for j in 0..k { if which[j] == 0xFFFFFFFF && hits[j].to_u64() >= from { left.push(hits[j]) } }
+    if !has_others(h.at) { return .Some(left.len()) }
+    let (first, rows) = others_in(id, h.at, from, end - from)
+    for r in mut rows { r += from.to_u32() }
+    which = Vec.filled(left.len(), 0)
+    let found = left.len() - Mem.rows_which(left, rows, mut which)
+    which = Vec.filled(rows.len(), 0)
+    let _ = Mem.rows_which(rows, gone, mut which)
+    let pick: Vec<u32> = []
+    for j in 0..rows.len() { if which[j] == 0xFFFFFFFF { pick.push(j.to_u32()) } }
+    if pick.len() == 0 { return .Some(found) }
+    let c = [cut_col(id, others_of(id, h.at).vals, t.cols[i].ty, first, rows.len(), true, pick, false)].to_vec()
+    whole_keys(mut c)
+    let all = hs.clone()
+    if hs.len() == 0 {
+        for x in row_hashes([v.to_owned()]) { all.push(x.to_i64()) }
+        std.slice.sort(mut all)
+    }
+    .Some(found + Mem.hashes_among(row_hashes(c), all))
+}
+fn Tab.like_in(t: Tab, cs: Vec<u64>, a: Ask, v: Vec<Col>, hs: Vec<i64>) -> u64 needs { Mem } fails { Err } {
+    let n = t.meta.sizes[a.g]
+    if hs.len() > 0 {
+        // Where all can be read a stretch at a time, there is never more than that in memory.
+        if cs.find_index({ i => 
+            let k = cut_of(t.id, t.meta.mem[i].at[a.g], t.cols[i].ty)
+            k != .Apart && k != .Words
+        }) is .None {
+            let out: u64 = 0
+            let from: u64 = 0
+            while from < a.rows {
+                let m = PART.min_with(a.rows - from)
+                let part: Vec<Col> = []
+                for i in cs { part.push(cut_col(t.id, t.meta.mem[i].at[a.g], t.cols[i].ty, from, m, false, [], false)) }
+                out += Mem.hashes_among(row_hashes(part), hs)
+                from += m
+            }
+            return out
+        }
+        let all: Vec<Col> = []
+        for i in cs { all.push(if a.rows == n { t.read(a.g, i)? } else { t.read(a.g, i)?.slice(0, a.rows) }) }
+        return Mem.hashes_among(row_hashes(all), hs)
+    }
+    let out: u64 = 0
+    let to: Vec<u32> = Vec.filled(a.rows, 0)
+    for r in 0..v[0].n {
+        // One column after the other, each for the rows that are left.
+        let pick: Vec<u32> = []
+        let some = true
+        for j in 0..cs.len() { if some {
+            let m = t.meta.mem[cs[j]]
+            let ph = v[j].ty.phys()
+            let p = v[j].at(r)
+            let k: i64 = -1
+            if ph == .S || ph == .I { k = rows_here(t.id, m.at[a.g], 0, a.rows, if ph == .S { Here { col: 0, text: .Some(v[j].str_at(r).to_vec()) } } else { Here { col: 0, lo: v[j].i[p], hi: v[j].i[p] } }, pick, mut to) }
+            if k >= 0 { pick = to[0..k.to_u64()].to_vec() } else {
+                let c = t.read(a.g, cs[j])?
+                if j == 0 { pick = range_u(0, a.rows) }
+                pick.retain({ x => c.is_ok(x.to_u64()) && cmp_val(c, x.to_u64(), v[j], r) == .Equal })
+            }
+            some = pick.len() > 0
+        } }
+        out += pick.len()
+    }
+    out
+}
+/// Whether the key `k` surely holds. New rows are numbered from `first`, and those of `f` got other keys.
+fn Tab.key_holds(t: Tab, k: Con, first: i64, f: Fresh, threads: u64) -> bool needs { Mem, std.tasks.Tasks } fails { Err } {
+    let new = f.ids.len()
+    if t.next > first { for g in 0..t.meta.sizes.len() { if t.meta.mem[t.cols.len()].hi.i[g] >= first { new += t.meta.sizes[g] } } }
+    let one = t.one_number(k.cols)
+    if one is .Some(i) { if f.many || new * 4 > t.meta.rows { if t.all_apart(i) { return true } } }
+    if f.many || new > NEW_KEYS { return false }
+    let .Some(i) = one else {
+        // When most are new, the query over all of them is as good.
+        if new * 4 > t.meta.rows && new > MORSEL { return false }
+        let .Some(cs) = t.key_cols(k.cols) else { return false }
+        let .Some(v) = t.cells(cs, f.ids, first)? else { return false }
+        whole_keys(mut v)
+        let hs: Vec<i64> = []
+        for h in row_hashes(v) { hs.push(h.to_i64()) }
+        std.slice.sort(mut hs)
+        if once_each(mut hs) { return false }
+        let own = if f.ids.len() == 0 { 0 } else if t.next <= first { hs.len() } else { return false }
+        return if t.count_like(cs, v, first, threads)? is .Some(n) { n == own } else { false }
+    }
+    let .Some(v) = t.values_in(i, f.ids, first)? else { return false }
+    if once_each(mut v) { return false }
+    // Each of the changed rows finds itself.
+    let own: u64 = 0
+    if f.ids.len() > 0 { if t.next <= first { own = v.len() } else if t.values_in(i, f.ids, std.i64.MAX)? is .Some(x) { own = x.len() } }
+    if t.count_of(i, v, first, threads)? is .Some(n) { n == own } else { false }
+}

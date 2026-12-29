@@ -1,0 +1,533 @@
+namespace monodons
+
+pub struct Tail { size: u64, bytes: Vec<u8> }
+
+/// A run of bytes in a file.
+@derive(Copy) pub struct Stretch { at: u64, len: u64 }
+
+/// Where files live. Reads name byte ranges, so an object store serves them as range requests. `ask` and `ask_tail` say
+/// what will be read soon, so that a distant store can start on it; each span asked for is then read or skipped once.
+pub shareable service Store {
+    /// A file's length and its last `n` bytes, or all of it when it is shorter. Of a distant file there may be fewer.
+    fn tail(path: str, n: u64) -> Tail fails { Err };
+    fn read(path: str, at: u64, len: u64) -> Vec<u8> fails { Err };
+    /// A file to read several stretches of with `read_into`, until `close`.
+    fn open(path: str) -> i64 fails { Err };
+    fn read_into(path: str, file: i64, at: u64, mut into: [u8]) fails { Err };
+    fn close(file: i64);
+    /// A column of a table in memory.
+    fn column(path: str, at: u64, ty: Type) -> Col fails { Err };
+    /// The same for some of its rows, as `cut_col`, if `cut` says so.
+    fn cut(path: str, at: u64, ty: Type) -> Cut;
+    fn part(path: str, at: u64, ty: Type, from: u64, n: u64, some: bool, pick: [u32], words: bool) -> Col fails { Err };
+    /// How long some of its texts are, as `lens_here`.
+    fn lens(path: str, at: u64, from: u64, n: u64, some: bool, pick: [u32]) -> Option<Col>;
+    /// Finds the rows that meet a condition where they are, as `rows_here`.
+    fn hits(path: str, at: u64, from: u64, n: u64, t: Here, pick: [u32], mut to: [u32]) -> i64;
+    /// Among how many of `n` rows those are that meet a condition, as `rows_sifted`.
+    fn sifted(path: str, at: u64, n: u64, t: Here) -> u64;
+    /// Adds up all `n` numbers of a column where they are, as `fold_col`.
+    fn sums(path: str, at: u64, n: u64, what: u32, mut to: [i64]) -> bool;
+    /// Puts sets of columns in the temporary store `id` and returns where they are, for `fetch` to read back.
+    fn keep(id: u64, move sets: Vec<Vec<Col>>) -> Vec<Away> fails { Err };
+    fn fetch(id: u64, a: Away, types: Vec<Type>) -> Vec<Col> fails { Err };
+    /// What a bucket answers to a question about its files, and the same asked ahead.
+    fn page(bucket: str, query: str) -> str fails { Err };
+    fn ask_page(bucket: str, query: str);
+    /// Asks for the end of one of `n` files.
+    fn ask_tail(path: str, n: u64);
+    fn ask(path: str, spans: Vec<Stretch>, soon: bool);
+    fn skip(path: str, spans: Vec<Stretch>);
+    /// Whether these bytes have come.
+    fn ready(path: str, spans: Vec<Stretch>) -> bool;
+    /// Whether each read is a round trip.
+    fn far(path: str) -> bool;
+    /// What is at a path on this machine.
+    fn kind(path: str) -> At fails { Err };
+    /// How long a file is and when it was changed, in microseconds since 1970; `.None` if there is none, and no time where nobody knows it.
+    fn facts(path: str) -> Option<(i64, Option<i64>)> fails { Err };
+    /// The names in a directory and what they are.
+    fn list(path: str) -> Vec<(str, At)> fails { Err };
+    /// Where the time zones are that were read so far, and one more of them, or all for "". See `zones.blood`.
+    fn atlas() -> u64;
+    /// The dice of this process, see `throw`.
+    fn dice() -> u64;
+    fn zone(name: str);
+    /// The user's own directory.
+    fn home() -> str;
+    /// Fails unless this file or directory may be touched.
+    fn may(path: str) fails { Err };
+    /// Whether the query was told to stop.
+    fn stopped() -> bool;
+    /// Whether the database this thread works for has more memory than it may.
+    fn over() -> bool;
+    /// Nanoseconds since some moment.
+    fn clock() -> u64;
+    /// Lets others work for a moment.
+    fn nap();
+    fn rest(us: u64);
+    /// Where numbers are, for threads that write there side by side; and that for the keys of rows `from..to`: sets their bits
+    /// in `words` pairs of words, which are the `cells` of a `Dense`, or puts the rows in the order of their keys, which all differ. Where they do not, `deal_rows`
+    /// puts each at the place that `next` has for its key and counts that up.
+    fn spot64(mut xs: [u64]) -> u64;
+    fn spot32(mut xs: [u32]) -> u64;
+    fn set_keys(cells: u64, words: u64, lo: i64, xs: [i64], ok: [u8], from: u64, to: u64);
+    fn put_rows(order: u64, room: u64, cells: [u64], lo: i64, xs: [i64], ok: [u8], from: u64, to: u64);
+    fn deal_rows(order: u64, room: u64, mut next: [u32], cells: [u64], lo: i64, xs: [i64], ok: [u8], from: u64, to: u64);
+    /// Says how much the query with this temporary store holds, and returns what others on its database do.
+    fn share(id: u64, held: u64) -> u64;
+    /// Room for rows that session `whose` will take, as an Arrow array; its start; and one more column of it, or child of one.
+    fn early(whose: u64) -> u64;
+    /// Says that such an array is the caller's from here on.
+    fn out_give(at: u64);
+    fn out_root(to: u64, n: u64, kids: u64, views: i32);
+    /// Memory for about so many bytes, which all columns that come to an array share.
+    fn out_room(up: u64, bytes: u64);
+    fn out_put(up: u64, kind: u32, n: u64, one: i32, kids: u64, ok: [u8], i: [i64], hi: [i64], f: [f64], off: [u32], b: [u8], codes: [u32]) -> u64;
+    /// One more column of it, from the rows `sel` of a column, where `SKIP` is a null if there are `gaps`. Returns how many bytes
+    /// that made, or -1 when there are more than `most` of text; then nothing but `out_drop` is left to do.
+    fn out_pick(up: u64, kind: u32, sel: [u32], gaps: i32, most: u64, ok: [u8], i: [i64], hi: [i64], f: [f64], off: [u32], b: [u8], codes: [u32]) -> i64;
+    /// Whether a column of a table in memory can go out without being read, and one more column of the array at `up` made that way,
+    /// from the rows `sel` after row `from`, as with `out_pick`; or with `all` from the `most` rows there, which stay where they are.
+    fn passes(path: str, at: u64) -> bool;
+    fn out_pass(up: u64, path: str, at: u64, from: u64, all: bool, most: u64, sel: [u32]) -> i64;
+    /// Whether rows of a column of a table in memory can be had by their numbers in the table; those then, as one more column of
+    /// the array at `up`, like `out_pick`, or for here.
+    fn reaches(path: str, field: u64) -> bool;
+    fn out_reach(up: u64, path: str, field: u64, sel: [u32], gaps: bool, most: u64) -> i64;
+    fn rows_of(path: str, field: u64, ty: Type, sel: [u32], gaps: bool) -> Col;
+    fn out_drop(at: u64);
+}
+
+/// What a path leads to.
+@derive(Copy, Eq) pub enum At { Nothing, File, Dir, DirLink, FileLink }
+fn at_of(k: i64) -> At { match k { 1 => .File, 2 => .Dir, 3 => .DirLink, 4 => .FileLink, _ => .Nothing } }
+
+
+/// The reason comes after the path it is about, which may be that of a file `path` is made from.
+fn io_err(path: str, e: std.sys.IoError) -> Err {
+    let parts = "$e".split(": ")
+    Err { kind: "IO", msg: "Cannot open file \"$path\": ${parts[parts.len() - 1]}" }
+}
+
+/// The same for what `Mem` says went wrong; -1 stands for a file that ends too early.
+fn file_err(path: str, code: i32) -> Err needs { Mem } {
+    if code < 0 { return Err { kind: "IO", msg: "Cannot read file \"$path\": it ends too early" } }
+    let why: Vec<u8> = Vec.filled(200, 0)
+    Mem.reason(code, mut why)
+    let n: u64 = 0
+    while n < why.len() && why[n] != 0 { n += 1 }
+    Err { kind: "IO", msg: "Cannot read file \"$path\": ${std.text.from_utf8_lossy(why[0..n])}" }
+}
+
+pub shareable extern service Web {
+    fn open(cfg: [u8]) -> u64 = "monodons_web_open";
+    /// Says again how distant files are reached, and how many bytes may be fetched ahead or held of a file that only comes whole.
+    fn setup(ses: u64, cfg: [u8]) = "monodons_web_setup";
+    fn room(ses: u64, db: u64, ahead: u64, whole: u64) = "monodons_web_room";
+    fn close(ses: u64) = "monodons_web_close";
+    /// Spans are a position and a length each, one after the other.
+    fn ask(ses: u64, url: [u8], spans: [u64], soon: u32) = "monodons_web_ask";
+    fn skip(ses: u64, url: [u8], spans: [u64]) = "monodons_web_skip";
+    fn ready(ses: u64, url: [u8], spans: [u64]) -> i32 = "monodons_web_ready";
+    /// Nothing that was asked for is needed any more.
+    fn rest(ses: u64) = "monodons_web_rest";
+    fn page(ses: u64, url: [u8], mut into: [u8], mut err: [u8]) -> i64 = "monodons_web_page";
+    fn ask_tail(ses: u64, url: [u8], len: u64) = "monodons_web_ask_tail";
+    fn trust(ses: u64, ms: u32) -> u32 = "monodons_web_trust";
+    fn size(ses: u64, url: [u8], tail: u64, mut size: [u64], mut err: [u8]) -> i32 = "monodons_web_size";
+    fn read(ses: u64, url: [u8], at: u64, mut into: [u8], mut err: [u8]) -> i32 = "monodons_web_read";
+    /// Forgets what the last query read and whether it was told to stop.
+    fn begin(ses: u64, early: u32) -> u32 = "monodons_web_begin";
+    fn stop(ses: u64) = "monodons_web_stop";
+    fn stopped(ses: u64) -> i32 = "monodons_web_stopped";
+    /// Keeps the number of the session's flag, see `FLAG`, or tells it.
+    fn tie(ses: u64, flag: u64) = "monodons_web_tie";
+    fn tied(ses: u64) -> u64 = "monodons_web_tied";
+    fn stats(ses: u64, mut out: [u64]) = "monodons_web_stats";
+    /// Reads a file on this machine; with `tail` its last bytes, of which `size` says how many the whole has.
+    fn local(ses: u64, path: [u8], tail: u32, at: u64, mut into: [u8], mut size: [u64], mut err: [u8]) -> i32 = "monodons_file_read";
+    fn local_open(ses: u64, path: [u8], mut err: [u8]) -> i64 = "monodons_file_open";
+    fn local_fill(file: i64, at: u64, mut into: [u8], mut err: [u8]) -> i32 = "monodons_file_fill";
+    fn local_close(file: i64) = "monodons_file_close";
+    /// Lets go of the files on this machine, which until then stay as they were at the first read.
+    fn forget(ses: u64) = "monodons_file_forget";
+    fn mark(ses: u64, first: u32) -> u64 = "monodons_file_mark";
+    fn kind(ses: u64, path: [u8]) -> i32 = "monodons_path_kind";
+    fn facts(path: [u8], mut out: [i64]) -> i32 = "monodons_path_facts";
+    fn zone(name: [u8], mut into: [u8]) -> u64 = "monodons_zone";
+    /// Where the time zones are that this process has read, once `mine` or that of somebody quicker became the one for all.
+    fn atlas(mine: u64) -> u64 = "monodons_atlas";
+    fn dice(mine: u64) -> u64 = "monodons_dice";
+    /// A number nobody can foresee.
+    fn luck() -> u64 = "monodons_luck";
+    fn list(path: [u8], mut out: [u8]) -> i64 = "monodons_dir_list";
+    fn home(mut out: [u8]) -> u64 = "monodons_home";
+    fn real(path: [u8], mut out: [u8]) -> u64 = "monodons_path_real";
+    /// The only files that may be read, each with a 0 byte after it, or nothing when all may be.
+    fn only(ses: u64, files: [u8]) = "monodons_web_only";
+}
+
+/// Where work that needs no service hears that its query was told to stop: a box with 1 or 0 for each connection, which `Web.tied` knows.
+priv const FLAG: std.hot.BoxKey<u64> = std.hot.box_key<u64>()
+fn flag_new() -> u64 {
+    match std.hot.try_box_new_shared_with_key<u64>(0, FLAG) {
+        .Ok(id) => id,
+        .Err(_) => 0,
+    }
+}
+fn flag_put(id: u64, x: u64) { loop { match std.hot.try_box_ticket<u64>(id, FLAG) {
+    .Claimed(t) => {
+        let (lease, _) = std.hot.box_open<u64>(move t)
+        std.hot.box_restore(move lease, x)
+        return
+    }
+    .Busy => {}
+    .Invalid => return,
+} } }
+fn flag_drop(id: u64) { loop { match std.hot.try_box_ticket<u64>(id, FLAG) {
+    .Claimed(t) => {
+        let (lease, _) = std.hot.box_open<u64>(move t)
+        std.hot.box_retire(move lease)
+        return
+    }
+    .Busy => {}
+    .Invalid => return,
+} } }
+/// A box with a number that is another each time, for all threads of this process.
+priv const DICE: std.hot.BoxKey<u64> = std.hot.box_key<u64>()
+fn the_dice() -> u64 needs { Web } {
+    let there = Web.dice(0)
+    if there != 0 { return there }
+    let mine = match std.hot.try_box_new_shared_with_key<u64>(Web.luck(), DICE) {
+        .Ok(id) => id,
+        .Err(_) => return 0,
+    }
+    // Where somebody was quicker, ours is never thrown.
+    Web.dice(mine)
+}
+@overflow(wrap)
+fn throw(id: u64) -> u64 { loop { match std.hot.try_box_ticket<u64>(id, DICE) {
+    .Claimed(t) => {
+        let (lease, x) = std.hot.box_open<u64>(move t)
+        std.hot.box_restore(move lease, x + 1)
+        return x
+    }
+    .Busy => {}
+    .Invalid => return 0,
+} } }
+/// What the flag says when it is not somebody else who stopped the query: it took more memory than it may.
+const OVERFULL: u64 = 2
+/// Whether it is up. Only `sure` waits while another looks.
+fn flag_up(id: u64, sure: bool) -> bool { flag_says(id, sure) != 0 }
+fn flag_says(id: u64, sure: bool) -> u64 { loop { match std.hot.try_box_ticket<u64>(id, FLAG) {
+    .Claimed(t) => {
+        let (lease, x) = std.hot.box_open<u64>(move t)
+        std.hot.box_restore(move lease, x)
+        return x
+    }
+    .Busy => if !sure { return 0 },
+    .Invalid => return 0,
+} } }
+/// Why a query whose flag is up ends. `room` is its memory limit, or 0 where nobody knows that.
+fn why_stop(id: u64, room: u64) -> Err { if flag_says(id, true) == OVERFULL { out_of_room(room) } else { Err { kind: "INTERRUPT", msg: "Interrupted!" } } }
+fn out_of_room(room: u64) -> Err { Err { kind: "Out of Memory", msg: "the query needs more than ${if room > 0 { "its ${room / 1048576} MB" } else { "the limit" }} of memory" } }
+/// Fails once the query was told to stop or its database has more memory than it may.
+fn heard() needs { Store } fails { Err } {
+    if Store.stopped() { fail Err { kind: "INTERRUPT", msg: "Interrupted!" } }
+    if Store.over() { fail out_of_room(0) }
+}
+/// Puts what a thread asks for on the account of the connection it works for; see `c/heap.c`. Nobody but `at_work` asks for `carrier_limit`,
+/// since a layer of ours may stand in for few of the others.
+pub layer OnAccount(who: u32, flag: u64): std.tasks.Tasks needs { Mem, std.tasks.Tasks } {
+    fn carrier_limit() -> u64 {
+        Mem.work_for(who, flag)
+        1
+    }
+    ..
+}
+fn at_work() needs { std.tasks.Tasks } { let _ = std.tasks.Tasks.carrier_limit() }
+/// `std.tasks.par_map`, for everybody to use in its place: a thread that waits for others may meanwhile have worked for another query.
+/// What it is given has to begin with `at_work()`.
+fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    let out = std.tasks.par_map(items, f)
+    at_work()
+    out
+}
+
+/// How much of a distant file's end to fetch at once: nearly every footer, and the whole of a small file. A quarter of it for each
+/// of many files, most of which are not longer than that.
+const FAR_TAIL: u64 = 524288
+
+fn is_far(path: str) -> bool { path.starts_with("https://") || path.starts_with("http://") || bucket_of(path) is .Some(_) }
+/// A path without what lets one in: what a signed address carries after `?`, and a password before `@`.
+fn bare(path: str) -> str {
+    if !is_far(path) { return path.clone() }
+    let p = path.split("?")[0].clone()
+    if !p.starts_with("http") { return p }
+    let parts = p.split("/")
+    if parts.len() > 2 && parts[2].contains("@") {
+        let who = parts[2].split("@")
+        parts[2] = who[who.len() - 1].clone()
+    }
+    std.text.join(parts, "/")
+}
+fn flat_spans(spans: Vec<Stretch>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(spans.len() * 2)
+    for s in spans {
+        out.push(s.at)
+        out.push(s.len)
+    }
+    out
+}
+fn far_err(path: str, err: Vec<u8>, n: i32) -> Err {
+    let why = std.text.from_utf8_lossy(err[0..n.to_u64()])
+    if why == "interrupted" { return Err { kind: "INTERRUPT", msg: "Interrupted!" } }
+    if why == "not allowed" { return Err { kind: "Permission", msg: "Cannot access file \"${bare(path)}\" - the server leads to another address, and file system operations are disabled by configuration" } }
+    Err { kind: if why.starts_with("HTTP ") { "HTTP" } else { "IO" }, msg: "Cannot read \"${bare(path)}\": $why" }
+}
+/// Whether a path has a step up in it. In an address a server may see one in what does not look like it: in `%2e%2e`, in `..\`, in `..;x`,
+/// or once it has undone `%252e`; what follows a `#` is not even sent, and control characters may be left out or end the text.
+fn leads_up(path: str) -> bool {
+    let said: [u8] = path
+    if !is_far(path) { return path.split("/").contains("..") }
+    let b = said.to_vec()
+    for _ in 0..3u64 {
+        let next: Vec<u8> = []
+        let step: Vec<u8> = []
+        let at: u64 = 0
+        while at < b.len() {
+            let h = if b[at] == '%' && at + 2 < b.len() { hex2(b[at + 1], b[at + 2]) } else { -1 }
+            let c = if h >= 0 { h.to_u8() } else { b[at] }
+            at += if h >= 0 { 3 } else { 1 }
+            if c < 32 { return true }
+            next.push(c)
+            if c == '/' || c == '\\' || c == ';' || c == '?' || c == '#' {
+                if step == [46u8, 46u8] { return true }
+                step.clear()
+            } else if c != 32 { step.push(c) }
+        }
+        if step == [46u8, 46u8] { return true }
+        b = move next
+    }
+    false
+}
+/// Where a path on this machine leads once all links are followed, or where a file would be made; nothing when that cannot be told.
+fn real_path(path: str) -> str needs { Web } {
+    let room: Vec<u8> = Vec.filled(4096, 0)
+    std.text.from_utf8_lossy(room[0..Web.real(path, mut room)])
+}
+fn allowed(only: Vec<str>, path: str) needs { Web } fails { Err } {
+    if only.len() == 0 || only.contains(path) { return }
+    // A directory allows everything below it, as long as the path does not lead out again. Neither may a link in it do that.
+    if !leads_up(path) && only.find_index({ d => d.ends_with("/") && path.starts_with(d) }) is .Some(_) {
+        if is_far(path) { return }
+        let there = real_path(path)
+        if there != "" { for d in only { if d.ends_with("/") && !is_far(d) && !leads_up(d) {
+            let r = real_path(d)
+            if there == r || there.starts_with(if r.ends_with("/") { r } else { "$r/" }) { return }
+        } } }
+    }
+    fail not_allowed(path)
+}
+fn not_allowed(path: str) -> Err {
+    Err { kind: "Permission", msg: "Cannot access file \"${bare(path)}\" - file system operations are disabled by configuration" }
+}
+
+/// Opens what a connection reaches distant files with, set up as `Settings.access` says.
+pub fn web_open(cfg: str) -> u64 needs { Web } {
+    let ses = Web.open(cfg)
+    Web.tie(ses, flag_new())
+    ses
+}
+fn web_close(ses: u64) needs { Web } {
+    flag_drop(Web.tied(ses))
+    Web.close(ses)
+}
+/// Whatever told the last query to stop is forgotten. With `early` a statement is about to start, which then does not do it again.
+pub fn web_begin(ses: u64, early: bool) needs { Web } { if Web.begin(ses, if early { 1 } else { 0 }) != 0 { flag_put(Web.tied(ses), 0) } }
+/// Tells the query of a session to stop, from any thread.
+pub fn web_stop(ses: u64) needs { Web } {
+    Web.stop(ses)
+    flag_put(Web.tied(ses), 1)
+}
+
+fn web_read(ses: u64, path: str, at: u64, len: u64) -> Vec<u8> needs { Web } fails { Err } {
+    let out: Vec<u8> = Vec.filled(len, 0)
+    let err: Vec<u8> = Vec.filled(300, 0)
+    let bad = Web.read(ses, path, at, mut out, mut err)
+    if bad != 0 { fail far_err(path, err, bad) }
+    out
+}
+
+fn local_read(ses: u64, path: str, tail: bool, at: u64, len: u64) -> (Vec<u8>, u64) needs { Web } fails { Err } {
+    let out: Vec<u8> = Vec.filled(len, 0)
+    let size: [u64; 1] = [0]
+    let err: Vec<u8> = Vec.filled(300, 0)
+    let bad = Web.local(ses, path, if tail { 1 } else { 0 }, at, mut out, mut size, mut err)
+    if bad != 0 { fail near_err(path, err, bad.to_u64()) }
+    if len > 33554432 && Web.stopped(ses) != 0 { fail Err { kind: "INTERRUPT", msg: "Interrupted!" } }
+    (out, size[0])
+}
+fn near_err(path: str, err: Vec<u8>, len: u64) -> Err { Err { kind: "IO", msg: "Cannot open file \"$path\": ${std.text.from_utf8_lossy(err[0..len])}" } }
+
+/// Files on this machine and, for paths that are addresses, on a web server or in S3. `ses` comes from
+/// `web_open` and is a connection's own. When `only` is not empty, no other path may be read.
+/// What cannot be looked into has nothing to show.
+fn dir_names(path: str) -> Vec<(str, At)> needs { Web } {
+    let room: Vec<u8> = Vec.filled(65536, 0)
+    let n = Web.list(path, mut room)
+    while n > room.len().to_i64() {
+        room = Vec.filled(n.to_u64() * 2, 0)
+        n = Web.list(path, mut room)
+    }
+    let out: Vec<(str, At)> = []
+    let at: u64 = 0
+    while at.to_i64() < n {
+        let to = at + 1
+        while room[to] != 0 { to += 1 }
+        out.push((std.text.from_utf8_lossy(room[at + 1..to]), at_of(room[at].to_i64())))
+        at = to + 1
+    }
+    out
+}
+pub layer Store.Open(ses: u64, move only: Vec<str>): Store needs { Web, Mem } {
+    fn tail(path: str, n: u64) -> Tail fails { Err } {
+        allowed(only, path)?
+        if is_far(path) {
+            let size: [u64; 2] = [0, 0]
+            let err: Vec<u8> = Vec.filled(300, 0)
+            let bad = Web.size(ses, path, FAR_TAIL, mut size, mut err)
+            if bad != 0 { fail far_err(path, err, bad) }
+            // What came with the length has to do: most ends are shorter than that, and more takes another round trip.
+            let take = n.min_with(if size[1] >= 16384 { size[1] } else { size[0] })
+            return Tail { size: size[0], bytes: web_read(ses, path, size[0] - take, take)? }
+        }
+        // Asking twice costs little here, and few ends are longer.
+        let (bytes, size) = local_read(ses, path, true, 0, n.min_with(16384))?
+        bytes.truncate(size.min_with(bytes.len()))
+        Tail { size, bytes }
+    }
+    fn read(path: str, at: u64, len: u64) -> Vec<u8> fails { Err } {
+        allowed(only, path)?
+        if is_far(path) { return web_read(ses, path, at, len)? }
+        local_read(ses, path, false, at, len)?.0
+    }
+    fn open(path: str) -> i64 fails { Err } {
+        allowed(only, path)?
+        if is_far(path) { return -1 }
+        let err: Vec<u8> = Vec.filled(300, 0)
+        let file = Web.local_open(ses, path, mut err)
+        if file < 0 { fail near_err(path, err, (0 - file).to_u64()) }
+        file
+    }
+    fn read_into(path: str, file: i64, at: u64, mut into: [u8]) fails { Err } {
+        let err: Vec<u8> = Vec.filled(300, 0)
+        if file >= 0 {
+            let bad = Web.local_fill(file, at, mut into, mut err)
+            if bad != 0 { fail near_err(path, err, bad.to_u64()) }
+            return
+        }
+        let bad = Web.read(ses, path, at, mut into, mut err)
+        if bad != 0 { fail far_err(path, err, bad) }
+    }
+    fn close(file: i64) { if file >= 0 { Web.local_close(file) } }
+    fn column(path: str, at: u64, ty: Type) -> Col fails { Err } {
+        let .Some(id) = mem_id(path) else { fail Err { kind: "Internal", msg: "not a table in memory" } }
+        whole_col(id, at, ty)?
+    }
+    fn cut(path: str, at: u64, ty: Type) -> Cut { if mem_id(path) is .Some(id) { cut_of(id, at, ty) } else { .Never } }
+    fn part(path: str, at: u64, ty: Type, from: u64, n: u64, some: bool, pick: [u32], words: bool) -> Col fails { Err } {
+        let .Some(id) = mem_id(path) else { fail Err { kind: "Internal", msg: "not a table in memory" } }
+        cut_col(id, at, ty, from, n, some, pick, words)
+    }
+    fn lens(path: str, at: u64, from: u64, n: u64, some: bool, pick: [u32]) -> Option<Col> { if mem_id(path) is .Some(id) { lens_here(id, at, from, n, some, pick) } else { .None } }
+    fn hits(path: str, at: u64, from: u64, n: u64, t: Here, pick: [u32], mut to: [u32]) -> i64 { if mem_id(path) is .Some(id) { rows_here(id, at, from, n, t, pick, mut to) } else { -1 } }
+    fn sifted(path: str, at: u64, n: u64, t: Here) -> u64 { if mem_id(path) is .Some(id) { rows_sifted(id, at, n, t) } else { n } }
+    fn sums(path: str, at: u64, n: u64, what: u32, mut to: [i64]) -> bool { if mem_id(path) is .Some(id) { fold_col(id, at, n, what, mut to) } else { false } }
+    fn keep(id: u64, move sets: Vec<Vec<Col>>) -> Vec<Away> fails { Err } { keep_cols(id, move sets)? }
+    fn fetch(id: u64, a: Away, types: Vec<Type>) -> Vec<Col> fails { Err } { fetch_cols(id, a, types)? }
+    fn ask_tail(path: str, n: u64) { if is_far(path) && (try allowed(only, path)) is .Ok(_) { Web.ask_tail(ses, path, if n <= 64 { FAR_TAIL } else { FAR_TAIL / 4 }) } }
+    fn ask(path: str, spans: Vec<Stretch>, soon: bool) {
+        if !is_far(path) || spans.len() == 0 { return }
+        Web.ask(ses, path, flat_spans(spans), if soon { 1 } else { 0 })
+    }
+    fn skip(path: str, spans: Vec<Stretch>) { if is_far(path) && spans.len() > 0 { Web.skip(ses, path, flat_spans(spans)) } }
+    fn ready(path: str, spans: Vec<Stretch>) -> bool { !is_far(path) || spans.len() == 0 || Web.ready(ses, path, flat_spans(spans)) != 0 }
+    fn page(bucket: str, query: str) -> str fails { Err } {
+        allowed(only, "$bucket/")?
+        let into: Vec<u8> = Vec.filled(262144, 0)
+        let err: Vec<u8> = Vec.filled(300, 0)
+        loop {
+            let n = Web.page(ses, "$bucket\x01$query", mut into, mut err)
+            if n < 0 {
+                let why = far_err(bucket, err, (0 - n).to_i32())
+                if why.kind != "INTERRUPT" { why.msg = "Cannot list the files of \"$bucket\": ${std.text.from_utf8_lossy(err[0..(0 - n).to_u64()])}" }
+                fail why
+            }
+            if n.to_u64() <= into.len() { return std.text.from_utf8_lossy(into[0..n.to_u64()]) }
+            into = Vec.filled(n.to_u64(), 0)
+        }
+    }
+    fn ask_page(bucket: str, query: str) {
+        let none: Vec<u8> = []
+        let err: Vec<u8> = []
+        if only.len() == 0 { let _ = Web.page(ses, "$bucket\x01$query", mut none, mut err) }
+    }
+    fn far(path: str) -> bool { is_far(path) }
+    fn kind(path: str) -> At fails { Err } {
+        allowed(only, path)?
+        at_of(Web.kind(ses, path).to_i64())
+    }
+    fn facts(path: str) -> Option<(i64, Option<i64>)> fails { Err } {
+        allowed(only, path)?
+        if is_far(path) {
+            let size: [u64; 2] = [0, 0]
+            let err: Vec<u8> = Vec.filled(300, 0)
+            let bad = Web.size(ses, path, FAR_TAIL, mut size, mut err)
+            if bad != 0 { fail far_err(path, err, bad) }
+            return .Some((size[0].to_i64(), .None))
+        }
+        let out: [i64; 2] = [0, 0]
+        if Web.facts(path, mut out) != 0 { return .None }
+        .Some((out[0], .Some(out[1])))
+    }
+    fn list(path: str) -> Vec<(str, At)> fails { Err } {
+        allowed(only, if path.ends_with("/") { path } else { "$path/" })?
+        dir_names(path)
+    }
+    fn atlas() -> u64 { the_atlas() }
+    fn dice() -> u64 { the_dice() }
+    fn zone(name: str) { read_zone(name) }
+    fn may(path: str) fails { Err } { allowed(only, path)? }
+    fn home() -> str {
+        let room: Vec<u8> = Vec.filled(4096, 0)
+        let n = Web.home(mut room)
+        std.text.from_utf8_lossy(room[0..n])
+    }
+    fn stopped() -> bool { Web.stopped(ses) != 0 }
+    fn over() -> bool { Mem.over() != 0 }
+    fn clock() -> u64 { Mem.clock() }
+    fn nap() { Mem.nap() }
+    fn rest(us: u64) { Mem.rest(us) }
+    fn spot32(mut xs: [u32]) -> u64 { Mem.spot32(mut xs) }
+    fn put_rows(order: u64, room: u64, cells: [u64], lo: i64, xs: [i64], ok: [u8], from: u64, to: u64) { Mem.put_rows(order, room, cells, lo, xs, ok, from, to) }
+    fn deal_rows(order: u64, room: u64, mut next: [u32], cells: [u64], lo: i64, xs: [i64], ok: [u8], from: u64, to: u64) { Mem.deal_rows(order, room, mut next, cells, lo, xs, ok, from, to) }
+    fn spot64(mut xs: [u64]) -> u64 { Mem.spot64(mut xs) }
+    fn set_keys(cells: u64, words: u64, lo: i64, xs: [i64], ok: [u8], from: u64, to: u64) { Mem.set_keys(cells, words, lo, xs, ok, from, to) }
+    fn share(id: u64, held: u64) -> u64 { Mem.share(id, held) }
+    fn early(whose: u64) -> u64 { Mem.early(whose) }
+    fn out_give(at: u64) { Mem.give(at) }
+    fn out_root(to: u64, n: u64, kids: u64, views: i32) { Mem.out_root(to, n, kids, views) }
+    fn out_room(up: u64, bytes: u64) { Mem.out_room(up, bytes) }
+    fn out_put(up: u64, kind: u32, n: u64, one: i32, kids: u64, ok: [u8], i: [i64], hi: [i64], f: [f64], off: [u32], b: [u8], codes: [u32]) -> u64 { Mem.out_put(up, kind, n, one, kids, ok, i, hi, f, off, b, codes) }
+    fn out_pick(up: u64, kind: u32, sel: [u32], gaps: i32, most: u64, ok: [u8], i: [i64], hi: [i64], f: [f64], off: [u32], b: [u8], codes: [u32]) -> i64 { Mem.out_pick(up, kind, sel, gaps, most, ok, i, hi, f, off, b, codes) }
+    fn passes(path: str, at: u64) -> bool { if mem_id(path) is .Some(id) { is_lent(at) && at >= LENT_FIELD && Mem.passes(id, (at - LENT_FIELD) >> 20, at & 0xFFFFF) != 0 } else { false } }
+    fn out_pass(up: u64, path: str, at: u64, from: u64, all: bool, most: u64, sel: [u32]) -> i64 {
+        if mem_id(path) is .Some(id) { Mem.out_pass(up, id, (at - LENT_FIELD) >> 20, at & 0xFFFFF, from, if all { 1 } else { 0 }, most, sel) } else { NOT_SO }
+    }
+    fn reaches(path: str, field: u64) -> bool { if mem_id(path) is .Some(id) { Mem.reaches(id, field) != 0 } else { false } }
+    fn out_reach(up: u64, path: str, field: u64, sel: [u32], gaps: bool, most: u64) -> i64 { if mem_id(path) is .Some(id) { Mem.out_reach(up, id, field, if gaps { 1 } else { 0 }, most, sel) } else { -1 } }
+    fn rows_of(path: str, field: u64, ty: Type, sel: [u32], gaps: bool) -> Col { if mem_id(path) is .Some(id) { lent_rows(id, field, ty, sel, gaps) } else { Col.nulls(ty, sel.len) } }
+    fn out_drop(at: u64) { Mem.out_drop(at) }
+}

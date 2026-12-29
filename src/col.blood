@@ -1,0 +1,1164 @@
+namespace monodons
+
+/// One column of a chunk. `ok` is a byte per value and empty when nothing is null.
+///
+/// Which vectors are used depends on `ty.phys()`:
+/// `B`: `b`. `I`: `i`. `F`: `f`. `H`: `i` holds the low word and `hi` the high one.
+/// `V` (interval): `i` microseconds, `hi` months << 32 | days. `S`: `off` and `b`, plus `codes`
+/// when dictionary-encoded. `L`: `off` and `kids[0]` (a map's child is a key/value struct).
+/// `T`: one child per field.
+/// A constant column stores one value and `konst` is set; `n` is always the logical length.
+pub struct Col {
+    ty: Type
+    n: u64 = 0
+    konst: bool = false
+    dict: bool = false
+    ok: Vec<u8> = []
+    b: Vec<u8> = []
+    i: Vec<i64> = []
+    hi: Vec<i64> = []
+    f: Vec<f64> = []
+    off: Vec<u32> = []
+    codes: Vec<u32> = []
+    kids: Vec<Col> = []
+}
+
+/// Rows. Once they are copied for the caller, `out` is where and `size` how many bytes they take, and the columns are gone.
+pub struct Chunk { n: u64, cols: Vec<Col>, out: u64 = 0, size: u64 = 0 }
+
+/// The child of a map is a struct of its key and value types.
+pub fn child_type(ty: Type) -> Type {
+    if ty.k == .Map {
+        Type { k: .Struct, kids: ty.kids.clone(), names: ["key", "value"] }
+    } else { ty.kids[0].clone() }
+}
+
+pub fn Col.new(ty: Type) -> Col {
+    let c = Col { ty: ty.clone() }
+    match ty.phys() {
+        .S => { c.off.push(0) }
+        .L => {
+            c.off.push(0)
+            c.kids.push(Col.new(child_type(ty)))
+        }
+        .T => { for k in ty.kids { c.kids.push(Col.new(k)) } }
+        _ => {}
+    }
+    c
+}
+
+/// The one value of `c` for `n` rows. A constant has no dictionary: whoever reads codes finds one for every row.
+pub fn Col.repeated(move c: Col, n: u64) -> Col {
+    let r = c.undict()
+    r.konst = true
+    r.n = n
+    r
+}
+
+pub fn Col.nulls(ty: Type, n: u64) -> Col {
+    let c = Col.new(ty)
+    c.push_null()
+    c.konst = true
+    c.n = n
+    c
+}
+
+@inline
+pub fn Col.at(c: Col, i: u64) -> u64 { if c.konst { 0 } else { i } }
+
+/// Drops all values but the first `n` of a column that is neither a constant nor a dictionary.
+fn Col.cut(mut c: Col, n: u64) {
+    if c.n <= n { return }
+    if c.ok.len() > 0 { c.ok.truncate(n) }
+    match c.ty.phys() {
+        .B => { c.b.truncate(n) }
+        .I => { c.i.truncate(n) }
+        .F => { c.f.truncate(n) }
+        .H | .V => {
+            c.i.truncate(n)
+            c.hi.truncate(n)
+        }
+        .S => {
+            c.off.truncate(n + 1)
+            c.b.truncate(c.off[n].to_u64())
+        }
+        .L => {
+            c.off.truncate(n + 1)
+            Col.cut(mut c.kids[0], c.off[n].to_u64())
+        }
+        .T => { for k in mut c.kids { k.cut(n) } }
+    }
+    c.n = n
+}
+
+/// How many values are physically stored.
+pub fn Col.stored(c: Col) -> u64 { if c.konst { 1 } else { c.n } }
+
+@inline
+pub fn Col.is_ok(c: Col, i: u64) -> bool { c.ok.len() == 0 || c.ok[c.at(i)] != 0 }
+
+pub fn Col.has_nulls(c: Col) -> bool {
+    let ok: [u8] = c.ok
+    let i: u64 = 0
+    while i + 64 <= ok.len {
+        let all: u8 = 1
+        for x in ok[i..i + 64] { all = all & x }
+        if all == 0 { return true }
+        i += 64
+    }
+    for x in ok[i..ok.len] { if x == 0 { return true } }
+    false
+}
+
+@inline
+pub fn Col.str_at(c: Col, i: u64) -> [u8] {
+    let p = c.at(i)
+    let k = if c.dict { c.codes[p].to_u64() } else { p }
+    c.b.view_range(c.off[k].to_u64(), c.off[k + 1].to_u64())
+}
+
+pub fn Col.text(c: Col, i: u64) -> str { std.text.from_utf8_lossy(c.str_at(i)) }
+
+@inline
+pub fn Col.big(c: Col, i: u64) -> I128 {
+    let p = c.at(i)
+    if c.hi.len() == 0 { if c.ty.k == .Int && c.ty.s == 0 { I128.of_u(c.i[p].to_u64()) } else { I128.of(c.i[p]) } } else { I128 { lo: c.i[p].to_u64(), hi: c.hi[p] } }
+}
+
+fn Col.mark(mut c: Col, ok: bool) {
+    if ok {
+        if c.ok.len() != 0 { c.ok.push(1) }
+    } else {
+        if c.ok.len() == 0 { c.ok = Vec.filled(c.n, 1) }
+        c.ok.push(0)
+    }
+    c.n += 1
+}
+
+pub fn Col.push_null(mut c: Col) {
+    match c.ty.phys() {
+        .B => { c.b.push(0) }
+        .I => { c.i.push(0) }
+        .F => { c.f.push(0.0) }
+        .H | .V => {
+            c.i.push(0)
+            c.hi.push(0)
+        }
+        .S => { if c.dict { c.codes.push(0) } else { c.off.push(place(c.b.len())) } }
+        .L => { c.off.push(place(c.kids[0].n)) }
+        .T => { for k in 0..c.kids.len() { Col.push_null(mut c.kids[k]) } }
+    }
+    c.mark(false)
+}
+
+@inline
+pub fn Col.push_i(mut c: Col, x: i64) {
+    c.i.push(x)
+    c.mark(true)
+}
+@inline
+pub fn Col.push_f(mut c: Col, x: f64) {
+    c.f.push(x)
+    c.mark(true)
+}
+@inline
+pub fn Col.push_b(mut c: Col, x: bool) {
+    c.b.push(if x { 1 } else { 0 })
+    c.mark(true)
+}
+@inline
+pub fn Col.push_s(mut c: Col, x: [u8]) {
+    c.b.push_bytes(x)
+    c.off.push(place(c.b.len()))
+    c.mark(true)
+}
+pub fn Col.push_big(mut c: Col, x: I128) {
+    c.i.push(x.lo.to_i64())
+    if c.ty.phys() == .H { c.hi.push(x.hi) }
+    c.mark(true)
+}
+pub fn Col.push_iv(mut c: Col, v: Iv) {
+    c.i.push(v.us)
+    c.hi.push(v.pack())
+    c.mark(true)
+}
+/// Ends the current list value; its elements were already pushed to `kids[0]`.
+pub fn Col.end_list(mut c: Col) {
+    c.off.push(place(c.kids[0].n))
+    c.mark(true)
+}
+/// Ends the current struct value; each child already holds its field.
+pub fn Col.end_struct(mut c: Col) { c.mark(true) }
+
+/// An interval keeps months, days and microseconds apart, as calendar arithmetic needs.
+@derive(Copy)
+pub struct Iv { mo: i32, d: i32, us: i64 }
+pub fn Iv.pack(v: Iv) -> i64 { (v.mo.to_i64() << 32) | (v.d.to_u32().to_u64().to_i64()) }
+/// Whether some part is as far below zero as its type goes, and so has no opposite.
+fn Iv.no_minus(v: Iv) -> bool { v.us == std.i64.MIN || v.mo == std.i32.MIN || v.d == std.i32.MIN }
+pub fn Col.iv(c: Col, i: u64) -> Iv {
+    let p = c.at(i)
+    Iv { mo: (c.hi[p] >> 32).to_i32(), d: c.hi[p].to_i32(), us: c.i[p] }
+}
+/// Intervals compare after normalizing 30-day months and 24-hour days.
+pub fn Iv.key(v: Iv) -> I128 {
+    let days = v.mo.to_i64() * 30 + v.d.to_i64()
+    (I128.of(days).mul(I128.of(86_400_000_000)) ?? I128.of(0)).add(I128.of(v.us))
+}
+
+/// Appends one value of `src`, which has the same type.
+pub fn Col.push_from(mut c: Col, src: Col, i: u64) {
+    if !src.is_ok(i) {
+        c.push_null()
+        return
+    }
+    let p = src.at(i)
+    match c.ty.phys() {
+        .B => { c.b.push(src.b[p]) }
+        .I => { c.i.push(src.i[p]) }
+        .F => { c.f.push(src.f[p]) }
+        .H | .V => {
+            c.i.push(src.i[p])
+            c.hi.push(src.hi[p])
+        }
+        .S => {
+            c.b.push_bytes(src.str_at(i))
+            c.off.push(place(c.b.len()))
+        }
+        .L => {
+            for j in src.off[p].to_u64()..src.off[p + 1].to_u64() { Col.push_from(mut c.kids[0], src.kids[0], j) }
+            c.off.push(place(c.kids[0].n))
+        }
+        .T => { for k in 0..c.kids.len() { Col.push_from(mut c.kids[k], src.kids[k], p) } }
+    }
+    c.mark(true)
+}
+
+fn take_i(xs: [i64], sel: [u32]) -> Vec<i64> { take_from(xs, sel, 0) }
+fn take_b(xs: [u8], sel: [u32]) -> Vec<u8> { take_from(xs, sel, 0) }
+@inline(always)
+fn take_from<T: Copy>(xs: [T], sel: [u32], zero: T) -> Vec<T> {
+    let out: Vec<T> = Vec.filled(sel.len, zero.clone())
+    take_into(xs, sel, mut out)
+    out
+}
+@inline(always)
+fn take_into<T: Copy>(xs: [T], sel: [u32], mut to: [T]) {
+    let ss = sel[0..to.len]
+    for k in 0..to.len { to[k] = xs[ss[k].to_u64()] }
+}
+
+/// Gathers the rows `sel` names. Dictionaries move to the result unchanged, so filtering text is
+/// a gather of its codes.
+/// The rows `sel`. With a flag it ends early like `merged` while it copies texts and lists, of which few rows may bring along any number.
+pub fn Col.take(c: Col, sel: [u32], flag: u64 = 0) -> Col {
+    if c.konst {
+        let r = c.clone()
+        r.n = sel.len()
+        return r
+    }
+    let r = Col { ty: c.ty.clone(), n: sel.len() }
+    if c.ok.len() != 0 { r.ok = take_b(c.ok, sel) }
+    match c.ty.phys() {
+        .B => { r.b = take_b(c.b, sel) }
+        .I => { r.i = take_i(c.i, sel) }
+        .F => {
+            r.f = take_from(c.f, sel, 0.0)
+        }
+        .H | .V => {
+            r.i = take_i(c.i, sel)
+            r.hi = take_i(c.hi, sel)
+        }
+        .S => {
+            if c.kids.len() > 0 { take_pieces(c, sel, mut r) } else if c.dict && (c.off.len() - 1) * 2 <= sel.len() + 64 && worth_words(c, sel) {
+                r.dict = true
+                r.off = c.off.clone()
+                r.b = c.b.clone()
+                r.codes = take_from(c.codes, sel, 0)
+            } else {
+                take_text(c, sel, mut r, flag)
+            }
+        }
+        .L => { take_lists(c, sel, mut r, flag) }
+        .T => { for k in c.kids { r.kids.push(k.take(sel, flag)) } }
+    }
+    r
+}
+/// Whether rows of a dictionary that are picked take so much of its text that all of it may go along, which is copied for them: they may be
+/// nulls, or have the short words. Not asked where that is little anyway.
+fn worth_words(c: Col, sel: [u32]) -> bool {
+    if c.b.len() <= sel.len * 32 + 4096 { return true }
+    let off: [u32] = c.off
+    let codes: [u32] = c.codes
+    let n: u64 = 0
+    for s in sel { if c.is_ok(s.to_u64()) {
+        let k = codes[s.to_u64()].to_u64()
+        n += (off[k + 1] - off[k]).to_u64()
+    } }
+    n >= c.b.len()
+}
+/// Elements of the rows `sel`, where `SKIP` has none, and neither has a null, also of an array: `padded` gives it some on its way out.
+fn take_lists(c: Col, sel: [u32], mut r: Col, flag: u64) {
+    let inner: Vec<u32> = []
+    let next: u64 = 65536
+    r.off.push(0)
+    for s in sel {
+        if s != SKIP && c.is_ok(s.to_u64()) { for j in c.off[s.to_u64()]..c.off[s.to_u64() + 1] { inner.push(j) } }
+        r.off.push(place(inner.len()))
+        if inner.len() >= next {
+            if flag != 0 && flag_up(flag, false) { break }
+            next = inner.len() + 65536
+        }
+    }
+    r.kids.push(c.kids[0].take(inner, flag))
+}
+
+fn take_text(c: Col, sel: [u32], mut r: Col, flag: u64) {
+    let off: [u32] = c.off
+    let b: [u8] = c.b
+    let codes: [u32] = c.codes
+    let dict = c.dict
+    let ends: Vec<u32> = Vec.filled(sel.len + 1, 0)
+    let n: u64 = 0
+    // A null has the code of some text, which is not to be copied.
+    let nulls = dict && r.ok.len() > 0
+    for k in 0..sel.len {
+        let p = if dict { codes[sel[k].to_u64()].to_u64() } else { sel[k].to_u64() }
+        if !nulls || r.ok[k] != 0 { n += (off[p + 1] - off[p]).to_u64() }
+        ends[k + 1] = n.to_u32()
+    }
+    let _ = place(n)
+    let out: Vec<u8> = Vec.filled(n + 32, 0)
+    let at: u64 = 0
+    while at < sel.len && !(flag != 0 && flag_up(flag, false)) {
+        let to = if flag == 0 { sel.len } else { (at + 1024).min_with(sel.len) }
+        for k in at..to {
+            let p = if dict { codes[sel[k].to_u64()].to_u64() } else { sel[k].to_u64() }
+            copy_text(b, off[p].to_u64(), (ends[k + 1] - ends[k]).to_u64(), mut out, ends[k].to_u64())
+        }
+        at = to
+    }
+    out.truncate(n)
+    r.off = move ends
+    r.b = move out
+}
+
+/// The rows `from..to`.
+pub fn Col.slice(c: Col, from: u64, to: u64) -> Col {
+    let n = to - from
+    if c.konst {
+        let r = c.clone()
+        r.n = n
+        return r
+    }
+    if c.dict || c.apart() {
+        let sel: Vec<u32> = Vec.with_capacity(n)
+        push_run(from.to_u32(), to.to_u32(), mut sel)
+        return c.take(sel)
+    }
+    let r = Col { ty: c.ty.clone(), n }
+    if c.ok.len() > 0 { r.ok = c.ok[from..to].to_vec() }
+    match c.ty.phys() {
+        .B => { r.b = c.b[from..to].to_vec() }
+        .F => { r.f = c.f[from..to].to_vec() }
+        .S => {
+            r.b = c.b[c.off[from].to_u64()..c.off[to].to_u64()].to_vec()
+            r.off = ends_from(c.off[from..to + 1])
+        }
+        .L => {
+            r.kids.push(Col.slice(c.kids[0], c.off[from].to_u64(), c.off[to].to_u64()))
+            r.off = ends_from(c.off[from..to + 1])
+        }
+        .T => { for k in c.kids { r.kids.push(k.slice(from, to)) } }
+        _ => {
+            r.i = c.i[from..to].to_vec()
+            if c.hi.len() > 0 { r.hi = c.hi[from..to].to_vec() }
+        }
+    }
+    r
+}
+
+/// Where things end when what lies before the first of them is left out.
+@overflow(wrap)
+fn ends_from(off: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(off.len, 0)
+    let to = out.slice_mut(0, off.len)
+    let lo = off[0]
+    for i in 0..off.len { to[i] = off[i] - lo }
+    out
+}
+/// `take` for rows that often lie side by side, and are cut out in one piece then.
+@overflow(wrap)
+fn Col.take_near(c: Col, sel: [u32]) -> Col {
+    if sel.len == 0 || c.konst || c.dict { return c.take(sel) }
+    let (lo, off): (u32, u32) = (sel[0], 0)
+    for k in 0..sel.len { off = off | (sel[k] - lo) ^ k.to_u32() }
+    if off == 0 { c.slice(lo.to_u64(), lo.to_u64() + sel.len) } else { c.take(sel) }
+}
+
+/// Expands a constant to `n` stored values and a dictionary to plain text.
+pub fn Col.flat(move c: Col) -> Col {
+    if c.konst {
+        let zeros: Vec<u32> = Vec.filled(c.n, 0)
+        let one = move c
+        one.konst = false
+        one.n = 1
+        return one.take(zeros).undict()
+    }
+    if c.apart() { c.together() } else { c.undict() }
+}
+/// Part `k` of a nested column as it counts, or the elements of its lists: null where the whole is null, for below that may lie anything.
+fn Col.part(c: Col, k: u64) -> Col {
+    let r = c.kids[k].clone()
+    if !c.has_nulls() { return r }
+    if r.konst && !c.konst { r = r.flat() }
+    if c.ty.phys() == .T {
+        r.ok = both_ok(r, c, r.stored())
+        return r
+    }
+    for i in 0..c.stored() {
+        if c.is_ok(i) || c.off[i] == c.off[i + 1] { continue }
+        if r.ok.len() == 0 { r.ok = Vec.filled(r.stored(), 1) }
+        for j in c.off[i].to_u64()..c.off[i + 1].to_u64() { r.ok[j] = 0 }
+    }
+    r
+}
+fn Col.undict(move c: Col) -> Col {
+    if !c.dict { return c }
+    let off: Vec<u32> = Vec.with_capacity(c.n + 1)
+    let b: Vec<u8> = []
+    off.push(0)
+    for i in 0..c.n {
+        if c.is_ok(i) { b.push_bytes(c.str_at(i)) }
+        off.push(place(b.len()))
+    }
+    Col { ty: c.ty.clone(), n: c.n, ok: std.mem.take(mut c.ok), off, b }
+}
+
+/// Appends the one value of a constant column `n` times.
+fn Col.append_same(mut c: Col, src: Col, n: u64) {
+    let p = src.ty.phys()
+    if p == .L || p == .T || src.kids.len() > 0 {
+        for _ in 0..n { c.push_from(src, 0) }
+        return
+    }
+    if !src.is_ok(0) {
+        if c.ok.len() == 0 { c.ok = Vec.filled(c.n, 1) }
+        push_same(0, n, mut c.ok)
+        match p {
+            .B => { push_same(0, n, mut c.b) }
+            .I => { push_same(0, n, mut c.i) }
+            .F => { push_same(0.0, n, mut c.f) }
+            .H | .V => {
+                push_same(0, n, mut c.i)
+                push_same(0, n, mut c.hi)
+            }
+            _ => { push_same(place(c.b.len()), n, mut c.off) }
+        }
+        c.n += n
+        return
+    }
+    if c.ok.len() > 0 { push_same(1, n, mut c.ok) }
+    match p {
+        .B => { push_same(src.b[0], n, mut c.b) }
+        .I => { push_same(src.i[0], n, mut c.i) }
+        .F => { push_same(src.f[0], n, mut c.f) }
+        .H | .V => {
+            push_same(src.i[0], n, mut c.i)
+            push_same(src.hi[0], n, mut c.hi)
+        }
+        _ => {
+            let s = src.str_at(0)
+            c.b.reserve(s.len * n)
+            c.off.reserve(n)
+            for _ in 0..n {
+                c.b.push_bytes(s)
+                c.off.push(place(c.b.len()))
+            }
+        }
+    }
+    c.n += n
+}
+@inline(always)
+fn push_same<T: Copy>(x: T, n: u64, mut to: Vec<T>) {
+    to.reserve(n)
+    for _ in 0..n { to.push(x.clone()) }
+}
+@inline(always)
+fn push_run(from: u32, to: u32, mut out: Vec<u32>) {
+    out.reserve((to - from).to_u64())
+    for k in from..to { out.push(k) }
+}
+/// Appends the rows `sel` of `src`, plain ones without making a column of them first: rows go to many places a few at a time.
+fn Col.append_sel(mut c: Col, src: Col, sel: [u32]) {
+    let p = src.ty.phys()
+    if src.konst && !c.dict {
+        c.append_same(src, sel.len)
+        return
+    }
+    if c.dict || src.konst || src.kids.len() > 0 || p == .L || p == .T {
+        Col.append(mut c, src.take(sel))
+        return
+    }
+    if src.ok.len() > 0 || c.ok.len() > 0 {
+        if c.ok.len() == 0 { c.ok = Vec.filled(c.n, 1) }
+        if src.ok.len() == 0 { for _ in sel { c.ok.push(1) } } else { push_sel(src.ok, sel, mut c.ok) }
+    }
+    match p {
+        .B => { push_sel(src.b, sel, mut c.b) }
+        .I => { push_sel(src.i, sel, mut c.i) }
+        .F => { push_sel(src.f, sel, mut c.f) }
+        .H | .V => {
+            push_sel(src.i, sel, mut c.i)
+            push_sel(src.hi, sel, mut c.hi)
+        }
+        _ => {
+            let (off, codes, ok): ([u32], [u32], [u8]) = (src.off, src.codes, src.ok)
+            let had = c.off.len()
+            let n = c.b.len()
+            c.off.reserve(sel.len)
+            for i in sel {
+                let k = if src.dict { codes[i.to_u64()].to_u64() } else { i.to_u64() }
+                if ok.len == 0 || ok[i.to_u64()] != 0 { n += (off[k + 1] - off[k]).to_u64() }
+                c.off.push(place(n))
+            }
+            // Short texts go in steps of 32 bytes. What the last of them brings along from its neighbours does not stay.
+            c.b.resize_u8(n + 32, 0)
+            for j in 0..sel.len {
+                let i = sel[j].to_u64()
+                let k = if src.dict { codes[i].to_u64() } else { i }
+                let at = c.off[had + j - 1].to_u64()
+                let len = c.off[had + j].to_u64() - at
+                if len > 0 { copy_text(src.b, off[k].to_u64(), len, mut c.b, at) }
+            }
+            for z in n..n + 32 { c.b[z] = 0 }
+            c.b.truncate(n)
+        }
+    }
+    c.n += sel.len
+}
+@inline(always)
+fn push_sel<T: Copy>(xs: [T], sel: [u32], mut to: Vec<T>) {
+    to.reserve(sel.len)
+    for i in sel { to.push(xs[i.to_u64()].clone()) }
+}
+
+/// Appends every value of `src`.
+pub fn Col.append(mut c: Col, src: Col) {
+    if src.n == 0 { return }
+    if c.dict || c.konst { c = std.mem.replace(mut c, Col.new(t_null())).flat() }
+    if src.konst {
+        c.append_same(src, src.n)
+        return
+    }
+    if src.ok.len() != 0 || c.ok.len() != 0 {
+        if c.ok.len() == 0 { c.ok = Vec.filled(c.n, 1) }
+        if src.ok.len() == 0 { for _ in 0..src.n { c.ok.push(1) } } else { c.ok.append_copy(src.ok) }
+    }
+    match c.ty.phys() {
+        .B => { c.b.append_copy(src.b) }
+        .I => { c.i.append_copy(src.i) }
+        .F => { c.f.append_copy(src.f) }
+        .H | .V => {
+            c.i.append_copy(src.i)
+            c.hi.append_copy(src.hi)
+        }
+        .S => {
+            if src.dict {
+                for i in 0..src.n {
+                    if src.is_ok(i) { c.b.push_bytes(src.str_at(i)) }
+                    c.off.push(place(c.b.len()))
+                }
+            } else {
+                let base = place(c.b.len())
+                c.b.append_copy(src.b)
+                push_offs(mut c.off, src.off, base)
+            }
+        }
+        .L => {
+            let base = place(c.kids[0].n)
+            Col.append(mut c.kids[0], src.kids[0])
+            for i in 1..src.off.len() { c.off.push(base + src.off[i]) }
+        }
+        .T => { for k in 0..c.kids.len() { Col.append(mut c.kids[k], src.kids[k]) } }
+    }
+    c.n += src.n
+}
+
+/// Whether another column can still be appended: positions in text and lists end at 4 GB.
+fn Col.takes(c: Col, x: Col) -> bool {
+    match c.ty.phys() {
+        .S => {
+            let n = x.b.len()
+            if x.konst { n *= x.n } else if x.dict && n * x.n > 0x7FFFFFFF {
+                n = 0
+                for i in 0..x.n { if x.is_ok(i) { n += x.str_at(i).len } }
+            }
+            c.b.len() + n <= 0xFFFFFFFF
+        }
+        .L => x.konst || x.dict || c.kids[0].n + x.kids[0].n <= 0xFFFFFFFF && c.kids[0].takes(x.kids[0]),
+        .T => {
+            for k in 0..c.kids.len() { if x.kids.len() > k && !c.kids[k].takes(x.kids[k]) { return false } }
+            true
+        }
+        _ => true,
+    }
+}
+/// Appends offsets, but for the first, moved on by `base`.
+fn push_offs(mut out: Vec<u32>, more: [u32], base: u32) {
+    if more.len < 2 { return }
+    let _ = place(more[more.len - 1].to_u64() + base.to_u64())
+    out.reserve(more.len)
+    for x in more[1..more.len] { out.push(base.wrapping_add(x)) }
+}
+
+pub fn cmp_f(a: f64, b: f64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    if a == b { return .Equal }
+    // NaN is the largest value and equals itself.
+    if a.is_nan() { if b.is_nan() { .Equal } else { .Greater } } else { .Less }
+}
+@inline
+pub fn cmp_i(a: i64, b: i64) -> Ordering { if a < b { .Less } else if a == b { .Equal } else { .Greater } }
+
+/// Orders two non-null values of one type.
+pub fn cmp_val(a: Col, i: u64, b: Col, j: u64) -> Ordering { cmp_how(a, i, b, j, true) }
+/// The same, or if not `sorts` as `<` and `=` do: to them intervals of the same length are equal in a map as well.
+pub fn cmp_how(a: Col, i: u64, b: Col, j: u64, sorts: bool) -> Ordering {
+    let p = a.at(i)
+    let q = b.at(j)
+    match a.ty.phys() {
+        .B => cmp_i(a.b[p].to_i64(), b.b[q].to_i64()),
+        .I => if a.ty.k == .Int && a.ty.s == 0 && a.ty.p == 64 {
+            let x = a.i[p].to_u64()
+            let y = b.i[q].to_u64()
+            if x < y { .Less } else if x == y { .Equal } else { .Greater }
+        } else { cmp_i(a.i[p], b.i[q]) },
+        .F => cmp_f(a.f[p], b.f[q]),
+        .H => a.big(i).cmp(b.big(j)),
+        .V => a.iv(i).key().cmp(b.iv(j).key()),
+        .S => std.bytes.cmp(a.str_at(i), b.str_at(j)),
+        .L => {
+            if a.ty.k == .Map && (has_iv(a.ty) || has_bit(a.ty)) { return cmp_kept(a, i, b, j, true, sorts) }
+            let x0 = a.off[p].to_u64()
+            let y0 = b.off[q].to_u64()
+            let x = a.off[p + 1].to_u64() - x0
+            let y = b.off[q + 1].to_u64() - y0
+            for k in 0..x.min_with(y) {
+                let c = cmp_kid(a.kids[0], x0 + k, b.kids[0], y0 + k, sorts)
+                if c != .Equal { return c }
+            }
+            cmp_i(x.to_i64(), y.to_i64())
+        }
+        .T => {
+            for k in 0..a.kids.len() {
+                let c = cmp_kid(a.kids[k], p, b.kids[k], q, sorts)
+                if c != .Equal { return c }
+            }
+            .Equal
+        }
+    }
+}
+
+pub fn std.u64.min_with(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn std.u64.max_with(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// Whether there are intervals in values of a type, or times with a zone, for which `cmp_raw` is an order of its own.
+pub fn has_iv(t: Type) -> bool { t.k == .Interval || t.k == .TimeTz || t.kids.any({ k => has_iv(k) }) }
+/// Orders as DuckDB's sort keys do, which `greatest`, `max(x, n)` and `list_distinct` go by: a month there is more than any number of days. `shown` is
+/// how `greatest` and maps have times with zones: the one whose clock shows more, whenever that is.
+pub fn cmp_raw(a: Col, i: u64, b: Col, j: u64, shown: bool) -> Ordering { cmp_kept(a, i, b, j, shown, true) }
+/// `cmp_raw`, with intervals by their length if not `parts`. Of bits, what is `shown` begins with how many are missing in the first byte.
+fn cmp_kept(a: Col, i: u64, b: Col, j: u64, shown: bool, parts: bool) -> Ordering {
+    let x = a.is_ok(i)
+    let y = b.is_ok(j)
+    if !x || !y { return if x { .Less } else if y { .Greater } else { .Equal } }
+    let p = a.at(i)
+    let q = b.at(j)
+    match a.ty.phys() {
+        .V if parts => {
+            let v = a.iv(i)
+            let w = b.iv(j)
+            if v.mo != w.mo { return cmp_i(v.mo.to_i64(), w.mo.to_i64()) }
+            if v.d != w.d { cmp_i(v.d.to_i64(), w.d.to_i64()) } else { cmp_i(v.us, w.us) }
+        }
+        .L => {
+            let x0 = a.off[p].to_u64()
+            let y0 = b.off[q].to_u64()
+            let n = a.off[p + 1].to_u64() - x0
+            let m = b.off[q + 1].to_u64() - y0
+            for k in 0..n.min_with(m) {
+                let c = cmp_kept(a.kids[0], x0 + k, b.kids[0], y0 + k, shown || a.ty.k == .Map, parts)
+                if c != .Equal { return c }
+            }
+            cmp_i(n.to_i64(), m.to_i64())
+        }
+        .T => {
+            for k in 0..a.kids.len() {
+                let c = cmp_kept(a.kids[k], p, b.kids[k], q, shown, parts)
+                if c != .Equal { return c }
+            }
+            .Equal
+        }
+        .I if shown && a.ty.k == .TimeTz => cmp_i(shown_time(a.i[p]), shown_time(b.i[q])),
+        .S if shown && a.ty.k == .Bit && bit_len(a.str_at(i)) % 8 != bit_len(b.str_at(j)) % 8 => cmp_i(bits_short(a.str_at(i)), bits_short(b.str_at(j))),
+        _ => cmp_val(a, i, b, j),
+    }
+}
+
+/// Orders two values with nulls equal to each other and after everything else.
+pub fn cmp_null_last(a: Col, i: u64, b: Col, j: u64) -> Ordering { cmp_kid(a, i, b, j, true) }
+fn cmp_kid(a: Col, i: u64, b: Col, j: u64, sorts: bool) -> Ordering {
+    let x = a.is_ok(i)
+    let y = b.is_ok(j)
+    if x && y { return cmp_how(a, i, b, j, sorts) }
+    if x { .Less } else if y { .Greater } else { .Equal }
+}
+
+/// Whether two values are the same whatever is done with them. Those that are only equal are not: both zeros, a month and 30 days.
+pub fn same_look(a: Col, i: u64, b: Col, j: u64) -> bool {
+    let x = a.is_ok(i)
+    if x != b.is_ok(j) { return false }
+    if !x { return true }
+    let p = a.at(i)
+    let q = b.at(j)
+    match a.ty.phys() {
+        .F => a.f[p].to_bits() == b.f[q].to_bits(),
+        .V => {
+            let v = a.iv(i)
+            let w = b.iv(j)
+            v.mo == w.mo && v.d == w.d && v.us == w.us
+        }
+        .L => {
+            let n = a.off[p + 1] - a.off[p]
+            if n != b.off[q + 1] - b.off[q] { return false }
+            for k in 0..n.to_u64() { if !same_look(a.kids[0], a.off[p].to_u64() + k, b.kids[0], b.off[q].to_u64() + k) { return false } }
+            true
+        }
+        .T => {
+            for k in 0..a.kids.len() { if !same_look(a.kids[k], p, b.kids[k], q) { return false } }
+            true
+        }
+        _ => same_val(a, i, b, j),
+    }
+}
+
+/// Grouping equality: nulls equal each other.
+pub fn same_val(a: Col, i: u64, b: Col, j: u64) -> bool {
+    let x = a.is_ok(i)
+    if x != b.is_ok(j) { return false }
+    if !x { return true }
+    match a.ty.phys() {
+        .I => a.i[a.at(i)] == b.i[b.at(j)],
+        .S => std.slice.eq(a.str_at(i), b.str_at(j)),
+        _ => cmp_how(a, i, b, j, false) == .Equal,
+    }
+}
+
+@inline @overflow(wrap)
+pub fn mix(h: u64, x: u64) -> u64 {
+    let v = (h ^ x) * 0x9E3779B97F4A7C15
+    v ^ (v >> 32)
+}
+
+/// Both halves of a product, folded: every bit of either side reaches every bit of the result.
+@inline @overflow(wrap)
+fn fold_mul(a: u64, b: u64) -> u64 { (a * b) ^ std.u64.mul_hi(a, b) }
+
+/// After wyhash. `mix` alone will not do for text: a change in a word's last byte only reaches the top of the product, and
+/// one in 25 ids like "id0000012345" had the hash of another.
+@overflow(wrap)
+pub fn hash_bytes(d: [u8]) -> u64 {
+    let n = d.len()
+    let h: u64 = 0xCBF29CE484222325
+    let a: u64 = 0
+    let b: u64 = 0
+    if n >= 8 {
+        let at: u64 = 0
+        while at + 16 < n {
+            h = fold_mul(std.bytes.load_u64_le(d, at) ^ 0xE7037ED1A0B428DB, std.bytes.load_u64_le(d, at + 8) ^ h)
+            at += 16
+        }
+        // The last 16 bytes, or all of fewer, counting some twice.
+        if n >= 16 { a = std.bytes.load_u64_le(d, n - 16) } else { a = std.bytes.load_u64_le(d, 0) }
+        b = std.bytes.load_u64_le(d, n - 8)
+    } else if n >= 4 {
+        a = std.bytes.load_u32_le(d, 0).to_u64()
+        b = std.bytes.load_u32_le(d, n - 4).to_u64()
+    } else if n > 0 { a = (d[0].to_u64() << 16) | (d[n / 2].to_u64() << 8) | d[n - 1].to_u64() }
+    fold_mul(fold_mul(a ^ 0xE7037ED1A0B428DB, b ^ h) ^ n, 0xA0761D6478BD642F)
+}
+
+/// Of 128 bits. With `mix` for one half after the other, a small number got what `hash_col` makes of the same one in 64 bits:
+/// with both as keys, like a price beside the sum of one, they cancelled each other out and every row had the same hash.
+@inline
+fn hash_wide(lo: u64, hi: u64) -> u64 { fold_mul(lo ^ 0xE7037ED1A0B428DB, hi ^ 0xA0761D6478BD642F) }
+
+const NULL_HASH: u64 = 0xA5A5F00DBADC0FFE
+
+pub fn hash_val(c: Col, i: u64) -> u64 {
+    if !c.is_ok(i) { return NULL_HASH }
+    let p = c.at(i)
+    match c.ty.phys() {
+        .B => mix(1, c.b[p].to_u64()),
+        .I => mix(1, c.i[p].to_u64()),
+        .F => mix(1, f_bits(c.f[p])),
+        .H => hash_wide(c.i[p].to_u64(), c.hi[p].to_u64()),
+        .V => {
+            let k = c.iv(i).key()
+            hash_wide(k.lo, k.hi.to_u64())
+        }
+        .S => hash_bytes(c.str_at(i)),
+        .L => {
+            let h: u64 = 7
+            for j in c.off[p].to_u64()..c.off[p + 1].to_u64() { h = mix(h, hash_val(c.kids[0], j)) }
+            h
+        }
+        .T => {
+            let h: u64 = 11
+            for k in c.kids { h = mix(h, hash_val(k, p)) }
+            h
+        }
+    }
+}
+
+/// Equal doubles hash alike: both zeros, and every NaN.
+@inline
+fn f_bits(x: f64) -> u64 {
+    if x == 0.0 { return 0 }
+    if x.is_nan() { return 0x7FF8000000000000 }
+    x.to_bits()
+}
+
+/// Folds one column into each row's hash. A dictionary is hashed once per distinct value.
+pub fn hash_col(c: Col, mut hs: Vec<u64>) {
+    if c.konst {
+        let h = hash_val(c, 0)
+        for i in 0..hs.len() { hs[i] = mix(hs[i], h) }
+        return
+    }
+    if c.dict {
+        let d: Vec<u64> = Vec.with_capacity(c.off.len())
+        for k in 0..c.off.len() - 1 { d.push(hash_bytes(c.b.view_range(c.off[k].to_u64(), c.off[k + 1].to_u64()))) }
+        for i in 0..c.n {
+            hs[i] = mix(hs[i], if c.ok.len() != 0 && c.ok[i] == 0 { NULL_HASH } else { d[c.codes[i].to_u64()] })
+        }
+        return
+    }
+    let ok: [u8] = c.ok
+    match c.ty.phys() {
+        .B => {
+            let of = [mix(1, 0), mix(1, 1)]
+            for i in 0..c.n { hs[i] = mix(hs[i], if ok.len > 0 && ok[i] == 0 { NULL_HASH } else { of[c.b[i].to_u64() & 1] }) }
+            return
+        }
+        .I => {
+            let xs: [i64] = c.i
+            if ok.len == 0 { for i in 0..c.n { hs[i] = mix(hs[i], mix(1, xs[i].to_u64())) } } else { for i in 0..c.n { hs[i] = mix(hs[i], if ok[i] == 0 { NULL_HASH } else { mix(1, xs[i].to_u64()) }) } }
+            return
+        }
+        .F => {
+            let xs: [f64] = c.f
+            if ok.len == 0 { for i in 0..c.n { hs[i] = mix(hs[i], mix(1, f_bits(xs[i]))) } } else { for i in 0..c.n { hs[i] = mix(hs[i], if ok[i] == 0 { NULL_HASH } else { mix(1, f_bits(xs[i])) }) } }
+            return
+        }
+        .S => {
+            let b: [u8] = c.b
+            let off: [u32] = c.off
+            for i in 0..c.n { hs[i] = mix(hs[i], if ok.len > 0 && ok[i] == 0 { NULL_HASH } else { hash_bytes(b[off[i].to_u64()..off[i + 1].to_u64()]) }) }
+            return
+        }
+        // As `hash_val` does it, but a field at a time. Of a whole stored column that would take as much memory again.
+        .T => if c.n <= 131072 {
+            let of: Vec<u64> = Vec.filled(c.n, 11)
+            for k in c.kids { hash_col(k, mut of) }
+            for i in 0..c.n { hs[i] = mix(hs[i], if ok.len > 0 && ok[i] == 0 { NULL_HASH } else { of[i] }) }
+            return
+        }
+        _ => {}
+    }
+    for i in 0..c.n { hs[i] = mix(hs[i], hash_val(c, i)) }
+}
+/// The same, but for many texts, which may be on disk, it ends early once the query with this flag is told to stop.
+fn hash_heard(c: Col, mut hs: Vec<u64>, flag: u64) {
+    if flag == 0 || c.n <= 65536 || c.konst || c.dict || c.ty.phys() != .S {
+        hash_col(c, mut hs)
+        return
+    }
+    let (ok, b, off): ([u8], [u8], [u32]) = (c.ok, c.b, c.off)
+    for i in 0..c.n {
+        if i % 4096 == 4095 && flag_up(flag, false) { return }
+        hs[i] = mix(hs[i], if ok.len > 0 && ok[i] == 0 { NULL_HASH } else { hash_bytes(b[off[i].to_u64()..off[i + 1].to_u64()]) })
+    }
+}
+
+pub fn Chunk.take(c: Chunk, sel: [u32]) -> Chunk {
+    let cols: Vec<Col> = Vec.with_capacity(c.cols.len())
+    for x in c.cols { cols.push(x.take(sel)) }
+    Chunk { n: sel.len(), cols }
+}
+
+/// A position in a column's text or list elements. Past 4 GB there is none, and stopping beats a wrong answer.
+@inline
+fn place(n: u64) -> u32 {
+    if n > 0xFFFFFFFF { too_much() }
+    n.to_u32()
+}
+@cold
+fn too_much() { assert false }
+
+/// Every chunk's rows as one chunk. A single chunk is returned as it is.
+pub fn merge_chunks(move cs: Vec<Chunk>, types: Vec<Type>) -> Chunk { merged(move cs, types, 0) }
+/// The same, but it ends early once the query with this flag is told to stop, which the caller has to ask for before he uses it.
+fn merged(move cs: Vec<Chunk>, types: Vec<Type>, flag: u64) -> Chunk {
+    if cs.len() == 1 { return cs.swap_remove(0) ?? Chunk { n: 0, cols: [] } }
+    let n: u64 = 0
+    for c in cs { n += c.n }
+    let cols: Vec<Col> = []
+    let k: u64 = 0
+    let pieces = apart_cols(move cs, types.len())
+    for x in move pieces {
+        cols.push(in_a_row(move x, types[k], flag))
+        k += 1
+    }
+    Chunk { n, cols }
+}
+/// The pieces of every column.
+fn apart_cols(move cs: Vec<Chunk>, w: u64) -> Vec<Vec<Col>> {
+    let out: Vec<Vec<Col>> = []
+    for _ in 0..w { out.push([]) }
+    cs.reverse()
+    loop {
+        let .Some(c) = cs.try_pop() else { break }
+        let cols = std.mem.take(mut c.cols)
+        cols.reverse()
+        for k in 0..w { if cols.try_pop() is .Some(x) { out[k].push(move x) } }
+    }
+    out
+}
+/// How many bytes of text are worth leaving where they are.
+const FAR: u64 = 4194304
+/// Text left in the pieces it came in, for rows that are only ever picked out by number: `kids` has the pieces, `off`
+/// the first row of each and `codes` the piece that every 4096th row is in. Only `take` and `slice` read such a column; whoever
+/// needs all of it asks for it `together`.
+fn in_pieces(move xs: Vec<Col>, ty: Type, flag: u64) -> Col {
+    let bytes: u64 = 0
+    let n: u64 = 0
+    let nulls = false
+    for x in xs {
+        bytes += x.b.len()
+        n += x.n
+        if x.ok.len() > 0 { nulls = true }
+    }
+    if ty.phys() != .S || bytes < FAR || xs.len() < 2 { return in_a_row(move xs, ty, flag) }
+    let same = one_dict(xs, ty, n, flag)
+    if same is .Some(_) { return (move same) ?? Col.new(ty) }
+    let _ = place(n)
+    let r = Col { ty: ty.clone(), n }
+    if nulls { r.ok.reserve(n) }
+    let at: u64 = 0
+    for x in xs {
+        if x.n == 0 { continue }
+        if nulls { for i in 0..x.n { r.ok.push(if x.is_ok(i) { 1 } else { 0 }) } }
+        r.off.push(at.to_u32())
+        while r.codes.len() * 4096 < at + x.n { r.codes.push((r.off.len() - 1).to_u32()) }
+        at += x.n
+    }
+    r.off.push(at.to_u32())
+    for x in move xs { if x.n > 0 {
+        x.ok = []
+        r.kids.push(move x)
+    } }
+    r
+}
+fn Col.apart(c: Col) -> bool { c.kids.len() > 0 && c.ty.phys() == .S }
+fn Col.together(c: Col) -> Col { if c.apart() { c.slice(0, c.n) } else { c.clone() } }
+fn take_pieces(c: Col, sel: [u32], mut r: Col) {
+    // Where each text is, so that room can be made for all of them.
+    let where: Vec<(u32, u32, u32)> = Vec.with_capacity(sel.len())
+    let bytes: u64 = 0
+    for s in sel {
+        if c.ok.len() > 0 && c.ok[s.to_u64()] == 0 {
+            where.push((0, 0, 0))
+            continue
+        }
+        let k = c.codes[(s >> 12).to_u64()].to_u64()
+        while c.off[k + 1] <= s { k += 1 }
+        let x = c.kids[k]
+        let p = x.at((s - c.off[k]).to_u64())
+        if x.dict { p = x.codes[p].to_u64() }
+        where.push((k.to_u32(), x.off[p], x.off[p + 1]))
+        bytes += (x.off[p + 1] - x.off[p]).to_u64()
+    }
+    let _ = place(bytes)
+    r.off = Vec.with_capacity(sel.len() + 1)
+    r.off.push(0)
+    let out: Vec<u8> = Vec.filled(bytes + 32, 0)
+    let n: u64 = 0
+    for (k, a, b) in where {
+        let len = (b - a).to_u64()
+        if len > 0 { copy_text(c.kids[k.to_u64()].b, a.to_u64(), len, mut out, n) }
+        n += len
+        r.off.push(n.to_u32())
+    }
+    out.truncate(n)
+    r.b = move out
+}
+
+/// Dictionary columns end to end as one dictionary column, when all of them are and that is worth it.
+fn one_dict(xs: Vec<Col>, ty: Type, n: u64, flag: u64) -> Option<Col> {
+    if xs.find_index({ x => x.konst && x.n > 0 }) is .Some(_) {
+        // A constant is a dictionary with one word.
+        let ys: Vec<Col> = []
+        for x in xs {
+            if x.n == 0 || !x.konst {
+                if x.n > 0 && !x.dict { return .None }
+                ys.push(x.clone())
+                continue
+            }
+            if flag != 0 && x.n >= 1024 && flag_up(flag, false) { return .Some(Col.new(ty)) }
+            let y = Col { ty: ty.clone(), n: x.n, dict: true, codes: Vec.filled(x.n, 0) }
+            y.off.push(0)
+            if x.is_ok(0) { y.b.push_bytes(x.str_at(0)) } else { y.ok = Vec.filled(x.n, 0) }
+            y.off.push(place(y.b.len()))
+            ys.push(move y)
+        }
+        return one_dict(ys, ty, n, flag)
+    }
+    let words: u64 = 0
+    let nulls = false
+    for x in xs {
+        if x.n == 0 { continue }
+        if !x.dict || x.konst { return .None }
+        words += x.off.len() - 1
+        if x.ok.len() > 0 { nulls = true }
+    }
+    if words == 0 || words * 4 > n { return .None }
+    let r = Col { ty: ty.clone(), n, dict: true, codes: Vec.with_capacity(n) }
+    r.off.push(0)
+    if nulls { r.ok.reserve(n) }
+    let size: u64 = 64
+    while size < words * 2 { size *= 2 }
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    for x in xs {
+        if x.n == 0 { continue }
+        if flag != 0 && x.n >= 1024 && flag_up(flag, false) { break }
+        let to: Vec<u32> = Vec.with_capacity(x.off.len())
+        for k in 0..x.off.len() - 1 {
+            let t = x.b.view_range(x.off[k].to_u64(), x.off[k + 1].to_u64())
+            let at = hash_bytes(t) & (size - 1)
+            loop {
+                let q = slots[at].to_u64()
+                if q == 0 {
+                    r.b.push_bytes(t)
+                    r.off.push(place(r.b.len()))
+                    slots[at] = (r.off.len() - 1).to_u32()
+                    to.push(slots[at] - 1)
+                    break
+                }
+                if r.b.view_range(r.off[q - 1].to_u64(), r.off[q].to_u64()) == t {
+                    to.push((q - 1).to_u32())
+                    break
+                }
+                at = (at + 1) & (size - 1)
+            }
+        }
+        // Nulls may have a code of nothing.
+        if to.len() == 0 { to.push(0) }
+        let last = to.len() - 1
+        for c in x.codes { r.codes.push(to[c.to_u64().min_with(last)]) }
+        if nulls { if x.ok.len() > 0 { r.ok.append_copy(x.ok) } else { for _ in 0..x.n { r.ok.push(1) } } }
+    }
+    if r.off.len() == 1 { r.off.push(0) }
+    .Some(r)
+}
+
+/// One column of all the pieces, each of which goes once it is copied.
+fn end_to_end(move xs: Vec<Col>, ty: Type) -> Col { in_a_row(move xs, ty, 0) }
+/// The same, but it ends early like `merged`.
+fn in_a_row(move xs: Vec<Col>, ty: Type, flag: u64) -> Col {
+    if ty.phys() == .S && xs.len() > 1 {
+        let n: u64 = 0
+        for x in xs { n += x.n }
+        let same = one_dict(xs, ty, n, flag)
+        if same is .Some(_) { return (move same) ?? Col.new(ty) }
+    }
+    let r = room_for(xs, ty)
+    xs.reverse()
+    loop {
+        let .Some(x) = xs.try_pop() else { break }
+        if flag != 0 && x.n >= 1024 && flag_up(flag, false) { break }
+        Col.append(mut r, x)
+    }
+    r
+}
+/// `Col.take` for any number of rows, which ends early like `merged`.
+fn Col.pick(c: Col, sel: [u32], flag: u64) -> Col {
+    if sel.len <= STRIDE || c.konst || c.dict { return c.take(sel) }
+    let r = Col.new(c.ty)
+    let from: u64 = 0
+    // Fewer of long texts.
+    let step = if c.ty.phys() == .S && c.n > 0 { (STRIDE * 64 / (c.b.len() / c.n + 1)).max_with(4096).min_with(STRIDE) } else { STRIDE }
+    while from < sel.len && !(flag != 0 && flag_up(flag, false)) {
+        let to = (from + step).min_with(sel.len)
+        Col.append(mut r, c.take(sel[from..to]))
+        from = to
+    }
+    r
+}
+/// How many rows go by between two looks at the flag.
+const STRIDE: u64 = 1048576
+/// An empty column with room for these.
+fn room_for(xs: Vec<Col>, ty: Type) -> Col {
+    let n: u64 = 0
+    let bytes: u64 = 0
+    let nulls = false
+    for x in xs {
+        n += x.n
+        if x.ok.len() > 0 { nulls = true }
+        if !x.dict && !x.konst { bytes += x.b.len() }
+    }
+    // Rows go by 32-bit numbers.
+    let _ = place(n)
+    let r = Col.new(ty)
+    if nulls { r.ok.reserve(n) }
+    match ty.phys() {
+        .B => { r.b.reserve(n) }
+        .F => { r.f.reserve(n) }
+        .I | .H | .V => { r.i.reserve(n) }
+        .S => {
+            r.off.reserve(n + 1)
+            r.b.reserve(bytes)
+        }
+        _ => {}
+    }
+    r
+}
+
+/// Column `k` of every chunk, end to end.
+fn merge_col(cs: Vec<Chunk>, ty: Type, k: u64) -> Col {
+    let n: u64 = 0
+    let bytes: u64 = 0
+    let nulls = false
+    for c in cs {
+        n += c.n
+        let x = c.cols[k]
+        if x.ok.len() > 0 { nulls = true }
+        if !x.dict && !x.konst { bytes += x.b.len() }
+    }
+    let r = Col.new(ty)
+    if nulls { r.ok.reserve(n) }
+    match ty.phys() {
+        .B => { r.b.reserve(n) }
+        .F => { r.f.reserve(n) }
+        .I | .H | .V => { r.i.reserve(n) }
+        .S => {
+            r.off.reserve(n + 1)
+            r.b.reserve(bytes)
+        }
+        _ => {}
+    }
+    for c in cs { Col.append(mut r, c.cols[k]) }
+    r
+}

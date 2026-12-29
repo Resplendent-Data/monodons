@@ -1,0 +1,230 @@
+namespace monodons
+
+// Window functions with an order of their own: `rank(ORDER BY x) OVER (ORDER BY t)` places a row by `x` among the rows of
+// its frame. Two questions answer all of them: how many rows of a range come before some place in that order, and which row
+// of a range is the k-th in it. A wavelet matrix answers both in as many steps as the row count has bits.
+
+/// Numbers below 2**`steps.len()`, asked by position.
+struct Places { steps: Vec<Bits> }
+/// One bit of each number, the highest first: the bits of 64 positions a word, how many zeros come before each word, and
+/// how many there are.
+struct Bits { bits: Vec<u64>, zeros: Vec<u32>, all: u64 }
+
+/// `xs` are below `most`.
+fn Places.of(move xs: Vec<u32>, most: u64) -> Places {
+    let n = xs.len()
+    let width: u64 = 1
+    while (most >> width) > 0 { width += 1 }
+    let out = Places { steps: [] }
+    for w in 0..width {
+        let bit = width - 1 - w
+        let s = Bits { bits: Vec.filled(n / 64 + 1, 0), zeros: Vec.with_capacity(n / 64 + 2), all: 0 }
+        let low: Vec<u32> = Vec.with_capacity(n)
+        let high: Vec<u32> = []
+        for i in 0..n {
+            if i % 64 == 0 { s.zeros.push(low.len().to_u32()) }
+            if (xs[i].to_u64() >> bit) & 1 == 1 {
+                s.bits[i / 64] |= 1u64 << (i % 64)
+                high.push(xs[i])
+            } else { low.push(xs[i]) }
+        }
+        if n % 64 == 0 { s.zeros.push(low.len().to_u32()) }
+        s.all = low.len()
+        for x in high { low.push(x) }
+        xs = move low
+        out.steps.push(move s)
+    }
+    out
+}
+/// How many of the first `i` numbers have a zero here.
+@inline
+fn Bits.before(s: Bits, i: u64) -> u64 {
+    let part = i % 64
+    let ones = if part == 0 { 0u64 } else { (s.bits[i / 64] << (64 - part)).popcount() }
+    s.zeros[i / 64].to_u64() + part - ones
+}
+/// How many numbers in these ranges are below `x`.
+fn Places.below(p: Places, ranges: [(u64, u64); 3], x: u64) -> u64 {
+    let rs = ranges
+    let count: u64 = 0
+    let bit = p.steps.len()
+    if (x >> bit) > 0 {
+        for r in rs { count += r.1 - r.0 }
+        return count
+    }
+    for s in p.steps {
+        bit -= 1
+        let one = (x >> bit) & 1 == 1
+        for k in 0..3u64 {
+            let (a, b) = rs[k]
+            if a == b { continue }
+            let (c, d) = (s.before(a), s.before(b))
+            if one {
+                count += d - c
+                rs[k] = (s.all + a - c, s.all + b - d)
+            } else { rs[k] = (c, d) }
+        }
+    }
+    count
+}
+/// The number that `k` others in these ranges are below. There must be one.
+fn Places.nth(p: Places, ranges: [(u64, u64); 3], k0: u64) -> u64 {
+    let rs = ranges
+    let k = k0
+    let x: u64 = 0
+    for s in p.steps {
+        let to = rs
+        let zeros: u64 = 0
+        for j in 0..3u64 {
+            to[j] = (s.before(rs[j].0), s.before(rs[j].1))
+            zeros += to[j].1 - to[j].0
+        }
+        x = x << 1
+        if k < zeros { rs = to } else {
+            k -= zeros
+            x += 1
+            for j in 0..3u64 { rs[j] = (s.all + rs[j].0 - to[j].0, s.all + rs[j].1 - to[j].1) }
+        }
+    }
+    x
+}
+
+/// Whether a call puts the rows of its frame in an order of its own. For an aggregate that is how it takes them in.
+fn by_order(e: Expr) -> bool { e.x[0].order.len() > 0 && (is_window_fn(e.name) || first_of(e)) }
+/// Whether an aggregate only says which row comes first or last.
+fn first_of(e: Expr) -> bool { (e.name == "first" || e.name == "last" || e.name == "any_value") && e.x[0].filter.len() == 0 }
+
+fn within(x: u64, a: u64, b: u64) -> u64 { if x < a { a } else if x > b { b } else { x } }
+/// The rows of row `i`'s frame, as up to three ranges of the ordered rows.
+fn frame_parts(leave: Leave, f: Framed, qend: [u32], i: u64, a: u64, b: u64) -> [(u64, u64); 3] {
+    if b <= a || leave == .Nothing { return [(a, b.max_with(a)), (a, a), (a, a)] }
+    let (p, q) = if leave == .Current { (i, i + 1) } else { (f.peer[i].to_u64(), qend[i].to_u64()) }
+    let mid = if leave == .Ties { (within(i, a, b), within(i + 1, a, b)) } else { (a, a) }
+    [(a, within(p, a, b)), mid, (within(q, a, b), b)]
+}
+
+/// Computes such a call over the ordered rows, whose frames are given.
+fn win_by_order(e: Expr, c: Chunk, f: Framed, qend: [u32], lo: [u32], hi: [u32], env: Env) -> Col needs { Store } fails { Err } {
+    let n = c.n
+    let x = e.x[0]
+    let r = Col.new(e.ty)
+    let sorts: Vec<Sort> = x.order.clone()
+    let keys: Vec<Col> = []
+    for k in move sort_keys(c, sorts, env)? { keys.push(f.sorted(move k)) }
+    // `at` names the rows in their own order, which is `rank` the other way round; `first` and `last` bound those that tie.
+    let at = sort_order(keys.clone(), sorts, n, env)?
+    let rank: Vec<u32> = Vec.filled(n, 0)
+    for k in 0..n { rank[at[k].to_u64()] = k.to_u32() }
+    let back = e.name == "last_value" || e.name == "last"
+    if back || e.name == "first_value" || e.name == "nth_value" || first_of(e) {
+        let v = eval_col(e.kids[0], c, env)?
+        let some = Valued.of(v, f, x.ignore_nulls || e.name == "any_value")
+        let nth: Option<Col> = if e.name == "nth_value" { .Some(eval_col(e.kids[1], c, env)?) } else { .None }
+        let kept: Vec<u32> = []
+        if some.all { kept = move rank } else { for j in some.place { kept.push(rank[j.to_u64()]) } }
+        let places = Places.of(move kept, n)
+        for i in 0..n {
+            let parts = frame_parts(x.leave, f, qend, i, lo[i].to_u64(), hi[i].to_u64())
+            let count: i64 = 0
+            for k in 0..3u64 {
+                let (a, b) = parts[k]
+                parts[k] = (some.before(a.to_u32()), some.before(b.to_u32()))
+                count += (parts[k].1 - parts[k].0).to_i64()
+            }
+            let want = if back { count } else { nth_of(nth, f.row(i)) }
+            if want < 1 || want > count { r.push_null() } else { r.push_from(v, f.row(at[places.nth(parts, want.to_u64() - 1)].to_u64())) }
+        }
+        return r
+    }
+    let ties = e.name == "rank" || e.name == "percent_rank" || e.name == "cume_dist"
+    let first: Vec<u32> = []
+    if ties {
+        let new: Vec<u8> = Vec.filled(n, 0)
+        for k in keys { mark_new(k, at, 1, mut new) }
+        let p: u32 = 0
+        for k in 0..n {
+            if new[k] != 0 { p = k.to_u32() }
+            first.push(p)
+        }
+    }
+    let last = ends(first)
+    let places = Places.of(rank.clone(), n)
+    let value: Option<Col> = if e.kids.len() > 0 { .Some(eval_col(e.kids[0], c, env)?) } else { .None }
+    let off: Option<Col> = if e.kids.len() > 1 { .Some(eval_col(e.kids[1], c, env)?) } else { .None }
+    let dflt: Option<Col> = if e.kids.len() > 2 { .Some(eval_col(e.kids[2], c, env)?) } else { .None }
+    // With IGNORE NULLS `lag` and `lead` count the places among all rows, and then look there among those with a value.
+    let some: Option<(Valued, Places)> = .None
+    if x.ignore_nulls { if value is .Some(v) {
+        let s = Valued.of(v, f, true)
+        if !s.all {
+            let kept: Vec<u32> = []
+            for j in s.place { kept.push(rank[j.to_u64()]) }
+            some = .Some((move s, Places.of(move kept, n)))
+        }
+    } }
+    // Where that order begins the window's own, they step over the NULLs along the rows instead, as far as the frame goes.
+    let along = x.order.len() <= x.worder.len() && same_sorts(x.order, x.worder[..x.order.len()].to_vec())
+    for i in 0..n {
+        let (a, b) = (lo[i].to_u64(), hi[i].to_u64())
+        let parts = frame_parts(.Nothing, f, qend, i, a, b)
+        let own = rank[i].to_u64()
+        let size = if b > a { (b - a).to_i64() } else { 0 }
+        match e.name {
+            "row_number" => { r.push_i(places.below(parts, own).to_i64() + 1) }
+            "rank" => { r.push_i(places.below(parts, first[own].to_u64()).to_i64() + 1) }
+            "percent_rank" => { r.push_f(if size <= 1 { 0.0 } else { places.below(parts, first[own].to_u64()).to_f64() / (size - 1).to_f64() }) }
+            "cume_dist" => { r.push_f(if size == 0 { 0.0 } else { places.below(parts, last[own].to_u64()).to_f64() / size.to_f64() }) }
+            "ntile" => {
+                let .Some(v) = value else { continue }
+                let before = places.below(parts, own).to_i64()
+                let row = f.row(i)
+                if size == 0 || !v.is_ok(row) { r.push_null() } else { r.push_i(tile_of(if before < size { before } else { size - 1 }, size, tiles(v.i[v.at(row)])?)) }
+            }
+            _ => {
+                let .Some(v) = value else { continue }
+                let row = f.row(i)
+                let k: i64 = 1
+                if off is .Some(o) {
+                    if !o.is_ok(row) {
+                        r.push_null()
+                        continue
+                    }
+                    k = within_reach(o.i[o.at(row)])
+                }
+                if e.name == "lag" { k = 0 - k }
+                if k == 0 && (some is .None || along || i < a || i >= b) {
+                    r.push_from(v, row)
+                    continue
+                }
+                if along { if some is .Some(s) {
+                    let from = within(if k < 0 { i } else { i + 1 }, a, b.max_with(a))
+                    let j = s.0.before(from.to_u32()).to_i64() + (if k < 0 { k } else { k - 1 })
+                    if j >= s.0.before(lo[i]).to_i64() && j < s.0.before(hi[i]).to_i64() { r.push_from(v, f.row(s.0.at(j.to_u64()))) } else if dflt is .Some(d) { r.push_from(d, row) } else { r.push_null() }
+                    continue
+                } }
+                // A row its own frame leaves out stands between two others.
+                if k > 0 && (i < a || i >= b) { k -= 1 }
+                let to = places.below(parts, own).to_i64() + k
+                if some is .Some(s) && to >= 0 && to < size {
+                    let (p, q) = (s.0.before(lo[i]), s.0.before(hi[i]))
+                    if to < (q - p).to_i64() { r.push_from(v, f.row(at[s.1.nth([(p, q), (0, 0), (0, 0)], to.to_u64())].to_u64())) } else { r.push_null() }
+                } else if to >= 0 && to < size { r.push_from(v, f.row(at[places.nth(parts, to.to_u64())].to_u64())) } else if dflt is .Some(d) { r.push_from(d, row) } else { r.push_null() }
+            }
+        }
+    }
+    r
+}
+fn tiles(k: i64) -> i64 fails { Err } {
+    if k < 1 { fail Err { kind: "Invalid Input", msg: "Argument for ntile must be greater than zero" } }
+    k
+}
+/// How many rows to go, which is no more than there can be.
+fn within_reach(k: i64) -> i64 { if k > 1 << 40 { 1 << 40 } else if k < -(1 << 40) { -(1 << 40) } else { k } }
+/// Which of `k` tiles the row `at` of `m` is in, from 1. The first ones have one row more.
+fn tile_of(at: i64, m: i64, k0: i64) -> i64 {
+    let k = if k0 > m { m } else { k0 }
+    if k < 1 { return 1 }
+    let small = m / k
+    let big = m % k
+    (if at < big * (small + 1) { at / (small + 1) } else { big + (at - big * (small + 1)) / small }) + 1
+}

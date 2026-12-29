@@ -1,0 +1,324 @@
+namespace monodons
+
+// Groups that mostly have a single row. A table would only copy their keys, so a group is the row of a deck it began with
+// instead. Where groups have to come in the order of their first rows, the answer is made deck by deck: a deck has the rows of
+// a chunk or so, which tell the order, and the keys are copied once, from there to their place.
+
+/// What all partitions came to, for an answer in order.
+struct Lone {
+    decks: Vec<Deck>
+    /// By partition what the aggregates came to, with nothing for the keys, and the row that each group began with, as a row of
+    /// its deck. The groups of deck `d` are those from `starts[m][d]` up to the next one's.
+    parts: Vec<Chunk>
+    first: Vec<Vec<u32>>
+    starts: Vec<Vec<u32>>
+    /// Which of the grouping expressions are keys.
+    set: Vec<u64>
+    types: Vec<Type>
+    keys: u64
+    each: u64
+    /// The runs of all decks in the order of their rows: which deck, and the first and last of its rows. Part `q` of the answer
+    /// has those from `cuts[q]` up to the next one's.
+    runs: Vec<(u64, u64, u64)>
+    cuts: Vec<u64>
+    /// Where nearly every row is a group there are no `parts`. What makes the rows groups is here, the groups that have several
+    /// rows, and by deck the rows of those: which of its rows, and which group it is the first one of, or `SKIP`.
+    work: Vec<AggWork> = []
+    few: Chunk = Chunk { n: 0, cols: [] }
+    odd: Vec<Vec<(u32, u32)>> = []
+}
+
+/// Whether the rows of every deck come before all those of the next.
+fn one_by_one(ds: Vec<Deck>) -> bool {
+    let end: u64 = 0
+    for d in ds {
+        for k in 0..d.runs.len() {
+            if d.runs[k].1 < end { return false }
+            end = d.runs[k].1 + (if k + 1 < d.runs.len() { d.runs[k + 1].0 } else { d.n }) - d.runs[k].0
+        }
+    }
+    true
+}
+/// The runs of decks in the order of their rows.
+fn runs_of(ds: Vec<Deck>) -> Vec<(u64, u64, u64)> {
+    let all: Vec<(u64, u64, u64, u64)> = []
+    for i in 0..ds.len() {
+        let d = ds[i]
+        for k in 0..d.runs.len() { all.push((d.runs[k].1, i, d.runs[k].0, if k + 1 < d.runs.len() { d.runs[k + 1].0 } else { d.n })) }
+    }
+    std.slice.sort_unstable_by(mut all, { a, b => if a.0 < b.0 { .Less } else if a.0 == b.0 { .Equal } else { .Greater } })
+    let out: Vec<(u64, u64, u64)> = Vec.with_capacity(all.len())
+    for (_, i, from, to) in all { out.push((i, from, to)) }
+    out
+}
+
+/// Finishes partition `m` of decks alone: its rows, whose keys are left out unless `whole`, and the row of the partition that
+/// each group began with. Nothing if two keys share a hash.
+fn Run.lone_part(r: Run, w: AggWork, m: u64, whole: bool) -> Option<(Chunk, Vec<u32>, Vec<u64>)> needs { Store } fails { Err } {
+    let left = deck_rows(w.decks, m)
+    let g = Groups.new(w.keys, w.flat)
+    g.placed = false
+    g.count_once()
+    // All groups are there before the first rows are fed. Were an aggregate to meet its first NULL on the way, it would take
+    // those whose rows are still to come for groups that had a value.
+    for k in 0..w.flat.len() { if w.flat[k].kids.any({ e => e.k == .Ref && w.decks.any({ d => d.cols[e.idx].may_lack() }) }) { Agg.own_counts(mut g.aggs[k], []) } }
+    let nk = w.p.exprs.len()
+    let keys: Vec<Col> = []
+    let hs: Vec<u64> = Vec.with_capacity(left)
+    if w.hashed { for d in w.decks { push_all(d.hs[d.from[m]..d.from[m + 1]], mut hs) } } else {
+        keys = deck_cols(w.decks, m, w.set, w.keys)
+        for _ in 0..left { hs.push(0) }
+        for k in keys { hash_col(k, mut hs) }
+    }
+    let ids: Vec<u32> = []
+    let first: Vec<u32> = []
+    single_rows(hs, mut ids, mut first)
+    g.n = first.len()
+    if !w.in_turn && g.n < left { seen_first(deck_places(w.decks, m), mut ids, mut first) }
+    if g.n < left {
+        // Rows of known groups have to have the same keys.
+        let some: Vec<u32> = Vec.with_capacity(left - g.n)
+        let of: Vec<u32> = Vec.with_capacity(left - g.n)
+        let next: u64 = 0
+        for j in 0..left {
+            if next < first.len() && first[next].to_u64() == j {
+                next += 1
+                continue
+            }
+            some.push(j.to_u32())
+            of.push(first[ids[j].to_u64()])
+        }
+        if keys.len() == 0 { keys = deck_cols(w.decks, m, w.set, w.keys) }
+        for k in keys { if !pairs_same(k, some, false, k, of) { return .None } }
+    }
+    hs = []
+    let (_, types) = flat_aggs(w.aggs, w.p.exprs)
+    let c = Chunk { n: 0, cols: [] }
+    for t in types[0..types.len() - 1] { c.cols.push(Col.new(t)) }
+    let seqs: Vec<i64> = []
+    let none: Vec<i64> = []
+    let at: Vec<u64> = []
+    let (done, next) = (0u64, 0u64)
+    for i in 0..w.decks.len() {
+        w.decks[i].put_from(nk, m, mut c, mut seqs)
+        if c.n == 0 || c.n < PLAY && i + 1 < w.decks.len() { continue }
+        let when: [i64] = if w.timed { seqs } else { none }
+        if w.flat.len() > 0 { feed(mut g, w.flat, c, ids[done..done + c.n], 0, when, r.g.env)? }
+        if seqs.len() > 0 { while next < first.len() && first[next].to_u64() < done + c.n {
+            at.push(seqs[first[next].to_u64() - done].to_u64())
+            next += 1
+        } }
+        done += c.n
+        for x in mut c.cols { x.cut(0) }
+        c.n = 0
+        seqs.clear()
+    }
+    balanced("rows that were dealt out", left, done)?
+    if whole {
+        if keys.len() == 0 { keys = deck_cols(w.decks, m, w.set, w.keys) }
+        for k in 0..keys.len() { g.keys[k] = if g.n == left { std.mem.replace(mut keys[k], Col { ty: t_null() }) } else { keys[k].take(first) } }
+    }
+    if g.counted() is .Some(n) { balanced("the grouping", left, n)? }
+    let out = finish_groups(move g, w.p, w.aggs, w.set, at, r.g.env)?
+    .Some((out, first, at))
+}
+/// The places of a partition's rows.
+fn deck_places(ds: Vec<Deck>, m: u64) -> Vec<i64> {
+    let seqs: Vec<i64> = []
+    let c = Chunk { n: 0, cols: [] }
+    for d in ds { d.put_from(d.cols.len(), m, mut c, mut seqs) }
+    seqs
+}
+/// Rows do not come in the order of their places: finds the first of each group, and numbers the groups anew.
+fn seen_first(at: [i64], mut ids: Vec<u32>, mut first: Vec<u32>) {
+    if at.len == 0 { return }
+    let late = false
+    for j in 0..ids.len() {
+        let k = ids[j].to_u64()
+        if at[j] < at[first[k].to_u64()] {
+            first[k] = j.to_u32()
+            late = true
+        }
+    }
+    if !late { return }
+    let of: Vec<u32> = Vec.filled(ids.len(), SKIP)
+    for k in 0..first.len() { of[first[k].to_u64()] = k.to_u32() }
+    let to: Vec<u32> = Vec.filled(first.len(), 0)
+    let n: u64 = 0
+    for j in 0..ids.len() { if of[j] != SKIP {
+        to[of[j].to_u64()] = n.to_u32()
+        first[n] = j.to_u32()
+        n += 1
+    } }
+    for k in mut ids { k = to[k.to_u64()] }
+}
+/// The group of each hash, and the first row of each group.
+fn single_rows(hs: [u64], mut ids: Vec<u32>, mut first: Vec<u32>) {
+    let n = hs.len
+    let cap: u64 = 256
+    while cap * 2 <= (n + 1) * 3 { cap *= 2 }
+    let (mask, by) = (cap - 1, top_bits(cap))
+    // The upper half of a hash and the row it is from plus one.
+    let room: Vec<u64> = Vec.filled(cap, 0)
+    ids.reserve(n)
+    for _ in 0..n { ids.push(0) }
+    let to = ids.slice_mut(0, n)
+    let slots = room.slice_mut(0, cap)
+    let k: u32 = 0
+    for j in 0..n {
+        let h = hs[j]
+        let p = (h >> by) & mask
+        loop {
+            let s = slots[p]
+            if s == 0 {
+                slots[p] = (h & UPPER) | (j + 1)
+                first.push(j.to_u32())
+                to[j] = k
+                k += 1
+                break
+            }
+            if (s ^ h) & UPPER == 0 {
+                let i = (s & 0xFFFFFFFF) - 1
+                if hs[i] == h {
+                    to[j] = to[i]
+                    break
+                }
+            }
+            p = (p + 1) & mask
+        }
+    }
+}
+/// The columns `set` of a partition's rows, deck by deck.
+fn deck_cols(ds: Vec<Deck>, m: u64, set: [u64], types: [Type]) -> Vec<Col> {
+    let out: Vec<Col> = []
+    for z in 0..set.len {
+        let c = Col.new(types[z])
+        for d in ds { d.put_col(set[z], m, mut c) }
+        out.push(move c)
+    }
+    out
+}
+
+/// Does every partition of decks alone, for an answer in the order of the first rows. Nothing if two keys share a hash, or if the
+/// runs are too short to go one by one.
+fn Run.lone_parts(mut r: Run, mut ws: Vec<AggWork>, types: Vec<Type>, pid: u64) -> Option<Vec<Pipe>> needs { Store, std.tasks.Tasks } fails { Err } {
+    let runs = runs_of(ws[0].decks)
+    let all: u64 = 0
+    for d in ws[0].decks { all += d.n }
+    if runs.len() > ws[0].decks.len() + all / 4096 { return .None }
+    let got = unlace(par_map(lanes(r.threads, SPLIT), { ms =>
+        at_work()
+        let out: Vec<Result<Option<(Chunk, Vec<u32>, Vec<u32>)>, Err>> = []
+        let w = ws[0]
+        for m in ms { out.push(try {
+            let had = r.wait_in(deck_rows(w.decks, m) * (w.flat.len() * 8 + w.keys.len() * 8 + 32))?
+            let made = try { r.lone_part(w, m, false)? }
+            r.leave(had)
+            if made is .Err(e) { fail e.clone() }
+            if made is .Ok(.Some((c, first, _))) {
+                // From rows of the partition to rows of the decks.
+                let starts: Vec<u32> = Vec.with_capacity(w.decks.len() + 1)
+                starts.push(0)
+                let (k, before) = (0u64, 0u64)
+                for d in w.decks {
+                    let end = before + d.from[m + 1] - d.from[m]
+                    while k < first.len() && first[k].to_u64() < end {
+                        first[k] = (first[k].to_u64() - before + d.from[m]).to_u32()
+                        k += 1
+                    }
+                    before = end
+                    starts.push(k.to_u32())
+                }
+                .Some((c, first, starts))
+            } else { .None }
+        }) }
+        out
+    }))
+    let l = Lone { decks: [], parts: [], first: [], starts: [], set: ws[0].set.clone(), types: types.clone(), keys: ws[0].p.exprs.len(), each: 0, runs: runs.clone(), cuts: identity(runs.len() + 1) }
+    let (rows, size) = (0u64, 0u64)
+    let same = false
+    for x in move got {
+        match move x {
+            .Ok(.Some((c, first, starts))) => {
+                rows += c.n
+                size += c.bytes() + first.len() * 4 + starts.len() * 4
+                l.parts.push(move c)
+                l.first.push(move first)
+                l.starts.push(move starts)
+            }
+            .Ok(.None) => { same = true }
+            .Err(e) => fail e.clone(),
+        }
+    }
+    if same { return .None }
+    l.decks = std.mem.take(mut ws[0].decks)
+    for d in mut l.decks {
+        d.hs = []
+        size += d.bytes()
+    }
+    l.each = size / rows.max_with(1) + 1
+    let n = runs.len()
+    .Some(r.add_late(Late { lone: [move l] }, n, size, pid))
+}
+
+fn Lone.part_rows(w: Lone, q: u64) -> u64 {
+    let n: u64 = 0
+    for (_, from, to) in w.runs[w.cuts[q]..w.cuts[q + 1]] { n += to - from }
+    n
+}
+/// The groups that began in part `q`. `took` says how many rows and groups those are made of if not as many.
+fn Lone.part(w: Lone, q: u64, env: Env, mut took: Option<u64>) -> Chunk needs { Store } fails { Err } {
+    if w.work.len() > 0 { return w.rows(q, env, mut took)? }
+    let (d, from, to) = w.runs[q]
+    let x = w.decks[d]
+    // Where each of the run's rows is that began a group, and which of those it is.
+    let rank: Vec<u32> = Vec.filled(to - from, 0)
+    let n: u64 = 0
+    for m in 0..w.parts.len() { for p in w.first[m][w.starts[m][d].to_u64()..w.starts[m][d + 1].to_u64()] {
+        let i = x.at[p.to_u64()].to_u64()
+        if i < from || i >= to { continue }
+        rank[i - from] = p + 1
+        n += 1
+    } }
+    let sel: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..to - from { if rank[i] != 0 {
+        sel.push(if x.plain { (from + i).to_u32() } else { rank[i] - 1 })
+        rank[i] = sel.len().to_u32() - 1
+    } }
+    // The aggregates come from all partitions.
+    let l = Laid { chunks: [], rank: [], by: [], starts: [], types: w.types[w.keys..w.types.len()].to_vec(), n, each: 0, span: n.max_with(1) }
+    if l.types.len() > 0 { for m in 0..w.parts.len() {
+        let (a, b) = (w.starts[m][d].to_u64(), w.starts[m][d + 1].to_u64())
+        let at: Vec<u32> = Vec.with_capacity(b - a)
+        let mine: Vec<u32> = []
+        for k in a..b {
+            let i = x.at[w.first[m][k].to_u64()].to_u64()
+            if i < from || i >= to { continue }
+            at.push(rank[i - from])
+            if x.runs.len() > 1 { mine.push(k.to_u32()) }
+        }
+        if at.len() == 0 { continue }
+        let c = Chunk { n: at.len(), cols: [] }
+        for k in w.keys..w.types.len() { c.cols.push(if x.runs.len() > 1 { w.parts[m].cols[k].take(mine) } else { w.parts[m].cols[k].slice(a, b) }) }
+        l.starts.push([0, at.len().to_u32()])
+        l.chunks.push(move c)
+        l.rank.push(move at)
+        l.by.push([])
+    } }
+    let rest = l.part(0)
+    let out = Chunk { n, cols: Vec.with_capacity(w.types.len()) }
+    for k in 0..w.keys { out.cols.push(if w.set.contains(k) { x.cols[k].take(sel, w.types[k]) } else { Col.nulls(w.types[k], n) }) }
+    for c in move rest.cols { out.cols.push(move c) }
+    out
+}
+/// Frees the decks that only the first `m` runs are from.
+fn Lone.forget(mut w: Lone, m: u64) -> u64 {
+    let still: Vec<bool> = Vec.filled(w.decks.len(), false)
+    for q in w.cuts[m.min_with(w.cuts.len() - 1)]..w.runs.len() { still[w.runs[q].0] = true }
+    let n: u64 = 0
+    for d in 0..w.decks.len() { if !still[d] && w.decks[d].cols.len() > 0 {
+        n += w.decks[d].bytes()
+        w.decks[d] = Deck { n: 0, cols: [], from: [], at: [], runs: [] }
+    } }
+    n
+}

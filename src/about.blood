@@ -1,0 +1,139 @@
+namespace monodons
+
+// Table functions that describe Parquet files and the language itself.
+
+/// The version. `version()`, the footers of Parquet files, the Python package and its wheel all take it from this line.
+const VERSION: str = "0.3.0"
+
+const PHYS: [str; 8] = ["BOOLEAN", "INT32", "INT64", "INT96", "FLOAT", "DOUBLE", "BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY"]
+const CONVERTED: [str; 25] = ["UTF8", "MAP", "MAP_KEY_VALUE", "LIST", "ENUM", "DECIMAL", "DATE", "TIME_MILLIS", "TIME_MICROS", "TIMESTAMP_MILLIS", "TIMESTAMP_MICROS", "UINT_8", "UINT_16", "UINT_32", "UINT_64", "INT_8", "INT_16", "INT_32", "INT_64", "JSON", "BSON", "INTERVAL", "?", "?", "PARQUET_NULL"]
+const CODECS: [str; 8] = ["UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW"]
+const ENCODINGS: [str; 10] = ["PLAIN", "GROUP_VAR_INT", "PLAIN_DICTIONARY", "RLE", "BIT_PACKED", "DELTA_BINARY_PACKED", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY", "RLE_DICTIONARY", "BYTE_STREAM_SPLIT"]
+
+/// Each word with its class: `RESERVED`, `NAMES_COLUMN` and `NAMES_TYPE`, added up.
+const CLASSED_WORDS: str = "all:1 analyse:1 analyze:1 and:1 anti:4 any:1 array:1 as:1 asc:1 asof:4 asymmetric:1 at:4 authorization:4 between:2 bigint:2 binary:4 bit:2 boolean:2 both:1 by:4 case:1 cast:1 char:2 character:2 check:1 coalesce:2 collate:1 collation:4 column:1 columns:6 concurrently:4 constraint:1 create:1 cross:4 dec:2 decimal:2 default:1 deferrable:1 desc:1 describe:1 distinct:1 do:1 else:1 end:1 except:1 exists:2 extract:2 false:1 fetch:1 float:2 for:1 foreign:1 freeze:4 from:1 full:4 generated:6 glob:4 group:1 grouping:2 grouping_id:2 having:1 ilike:4 in:1 initially:1 inner:4 inout:2 int:2 integer:2 intersect:1 interval:2 into:1 is:4 isnull:4 join:4 lambda:1 lateral:1 leading:1 left:4 like:4 limit:1 map:6 national:2 natural:4 nchar:2 none:2 not:1 notnull:4 null:1 nullif:2 numeric:2 offset:1 on:1 only:1 or:1 order:1 out:2 outer:4 overlaps:4 overlay:2 pivot:1 pivot_longer:1 pivot_wider:1 placing:1 position:2 positional:4 precision:2 primary:1 qualify:1 real:2 references:1 returning:1 right:4 row:2 select:1 semi:4 setof:2 show:1 similar:4 smallint:2 some:1 struct:6 substring:2 summarize:1 symmetric:1 table:1 tablesample:4 then:1 time:2 timestamp:2 to:1 trailing:1 treat:2 trim:2 true:1 try_cast:6 tuple:6 union:1 unique:1 unpack:4 unpivot:1 using:1 values:2 varchar:2 variadic:1 verbose:4 when:1 where:1 window:1 with:1 xmlattributes:2 xmlconcat:2 xmlelement:2 xmlexists:2 xmlforest:2 xmlnamespaces:2 xmlparse:2 xmlpi:2 xmlroot:2 xmlserialize:2 xmltable:2"
+const OTHER_WORDS: str = "abort absolute access action add admin after aggregate also alter always approx assertion assignment attach attribute backward before begin cache call called cascade cascaded catalog centuries century chain characteristics checkpoint class close cluster comment comments commit committed compression configuration conflict connect connection constraints content continue conversion copy cost csv cube current cursor cycle data database day days deallocate decade decades declare defaults deferred definer delete delimiter delimiters depends destroy detach dictionary disable discard disconnect distance document domain double drop each enable encoding encrypted enum error escape event exact exclude excluding exclusive execute explain export export_state extension extensions external family filter first following force forward function functions global grant granted groups handler header hold hour hours identity if ignore immediate immutable implicit import include including increment index indexes inherit inherits inline input insensitive insert install instead invoker isolation json key label language large last leakproof level listen load local location lock locked logged macro mapping match matched materialized maxvalue merge method microsecond microseconds millennia millennium millisecond milliseconds minute minutes minvalue mode month months move name names nearest new next no nothing notify nowait nulls object of off oids old operator option options ordinality others over overriding owned owner parallel parser partial partition partitioned passing password percent persistent plans policy pragma preceding prepare prepared preserve prior privileges procedural procedure program publication quarter quarters quote range read reassign recheck recursive ref referencing refresh register reindex relative release rename repeatable replace replica reset resource resources respect restart restrict returns revoke role rollback rollup rows rule sample savepoint schema schemas scope scroll search second seconds secret secure security sequence sequences serializable server session set sets share similarity simple skip snapshot sorted source sql stable standalone start statement statistics stdin stdout storage stored strict strip subscription sysid system tables tablespace target temp template temporary text ties transaction transform trigger truncate trusted type types unbounded uncommitted unencrypted unknown unlisten unlogged until update use user vacuum valid validate validator value variable varying version view views virtual volatile week weeks whitespace within without work wrapper write xml year years yes zone"
+
+/// The name a code stands for, or null when the file says nothing or something unknown.
+fn named(names: [str], code: i64) -> Expr { if code < 0 || code.to_u64() >= names.len { e_null() } else { e_str(names[code.to_u64()]) } }
+fn or_silent(x: i64) -> Expr { if x == NOT_SAID { e_null() } else { e_int(x) } }
+fn known(x: i64) -> Expr { if x < 0 { e_null() } else { e_int(x) } }
+fn e_bytes(b: Vec<u8>) -> Expr {
+    let c = Col.new(Type { k: .Blob })
+    c.push_s(b)
+    e_const(move c)
+}
+
+/// A logical type the way Thrift prints it.
+fn logical_text(e: Elem) -> Expr {
+    let utc: u64 = if e.utc { 1 } else { 0 }
+    let signed: u64 = if e.signed { 1 } else { 0 }
+    let unit = "unit=TimeUnit(MILLIS=${if e.unit == 1 { "MilliSeconds()" } else { "<null>" }}, MICROS=${if e.unit == 2 { "MicroSeconds()" } else { "<null>" }}, NANOS=${if e.unit == 3 { "NanoSeconds()" } else { "<null>" }})"
+    match e.logical {
+        1 => e_str("StringType()"),
+        2 => e_str("MapType()"),
+        3 => e_str("ListType()"),
+        4 => e_str("EnumType()"),
+        5 => e_str("DecimalType(scale=${e.of_scale}, precision=${e.of_prec})"),
+        6 => e_str("DateType()"),
+        7 => e_str("TimeType(isAdjustedToUTC=$utc, $unit)"),
+        8 => e_str("TimestampType(isAdjustedToUTC=$utc, $unit)"),
+        // The number of bits comes out as the character of that number.
+        10 => e_str("IntType(bitWidth=${std.text.from_utf8_lossy([(e.bits & 127).to_u8()])}, isSigned=$signed)"),
+        11 => e_str("NullType()"),
+        12 => e_str("JsonType()"),
+        13 => e_str("BsonType()"),
+        14 => e_str("UUIDType()"),
+        15 => e_str("Float16Type()"),
+        _ => e_null(),
+    }
+}
+/// Notes the type of every schema entry below a column. A group that stands for nothing but its only member has that one's.
+fn Node.types_at(n: Node, mut out: Vec<str>) {
+    let ty = if n.odd == "" || n.odd.contains(" in ") { n.ty.show() } else { n.odd.clone() }
+    for i in [n.up, n.el] { if i > 0 && out[i] == "" { out[i] = ty.clone() } }
+    for k in n.kids { k.types_at(mut out) }
+}
+
+/// What a table function that looks at a file, or at the language, returns; nothing when it is neither.
+fn about(name: str, args: Vec<Expr>) -> Option<Plan> needs { Store } fails { Err } {
+    let p = Plan { k: .Values }
+    let names: Vec<(str, Type)> = match name {
+        "parquet_schema" => [("file_name", t_str()), ("name", t_str()), ("type", t_str()), ("type_length", t_str()), ("repetition_type", t_str()), ("num_children", t_big()), ("converted_type", t_str()), ("scale", t_big()), ("precision", t_big()), ("field_id", t_big()), ("logical_type", t_str()), ("duckdb_type", t_str()), ("column_id", t_big())],
+        "parquet_kv_metadata" => [("file_name", t_str()), ("key", Type { k: .Blob }), ("value", Type { k: .Blob })],
+        "parquet_file_metadata" => [("file_name", t_str()), ("created_by", t_str()), ("num_rows", t_big()), ("num_row_groups", t_big()), ("format_version", t_big())],
+        "parquet_metadata" => [("file_name", t_str()), ("row_group_id", t_big()), ("row_group_num_rows", t_big()), ("row_group_num_columns", t_big()), ("row_group_bytes", t_big()), ("column_id", t_big()), ("file_offset", t_big()), ("num_values", t_big()), ("path_in_schema", t_str()), ("type", t_str()), ("stats_min", t_str()), ("stats_max", t_str()), ("stats_null_count", t_big()), ("stats_distinct_count", t_big()), ("stats_min_value", t_str()), ("stats_max_value", t_str()), ("compression", t_str()), ("encodings", t_str()), ("index_page_offset", t_big()), ("dictionary_page_offset", t_big()), ("data_page_offset", t_big()), ("total_compressed_size", t_big()), ("total_uncompressed_size", t_big())],
+        "duckdb_keywords" => [("keyword_name", t_str()), ("keyword_category", t_str())],
+        _ => return .None,
+    }
+    for (n, t) in names { p.fields.push(Field { name: n.clone(), ty: t.clone() }) }
+    if name == "duckdb_keywords" {
+        if args.len() > 0 { fail bind_err("No function matches the given name and argument types 'duckdb_keywords(...)'.") }
+        for (bit, kind) in [(RESERVED, "reserved"), (NAMES_COLUMN, "column_name"), (NAMES_TYPE, "type_function")] {
+            for w in CLASSED_WORDS.split(" ") { if (w.byte(w.len() - 1) - '0') & bit != 0 { p.rows.push([e_str(w[0..w.len() - 2]), e_str(kind)]) } }
+        }
+        for w in OTHER_WORDS.split(" ") { p.rows.push([e_str(w), e_str("unreserved")]) }
+        return .Some(p)
+    }
+    if args.len() != 1 { fail bind_err("$name() takes the path of one Parquet file") }
+    let .Some(path) = args[0].str_const() else { fail bind_err("$name() takes the path of one Parquet file") }
+    let m = meta_of(path, true)?
+    let f = m.meta
+    match name {
+        "parquet_schema" => {
+            let types: Vec<str> = []
+            for _ in f.schema { types.push("") }
+            for n in f.nodes { n.types_at(mut types) }
+            for i in 0..f.schema.len() {
+                let e = f.schema[i]
+                let kids = if e.group { e_int(e.kids.to_i64()) } else { e_null() }
+                p.rows.push([e_str(path), e_str(e.name), named(PHYS, e.phys), if e.sized { e_str("${e.len}") } else { e_null() }, named(["REQUIRED", "OPTIONAL", "REPEATED"], e.rep), kids, named(CONVERTED, e.conv), known(e.scale), known(e.prec), or_silent(e.field), logical_text(e), text_or_null(types[i]), e_int(i.to_i64())])
+            }
+        }
+        "parquet_kv_metadata" => { for (k, v) in f.keys { p.rows.push([e_str(path), e_bytes(k), e_bytes(v)]) } }
+        "parquet_file_metadata" => { p.rows.push([e_str(path), text_or_null(f.by), e_int(f.rows.to_i64()), e_int(f.groups.len().to_i64()), e_int(f.version)]) }
+        _ => {
+            let own: Vec<Node> = []
+            for n in f.nodes { n.members(mut own) }
+            for g in 0..f.groups.len() { for i in 0..f.groups[g].parts.len() {
+                let q = f.groups[g].parts[i]
+                let n = own[i]
+                let e = f.schema[n.el]
+                let lo = if q.has_lo { bound_text(q.lo, e, n) } else { e_null() }
+                let hi = if q.has_hi { bound_text(q.hi, e, n) } else { e_null() }
+                let how = ""
+                for x in q.encodings { how = "$how${if how == "" { "" } else { ", " }}${if x >= 0 && x < 10 { ENCODINGS[x.to_u64()].clone() } else { "?" }}" }
+                p.rows.push([e_str(path), e_int(g.to_i64()), e_int(f.groups[g].rows.to_i64()), e_int(f.groups[g].parts.len().to_i64()), e_int(f.groups[g].bytes), e_int(i.to_i64()), if f.groups[g].said { or_silent(q.said_at) } else { e_null() }, e_int(q.values.to_i64()), e_str(joined(q.path)), named(PHYS, q.phys), if q.old_lo is .Some(v) { bound_text(v, e, n) } else { e_null() }, if q.old_hi is .Some(v) { bound_text(v, e, n) } else { e_null() }, known(q.nulls), known(q.distinct), move lo, move hi, named(CODECS, q.codec), e_str(how), known(q.index_at), known(q.dict_at), e_int(q.data_at), e_int(q.packed), e_int(q.plain)])
+            } }
+        }
+    }
+    for r in mut p.rows { for i in 0..r.len() { r[i] = cast_to(r[i].clone(), p.fields[i].ty)? } }
+    .Some(p)
+}
+fn joined(path: Vec<str>) -> str {
+    let s = ""
+    for x in path { s = if s == "" { x.clone() } else { "$s, $x" } }
+    s
+}
+fn Node.members(n: Node, mut out: Vec<Node>) {
+    if n.leaf >= 0 { out.push(n.clone()) }
+    for k in n.kids { k.members(mut out) }
+}
+/// A bound as text, or null when it is no value of the column. Times with a zone are in UTC, whatever the session's zone.
+fn bound_text(b: Vec<u8>, el: Elem, n: Node) -> Expr {
+    let ty = n.ty.clone()
+    let zoned = ty.k == .TsTz || ty.k == .TzNs
+    if zoned { ty = Type { k: if ty.k == .TsTz { K.Ts } else { K.TsNs } } }
+    if ty.k == .Ts && el.phys == 3 {
+        if b.len() != 12 { return e_null() }
+        let .Ok(v) = (try int96(b, 0)) else { return e_null() }
+        let c = Col.new(ty)
+        c.push_i(v)
+        return e_cast(e_const(move c), t_str())
+    }
+    if ty.phys() == .S && ty.k != .Uuid && !std.bytes.is_valid_utf8(b) { ty = Type { k: .Blob } }
+    let .Some(c) = stat_col(b, el, ty) else { return e_null() }
+    if ty.k == .Float && !c.f[0].is_finite() { return e_null() }
+    let s = e_cast(e_const(c.clone()), t_str())
+    if zoned { call("||", [s, e_str("+00")], t_str()) } else { s }
+}

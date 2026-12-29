@@ -1,0 +1,1541 @@
+namespace monodons
+
+// Values as text, and text as values.
+
+/// The digits DuckDB gives a FLOAT whose shortest ones are `d`. Its printer gives up when `x` lies halfway between two of
+/// them, or when an end of the stretch that reads back as `x` has as few digits; then come all of a whole number, or nine.
+fn float_digits(x: f64, move d: Vec<u8>, move exp: i64) -> (Vec<u8>, i64) {
+    let bits = x.to_f32().to_bits()
+    if bits < 2 || bits >= 0x7F7FFFFF { return (d, exp) }
+    let (all, at) = shortest(x, false)
+    let n = d.len()
+    let odd = all.len() == n + 1 && all.byte(n) == '5'
+    for near in [std.f32.from_bits(bits + 1), std.f32.from_bits(bits - 1)] {
+        let (e, p) = shortest((x + near.to_f64()) / 2.0, false)
+        if e.len() < n || p == exp && std.bytes.eq(e, d) { odd = true }
+    }
+    if !odd { return (d, exp) }
+    if x == x.trunc() && x < 1e17 {
+        let whole = "${x.to_u64()}"
+        let o = std.bytes.of_str(whole)
+        let k = o.len()
+        let m = k
+        while m > 1 && o.byte(m - 1) == '0' { m -= 1 }
+        o.truncate(m)
+        return (o, k.to_i64())
+    }
+    if all.len() <= 9 { return (all, at) }
+    let up = all.byte(9) >= '5'
+    let v: u64 = 0
+    for k in 0..9u64 { v = v * 10 + (all.byte(k) - '0').to_u64() }
+    if up { v += 1 }
+    let o = std.bytes.of_str("$v")
+    let to = if o.len() > 9 { at + 1 } else { at }
+    let m = o.len()
+    while m > 1 && o.byte(m - 1) == '0' { m -= 1 }
+    o.truncate(m)
+    (o, to)
+}
+/// The shortest digits that read back as `x`, and where the decimal point goes: `0.DIGITS * 10^exp`.
+fn shortest(x: f64, single: bool) -> (Vec<u8>, i64) {
+    let t = ""
+    if single { t.push_f32_shortest(x.to_f32()) } else { t.push_f64_shortest(x) }
+    let s: [u8] = t
+    let d: Vec<u8> = []
+    let point: i64 = -1
+    let e: i64 = 0
+    let i: u64 = 0
+    let lead = true
+    let skipped: i64 = 0
+    while i < s.len {
+        let c = s[i]
+        if c == '.' { point = d.len().to_i64() + skipped } else if c == 'e' || c == 'E' {
+            let neg = s[i + 1] == '-'
+            let j = if neg || s[i + 1] == '+' { i + 2 } else { i + 1 }
+            e = digits(s, mut j, 5)
+            if neg { e = 0 - e }
+            break
+        } else if dig(c) {
+            if lead && c == '0' { skipped += 1 } else {
+                lead = false
+                d.push_byte(c)
+            }
+        }
+        i += 1
+    }
+    if point < 0 { point = d.len().to_i64() + skipped }
+    let exp = point - skipped + e
+    let n = d.len()
+    while n > 1 && d.byte(n - 1) == '0' { n -= 1 }
+    d.truncate(n)
+    if single { float_digits(x, move d, exp) } else { (d, exp) }
+}
+
+fn push_plain(mut out: Vec<u8>, d: Vec<u8>, exp: i64) {
+    if exp <= 0 {
+        out.push_str("0.")
+        for _ in 0..(0 - exp).to_u64() { out.push_byte('0') }
+        out.push_bytes(d)
+        return
+    }
+    let k = exp.to_u64()
+    for i in 0..k { out.push_byte(if i < d.len() { d.byte(i) } else { '0' }) }
+    out.push_byte('.')
+    if k >= d.len() { out.push_byte('0') } else { out.push_bytes(d.view_range(k, d.len())) }
+}
+
+fn push_f_as(mut out: Vec<u8>, x: f64, single: bool, json: bool) {
+    if x.is_nan() {
+        out.push_str(if x.to_bits() >> 63 == 1 { "-nan" } else { "nan" })
+        return
+    }
+    if x.is_infinite() {
+        out.push_str(if x > 0.0 { "inf" } else { "-inf" })
+        return
+    }
+    let a = if x < 0.0 { 0.0 - x } else { x }
+    if x.to_bits() >> 63 == 1 { out.push_byte('-') }
+    // A FLOAT holds every whole number only up to here; past it fewer digits tell one from the next.
+    if a < (if single { 16777216.0 } else { 1e15 }) && a == a.trunc() {
+        out.push_u64(a.to_u64())
+        out.push_str(".0")
+        return
+    }
+    let (d, exp) = shortest(a, single)
+    let low: i64 = if json { -5 } else { -3 }
+    let high: i64 = if json { 21 } else { 16 }
+    if exp >= low && exp <= high {
+        push_plain(mut out, d, exp)
+        return
+    }
+    out.push_byte(d.byte(0))
+    if d.len() > 1 {
+        out.push_byte('.')
+        out.push_bytes(d.view_range(1, d.len()))
+    }
+    out.push_byte('e')
+    let e = exp - 1
+    if json {
+        out.push_i64(e)
+        return
+    }
+    out.push_byte(if e < 0 { '-' } else { '+' })
+    pad(mut out, if e < 0 { 0 - e } else { e }, 2)
+}
+pub fn push_f(mut out: Vec<u8>, x: f64, single: bool) { push_f_as(mut out, x, single, false) }
+pub fn push_json_f(mut out: Vec<u8>, x: f64) {
+    if x.is_nan() { out.push_str("NaN") } else if x.is_infinite() { out.push_str(if x > 0.0 { "Infinity" } else { "-Infinity" }) } else { push_f_as(mut out, x, false, true) }
+}
+
+/// Two digits each for the numbers below a hundred.
+const PAIRS: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+/// A decimal that is stored in 64 bits.
+fn push_small_dec(mut out: Vec<u8>, v: i64, scale: u64, whole: bool) {
+    let buf: [u8; 24] = [0; 24]
+    let at: u64 = 24
+    let x = v.unsigned_abs()
+    let left = scale
+    // From the last digit on; the zeros after the point are there whatever the value is.
+    while left > 1 {
+        let d = (x % 100) * 2
+        x = x / 100
+        at -= 2
+        buf[at] = PAIRS.byte(d)
+        buf[at + 1] = PAIRS.byte(d + 1)
+        left -= 2
+    }
+    if left == 1 {
+        at -= 1
+        buf[at] = 48 + (x % 10).to_u8()
+        x = x / 10
+    }
+    if scale > 0 {
+        at -= 1
+        buf[at] = 46
+    }
+    while x > 9 {
+        let d = (x % 100) * 2
+        x = x / 100
+        at -= 2
+        buf[at] = PAIRS.byte(d)
+        buf[at + 1] = PAIRS.byte(d + 1)
+    }
+    if x > 0 || at == 24 || whole && buf[at] == 46 {
+        at -= 1
+        buf[at] = 48 + x.to_u8()
+    }
+    if v < 0 {
+        at -= 1
+        buf[at] = 45
+    }
+    out.push_bytes(buf[at..24])
+}
+/// Writes a decimal. One that has no room for whole digits begins with its point.
+pub fn push_dec(mut out: Vec<u8>, v: I128, scale: u64, whole: bool) {
+    if scale == 0 {
+        v.push_text(mut out)
+        return
+    }
+    if v.is_neg() { out.push_byte('-') }
+    let (q, r) = v.abs().divrem(pow10(scale))
+    if whole { q.push_text(mut out) }
+    out.push_byte('.')
+    let t: Vec<u8> = []
+    r.push_text(mut t)
+    for _ in t.len()..scale { out.push_byte('0') }
+    out.push_bytes(t)
+}
+
+/// Whether text inside a list or struct prints in quotes.
+fn nested_quotes(s: [u8]) -> bool {
+    if s.len == 0 || space(s[0]) || space(s[s.len - 1]) { return true }
+    if s.len == 4 && std.bytes.eq_ignore_ascii_case(s, 0, 4, "null") { return true }
+    for c in s {
+        match c {
+            ',' | '\'' | '"' | '[' | ']' | '{' | '}' | '(' | ')' | '\\' | ':' | '=' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+fn push_nested(mut out: Vec<u8>, c: Col, i: u64, listed: bool, env: Env) {
+    if !c.is_ok(i) {
+        out.push_str("NULL")
+        return
+    }
+    // Numbers and what has brackets of its own never need quotes. JSON right inside a list stands as it is.
+    match c.ty.k {
+        .Bool | .Int | .Huge | .UHuge | .Float | .Dec | .List | .Struct | .Map | .Null => {
+            push_val(mut out, c, i, env)
+            return
+        }
+        .Json => {
+            if listed {
+                push_val(mut out, c, i, env)
+                return
+            }
+        }
+        _ => {}
+    }
+    if c.ty.k == .Str || c.ty.k == .Json {
+        push_quoted(mut out, c.str_at(i))
+        return
+    }
+    let t: Vec<u8> = []
+    push_val(mut t, c, i, env)
+    push_quoted(mut out, t)
+}
+fn push_quoted(mut out: Vec<u8>, s: [u8]) {
+    if !nested_quotes(s) {
+        out.push_bytes(s)
+        return
+    }
+    out.push_byte('\'')
+    for b in s {
+        if b == '\'' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_byte('\'')
+}
+
+fn hex_pair(s: [u8], i: u64) -> i64 {
+    if i + 4 > s.len() || s[i + 1] != 'x' { return -1 }
+    let .Some(a) = std.enc.hex_nibble(s[i + 2]) else { return -1 }
+    let .Some(b) = std.enc.hex_nibble(s[i + 3]) else { return -1 }
+    a.to_i64() * 16 + b.to_i64()
+}
+/// Why text cannot be read as bytes, or nothing when it can.
+fn blob_fault(s: [u8]) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] >= 128 { return "Invalid byte encountered in STRING -> BLOB conversion of string \"${std.text.from_utf8_lossy(s)}\". All non-ascii characters must be escaped with hex codes (e.g. \\xAA)" }
+        if s[i] != '\\' {
+            i += 1
+            continue
+        }
+        if i + 4 > s.len() { return "Invalid hex escape code encountered in string -> blob conversion of string \"${std.text.from_utf8_lossy(s)}\": unterminated escape code at end of blob" }
+        if hex_pair(s, i) < 0 { return "Invalid hex escape code encountered in string -> blob conversion of string \"${std.text.from_utf8_lossy(s)}\": ${std.text.from_utf8_lossy(s[i..i + 4])}" }
+        i += 4
+    }
+    ""
+}
+fn push_blob(mut out: Vec<u8>, s: [u8]) {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' {
+            out.push_byte(hex_pair(s, i).to_u8())
+            i += 4
+        } else {
+            out.push_byte(s[i])
+            i += 1
+        }
+    }
+}
+
+/// Appends a non-null value the way `CAST(x AS VARCHAR)` writes it.
+pub fn push_val(mut out: Vec<u8>, c: Col, i: u64, env: Env) {
+    let p = c.at(i)
+    match c.ty.k {
+        .Null | .Lambda | .Named => { out.push_str("NULL") }
+        .Enum => { out.push_str(c.ty.names[c.i[p].to_u64()]) }
+        .Bool => { out.push_str(if c.b[p] != 0 { "true" } else { "false" }) }
+        .Int => { if c.ty.s == 0 { out.push_u64(c.i[p].to_u64()) } else { out.push_i64(c.i[p]) } }
+        .Huge => { c.big(i).push_text(mut out) }
+        .UHuge => { bare_text(flipped(c.big(i)), mut out) }
+        .Float => { push_f(mut out, c.f[p], c.ty.p == 32) }
+        .Dec => { push_dec(mut out, c.big(i), c.ty.s.to_u64(), c.ty.p != c.ty.s) }
+        .Str | .Json | .Uuid => { out.push_bytes(c.str_at(i)) }
+        .Bit => { push_bit_text(mut out, c.str_at(i)) }
+        .Blob => {
+            for b in c.str_at(i) {
+                if b >= 32 && b < 127 && b != '\\' && b != '\'' && b != '"' { out.push_byte(b) } else {
+                    out.push_str("\\x")
+                    out.push_hex(b.to_u64(), 2, .Upper)
+                }
+            }
+        }
+        .Date => { push_date(mut out, c.i[p]) }
+        .Time => { push_time(mut out, c.i[p]) }
+        .TimeTz => {
+            push_time(mut out, time_of(c.i[p]))
+            push_offset(mut out, off_of(c.i[p]))
+        }
+        .TimeNs | .TsNs | .TzNs => {
+            if c.i[p] == INF_US || c.i[p] == 0 - INF_US {
+                push_ts(mut out, c.i[p])
+                return
+            }
+            let us = div_floor(c.i[p], 1000)
+            let ns = mod_floor(c.i[p], 1000)
+            let t: Vec<u8> = []
+            if c.ty.k == .TimeNs { push_time(mut t, us) } else if c.ty.k == .TsNs { push_ts(mut t, us) } else {
+                let (d, at) = clock_in(us, env.tz)
+                push_date(mut t, d)
+                t.push_byte(' ')
+                push_time(mut t, at)
+            }
+            if ns != 0 {
+                // Six digits, then the rest without the zeros that end it.
+                if mod_floor(us, SEC_US) == 0 { t.push_byte('.') }
+                let have: u64 = 0
+                for k in 0..t.len() { if t.byte(k) == '.' { have = t.len() - k - 1 } }
+                for _ in have..6 { t.push_byte('0') }
+                let w: u64 = 3
+                while ns % 10 == 0 {
+                    ns = ns / 10
+                    w -= 1
+                }
+                pad(mut t, ns, w)
+            }
+            out.append_copy(t)
+            if c.ty.k == .TzNs { push_offset(mut out, env.tz.offset_at(div_floor(us, SEC_US)).offset_secs.to_i64()) }
+        }
+        .Ts => { push_ts(mut out, c.i[p]) }
+        .TsTz => { push_tstz(mut out, c.i[p], env) }
+        .Interval => { out.push_str(iv_text(c.iv(i))) }
+        .List => {
+            out.push_byte('[')
+            for j in c.off[p].to_u64()..c.off[p + 1].to_u64() {
+                if j > c.off[p].to_u64() { out.push_str(", ") }
+                push_nested(mut out, c.kids[0], j, c.ty.fix == 0, env)
+            }
+            out.push_byte(']')
+        }
+        .Struct => {
+            let tuple = c.ty.names.len() == 0 && c.ty.s == 0 || unnamed(c.ty)
+            out.push_byte(if tuple { '(' } else { '{' })
+            for k in 0..c.kids.len() {
+                if k > 0 { out.push_str(", ") }
+                if !tuple {
+                    out.push_byte('\'')
+                    out.push_str(c.ty.names[k].replace("\\", "\\\\").replace("'", "\\'"))
+                    out.push_str("': ")
+                }
+                push_nested(mut out, c.kids[k], p, false, env)
+            }
+            if tuple && c.kids.len() == 1 { out.push_byte(',') }
+            out.push_byte(if tuple { ')' } else { '}' })
+        }
+        .Map => {
+            out.push_byte('{')
+            for j in c.off[p].to_u64()..c.off[p + 1].to_u64() {
+                if j > c.off[p].to_u64() { out.push_str(", ") }
+                push_nested(mut out, c.kids[0].kids[0], j, false, env)
+                out.push_byte('=')
+                push_nested(mut out, c.kids[0].kids[1], j, false, env)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+pub fn val_text(c: Col, i: u64) -> str {
+    let out: Vec<u8> = []
+    push_val(mut out, c, i, Env.utc())
+    std.text.from_utf8_lossy(out)
+}
+
+// ---------------------------------------------------------------- reading numbers
+
+/// Reads `0xff` or `0b101`, with `_` between digits.
+const NOT_SHORT: i64 = -9223372036854775807
+/// A whole number of up to 18 digits and nothing else, perhaps with a minus sign.
+@overflow(wrap)
+fn short_int(s: [u8]) -> i64 {
+    let from: u64 = if s.len > 0 && s[0] == '-' { 1 } else { 0 }
+    if s.len <= from || s.len > from + 18 { return NOT_SHORT }
+    let v: i64 = 0
+    for i in from..s.len {
+        let d = s[i] - 48
+        if d > 9 { return NOT_SHORT }
+        v = v * 10 + d.to_i64()
+    }
+    if from == 1 { 0 - v } else { v }
+}
+/// Text as a whole number, which may be written in hexadecimal or binary.
+fn whole_text(s0: [u8], signed: bool) -> Option<I128> {
+    let i: u64 = 0
+    while i < s0.len && space(s0[i]) { i += 1 }
+    let s = s0[i..s0.len]
+    if s.len > 2 && s[0] == '0' && (s[1] | 32 == 'x' || s[1] | 32 == 'b') { return parse_based(s) }
+    // Nothing below zero is unsigned, even what would round to it.
+    if !signed && s.len > 0 && s[0] == '-' { for i in 1..s.len { if s[i] != '0' { return .None } } }
+    parse_scaled(s, 0)
+}
+/// Whether the digits after the point are too many for a 128-bit number, for which DuckDB takes no text as one.
+fn long_fraction(s: [u8]) -> bool {
+    if s.len < 40 { return false }
+    let i: u64 = 0
+    while i < s.len && s[i] != '.' { i += 1 }
+    if s.len - i < 40 { return false }
+    let v = I128.of(0)
+    for c in s[i + 1..] {
+        if c == '_' { continue }
+        if !dig(c) { return false }
+        match (try v.mul(I128.of(10))) { .Ok(x) => { v = x.add(I128.of((c - '0').to_i64())) }, .Err(_) => return true }
+        if v.hi < 0 { return true }
+    }
+    false
+}
+fn parse_based(s: [u8]) -> Option<I128> {
+    if s.len > 200 { return .None }
+    let by: i64 = if s[1] | 32 == 'x' { 16 } else { 2 }
+    let v = I128.of(0)
+    let gap = true
+    for i in 2..s.len {
+        if s[i] == '_' && !gap {
+            gap = true
+            continue
+        }
+        let .Some(d) = hex_digit(s[i]) else { return .None }
+        if d.to_i64() >= by { return .None }
+        gap = false
+        match (try v.mul(I128.of(by))) { .Ok(x) => { v = x.add(I128.of(d.to_i64())) }, .Err(_) => return .None }
+        if v.hi < 0 { return .None }
+    }
+    if gap { .None } else { .Some(v) }
+}
+
+/// Reads decimal text as an integer scaled by `10^scale`, rounding half away from zero.
+pub fn parse_scaled(s0: [u8], scale: u64) -> Option<I128> {
+    let s = std.bytes.trim_ascii(s0)
+    let i: u64 = 0
+    if s.len == 0 { return .None }
+    let neg = s[0] == '-'
+    if neg || s[0] == '+' { i = 1 }
+    let from = i
+    // Numbers that fit a word, with a point or without, are the common case.
+    let (small, n, after): (i64, u64, u64) = (0, 0, 0)
+    while i < s.len && n < 18 {
+        if dig(s[i]) {
+            small = small * 10 + (s[i] - '0').to_i64()
+            n += 1
+        } else if s[i] == '.' && after == 0 { after = i + 1 } else { break }
+        i += 1
+    }
+    if i == s.len && n > 0 {
+        let frac = if after > 0 { s.len - after } else { 0 }
+        if frac > scale {
+            let by = POW10[frac - scale].to_i64()
+            small = (small + by / 2) / by
+        }
+        if neg { small = 0 - small }
+        if frac >= scale { return .Some(I128.of(small)) }
+        let by = scale - frac
+        if by < 19 && small.abs() < POW10[18 - by].to_i64() { return .Some(I128.of(small * POW10[by].to_i64())) }
+        return match (try I128.of(small).mul(pow10(by))) { .Ok(x) => .Some(x), .Err(_) => .None }
+    }
+    i = from
+    let digs: Vec<u8> = []
+    let point: i64 = -1
+    let any = false
+    while i < s.len {
+        if dig(s[i]) {
+            any = true
+            digs.push(s[i] - '0')
+        } else if s[i] == '.' && point < 0 { point = digs.len().to_i64() } else if s[i] == '_' && i > from && dig(s[i - 1]) && i + 1 < s.len && dig(s[i + 1]) {} else { break }
+        i += 1
+    }
+    if !any { return .None }
+    if point < 0 { point = digs.len().to_i64() }
+    if i < s.len {
+        if s[i] != 'e' && s[i] != 'E' { return .None }
+        i += 1
+        let eneg = i < s.len && s[i] == '-'
+        if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1 }
+        while i + 1 < s.len && s[i] == '0' && dig(s[i + 1]) { i += 1 }
+        let e = digits(s, mut i, 6)
+        // A point may follow the exponent.
+        if e < 0 || i != s.len && !(i + 1 == s.len && s[i] == '.') { return .None }
+        if e > (if eneg { 32768 } else { 32767 }) { return .None }
+        point += if eneg { 0 - e } else { e }
+    }
+    let keep = point + scale.to_i64()
+    let v = I128.of(0)
+    let k: i64 = 0
+    while k < keep {
+        let d: i64 = if k.to_u64() < digs.len() { digs[k.to_u64()].to_i64() } else { 0 }
+        let .Some(x) = v.digit_down(d) else { return .None }
+        v = x
+        k += 1
+    }
+    if keep >= 0 && keep.to_u64() < digs.len() && digs[keep.to_u64()] >= 5 {
+        v = v.sub(I128.of(1))
+        if v.hi >= 0 { return .None }
+    }
+    v.signed(neg)
+}
+
+pub fn parse_bool(s: [u8]) -> Option<bool> {
+    match low(std.text.from_utf8_lossy(s)) {
+        "true" | "t" | "1" | "yes" | "y" => .Some(true),
+        "false" | "f" | "0" | "no" | "n" => .Some(false),
+        _ => .None,
+    }
+}
+
+pub fn parse_double(s0: [u8]) -> Option<f64> {
+    let s = std.bytes.trim_ascii(s0)
+    if s.len > 1 && s[0] == '+' && s[1] == '-' { s = s[1..s.len] }
+    if s.len == 0 { return .None }
+    let c = s[if s[0] == '-' || s[0] == '+' { if s.len > 1 { 1 } else { 0 } } else { 0 }]
+    if c == '+' || c == '-' { return .None }
+    if dig(c) || c == '.' {
+        let from: u64 = if s[0] == '+' { 1 } else { 0 }
+        if (try std.num.parse_f64_bytes(s[from..s.len])) is .Ok(x) { return .Some(x) }
+        if std.bytes.find_byte_opt(s, '_') is .Some(_) {
+            let b: Vec<u8> = []
+            for i in from..s.len {
+                if s[i] != '_' { b.push_byte(s[i]) } else if i == from || i + 1 == s.len || !dig(s[i - 1]) || !dig(s[i + 1]) { return .None }
+            }
+            return match (try std.num.parse_f64_bytes(b)) { .Ok(x) => .Some(x), .Err(_) => .None }
+        }
+        return .None
+    }
+    match (try parse_f(std.text.from_utf8_lossy(s))) { .Ok(x) => .Some(x), .Err(_) => .None }
+}
+
+fn type_label(t: Type) -> str {
+    if t.k == .Int { if t.s == 1 { "INT${t.p.to_u64()}" } else { "UINT${t.p.to_u64()}" } } else if t.k == .Huge || t.k == .UHuge { wire_name(t) } else if t.k == .Bool { "BOOL" } else { t.show() }
+}
+fn no_convert(s: [u8], t: Type) -> Err { if t.k == .Dec { conv_err("Could not convert string \"${std.text.from_utf8_lossy(s)}\" to ${t.show()}") } else { conv_err("Could not convert string '${std.text.from_utf8_lossy(s)}' to ${type_label(t)}") } }
+/// How DuckDB names a type's storage in cast errors.
+fn wire_name(t: Type) -> str {
+    match t.k {
+        .Int => "${if t.s == 1 { "" } else { "U" }}INT${t.p.to_u64()}",
+        .Huge => "INT128",
+        .UHuge => "UINT128",
+        _ => t.show(),
+    }
+}
+fn no_range(c: Col, i: u64, t: Type) -> Err { conv_err("Type ${wire_name(c.ty)} with value ${val_text(c, i)} can't be cast because the value is out of range for the destination type ${wire_name(t)}") }
+
+pub fn big_fits(v: I128, t: Type) -> bool {
+    match t.k {
+        .Int => {
+            if t.s == 0 && t.p == 64 { return v.hi == 0 }
+            v.fits_i64() && int_fits(v.lo.to_i64(), t)
+        }
+        .Dec => {
+            if t.p < 19 {
+                let most = POW10[t.p.to_u64()].to_i64()
+                return v.fits_i64() && v.lo.to_i64() < most && v.lo.to_i64() > 0 - most
+            }
+            let x = v.abs()
+            x.hi >= 0 && x.cmp(pow10(t.p.to_u64())) == .Less
+        }
+        _ => true,
+    }
+}
+
+/// The microseconds that fit 64 bits of nanoseconds.
+const NS_MOST: i64 = 9223372036854775
+/// Microseconds and the nanoseconds after them as nanoseconds, or nothing where they do not fit or stand for infinity.
+fn in_ns(us: i64, ns: i64) -> Option<i64> {
+    if us > -9223372036854775 && us < 9223372036854775 { return .Some(us * 1000 + ns) }
+    let v = (I128.of(us).mul(I128.of(1000)) ?? I128.of(0)).add(I128.of(ns))
+    if us.abs() > 9223372036854776 || !v.fits_i64() || v.lo.to_i64() == INF_US || v.lo.to_i64() == 0 - INF_US { return .None }
+    .Some(v.lo.to_i64())
+}
+/// The 16 bytes of a UUID: 32 hexadecimal digits, with dashes anywhere and maybe inside braces.
+pub fn uuid_bytes(s0: [u8]) -> Option<Vec<u8>> {
+    let s = s0
+    if s.len > 0 && s[0] == '{' {
+        if s[s.len - 1] != '}' { return .None }
+        s = s0[1..s0.len - 1]
+    }
+    let out: Vec<u8> = []
+    let half: i64 = -1
+    for c in s {
+        if c == '-' { continue }
+        let d = hex2('0', c)
+        if d < 0 || out.len() == 16 { return .None }
+        if half < 0 { half = d } else {
+            out.push((half * 16 + d).to_u8())
+            half = -1
+        }
+    }
+    if out.len() == 16 && half < 0 { .Some(out) } else { .None }
+}
+/// Whether text is a UUID with its dashes in their places and nothing else.
+pub fn uuid_strict(s: [u8]) -> bool { s.len == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' && uuid_bytes(s) is .Some(_) }
+/// Appends a UUID made of these 16 bytes.
+pub fn push_uuid(mut out: Col, b: [u8]) {
+    put_uuid(mut out, b)
+    out.mark(true)
+}
+/// Adds its text alone.
+pub fn put_uuid(mut out: Col, b: [u8]) {
+    for q in 0..16u64 {
+        if q == 4 || q == 6 || q == 8 || q == 10 { out.b.push('-') }
+        out.b.push_hex(b[q].to_u64(), 2, .Lower)
+    }
+    out.off.push(place(out.b.len()))
+}
+fn all_digits(s: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if !dig(s[i]) { return false } }
+    true
+}
+
+/// To or from the kinds that count nanoseconds, by way of the same kind in microseconds.
+fn cast_ns(c: Col, to: Type, soft: bool, env: Env) -> Col fails { Err } {
+    let from = c.ty.clone()
+    let far: u64 = 0
+    for x in c.i { far += if x == INF_US || x == 0 - INF_US || (from.k == .Date && (x >= INF_DAY || x == 0 - INF_DAY)) { 1 } else { 0 } }
+    if far > 0 {
+        // The infinities stay what they are; every other value goes the usual way.
+        let out = Col.new(to)
+        for i in 0..c.n {
+            let x = if c.is_ok(i) { c.i[c.at(i)] } else { 0 }
+            if x == INF_US || x == 0 - INF_US || (from.k == .Date && (x >= INF_DAY || x == 0 - INF_DAY)) {
+                if to.k == .Time || to.k == .TimeNs {
+                    if !soft { fail conv_err("Can't get TIME of infinite TIMESTAMP") }
+                    out.push_null()
+                    continue
+                }
+                let most = if to.k == .Date { INF_DAY } else { INF_US }
+                out.push_i(if x > 0 { most } else { 0 - most })
+            } else if c.is_ok(i) {
+                let one = Col.new(from)
+                one.push_i(x)
+                out.push_from(cast_ns(one, to, soft, env)?, 0)
+            } else { out.push_null() }
+        }
+        return out
+    }
+    if from.is_ns() {
+        let clock = from.k != .TimeNs && to.k == .TimeNs
+        if clock || (from.k == to.k) {
+            let r = Col { ty: to.clone(), n: c.n, konst: c.konst, ok: c.ok.clone() }
+            for x in c.i { r.i.push(if clock { mod_floor(x, DAY_US * 1000) } else { x }) }
+            return r
+        }
+        let us = Col { ty: from.in_us(), n: c.n, konst: c.konst, ok: c.ok.clone() }
+        if to.is_ns() {
+            // Between a zoned and a plain time only the hours move, so what is under a microsecond stays.
+            for x in c.i { us.i.push(div_floor(x, 1000)) }
+            let r = cast_col(us, to.in_us(), soft, env)?.as_type(to)
+            for i in 0..r.i.len() {
+                let ns = in_ns(r.i[i], mod_floor(c.i[i], 1000))
+                r.i[i] = ns ?? 0
+                if ns is .Some(_) || !r.is_ok(i) { continue }
+                if !soft { fail conv_err("Could not convert ${to.in_us().show()} to ${to.show()}: the value is out of range") }
+                if r.ok.len() == 0 { r.ok = Vec.filled(r.i.len(), 1) }
+                r.ok[i] = 0
+            }
+            return r
+        }
+        if from.k == .TzNs && to.k == .Date {
+            for x in c.i { us.i.push(div_floor(x, 1000)) }
+            return cast_col(us, to, soft, env)?
+        }
+        // Rounded, a half away from zero.
+        for x in c.i {
+            let q = x / 1000
+            let rest = x - q * 1000
+            us.i.push(if rest >= 500 { q + 1 } else if rest <= -500 { q - 1 } else { q })
+        }
+        return cast_col(us, to, soft, env)?
+    }
+    // DuckDB knows no zone between a plain time and an instant in nanoseconds.
+    let us = cast_col(c, if to.k == .TzNs && (from.k == .Ts || from.k == .Date) { t_k(.Ts) } else { to.in_us() }, soft, env)?
+    let r = Col { ty: to.clone(), n: us.n, konst: us.konst, ok: us.ok.clone() }
+    for i in 0..us.i.len() {
+        let x = us.i[i]
+        let fits = x <= NS_MOST && x >= 0 - NS_MOST
+        if !fits && us.is_ok(i) {
+            if !soft { fail conv_err("Could not convert ${to.in_us().show()} to ${to.show()}: the value is out of range") }
+            if r.ok.len() == 0 { r.ok = Vec.filled(us.i.len(), 1) }
+            r.ok[i] = 0
+        }
+        r.i.push(if fits { x * 1000 } else { 0 })
+    }
+    r
+}
+
+/// Whether some day is past what a timestamp holds.
+fn past_time(days: Vec<i64>) -> bool {
+    let far: u64 = 0
+    for d in days { far += if d > LAST_DAY || d < 0 - LAST_DAY { 1 } else { 0 } }
+    far > 0
+}
+/// Dates and timestamps with infinities or days too far away among them.
+fn cast_far(c: Col, to: Type, soft: bool, env: Env) -> Col fails { Err } {
+    let out = Col.new(to)
+    for i in 0..c.n {
+        if !c.is_ok(i) {
+            out.push_null()
+            continue
+        }
+        let x = c.i[c.at(i)]
+        if endless(c.ty.k, x) && (to.k == .Date || to.k == .Ts || to.k == .TsTz) {
+            let most = if to.k == .Date { INF_DAY } else { INF_US }
+            out.push_i(if x > 0 { most } else { 0 - most })
+        } else if endless(c.ty.k, x) || (c.ty.k == .Date && to.k != .Date && (x > LAST_DAY || x < 0 - LAST_DAY)) {
+            let t: Vec<u8> = []
+            push_val(mut t, c, i, env)
+            if !soft { fail conv_err("Could not convert ${c.ty.show()} ${std.text.from_utf8_lossy(t)} to ${to.show()}: the value is out of range") }
+            out.push_null()
+        } else {
+            let one = Col.new(c.ty)
+            one.push_i(x)
+            out.push_from(cast_col(one, to, soft, env)?, 0)
+        }
+    }
+    out
+}
+
+/// Reads one text value into `out`. `false` when it does not convert.
+fn read_text(mut out: Col, s: [u8], env: Env) -> bool fails { Err } {
+    match out.ty.k {
+        .Bool => { if parse_bool(s) is .Some(x) { out.push_b(x) } else { return false } }
+        .Int | .Huge => { if whole_text(s, out.ty.s == 1) is .Some(v) && big_fits(v, out.ty) && !(out.ty.k == .Huge && long_fraction(s)) { out.push_big(v) } else { return false } }
+        .Bit => { if bits_fault(s) == "" { read_bits(mut out, s) } else { return false } }
+        .UHuge => { if bare_read(s) is .Some(v) { out.push_big(flipped(v)) } else { return false } }
+        .Dec => { if parse_scaled(s, out.ty.s.to_u64()) is .Some(v) && big_fits(v, out.ty) { out.push_big(v) } else { return false } }
+        .Float => { if parse_double(s) is .Some(x) { out.push_f(if out.ty.p != 32 { x } else if halfway(x) { single_text(s) } else { x.to_f32().to_f64() }) } else { return false } }
+        .Date => { if parse_date(s) is .Some(x) { out.push_i(x) } else { return false } }
+        .Time => { if parse_time(s) is .Some(x) { out.push_i(x.us) } else { return false } }
+        .TimeTz => { if parse_timetz(s, env) is .Some(x) { out.push_i(x) } else { return false } }
+        .Ts => { if parse_ts(s, false, env)? is .Some(x) { out.push_i(x.us) } else { return false } }
+        .TsTz => { if parse_ts(s, true, env)? is .Some(x) { out.push_i(x.us) } else { return false } }
+        .TimeNs => { if parse_time(s, true) is .Some(x) { out.push_i(x.us * 1000 + x.ns) } else { return false } }
+        .TsNs | .TzNs => {
+            let .Some(x) = parse_ts(s, out.ty.k == .TzNs, env)? else { return false }
+            if x.us == INF_US || x.us == 0 - INF_US {
+                out.push_i(x.us)
+                return true
+            }
+            let .Some(v) = in_ns(x.us, x.ns) else { return false }
+            out.push_i(v)
+        }
+        .Interval => { if parse_iv(s) is .Some(v) { out.push_iv(v) } else { return false } }
+        .Json => { if json_valid(s) { out.push_s(s) } else { return false } }
+        .Uuid => { if uuid_bytes(s) is .Some(b) { push_uuid(mut out, b) } else { return false } }
+        .List | .Struct | .Map => { take_nested(mut out, s, true, env)? }
+        .Enum => {
+            let label = std.text.from_utf8_lossy(s)
+            if out.ty.names.find_index({ x => x == label }) is .Some(k) { out.push_i(k.to_i64()) } else { return false }
+        }
+        _ => { out.push_s(s) }
+    }
+    true
+}
+
+/// Whether a column or any part of it holds nulls.
+fn has_nulls(c: Col) -> bool { c.ok.len() > 0 || c.kids.find_index({ k => has_nulls(k) }) is .Some(_) }
+fn has_struct(t: Type) -> bool { t.k == .Struct || t.kids.find_index({ k => has_struct(k) }) is .Some(_) }
+/// A member of list, struct or map text: where its key and its value are.
+@derive(Copy)
+struct Member { key: u64, key_end: u64, from: u64, to: u64 }
+/// Where in nested text the reader is, and whether a backslash stands before it. DuckDB forgets such a backslash only at the next
+/// byte of a key or value, so one before a mark or comma still counts for a quote behind it.
+@derive(Copy)
+struct NestAt { at: u64, esc: bool }
+/// A key or value: from its first byte that is no space to behind its last one.
+@derive(Copy)
+struct NestPart { seen: bool = false, from: u64 = 0, to: u64 = 0 }
+fn NestAt.past_space(mut r: NestAt, s: [u8]) {
+    while r.at < s.len && space(s[r.at]) {
+        r.at += 1
+        r.esc = false
+    }
+}
+/// From an opening quote to the closing one.
+fn NestAt.past_quotes(mut r: NestAt, s: [u8]) -> bool {
+    let q = s[r.at]
+    r.at += 1
+    while r.at < s.len {
+        if s[r.at] == '\\' { r.esc = !r.esc } else {
+            if s[r.at] == q && !r.esc { return true }
+            r.esc = false
+        }
+        r.at += 1
+    }
+    false
+}
+/// The bracket that closes this one, or 0 if it is none.
+fn closing(c: u8) -> u8 { if c == '[' || c == '{' { c + 2 } else if c == '(' { ')' } else { 0 } }
+/// From an opening bracket to the closing one.
+fn NestAt.past_brackets(mut r: NestAt, s: [u8]) -> bool {
+    let open: Vec<u8> = []
+    while r.at < s.len {
+        let c = s[r.at]
+        let back = false
+        if c == '"' || c == '\'' { if !r.esc { if !r.past_quotes(s) { return false } } } else if closing(c) != 0 { open.push(closing(c)) } else if c == open[open.len() - 1] {
+            let _ = open.try_pop()
+            if open.len() == 0 { return true }
+        } else if c == '\\' { back = true }
+        r.esc = back
+        r.at += 1
+    }
+    false
+}
+/// Takes the next byte into a key or value, or all that stands in quotes or brackets. In the names of fields brackets mean nothing.
+fn NestAt.take(mut r: NestAt, s: [u8], mut p: NestPart, name: bool) -> bool {
+    let c = s[r.at]
+    let from = r.at
+    let back = false
+    if name && r.esc { } else if c == '"' || c == '\'' { if !r.esc { if !r.past_quotes(s) { return false } } } else if !name && closing(c) != 0 { if !r.past_brackets(s) { return false } } else if c == '\\' { back = true } else if space(c) {
+        r.esc = false
+        r.at += 1
+        return true
+    }
+    r.esc = back
+    r.at += 1
+    if !p.seen { p = NestPart { seen: true, from, to: r.at } } else { p.to = r.at }
+    true
+}
+/// The members of the text of a list, or with a `mark` between keys and values that of a map or struct. Nothing if it is not well formed.
+fn members(s: [u8], mark: u8) -> Option<Vec<Member>> {
+    let out: Vec<Member> = []
+    if s.len < 2 { return .None }
+    let end = closing(s[0])
+    let r = NestAt { at: 1, esc: false }
+    r.past_space(s)
+    if end != ']' && r.at < s.len && s[r.at] == end { return if r.at + 1 == s.len { .Some(move out) } else { .None } }
+    while r.at < s.len {
+        let k = NestPart {}
+        if mark != 0 {
+            while r.at < s.len && s[r.at] != mark { if !r.take(s, mut k, mark == ':') { return .None } }
+            if r.at == s.len || mark == ':' && !k.seen || says_null(s[k.from..k.to]) { return .None }
+            r.at += 1
+            r.past_space(s)
+        }
+        let v = NestPart {}
+        while r.at < s.len && s[r.at] != ',' && s[r.at] != end { if !r.take(s, mut v, false) { return .None } }
+        if r.at == s.len { return .None }
+        let last = s[r.at] == end
+        // Lists may have empty members, though blank brackets hold none at all.
+        if !(end == ']' && last && !v.seen && out.len() == 0) { out.push(Member { key: k.from, key_end: k.to, from: v.from, to: v.to }) }
+        if last { break }
+        r.at += 1
+        r.past_space(s)
+        // Fields in parentheses may end with a comma.
+        if end == ')' && r.at < s.len && s[r.at] == ')' { break }
+    }
+    if r.at + 1 == s.len { .Some(move out) } else { .None }
+}
+/// Text without the quotes around it or parts of it. Those inside brackets belong to the value, except in the name of a field.
+fn unquote(s: [u8], name: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len)
+    let open: Vec<u8> = []
+    let esc = false
+    // The quote that is open, or 0.
+    let q: u8 = 0
+    for i in 0..s.len {
+        let c = s[i]
+        if esc {
+            out.push_byte(c)
+            esc = false
+            continue
+        }
+        if c == '\\' && (q != 0 || open.len() == 0 && i + 1 < s.len && (s[i + 1] == '\'' || s[i + 1] == '"')) {
+            esc = true
+            if open.len() > 0 { out.push_byte(c) }
+            continue
+        }
+        if (c == '\'' || c == '"') && (q == 0 || q == c) {
+            q = if q == 0 { c } else { 0 }
+            if open.len() == 0 { continue }
+        }
+        if q == 0 {
+            if open.len() > 0 && c == open[open.len() - 1] { let _ = open.try_pop() }
+            if !name && closing(c) != 0 { open.push(closing(c)) }
+        }
+        out.push_byte(c)
+    }
+    out
+}
+fn says_null(s: [u8]) -> bool { s.len == 4 && std.bytes.eq_ignore_ascii_case(s, 0, 4, "null") }
+
+/// Appends the value that list, struct or map text stands for. With `soft`, what does not convert becomes null.
+fn take_nested(mut out: Col, whole: [u8], soft: bool, env: Env) fails { Err } {
+    let s = std.bytes.trim_ascii(whole)
+    let k = out.ty.k
+    if k == .List && out.ty.fix == 0 && out.ty.kids[0].k == .Json {
+        // The whole of it is JSON then, but not that of an array.
+        if s.len > 0 && s[0] == '[' && json_valid(s) {
+            // Each value stays JSON, the nulls too.
+            for from in json_elems(s, 0) {
+                let at = from + 0
+                json_copy(s, mut at, mut out.kids[0].b)
+                Col.end_s(mut out.kids[0])
+            }
+            out.end_list()
+        } else if soft { out.push_null() } else { fail conv_err("Malformed JSON in input: ${std.text.from_utf8_lossy(s)}") }
+        return
+    }
+    let round = k == .Struct && s.len > 1 && s[0] == '(' && s[s.len - 1] == ')'
+    let good = round || s.len > 1 && s[0] == (if k == .List { '[' } else { '{' }) && s[s.len - 1] == (if k == .List { ']' } else { '}' })
+    let got: Option<Vec<Member>> = if good { members(s, if k == .List || round { 0 } else if k == .Map { '=' } else { ':' }) } else { .None }
+    if got is .None { good = false }
+    let ms = (move got) ?? []
+    if k == .List && out.ty.fix > 0 && ms.len() != out.ty.fix.to_u64() { good = false }
+    // Which member each field of a struct is; one past the end if it has none.
+    let at: Vec<u64> = []
+    if good && k == .Struct {
+        at = Vec.filled(out.kids.len(), ms.len())
+        if round {
+            // Fields that are left out are null.
+            good = ms.len() <= at.len()
+            for i in 0..ms.len() { if good { at[i] = i } }
+        } else { for i in 0..ms.len() {
+            let name = unquote(s[ms[i].key..ms[i].key_end], true)
+            let f = out.ty.names.find_index({ n => std.bytes.eq(n, name) }) ?? at.len()
+            if f == at.len() || at[f] != ms.len() {
+                good = false
+                break
+            }
+            at[f] = i
+        } }
+    }
+    if !good {
+        if !soft { fail read_err(whole, out.ty) }
+        out.push_null()
+        return
+    }
+    match k {
+        .List => {
+            for m in ms { push_member(mut out.kids[0], s[m.from..m.to], soft, env)? }
+            out.end_list()
+        }
+        .Map => {
+            for m in ms {
+                push_member(mut out.kids[0].kids[0], s[m.key..m.key_end], soft, env)?
+                push_member(mut out.kids[0].kids[1], s[m.from..m.to], soft, env)?
+                Col.end_struct(mut out.kids[0])
+            }
+            out.end_list()
+        }
+        _ => {
+            for i in 0..at.len() { if at[i] < ms.len() { push_member(mut out.kids[i], s[ms[at[i]].from..ms[at[i]].to], soft, env)? } else { Col.push_null(mut out.kids[i]) } }
+            out.end_struct()
+        }
+    }
+}
+fn push_member(mut out: Col, s: [u8], soft: bool, env: Env) fails { Err } {
+    // Beside an empty list, text becomes a list of nothing but nulls.
+    if says_null(s) || out.ty.k == .Null {
+        out.push_null()
+        return
+    }
+    if out.ty.phys() == .L || out.ty.phys() == .T {
+        // It may itself stand in quotes, or parts of it outside its brackets. A quote behind a backslash counts as one here, though not
+        // where the brackets are looked for.
+        if s.find_index({ c => c == '\'' || c == '"' || c == '\\' }) is .Some(_) { return take_nested(mut out, unquote(s, false), soft, env)? }
+        return take_nested(mut out, s, soft, env)?
+    }
+    let t = unquote(s, false)
+    if out.ty.k == .Blob {
+        let bad = blob_fault(t)
+        if bad != "" && !soft { fail Err { kind: "Conversion", msg: bad } }
+        if bad != "" { out.push_null() } else {
+            push_blob(mut out.b, t)
+            out.end_s()
+        }
+        return
+    }
+    if !read_text(mut out, t, env)? { if soft { out.push_null() } else { fail read_err(t, out.ty) } }
+}
+
+// ---------------------------------------------------------------- casts
+
+/// Gives a result built from a column's stored values that column's length.
+pub fn Col.like(move r: Col, c: Col) -> Col {
+    if c.konst {
+        r.konst = true
+        r.n = c.n
+    }
+    r
+}
+/// The same bits under another type.
+pub fn Col.as_type(move c: Col, ty: Type) -> Col {
+    c.ty = ty.clone()
+    c
+}
+
+/// Converts a column. With `soft`, a value that does not convert becomes null instead of failing.
+pub fn cast_col(c: Col, to: Type, soft: bool, env: Env) -> Col fails { Err } {
+    if c.ty.same(to) { return c.clone() }
+    let r = cast_any(c, to, soft, env)?
+    text_held(r)?
+    if to.phys() == .L || to.phys() == .T { sound_maps(mut r, soft)? }
+    r
+}
+/// Lists that are to be arrays of the size their type says. Before, they were arrays of size `was`, or lists if that is 0.
+fn sized(move c: Col, was: u32, soft: bool) -> Col fails { Err } {
+    let want = c.ty.fix.to_u64()
+    let m = c.stored()
+    if was > 0 {
+        if m > 0 && !soft { fail conv_err("Cannot cast array of size ${was.to_u64()} to array of size $want") }
+        let r = Col.nulls(c.ty, m)
+        r.konst = true
+        return r.like(c)
+    }
+    let odd = false
+    for i in 0..m {
+        if !c.is_ok(i) || c.off[i + 1] - c.off[i] == c.ty.fix { continue }
+        if !soft { fail conv_err("Cannot cast list with length ${(c.off[i + 1] - c.off[i]).to_u64()} to array with length $want") }
+        odd = true
+    }
+    if !odd { return c }
+    let r = Col.new(c.ty)
+    for i in 0..m { if c.is_ok(i) && c.off[i + 1] - c.off[i] == c.ty.fix { r.push_from(c, i) } else { r.push_null() } }
+    r.like(c)
+}
+/// Fails, or with `soft` gives null, for maps with a null key or the same key twice. Readers of Arrow data rely on it.
+fn sound_maps(mut c: Col, soft: bool) fails { Err } {
+    for k in mut c.kids { if k.ty.phys() == .L || k.ty.phys() == .T { sound_maps(mut k, soft)? } }
+    if c.ty.k != .Map { return }
+    let some = false
+    for i in 0..c.stored() {
+        if !c.is_ok(i) { continue }
+        let g = elems(c, i)
+        let bad = key_fault(c.kids[0].kids[0], g.start, g.end)
+        if bad == "" { continue }
+        if !soft { fail Err { kind: "Invalid Input", msg: bad } }
+        if c.ok.len() == 0 { c.ok = Vec.filled(c.stored(), 1) }
+        c.ok[i] = 0
+        some = true
+    }
+    if !some { return }
+    // Arrow allows no null keys even under a null map, so those entries go too.
+    let r = Col.new(c.ty)
+    for i in 0..c.stored() { if c.is_ok(i) { r.push_from(c, i) } else { r.push_null() } }
+    r.konst = c.konst
+    r.n = c.n
+    c = move r
+}
+/// Fails for maps that DuckDB does not hand out: with the same key twice, which only files and Arrow data can hold.
+fn sure_maps(c: Col) fails { Err } {
+    if !has_map(c.ty) { return }
+    if c.ty.k == .Map {
+        for i in 0..c.stored() {
+            if !c.is_ok(i) { continue }
+            let g = elems(c, i)
+            let bad = key_fault(c.kids[0].kids[0], g.start, g.end)
+            if bad != "" { fail Err { kind: "Invalid Input", msg: bad } }
+        }
+    }
+    for k in c.kids { sure_maps(k)? }
+}
+fn has_map(t: Type) -> bool { t.k == .Map || t.kids.any({ k => has_map(k) }) }
+/// Whether a map somewhere in a column has a key that is null.
+fn null_key(c: Col) -> bool {
+    if c.ty.k == .Map && Col.has_nulls(c.kids[0].kids[0]) {
+        // An empty map may keep a key of nothing beside it.
+        for i in 0..c.stored() { if c.is_ok(i) {
+            let g = elems(c, i)
+            for j in g.start..g.end { if !Col.is_ok(c.kids[0].kids[0], j) { return true } }
+        } }
+    }
+    c.kids.any({ k => null_key(k) })
+}
+/// What is wrong with a map's keys, or nothing.
+fn key_fault(k: Col, from: u64, to: u64) -> str {
+    for j in from..to { if !k.is_ok(j) { return "Map keys can not be NULL." } }
+    let twice = "Map keys must be unique."
+    if to - from <= 16 {
+        for j in from + 1..to.max_with(from + 1) { for q in from..j { if same_val(k, j, k, q) { return twice } } }
+        return ""
+    }
+    let hs: Vec<(u64, u64)> = Vec.with_capacity(to - from)
+    for j in from..to { hs.push((hash_val(k, j), j)) }
+    std.slice.sort_unstable(mut hs)
+    for x in 1..hs.len() {
+        let y = x
+        while y > 0 && hs[y - 1].0 == hs[x].0 {
+            y -= 1
+            if same_val(k, hs[x].1, k, hs[y].1) { return twice }
+        }
+    }
+    ""
+}
+fn cast_any(c: Col, to: Type, soft: bool, env: Env) -> Col fails { Err } {
+    let from = c.ty
+    if from.k == .Null { return Col.nulls(to, c.n) }
+    let m = c.stored()
+    if to.k == .Ts && from.k == .Ts && (to.p == 0 || from.p != 0 && from.p <= to.p) { return c.clone().as_type(to) }
+    if to.coarse() && related(from, to) {
+        // DuckDB knows no zone between an instant in nanoseconds and these.
+        let us = if from.k == .Ts { c.clone() } else if from.k == .TsNs || from.k == .TzNs {
+            // Rounded once, below: whatever is under a microsecond makes no half of these.
+            let r = Col { ty: t_k(.Ts), n: c.n, konst: c.konst, ok: c.ok.clone(), i: Vec.with_capacity(m) }
+            for x in c.i { r.i.push(if x == INF_US || x == 0 - INF_US { x } else { x / 1000 }) }
+            r
+        } else { cast_col(c, t_k(.Ts), soft, env)? }
+        let by: i64 = if to.p == 3 { 1000 } else { SEC_US }
+        for i in 0..us.i.len() {
+            let v = us.i[i]
+            if v == INF_US || v == 0 - INF_US { continue }
+            let rest = v % by
+            // A half goes away from zero, and what then lies past the last or first timestamp has none.
+            let q = v / by + (if rest * 2 >= by { 1 } else if rest * 2 <= 0 - by { -1 } else { 0 })
+            if q > INF_US / by || q < std.i64.MIN / by {
+                if us.ok.len() > 0 && us.ok[i] == 0 { continue }
+                if !soft { fail conv_err("Could not convert TIMESTAMP to ${to.show()}: the value is out of range") }
+                if us.ok.len() == 0 { us.ok = Vec.filled(us.i.len(), 1) }
+                us.ok[i] = 0
+                us.i[i] = 0
+            } else { us.i[i] = q * by }
+        }
+        return us.as_type(to)
+    }
+    let r = Col.new(to)
+    if related(from, to) {
+        let made = cast_made(c, to, soft, env)?
+        if move made is .Some(x) { return x }
+    }
+    if !related(from, to) {
+        for i in 0..m { if c.is_ok(i) && !soft { fail conv_err("Unimplemented type for cast (${from.show()} -> ${to.show()})") } }
+        return Col.nulls(to, c.n)
+    }
+    if from.k == .Bit && to.k != .Str && to.k != .Json || to.k == .Bit && from.k != .Str { return cast_bits(c, to, soft)? }
+    if from.k == .Json && to.k.nested() && has_bit(to) { for i in 0..m { if c.is_ok(i) { fail no_json_bits() } } }
+    if from.phys() == .S && (!(to.phys() == .S) || to.k == .Uuid && from.k != .Uuid || to.k == .Bit) {
+        // Most numbers are short and written plainly.
+        let short = from.k == .Str && to.k == .Int && (to.p < 64 || to.s == 1)
+        let most: i64 = if !short || to.p == 64 { 999999999999999999 } else { (1i64 << (to.p - to.s).to_i64()) - 1 }
+        let least: i64 = if !short || to.p == 64 { -999999999999999999 } else if to.s == 1 { 0 - most - 1 } else { 0 }
+        // What JSON says of a time is in UTC if it names no other zone.
+        if from.k == .Json && (to.k == .TsTz || to.k == .TzNs || to.k == .TimeTz) && env.tz_name != JSON_ZONE { return cast_col(c, to, soft, json_env(env))? }
+        for i in 0..m {
+            if !c.is_ok(i) { r.push_null() } else if from.k == .Json {
+                json_cast(mut r, c.str_at(i), soft, env)?
+            } else if to.phys() == .L || to.phys() == .T {
+                take_nested(mut r, c.str_at(i), soft, env)?
+            } else {
+                let v = if short { short_int(c.str_at(i)) } else { NOT_SHORT }
+                if v >= least && v <= most { r.push_i(v) } else if !read_text(mut r, c.str_at(i), env)? {
+                    if soft { r.push_null() } else { fail read_err(c.str_at(i), to) }
+                }
+            }
+        }
+        return move r.like(c)
+    }
+    if to.k == .Json {
+        if from.k == .Str {
+            for i in 0..m { if c.is_ok(i) && !json_valid(c.str_at(i)) { if !soft { fail conv_err("Malformed JSON in input: ${c.text(i)}") } } }
+            if soft {
+                for i in 0..m { if c.is_ok(i) && json_valid(c.str_at(i)) { r.push_s(c.str_at(i)) } else { r.push_null() } }
+                return move r.like(c)
+            }
+            // Only the rows were looked at, so words that no row has must not come along.
+            return (if c.dict { c.clone().flat() } else { c.clone() }).as_type(to)
+        }
+        // DuckDB takes a list of JSON for the text it has as a list.
+        if from.k == .List && from.fix == 0 && from.kids[0].k == .Json { return cast_col(c, t_str(), soft, env)?.as_type(to) }
+        let last: u64 = 0
+        for i in 0..m {
+            if i % 64 == 63 { env.hear(mut last)? }
+            if !c.is_ok(i) {
+                r.push_null()
+                continue
+            }
+            let t: Vec<u8> = []
+            push_json(mut t, c, i, env)
+            r.push_s(t)
+        }
+        return move r.like(c)
+    }
+    if to.k == .Blob && from.k == .Uuid {
+        for i in 0..m { if c.is_ok(i) && uuid_bytes(c.str_at(i)) is .Some(b) { r.push_s(b) } else { r.push_null() } }
+        return move r.like(c)
+    }
+    if to.k == .Blob && from.k != .Blob && from.k != .Null {
+        let x = if from.k == .Str { c.clone() } else { cast_col(c, t_str(), soft, env)? }
+        if from.k == .Json {
+            // A JSON string gives what is inside its quotes, a list or an object its own bytes.
+            for i in 0..m {
+                let word: Vec<u8> = []
+                if !c.is_ok(i) || !json_sql_text(c.str_at(i), 0, to, mut word, env) {
+                    r.push_null()
+                    continue
+                }
+                let whole = word.len() > 0 && (json_kind(c.str_at(i), 0) == "ARRAY" || json_kind(c.str_at(i), 0) == "OBJECT")
+                let bad = if whole { "" } else { blob_fault(word) }
+                if bad != "" && !soft { fail Err { kind: "Conversion", msg: bad } }
+                if bad != "" { r.push_null() } else if whole { r.push_s(word) } else {
+                    push_blob(mut r.b, word)
+                    r.end_s()
+                }
+            }
+            return move r.like(c)
+        }
+        for i in 0..m {
+            if !x.is_ok(i) || (soft && blob_fault(x.str_at(i)) != "") { r.push_null() } else {
+                let bad = blob_fault(x.str_at(i))
+                if bad != "" { fail Err { kind: "Conversion", msg: bad } }
+                push_blob(mut r.b, x.str_at(i))
+                r.end_s()
+            }
+        }
+        return move r.like(c)
+    }
+    if to.phys() == .S {
+        if from.phys() == .S && from.k != .Blob && from.k != .Bit { return c.clone().as_type(to) }
+        if from.k == .UHuge && to.k == .Uuid { return cast_uhuge(c, to, soft, env)? }
+        if from.k == .Dec && from.phys() == .I {
+            r.off = Vec.filled(m + 1, 0)
+            r.ok = c.ok.clone()
+            r.b.reserve_u8(m * (from.p.to_u64() + 2))
+            for i in 0..m {
+                if c.is_ok(i) { push_small_dec(mut r.b, c.i[i], from.s.to_u64(), from.p != from.s) }
+                r.off[i + 1] = place(r.b.len())
+            }
+            r.n = m
+            return move r.like(c)
+        }
+        if from.k == .Date { if day_words(c, to, { mut b, d => push_date(mut b, d) }) is .Some(x) { return x } }
+        for i in 0..m {
+            if c.is_ok(i) {
+                push_val(mut r.b, c, i, env)
+                r.off.push(place(r.b.len()))
+                r.mark(true)
+            } else { r.push_null() }
+        }
+        return move r.like(c)
+    }
+    if to.k == .TimeTz {
+        // DuckDB takes an instant in nanoseconds for one without a zone here.
+        let there = if from.k == .TsTz || from.k == .Time { env.off_now() } else { 0 }
+        let us = if from.k == .TzNs { cast_col(c.clone().as_type(t_k(.TsNs)), t_k(.Ts), soft, env)? } else { c.clone() }
+        for i in 0..us.i.len() {
+            if us.ok.len() > 0 && us.ok[i] == 0 { continue }
+            let x = us.i[i]
+            if from.k != .Time && (x == INF_US || x == 0 - INF_US) {
+                if !soft { fail conv_err("Can't get TIME of infinite TIMESTAMP") }
+                if us.ok.len() == 0 { us.ok = Vec.filled(us.i.len(), 1) }
+                us.ok[i] = 0
+                continue
+            }
+            if from.k == .TsTz { there = env.tz.offset_at(div_floor(x, SEC_US)).offset_secs.to_i64() }
+            us.i[i] = zoned_time(if from.k == .Time { x } else { mod_floor(time_in(x) + there * SEC_US, DAY_US) }, there)
+        }
+        return us.as_type(to)
+    }
+    if from.k == .TimeTz {
+        let us = c.clone()
+        for i in 0..us.i.len() { us.i[i] = time_of(us.i[i]) }
+        return us.as_type(to)
+    }
+    if (from.is_ns() || to.is_ns()) && from.k != .Null { return cast_ns(c, to, soft, env)? }
+    if from.k == .UHuge && to.k != .Interval || to.k == .UHuge { return cast_uhuge(c, to, soft, env)? }
+    if (from.is_num() || from.k == .Bool) && (to.is_num() || to.k == .Bool) { return cast_num(c, to, soft)? }
+    if from.k == .List && to.k == .List || from.k == .Map && to.k == .Map {
+        let out = Col { ty: to.clone(), n: c.n, konst: c.konst, ok: c.ok.clone(), off: c.off.clone() }
+        out.kids.push(cast_col(c.part(0), child_type(to), soft, env)?)
+        return if to.fix > 0 && from.fix != to.fix { sized(move out, from.fix, soft)? } else { out }
+    }
+    if from.k == .Struct && to.k == .Map {
+        // Each field is an entry.
+        let names = Col.new(t_str())
+        let vals: Vec<Col> = []
+        for k in 0..c.kids.len() {
+            names.push_s(if k < from.names.len() { from.names[k] } else { "" })
+            vals.push(cast_col(c.part(k), to.kids[1], soft, env)?)
+        }
+        let keys = cast_col(names, to.kids[0], soft, env)?
+        let out = Col.new(to)
+        for i in 0..m {
+            if !c.is_ok(i) {
+                out.push_null()
+                continue
+            }
+            for k in 0..vals.len() {
+                Col.push_from(mut out.kids[0].kids[0], keys, k)
+                Col.push_from(mut out.kids[0].kids[1], vals[k], i)
+                Col.end_struct(mut out.kids[0])
+            }
+            out.end_list()
+        }
+        return out.like(c)
+    }
+    if from.k == .Struct && to.k == .Struct {
+        let out = Col { ty: to.clone(), n: c.n, konst: c.konst, ok: c.ok.clone() }
+        let places = unnamed(from) || unnamed(to)
+        for k in 0..to.kids.len() {
+            let at = if places { k } else { field_at(from, to.names[k]) }
+            if at < from.kids.len() { out.kids.push(cast_col(c.part(at), to.kids[k], soft, env)?) } else { out.kids.push(Col.nulls(to.kids[k], m)) }
+        }
+        return out
+    }
+    if has_endless(c) || (from.k == .Date && to.k != .Date && past_time(c.i)) { return cast_far(c, to, soft, env)? }
+    let out = Col { ty: to.clone(), n: c.n, konst: c.konst, ok: c.ok.clone() }
+    out.i = Vec.with_capacity(m)
+    if from.k == .Date && to.k == .Ts { for x in c.i { out.i.push(x * DAY_US) } } else if from.k == .Date && to.k == .TsTz { for x in c.i { out.i.push(x * DAY_US) }
+        out.i = shift_soft(out.i, mut out.ok, env.tz, true, soft)?
+     } else if from.k == .Ts && to.k == .Date {
+        if count_of(c, .Day, to) is .Some(r) { return r }
+        for x in c.i { out.i.push(day_of(x)) }
+     } else if from.k == .Ts && to.k == .TsTz { out.i = shift_soft(c.i, mut out.ok, env.tz, true, soft)? } else if from.k == .TsTz && to.k == .Ts { out.i = shift_soft(c.i, mut out.ok, env.tz, false, soft)? } else if from.k == .Ts && to.k == .Time { for x in c.i { out.i.push(mod_floor(x, DAY_US)) } } else if from.k == .TsTz && (to.k == .Date || to.k == .Time) {
+        if (try shift_zone(c.i, c.ok, env.tz, false)) is .Ok(l) { for x in l { out.i.push(if to.k == .Date { day_of(x) } else { time_in(x) }) } } else {
+            // Clocks there show a time past the last timestamp, which has a day and an hour all the same.
+            for x in c.i {
+                let (d, t) = clock_in(x, env.tz)
+                out.i.push(if to.k == .Date { d } else { t })
+            }
+        }
+     } else { fail bind_err("Unimplemented type for cast (${from.show()} -> ${to.show()})") }
+    out
+}
+
+fn read_err(s: [u8], to: Type) -> Err {
+    let t = std.text.from_utf8_lossy(s)
+    if to.k == .TsTz && scan_stamp(s) is .Some(r) { if r.from != r.to { return conv_err("Unknown TimeZone '${std.text.from_utf8_lossy(s[r.from..r.to])}'!") } }
+    match to.k {
+        .Bit => conv_err(bits_fault(s)),
+        .Date | .Ts | .TsTz if past_range(s) || to.k == .TsTz && scan_stamp(s) is .Some(_) => conv_err("${if to.k == .Date { "date" } else { "timestamp" }} field value out of range: \"$t\""),
+        .Date => conv_err("invalid date field format: \"$t\", expected format is (YYYY-MM-DD)"),
+        .Ts | .TsTz => conv_err("invalid timestamp field format: \"$t\", expected format is (YYYY-MM-DD HH:MM[:SS[.US]][±HH[:MM[:SS]]| ZONE])"),
+        .Time | .TimeTz => conv_err("time field value out of range: \"$t\", expected format is ([YYYY-MM-DD ]HH:MM:SS[.MS])"),
+        .List | .Struct | .Map => conv_err("Type VARCHAR with value '$t' can't be cast to the destination type ${to.show()}${if to.fix > 0 { ", the size of the array must match the destination type" } else { "" }}"),
+        _ => no_convert(s, to),
+    }
+}
+
+fn json_cast(mut r: Col, s: [u8], soft: bool, env: Env) fails { Err } {
+    let at: u64 = 0
+    jspace(s, mut at)
+    // No JSON is empty, but a file or a table of Arrow's may say so of a text that is; TRY_CAST does not take it either.
+    if at >= s.len { fail conv_err("Malformed JSON in input: ${std.text.from_utf8_lossy(s)}") }
+    if word_at(s, at, "null") {
+        r.push_null()
+        return
+    }
+    if r.ty.phys() == .L || r.ty.phys() == .T {
+        json_push_as(mut r, s, 0, false, env)
+        if !soft && (has_struct(r.ty) || has_nulls(r)) { try { json_strict(s, 0, r.ty, true, env)? } catch { e => fail conv_err(e.msg) } }
+        return
+    }
+    if json_plain(s, at, r.ty) is .Some(one) {
+        r.push_from(cast_col(one, r.ty, soft, env)?, 0)
+        return
+    }
+    if r.ty.k == .Dec && (dig(s[at]) || s[at] == '-') {
+        // Every digit counts, as in a text.
+        let word = s[at..json_end(s, at)]
+        if read_text(mut r, word, env)? { return }
+        if !soft { fail conv_err("Failed to cast value to decimal: ${std.text.from_utf8_lossy(word)}") }
+        r.push_null()
+        return
+    }
+    if s[at] != '"' && only_words(r.ty) {
+        if soft {
+            r.push_null()
+            return
+        }
+        fail conv_err("Unable to cast '${std.text.from_utf8_lossy(s[at..json_end(s, at)])}' to ${r.ty.show()}")
+    }
+    let t: Vec<u8> = []
+    let _ = json_as_text(s, 0, mut t)
+    if s[at] == '"' && !json_word(t, r.ty) || !read_text(mut r, t, env)? {
+        if soft {
+            r.push_null()
+            return
+        }
+        let v: Vec<u8> = []
+        json_copy(s, mut at, mut v)
+        fail if r.ty.is_number() || r.ty.k == .Bool { conv_err("Failed to cast value to ${if r.ty.k == .Dec { "decimal" } else { "numerical" }}: ${std.text.from_utf8_lossy(v)}") } else { read_err(t, r.ty) }
+    }
+}
+
+fn round_even_i(x: f64) -> f64 { x.round_ties_even() }
+
+/// Whether a number whose closest DOUBLE is `x` may have another closest FLOAT than `x` has: where `x` lies in the middle between
+/// two of them, or so low that they are not as close as they are elsewhere.
+fn halfway(x: f64) -> bool { x.to_bits() & 0x1FFFFFFF == 0x10000000 || x.abs() < 1.1754943508222875e-38 && x != 0.0 }
+/// The closest FLOAT to a number that `parse_double` reads.
+fn single_text(s: [u8]) -> f64 {
+    let t: Vec<u8> = []
+    for c in s { if !space(c) && c != '_' && !(c == '+' && t.len() == 0) { t.push_byte(c) } }
+    (std.num.parse_f32_bytes(t) ?? 0.0f32).to_f64()
+}
+/// The closest FLOAT to the number in row `i` with `s` digits after its point, whose closest DOUBLE is `x`.
+fn single_of(c: Col, i: u64, s: u64, x: f64) -> f64 {
+    let m = c.big(i).abs()
+    if m.hi == 0 && m.lo <= 9007199254740992 && s <= 22 && std.f64.fma(x.abs(), pow10f(s), 0.0 - m.lo.to_f64()) == 0.0 { return x.to_f32().to_f64() }
+    let t: Vec<u8> = []
+    c.big(i).push_text(mut t)
+    if s > 0 { t.push_str("e-$s") }
+    (std.num.parse_f32_bytes(t) ?? 0.0f32).to_f64()
+}
+
+fn cast_num(c: Col, to: Type, soft: bool) -> Col fails { Err } {
+    let from = c.ty
+    let m = c.stored()
+    let pf = from.phys()
+    let pt = to.phys()
+    let out = Col { ty: to.clone(), n: c.n, konst: c.konst, ok: c.ok.clone() }
+    if pt == .F {
+        out.f = Vec.with_capacity(m)
+        let single = to.p == 32
+        if pf == .F { out.f = c.f.clone() } else if pf == .B { for x in c.b { out.f.push(x.to_f64()) } } else if pf == .I {
+            let d = if from.k == .Dec { pow10f(from.s.to_u64()) } else { 1.0 }
+            let uns = from.k == .Int && from.s == 0
+            let s = from.s.to_u64()
+            let near = from.k != .Dec || from.p <= 15
+            if near && !uns {
+                out.f = Vec.filled(m, 0.0)
+                let to = out.f.slice_mut(0, m)
+                let xs = c.i[0..m]
+                if d == 1.0 { for i in 0..m { to[i] = xs[i].to_f64() } } else { for i in 0..m { to[i] = xs[i].to_f64() / d } }
+            } else { for x in c.i { out.f.push(if uns { x.to_u64().to_f64() } else if near || x <= 9007199254740992 && x >= -9007199254740992 { x.to_f64() / d } else { dec_f(I128.of(x), s) }) } }
+        } else {
+            let s: u64 = if from.k == .Dec { from.s.to_u64() } else { 0 }
+            for i in 0..m { out.f.push(dec_f(c.big(i), s)) }
+        }
+        if single {
+            let exact = pf == .F || pf == .B
+            let s: u64 = if from.k == .Dec { from.s.to_u64() } else { 0 }
+            for i in 0..m {
+                let x = out.f[i]
+                let y = if !exact && halfway(x) { single_of(c, i, s, x) } else { x.to_f32().to_f64() }
+                if y.is_infinite() && !x.is_infinite() && c.is_ok(i) {
+                    if !soft { fail no_range(c, i, to) }
+                    if out.ok.len() == 0 { out.ok = Vec.filled(m, 1) }
+                    out.ok[i] = 0
+                }
+                out.f[i] = y
+            }
+        }
+        return out
+    }
+    if pt == .B {
+        for i in 0..m {
+            let t = if pf == .F { c.f[i] != 0.0 } else if pf == .I { c.i[i] != 0 } else { !c.big(i).is_zero() }
+            out.b.push(if t { 1 } else { 0 })
+        }
+        return out
+    }
+    // Integer widening keeps the bits.
+    if widens(from, to) || pf == .I && pt == .I && from.k == .Int && to.k == .Int && to.p >= from.p && (to.s == from.s || (to.s == 1 && to.p > from.p)) {
+        out.i = c.i.clone()
+        if pt == .H { out.hi = signs(c.i) }
+        return out
+    }
+    let fs: u64 = if from.k == .Dec { from.s.to_u64() } else { 0 }
+    let ts: u64 = if to.k == .Dec { to.s.to_u64() } else { 0 }
+    if pf == .I && pt == .I && from.k == .Int && to.k == .Int && (from.s == 1 || from.p < 64) {
+        // The bits stay when all of them fit.
+        let (lo, hi) = mm(c.i)
+        if int_fits(lo, to) && int_fits(hi, to) {
+            out.i = c.i.clone()
+            return out
+        }
+    }
+    if pf == .I && pt == .I && ts >= fs && !(from.k == .Int && from.s == 0 && from.p == 64) && to.k == .Dec {
+        // Scaling up a decimal that stays in 64 bits.
+        let mul = POW10[ts - fs].to_i64()
+        let lim = POW10[to.p.to_u64()].to_i64()
+        let bound = lim / mul
+        let (lo, hi) = mm(c.i)
+        if lo > 0 - bound && hi < bound {
+            out.i = Vec.filled(m, 0)
+            let to = out.i.slice_mut(0, m)
+            let xs = c.i[0..m]
+            for i in 0..m { to[i] = xs[i].wrapping_mul(mul) }
+            return out
+        }
+    }
+    if pf == .I && pt == .H && to.k == .Dec && ts >= fs && ts - fs < 19 && !(from.k == .Int && from.s == 0 && from.p == 64) {
+        let mul = POW10[ts - fs].to_i64()
+        let (lo, hi) = mm(c.i)
+        if lo.to_f64().abs().max(hi.to_f64()) * mul.to_f64() < pow10f(to.p.to_u64()) * 0.999 {
+            out.i = Vec.filled(m, 0)
+            out.hi = Vec.filled(m, 0)
+            let to = out.i.slice_mut(0, m)
+            let up = out.hi.slice_mut(0, m)
+            let xs = c.i[0..m]
+            for i in 0..m { to[i] = xs[i].wrapping_mul(mul) }
+            for i in 0..m { up[i] = upper_half(xs[i], mul) }
+            return out
+        }
+    }
+    if pf == .I && pt == .I && from.k == .Dec && fs > ts {
+        // Dropping digits. What is too large is left to the loop below, which knows what to say.
+        out.i = Vec.filled(m, 0)
+        round_words(c.i[0..m], POW10[fs - ts].to_i64(), 1, mut out.i.slice_mut(0, m))
+        let (lo, hi) = mm(out.i)
+        let lim = if to.k == .Dec { POW10[to.p.to_u64()].to_i64() } else { 0 }
+        if if to.k == .Dec { lo > 0 - lim && hi < lim } else { int_fits(lo, to) && int_fits(hi, to) } { return out }
+        out.i = []
+    }
+    if pf == .F && pt == .I { if ints_from_floats(c.f, if ts > 0 { pow10f(ts) } else { 1.0 }, to) is .Some(x) {
+        out.i = x.clone()
+        return out
+    } }
+    let r = Col.new(to)
+    for i in 0..m {
+        if !c.is_ok(i) {
+            r.push_null()
+            continue
+        }
+        let v = I128.of(0)
+        let good = true
+        if pf == .F {
+            let x = c.f[i]
+            let y = if ts > 0 { x * pow10f(ts) } else { x }
+            y = if to.k == .Dec { y.round() } else { round_even_i(y) }
+            // The end of the range is a double too, and not in it but for the least HUGEINT.
+            let end = if to.k == .Dec { pow10f(to.p.to_u64()) } else { 170141183460469231731687303715884105728.0 }
+            if x.is_nan() || x.is_infinite() || y >= end || y < -end || to.k == .Dec && y == -end { good = false } else { v = I128.from_f(y) }
+        } else if pf == .B { v = I128.of(if c.b[i] != 0 { 1 } else { 0 }).mul(pow10(ts))? } else {
+            let x = if from.k == .Int && from.s == 0 { I128.of_u(c.i[i].to_u64()) } else { c.big(i) }
+            match (try rescale(x, fs, ts)) {
+                .Ok(y) => { v = y }
+                .Err(_) => { good = false }
+            }
+        }
+        if good && big_fits(v, to) { r.push_big(v) } else if soft { r.push_null() } else {
+            if to.k == .Dec { fail if from.k == .Dec { conv_err("Casting value \"${val_text(c, i)}\" to type ${to.show()} failed: value is out of range!") } else { conv_err("Could not cast value ${if pf == .F { std.text.fmt_f64_fixed(c.f[i], 6) } else { val_text(c, i) }} to ${to.show()}") } }
+            if from.k == .Dec {
+                let t: Vec<u8> = []
+                v.push_text(mut t)
+                fail conv_err("Failed to cast decimal value ${std.text.from_utf8_lossy(t)} to type ${type_label(to)}")
+            }
+            fail no_range(c, i, to)
+        }
+    }
+    move r.like(c)
+}

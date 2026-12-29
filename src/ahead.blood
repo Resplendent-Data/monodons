@@ -1,0 +1,254 @@
+namespace monodons
+
+// How scans read files that are far away, where a round trip takes longer than reading a row group. What a morsel needs is asked for
+// long before its turn, as much at once as memory allows; and rows that passed the conditions of a scan wait for their other columns
+// while the next row groups are looked at.
+
+/// What was asked for of a scan's morsels.
+struct FarScan {
+    /// By morsel: nothing yet, what its conditions need, all, or that a worker took it.
+    how: Vec<std.sync.Atomic<u32>>
+    /// How many row groups had their conditions looked at, and how many of those had rows left.
+    seen: std.sync.Atomic<u64>
+    hit: std.sync.Atomic<u64>
+}
+const ASKED_FIRST: u32 = 1
+const ASKED_ALL: u32 = 2
+const TAKEN: u32 = 3
+
+fn FarScan.was(f: FarScan, m: u64) -> u32 { row_in(f.how[m]) }
+fn FarScan.put(f: FarScan, m: u64, v: u32) -> u32 { put_in(f.how[m], v) }
+/// Notes whether a row group had rows left.
+fn FarScan.learn(f: FarScan, any: bool) {
+    if any { let _ = f.hit.fetch_add(1, .Relaxed) }
+    let _ = f.seen.fetch_add(1, .Relaxed)
+}
+
+/// Fetching this much along with what the conditions need costs less than a second round trip.
+const LIGHT: u64 = 1048576
+/// Whether to ask for `more` bytes, which are only needed when rows are left, at once with those that say so.
+fn FarScan.together(f: FarScan, more: u64) -> bool {
+    let light = LIGHT.max_with(LIGHT * 16 / f.how.len().max_with(1))
+    let seen = f.seen.load(.Relaxed)
+    let hit = f.hit.load(.Relaxed)
+    if seen < 8 { return more <= light }
+    more <= 65536 || hit * 4 >= seen * 3 || (hit * 8 >= seen && more <= light)
+}
+
+/// The columns, by their number in `cols`, that conditions need which the file does not settle, and those needed only when rows are left.
+fn far_cols(fm: FileMeta, g: u64, cols: Vec<u64>, filters: Vec<Expr>, outs: u64) -> (Vec<u64>, Vec<u64>) {
+    let need: Vec<bool> = Vec.filled(cols.len(), false)
+    let some = false
+    for f in filters { if fm.says(g, cols, f) != .Always { for i in facts(f).refs {
+        need[i] = true
+        some = true
+    } } }
+    let first: Vec<u64> = []
+    let later: Vec<u64> = []
+    for i in 0..cols.len() { if need[i] || !some && i < outs { first.push(i) } else if i < outs { later.push(i) } }
+    (first, later)
+}
+/// Where a file has a column of a row group, or with `upto` where rows before that one should be.
+fn far_span(fm: FileMeta, g: u64, i: u64, upto: u64) -> Vec<Stretch> {
+    let out = stretches(fm, g, [i])
+    if upto > 0 && out.len() == 1 && fm.meta.nodes[i].leaf >= 0 {
+        let cm = fm.meta.groups[g].parts[fm.meta.nodes[i].leaf.to_u64()]
+        out[0].len = first_bytes(if cm.dict_at > 0 && cm.dict_at < cm.data_at { (cm.data_at - cm.dict_at).to_u64() } else { 0 }, out[0].len, fm.group_rows(g), upto)
+    }
+    out
+}
+/// How much of a column chunk of `len` bytes rows before `upto` should need, after a dictionary of `words` bytes.
+fn first_bytes(words: u64, len: u64, rows: u64, upto: u64) -> u64 { (words + len / rows.max_with(1) * upto * 2 + 131072).min_with(len) }
+fn far_spans(fm: FileMeta, g: u64, cols: Vec<u64>, which: Vec<u64>, upto: u64) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    for k in which { out.append_copy(far_span(fm, g, cols[k], upto)) }
+    out
+}
+fn long_of(ss: Vec<Stretch>) -> u64 {
+    let n: u64 = 0
+    for s in ss { n += s.len }
+    n
+}
+
+/// Into how many parts to cut the row groups `gs` of a distant file, as `page_cuts`, from what its end says alone. Writers that do not say how
+/// many pages there are begin a new one after 1 MB. DuckDB says so, and has only one for each column, however many rows are in a group.
+fn far_cuts(fm: FileMeta, gs: Vec<u64>, cols: Vec<u64>, threads: u64) -> u64 {
+    let rows = fm.group_rows(gs[0])
+    if rows < MORSEL * 2 { return 1 }
+    let all: u64 = 0
+    // What every part unpacks besides its own rows.
+    let more: u64 = 0
+    for i in cols {
+        if fm.is_place(i) { continue }
+        let n = fm.meta.nodes[i]
+        if n.leaf < 0 || n.rep > 0 { return 1 }
+        let cm = fm.meta.groups[gs[0]].parts[n.leaf.to_u64()]
+        if cm.values != rows { return 1 }
+        let plain = if cm.plain > 0 { cm.plain.to_u64() } else { 0 }
+        all += rows * 2 + plain
+        more += (if cm.pages > 0 { plain / cm.pages } else { plain.min_with(1048576) }) + (if cm.dict_at > 0 && cm.dict_at < cm.data_at { (cm.data_at - cm.dict_at).to_u64() * 2 } else { 0 })
+    }
+    if all < CUT_WORTH { return 1 }
+    let least = ((gs.len() + threads - 1) / threads * all).saturating_sub(CUT_WORTH)
+    let best: u64 = 1
+    for k in 2..((threads * 3 + gs.len() - 1) / gs.len()).min_with(rows / (PART * 4)) + 1 {
+        let own = all / k + more
+        if (own * k).to_f64() > all.to_f64() * 1.3 { break }
+        let time = (gs.len() * k + threads - 1) / threads * own
+        if time < least {
+            least = time / 10 * 9
+            best = k
+        }
+    }
+    best
+}
+/// Which rows of its row group a morsel reads, whether they end long before the group does, and whether the rest is to be read after them.
+fn Pipe.span(p: Pipe, m: u64, rows: u64) -> (u64, u64, bool, bool) {
+    let row = rows * (m % p.cut) / p.cut
+    let end = rows * (m % p.cut + 1) / p.cut
+    let brief = false
+    if p.from > 0 && m == p.skip { row = p.from }
+    if p.to > 0 && m + 1 == p.skip + p.morsels {
+        end = p.to
+        brief = end * 4 < rows * 3
+    }
+    if p.soon > 0 && p.soon * 2 < end { return (row, p.soon, true, true) }
+    (row, end, brief, false)
+}
+
+/// Asks for what reading a morsel will need first, if nobody has.
+fn Run.ask(r: Run, ps: Vec<Pipe>, k: u64) needs { Store } {
+    let (i, m) = locate(ps, k)
+    if ps[i].far is .Some(z) { let _ = r.ask_for(ps[i], z, m, false) }
+}
+/// The same, or with `take` for the worker that begins with it. Returns whether all of it was asked for.
+fn Run.ask_for(r: Run, p: Pipe, z: u64, m: u64, take: bool) -> bool needs { Store } {
+    let .Scan { path, meta, groups, cols, filters, outs } = p.src else { return false }
+    let was = r.scans[z].was(m)
+    if was == 0 {
+        let fm = r.g.metas[meta]
+        let g = groups[m]
+        let (_, end, brief, _) = p.span(m, fm.group_rows(g))
+        let upto = if brief { end } else { 0 }
+        let (first, later) = far_cols(fm, g, cols, filters, outs)
+        let ss = far_spans(fm, g, cols, first, upto)
+        let more = far_spans(fm, g, cols, later, upto)
+        let how = if later.len() == 0 || r.scans[z].together(long_of(more)) { ASKED_ALL } else { ASKED_FIRST }
+        was = r.scans[z].put(m, how)
+        if was == 0 {
+            if how == ASKED_ALL { ss.append_copy(more) }
+            Store.ask(path, ss, false)
+            was = how
+        }
+    }
+    if take { let _ = r.scans[z].put(m, TAKEN) }
+    was == ASKED_ALL
+}
+/// Says of all that was asked for and that nobody began with that it is not needed.
+fn Run.unask(r: Run, ps: Vec<Pipe>) needs { Store } { for p in ps { if !(p.far is .None) { for m in p.skip..p.skip + p.morsels { r.unask_one(p, m) } } } }
+fn Run.unask_one(r: Run, p: Pipe, m: u64) needs { Store } {
+    let .Some(z) = p.far else { return }
+    let .Scan { path, meta, groups, cols, filters, outs } = p.src else { return }
+    let was = r.scans[z].was(m)
+    if was == 0 || was == TAKEN { return }
+    let fm = r.g.metas[meta]
+    let (_, end, brief, _) = p.span(m, fm.group_rows(groups[m]))
+    let (first, later) = far_cols(fm, groups[m], cols, filters, outs)
+    if was == ASKED_ALL { first.append_copy(later) }
+    Store.skip(path, far_spans(fm, groups[m], cols, first, if brief { end } else { 0 }))
+    let _ = r.scans[z].put(m, TAKEN)
+}
+/// How many bytes to ask for before they are needed.
+fn Run.fore(r: Run) -> u64 { if r.lim.memory == 0 { FORE } else { (r.lim.memory / 8).max_with(16777216).min_with(FORE) } }
+const FORE: u64 = 268435456
+/// How many morsels past the one being read to ask for: none where nothing is far away.
+fn Run.ahead(r: Run, ps: Vec<Pipe>) -> u64 {
+    let n = total(ps)
+    if ps.find_index({ p => !(p.far is .None) }) is .None { return 0 }
+    // A few of them stand for all.
+    let bytes: u64 = 0
+    let some: u64 = 0
+    let k: u64 = 0
+    while k < n {
+        let (i, m) = locate(ps, k)
+        if ps[i].src is .Scan { path: _, meta, groups, cols, filters, outs } { if ps[i].far is .Some(_) {
+            bytes += long_of(far_spans(r.g.metas[meta], groups[m], cols, far_cols(r.g.metas[meta], groups[m], cols, filters, outs).0, 0)) / ps[i].cut
+            some += 1
+        } }
+        k += (n / 16).max_with(1)
+    }
+    (r.fore() / (bytes / some.max_with(1)).max_with(1)).min_with(512).max_with(r.threads * 2)
+}
+
+/// Rows of a row group that passed its conditions, while their other columns are on their way.
+struct Waiting { c: Chunk, have: Vec<bool>, base: Option<Vec<u32>>, sel: Option<Vec<u32>>, size: u64 }
+/// A morsel put aside until then.
+struct Parked { pipe: u64, morsel: u64, off: u64, group: GroupRead, tells: Vec<(u64, u64)>, path: str, bytes: u64 }
+/// The most morsels a worker puts aside.
+const PARKED: u64 = 64
+
+/// Makes a reader of a distant row group remember what was asked for, to say so when it is not needed any more.
+fn GroupRead.lend(mut r: GroupRead, path: str, fm: FileMeta, cols: Vec<u64>, which: Vec<u64>, ask: bool) -> u64 needs { Store } {
+    let ss: Vec<Stretch> = []
+    for k in which { if r.owed[k].len() == 0 {
+        r.owed[k] = far_span(fm, r.g, cols[k], if r.brief { r.end } else { 0 })
+        ss.append_copy(r.owed[k])
+    } }
+    if ask { Store.ask(path, ss, true) }
+    long_of(ss)
+}
+fn GroupRead.give_back(mut r: GroupRead, path: str, k: u64) needs { Store } { if r.far && r.owed[k].len() > 0 { Store.skip(path, std.mem.take(mut r.owed[k])) } }
+/// Nothing more of the row group is needed.
+fn GroupRead.settle(mut r: GroupRead, path: str) needs { Store } {
+    if !r.far { return }
+    let ss: Vec<Stretch> = []
+    for x in mut r.owed {
+        ss.append_copy(x)
+        x = []
+    }
+    Store.skip(path, ss)
+}
+/// Whether all that was asked for has come.
+fn GroupRead.there(r: GroupRead, path: str) -> bool needs { Store } {
+    for x in r.owed { if x.len() > 0 && !Store.ready(path, x) { return false } }
+    true
+}
+/// Gives back what a worker who stops in the middle had asked for.
+fn Run.quit(r: Run, ps: Vec<Pipe>, mut w: Walk) needs { Store } {
+    if w.group is .Some(_) && !(ps[w.pipe].far is .None) { if ps[w.pipe].src is .Scan { path, meta: _, groups: _, cols: _, filters: _, outs: _ } { if std.mem.replace(mut w.group, .None) is .Some(q) { q.settle(path) } } }
+    for x in mut w.parked {
+        let path = x.path.clone()
+        x.group.settle(path)
+    }
+}
+/// Whether what morsel `k` needs first has come.
+fn Run.can_begin(r: Run, ps: Vec<Pipe>, k: u64, end: u64) -> bool needs { Store } {
+    if k >= end { return false }
+    let (i, m) = locate(ps, k)
+    if ps[i].far is .None { return false }
+    let .Scan { path, meta, groups, cols, filters, outs } = ps[i].src else { return false }
+    let fm = r.g.metas[meta]
+    Store.ready(path, far_spans(fm, groups[m], cols, far_cols(fm, groups[m], cols, filters, outs).0, 0))
+}
+/// Takes up the morsel that was put aside first, if its columns have come or if the worker has nothing else to do. `next` is the
+/// morsel it would begin with otherwise.
+fn Run.unpark(r: Run, ps: Vec<Pipe>, next: u64, end: u64, mut w: Walk, idle: bool) -> bool needs { Store } {
+    if w.parked.len() == 0 { return false }
+    let kept: u64 = 0
+    for x in w.parked { kept += x.bytes }
+    if !idle && w.parked.len() < PARKED && kept * r.threads < r.fore() {
+        if !w.parked[0].group.there(w.parked[0].path) { return false }
+        // While it is read, more should be on its way.
+        let coming: u64 = 0
+        for x in w.parked { if !x.group.there(x.path) { coming += x.bytes } }
+        if coming * r.threads * 2 < r.fore() && r.can_begin(ps, next, end) { return false }
+    }
+    if w.tells.len() > 0 { r.tell(mut w, true) }
+    let .Ok(x) = (try w.parked.remove(0)) else { return false }
+    w.pipe = x.pipe
+    w.morsel = x.morsel
+    w.off = x.off
+    w.tells = move x.tells
+    w.group = .Some(move x.group)
+    true
+}
