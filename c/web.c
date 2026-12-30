@@ -1,3 +1,4 @@
+#ifndef __wasm__
 // Ranged reads over HTTP(S) and S3. How one answer is got from one address is behind `wire.h`.
 //
 // One background thread owns every transfer and keeps connections open between queries. A session belongs to one connection of the
@@ -1392,3 +1393,4 @@ void monodons_web_stats(uint64_t ses, uint64_t *out, size_t n) {
     if (n > 1) out[1] = q->bytes;
     pthread_mutex_unlock(&mu);
 }
+#endif

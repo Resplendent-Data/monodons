@@ -1,0 +1,152 @@
+/// Colours, type, and text that is measured with the site's own fonts.
+///
+/// `ui.web` lays text out as if every letter were equally wide. Buttons and lines then come out in
+/// odd sizes, so the site measures IBM Plex itself and hands the layout boxes of a fixed size.
+namespace monodons_site
+
+pub const F_REG: u8 = 0u8
+pub const F_MED: u8 = 1u8
+pub const F_SEMI: u8 = 2u8
+pub const F_MONO: u8 = 4u8
+pub const F_MONO_B: u8 = 6u8
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+fn rgba(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+pub fn c_void() -> ui.Color { rgb(0x0C0C0Du32) }
+pub fn c_well() -> ui.Color { rgb(0x141415u32) }
+pub fn c_line() -> ui.Color { rgb(0x262628u32) }
+pub fn c_ink() -> ui.Color { rgb(0xEFEDE7u32) }
+pub fn c_soft() -> ui.Color { rgb(0xB7B4ADu32) }
+pub fn c_muted() -> ui.Color { rgb(0x8F8C86u32) }
+pub fn c_hot() -> ui.Color { rgb(0xF4481Fu32) }
+pub fn c_hot_ink() -> ui.Color { rgb(0x1E0803u32) }
+pub fn c_err() -> ui.Color { rgb(0xFF8F73u32) }
+
+// Advance widths of ASCII 32..126 in thousandths of an em, read from `site/fonts/`.
+const W_REG: [u16; 95] = [236, 284, 419, 713, 598, 927, 694, 242, 335, 335, 450, 600, 272, 399, 272, 383, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 292, 292, 600, 600, 600, 477, 891, 641, 653, 621, 671, 583, 559, 695, 707, 400, 510, 634, 501, 812, 707, 708, 606, 708, 640, 581, 572, 678, 609, 891, 613, 593, 580, 317, 383, 317, 600, 565, 600, 534, 580, 503, 580, 549, 324, 528, 568, 250, 250, 527, 272, 873, 568, 560, 580, 580, 367, 487, 351, 568, 492, 768, 507, 499, 464, 343, 314, 343, 600]
+const W_MED: [u16; 95] = [236, 299, 451, 678, 599, 947, 706, 253, 336, 336, 514, 600, 288, 401, 288, 416, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 308, 308, 600, 600, 600, 487, 896, 660, 659, 634, 682, 593, 570, 705, 714, 414, 531, 660, 513, 815, 714, 711, 627, 711, 655, 599, 577, 685, 627, 926, 639, 617, 592, 324, 416, 324, 600, 561, 600, 549, 592, 509, 592, 555, 340, 538, 580, 265, 265, 548, 285, 882, 580, 562, 592, 592, 383, 494, 365, 580, 512, 799, 530, 514, 487, 355, 352, 355, 600]
+const W_SEMI: [u16; 95] = [236, 309, 471, 656, 600, 960, 713, 260, 337, 337, 556, 600, 299, 402, 299, 437, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 319, 319, 600, 600, 600, 493, 899, 672, 663, 642, 689, 600, 577, 712, 719, 423, 545, 678, 521, 817, 719, 712, 641, 712, 664, 611, 580, 689, 638, 949, 655, 632, 599, 329, 437, 329, 600, 559, 600, 559, 600, 513, 600, 558, 350, 545, 588, 275, 275, 562, 294, 888, 588, 563, 600, 600, 393, 499, 374, 588, 524, 819, 544, 524, 502, 363, 376, 363, 600]
+
+pub fn max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+pub fn min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+fn is_mono(face: u8) -> bool { face == F_MONO || face == F_MONO_B }
+
+/// Width of one letter in thousandths of an em; anything past ASCII counts as an average one.
+fn letter_w(face: u8, lead: u8) -> u64 {
+    if is_mono(face) { return 600u64 }
+    if lead < 32u8 || lead > 126u8 { return 570u64 }
+    let i = lead.to_u64() - 32u64
+    let w: u16 = match face {
+        F_MED => W_MED[i],
+        F_SEMI => W_SEMI[i],
+        _ => W_REG[i],
+    }
+    w.to_u64()
+}
+
+/// How wide `s` is on one line, in points.
+pub fn text_w(s: str, size: f32, face: u8) -> f32 {
+    let sum: u64 = 0
+    let b: [u8] = s
+    for i in 0..b.len() {
+        // The bytes after the first of a longer letter add nothing.
+        if b[i] >= 128u8 && b[i] < 192u8 { continue }
+        sum += letter_w(face, b[i])
+    }
+    sum.to_f32() * size / 1000.0
+}
+
+/// Breaks `s` into lines no wider than `max_w`; a word longer than a line breaks inside.
+pub fn wrap(s: str, max_w: f32, size: f32, face: u8) -> Vec<str> {
+    let lines: Vec<str> = []
+    for para in s.split("\n") {
+        let cur: str = ""
+        for word in para.split(" ") {
+            let next = if cur.len() == 0 { word.clone() } else { "${cur} ${word}" }
+            if text_w(next, size, face) <= max_w {
+                cur = move next
+                continue
+            }
+            if cur.len() > 0 { lines.push(cur.clone()) }
+            cur = word.clone()
+            while text_w(cur, size, face) > max_w && cur.len() > 1 {
+                let b: [u8] = cur
+                let n: u64 = 1
+                while n < b.len() && text_w(cur[0..n], size, face) < max_w - size { n += 1 }
+                // An address breaks best after a slash.
+                let slash = n
+                while slash > n / 2 && b[slash - 1] != '/' { slash -= 1 }
+                if slash > n / 2 { n = slash }
+                while n > 1 && n < b.len() && b[n] >= 128u8 && b[n] < 192u8 { n -= 1 }
+                lines.push(cur[0..n].clone())
+                cur = cur[n..b.len()].clone()
+            }
+        }
+        lines.push(cur.clone())
+    }
+    lines
+}
+
+pub fn line_h(size: f32) -> f32 { (size * 1.45).ceil() }
+
+/// `s` in a box `w` wide and one line high.
+pub fn text_in(mut v: ui.View<Msg>, key: str, s: str, w: f32, size: f32, face: u8, col: ui.Color, align: ui.TextAlign) {
+    let h = line_h(size)
+    let st = v.style(ui.Style {
+        color: .Some(col),
+        font: ui.Font { size_pt: size, face, explicit_face: true, align, line_height: h, tabular_digits: is_mono(face) },
+        text_align: .Some(align),
+        skip_text_measure: true,
+    })
+    v.text_box(key, s, .Fixed { pt: w }, .Fixed { pt: h }, st)
+}
+
+/// `s` in a box as wide as the text.
+pub fn label(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, col: ui.Color) {
+    text_in(mut v, key, s, text_w(s, size, face).ceil() + 1.0, size, face, col, .Left)
+}
+
+/// `s` broken into lines of `w`, `pitch` points apart.
+pub fn para(mut v: ui.View<Msg>, key: str, s: str, w: f32, size: f32, face: u8, col: ui.Color, pitch: f32) {
+    let lines = wrap(s, w, size, face)
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: pitch - line_h(size) }, |mut v| {
+        for i in 0..lines.len() { text_in(mut v, "l$i", lines[i], w, size, face, col, .Left) }
+    })
+}
+
+/// Words that act: no box, brighter under the pointer, with room around them for a finger.
+pub fn link(mut v: ui.View<Msg>, key: str, s: str, size: f32, face: u8, col: ui.Color, move msg: Msg) {
+    let w = text_w(s, size, face).ceil() + 1.0
+    let h = line_h(size)
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h + 12.0 }, justify: .Center }, |mut v| {
+        let st = v.style(ui.Style {
+            color: .Some(col),
+            hover_color: .Some(c_ink()),
+            font: ui.Font { size_pt: size, face, explicit_face: true, line_height: h },
+            inherit_hover: true,
+            skip_text_measure: true,
+        })
+        v.text_box("t", s, .Fixed { pt: w }, .Fixed { pt: h }, st)
+    })
+    v.on_click(move msg)
+}
+
+pub fn hline(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(c_line()) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        out.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}

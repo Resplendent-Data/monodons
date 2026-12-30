@@ -1,8 +1,12 @@
 // Changes to a table's columns where they lie: rows that are gone are marked in a mask instead of being left out of every
 // column, and new values are put into a copy of the packed column without it being unpacked.
+#ifdef __wasm__
+#include "wasm_shim.h"
+#else
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#endif
 
 uint8_t *monodons_mem_find(uint64_t id, uint64_t at, uint64_t len);
 uint64_t monodons_mem_block(uint64_t id, uint64_t len);

@@ -1,3 +1,4 @@
+#ifndef __wasm__
 // Files on this machine. A query sees each file as it was when it first opened it, even when another takes its place.
 #include <dirent.h>
 #include <errno.h>
@@ -388,3 +389,4 @@ void monodons_file_forget(uint64_t ses) {
     pthread_mutex_unlock(&mu);
     while (over) { Local *next = over->next; drop(over); over = next; }
 }
+#endif

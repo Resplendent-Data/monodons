@@ -1,5 +1,149 @@
 // Where tables live: blocks of bytes in memory, or in a database file that is mapped for reading. Blocks are written
 // once and then read by any number of queries at a time.
+#ifdef __wasm__
+#include "wasm_shim.h"
+
+typedef struct { uint64_t at, len; uint8_t *p; } Block;
+typedef struct Mem {
+    Block *blocks;
+    size_t n, cap;
+    uint64_t size;
+    int refs, fd, bad;
+    int *stop;
+    char *dir;
+    uint64_t *seen;
+    size_t nseen, room;
+    int sure, named;
+} Mem;
+
+static Mem *mem(uint64_t id) { return (Mem *)(uintptr_t)id; }
+int *monodons_web_stop_at(uint64_t ses);
+static void write_at(Mem *m, uint64_t at, const void *from, uint64_t n) { (void)m; (void)at; (void)from; (void)n; }
+enum { STOPPED = 9999 };
+static int stopped(Mem *m) {
+    if (!m->stop || !*m->stop) return 0;
+    m->bad = STOPPED;
+    return 1;
+}
+uint64_t monodons_mem_new(void) {
+    Mem *m = calloc(1, sizeof *m);
+    m->refs = 1;
+    m->fd = -1;
+    return (uint64_t)(uintptr_t)m;
+}
+uint64_t monodons_mem_open(const uint8_t *path, size_t n, uint32_t how, uint8_t *err, size_t cap) {
+    (void)path; (void)n; (void)how;
+    const char *why = "Database files are not supported in browser WebAssembly";
+    size_t k = strlen(why);
+    if (k > cap) k = cap;
+    if (k) memcpy(err, why, k);
+    return 0;
+}
+void monodons_mem_keep(uint64_t id) { mem(id)->refs++; }
+void monodons_mem_drop(uint64_t id) {
+    Mem *m = mem(id);
+    if (--m->refs > 0) return;
+    for (size_t i = 0; i < m->n; i++) free(m->blocks[i].p);
+    free(m->seen);
+    free(m->blocks);
+    free(m);
+}
+uint64_t monodons_mem_temp(const uint8_t *dir, size_t n, uint64_t most, uint64_t db) {
+    (void)dir; (void)n; (void)most; (void)db;
+    return monodons_mem_new();
+}
+void monodons_mem_heed(uint64_t id, uint64_t ses) { mem(id)->stop = monodons_web_stop_at(ses); }
+uint64_t monodons_mem_share(uint64_t id, uint64_t held) { (void)id; (void)held; return 0; }
+uint64_t monodons_mem_size(uint64_t id) { return mem(id)->size; }
+uint64_t monodons_mem_cost(uint64_t id) { Mem *m = mem(id); return m->size + m->n * 64; }
+int32_t monodons_mem_on_disk(uint64_t id) { (void)id; return 0; }
+void monodons_mem_used(uint64_t id, uint64_t slot, const uint64_t *at, size_t n, const uint64_t *len, size_t nlen) {
+    (void)id; (void)slot; (void)at; (void)n; (void)len; (void)nlen;
+}
+void monodons_mem_reuse(uint64_t id, uint64_t refs, uint32_t all) { (void)id; (void)refs; (void)all; }
+uint64_t monodons_mem_block(uint64_t id, uint64_t len) {
+    Mem *m = mem(id);
+    uint8_t *p = calloc(len ? (size_t)len : 1, 1);
+    if (!p) return UINT64_MAX;
+    if (m->n == m->cap) {
+        size_t cap = m->cap ? m->cap * 2 : 16;
+        Block *b = realloc(m->blocks, cap * sizeof *b);
+        if (!b) { free(p); return UINT64_MAX; }
+        m->blocks = b;
+        m->cap = cap;
+    }
+    uint64_t at = m->size;
+    m->blocks[m->n++] = (Block){at, len, p};
+    m->size = at + len;
+    return at;
+}
+void monodons_mem_put_begin(uint64_t id, uint64_t at) { (void)id; (void)at; }
+void monodons_mem_put_end(uint64_t id) { (void)id; }
+int32_t monodons_mem_flush(uint64_t id) { (void)id; return 0; }
+int32_t monodons_mem_sync(uint64_t id) { (void)id; return 0; }
+int32_t monodons_mem_spill(uint64_t id, const uint8_t *dir, size_t n) { (void)id; (void)dir; (void)n; return 0; }
+int32_t monodons_mem_error(uint64_t id) { Mem *m = mem(id); return stopped(m) ? STOPPED : m->bad; }
+void monodons_mem_reason(int32_t code, uint8_t *err, size_t cap) {
+    const char *why = code == STOPPED ? "Interrupted" : "In-memory storage error";
+    size_t k = strlen(why);
+    memset(err, 0, cap);
+    memcpy(err, why, k < cap ? k : cap);
+}
+static uint8_t *find(uint64_t id, uint64_t at, uint64_t len) {
+    Mem *m = mem(id);
+    if (!m->n) return NULL;
+    size_t lo = 0, hi = m->n;
+    while (hi - lo > 1) { size_t k = (lo + hi) / 2; if (m->blocks[k].at <= at) lo = k; else hi = k; }
+    Block *b = &m->blocks[lo];
+    if (at >= b->at && at - b->at + len <= b->len) return b->p + (at - b->at);
+    return NULL;
+}
+#define LENGTH 14
+#define SEAL 15
+static uint64_t word(const uint8_t *p, size_t i) { uint64_t x; memcpy(&x, p + i * 8, 8); return x; }
+static uint64_t sum_of(const uint8_t *p, size_t words) {
+    uint64_t h[4] = {words, 1, 2, 3};
+    const uint64_t k = 0x9E3779B97F4A7C15u;
+    for (size_t i = 0; i < words; i++) {
+        uint64_t x = (h[i & 3] ^ (i == SEAL ? 0 : word(p, i))) * k;
+        h[i & 3] = x << 29 | x >> 35;
+    }
+    uint64_t r = 0;
+    for (int j = 0; j < 4; j++) { r = (r ^ h[j]) * k; r ^= r >> 32; }
+    return r ? r : 1;
+}
+void monodons_mem_seal(uint64_t id, uint64_t at, uint64_t len) {
+    uint8_t *p = find(id, at, len);
+    if (!p) return;
+    memcpy(p + LENGTH * 8, &len, 8);
+    uint64_t sum = sum_of(p, (size_t)(len / 8));
+    memcpy(p + SEAL * 8, &sum, 8);
+}
+uint64_t monodons_mem_len(uint64_t id, uint64_t at) {
+    const uint8_t *p = find(id, at, 128);
+    uint64_t n = p ? word(p, LENGTH) : 0;
+    return n <= mem(id)->size && at <= mem(id)->size - n ? n : 0;
+}
+void monodons_mem_mark(uint64_t id, uint64_t at) { (void)id; (void)at; }
+uint32_t monodons_mem_sure(uint64_t id, uint32_t now) { Mem *m = mem(id); if (now) m->sure = 1; return (uint32_t)m->sure; }
+uint32_t monodons_mem_sound(uint64_t id, uint64_t at) { (void)id; (void)at; return 1; }
+uint8_t *monodons_mem_find(uint64_t id, uint64_t at, uint64_t len) { return find(id, at, len); }
+void monodons_mem_put(uint64_t id, uint64_t at, const uint8_t *p, size_t n) { uint8_t *q = find(id, at, n); if (q && n) memcpy(q, p, n); }
+void monodons_mem_get_begin(uint64_t id, uint64_t at, uint64_t len) { (void)id; (void)at; (void)len; }
+void monodons_mem_get_end(uint64_t id) { (void)id; }
+void monodons_mem_get(uint64_t id, uint64_t at, uint8_t *p, size_t n) { uint8_t *q = find(id, at, n); if (q && n) memcpy(p, q, n); }
+void monodons_mem_get_some(uint64_t id, uint64_t at, const uint32_t *off, size_t noff, const uint32_t *rows, size_t n, uint8_t *out, size_t cap) {
+    if (!n || !cap) return;
+    const uint8_t *q = find(id, at + off[0], off[noff - 1] - off[0]);
+    size_t p = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t from = off[rows[i]], len = off[rows[i] + 1] - from;
+        if (!len || p + len > cap) continue;
+        if (q) memcpy(out + p, q + (from - off[0]), len); else monodons_mem_get(id, at + from, out + p, len);
+        p += len;
+    }
+}
+#else
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -627,6 +771,7 @@ void monodons_mem_get_some(uint64_t id, uint64_t at, const uint32_t *off, size_t
         p += len;
     }
 }
+#endif
 void monodons_mem_put_u32(uint64_t id, uint64_t at, const uint32_t *p, size_t n) { monodons_mem_put(id, at, (const uint8_t *)p, n * 4); }
 void monodons_mem_get_u32(uint64_t id, uint64_t at, uint32_t *p, size_t n) { monodons_mem_get(id, at, (uint8_t *)p, n * 4); }
 void monodons_mem_put_f64(uint64_t id, uint64_t at, const double *p, size_t n) { monodons_mem_put(id, at, (const uint8_t *)p, n * 8); }
@@ -1364,6 +1509,13 @@ uint64_t monodons_mem_copy(uint64_t from, uint64_t at, uint64_t len, uint64_t to
     if (a && len) monodons_mem_put(to, r, a, len);
     return r;
 }
+#ifdef __wasm__
+uint64_t monodons_mem_cores(void) { return 1; }
+uint64_t monodons_mem_long(void) { return 53; }
+uint64_t monodons_mem_ram(void) { return 256ull * 1024 * 1024; }
+void monodons_mem_rest(uint64_t us) { (void)us; }
+void monodons_mem_nap(void) {}
+#else
 // What Linux's control groups allow this process. Up to two numbers from a file; "max" means no limit and gives 0.
 static int numbers_in(const char *path, long long v[2]) {
     FILE *f = fopen(path, "r");
@@ -1459,6 +1611,7 @@ uint64_t monodons_mem_clock(void) {
 void monodons_heap_wait(void);
 void monodons_mem_rest(uint64_t us) { monodons_heap_wait(); struct timespec t = {(time_t)(us / 1000000), (long)(us % 1000000) * 1000}; nanosleep(&t, NULL); }
 void monodons_mem_nap(void) { monodons_heap_wait(); struct timespec t = {0, 20000}; nanosleep(&t, NULL); }
+#endif
 
 // Tables of whole-number keys that several threads make together, see src/dense.blood. What is needed next is asked for ahead, since keys lie anywhere.
 enum { AHEAD = 32 };

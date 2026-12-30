@@ -1,6 +1,5 @@
 """Reproduce the Monodons preview's synthetic Parquet benchmarks, keeping every trial."""
 import argparse
-from collections import Counter
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
@@ -16,7 +15,10 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-ENGINES = ["monodons", "duckdb", "polars"]
+# The same for every engine. pandas and Polars have no memory limit of their own.
+CAP_GB = 32
+DEADLINE = 120
+ENGINES = ["monodons", "duckdb", "polars", "pandas"]
 SQL = {
     "Filtered sum": "SELECT sum(amount) AS total FROM sales WHERE amount >= 950",
     "Group totals": "SELECT shop, sum(amount) AS total FROM sales GROUP BY shop ORDER BY shop",
@@ -28,58 +30,40 @@ SQL = {
 
 
 def generate(folder, n):
+    """Write both tables, a million rows at a time, and return the exact answers."""
+    import numpy as np
     import pyarrow as pa
-    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
-    # Fixed integer arithmetic in 1M-row chunks keeps the inputs and exact reference results portable up to 100M rows.
-    chunk = 65536 * 16
-    schema = pa.schema([("id", pa.int64()), ("shop", pa.int64()), ("amount", pa.int64()), ("buyer", pa.int64())])
-    totals, buyers_seen, latest = Counter(), set(), {}
-    filtered_sum = 0
-    top = []
-    c_mul = pa.scalar(2654435761, pa.int64())
-    c_add = pa.scalar(1013904223, pa.int64())
-    c_mask = pa.scalar(0xffffffff, pa.int64())
-    c_255 = pa.scalar(255, pa.int64())
-    c_1000 = pa.scalar(1000, pa.int64())
-    c_50021 = pa.scalar(50021, pa.int64())
-    c_950 = pa.scalar(950, pa.int64())
-    shops_table = pa.table({"shop": pa.array(range(256), pa.int64()), "zone": pa.array([i % 8 for i in range(256)], pa.int64())})
-    pq.write_table(shops_table, folder / "shops.parquet", row_group_size=65536, compression="zstd")
-    with pq.ParquetWriter(folder / "sales.parquet", schema, compression="zstd") as writer:
-        for start in range(0, n, chunk):
-            end = min(start + chunk, n)
-            ids = pa.array(range(start, end), pa.int64())
-            rand = pc.bit_wise_and(pc.add(pc.multiply(ids, c_mul), c_add), c_mask)
-            shop = pc.bit_wise_and(pc.shift_right(rand, 16), c_255)
-            r3 = pc.shift_right(rand, 3)
-            amount = pc.subtract(r3, pc.multiply(pc.divide(r3, c_1000), c_1000))
-            buyer = pc.subtract(rand, pc.multiply(pc.divide(rand, c_50021), c_50021))
-            batch = pa.table({"id": ids, "shop": shop, "amount": amount, "buyer": buyer})
-            writer.write_table(batch, row_group_size=65536)
-            filtered_sum += pc.sum(pc.filter(amount, pc.greater_equal(amount, c_950))).as_py() or 0
-            agg = batch.group_by("shop").aggregate([("amount", "sum"), ("id", "max")])
-            for s, tot, mx in zip(agg["shop"].to_pylist(), agg["amount_sum"].to_pylist(), agg["id_max"].to_pylist()):
-                totals[s] += tot
-                latest[s] = (mx, amount[mx - start].as_py())
-            if len(buyers_seen) < 50021:
-                buyers_seen.update(pc.unique(buyer).to_pylist())
-            if len(top) < 50 or top[-1][2] < 999:
-                cutoff = top[-1][2] if len(top) == 50 else 0
-                mask = pc.greater_equal(amount, pa.scalar(cutoff, pa.int64()))
-                top.extend((-a, i, a) for i, a in zip(pc.filter(ids, mask).to_pylist(), pc.filter(amount, mask).to_pylist()))
-                top.sort()
-                del top[50:]
-    zones = Counter()
-    for s, tot in totals.items():
-        zones[s % 8] += tot
+    # Fixed integer arithmetic keeps the inputs and exact reference results portable.
+    totals, seen = np.zeros(256, np.int64), np.zeros(50021, bool)
+    latest, top, filtered = {}, [], 0
+    schema = pa.schema([(name, pa.int64()) for name in ("id", "shop", "amount", "buyer")])
+    with pq.ParquetWriter(folder / "sales.parquet", schema, compression="zstd") as out:
+        for start in range(0, n, 65536 * 16):
+            i = np.arange(start, min(n, start + 65536 * 16), dtype=np.uint64)
+            rand = (i * np.uint64(2654435761) + np.uint64(1013904223)) & np.uint64(0xffffffff)
+            ids = i.astype(np.int64)
+            shop = ((rand >> np.uint64(16)) % np.uint64(256)).astype(np.int64)
+            amount = ((rand >> np.uint64(3)) % np.uint64(1000)).astype(np.int64)
+            buyer = (rand % np.uint64(50021)).astype(np.int64)
+            out.write_table(pa.table([ids, shop, amount, buyer], schema=schema), row_group_size=65536)
+            np.add.at(totals, shop, amount)
+            seen[buyer] = True
+            filtered += int(amount[amount >= 950].sum())
+            best = np.lexsort((ids, -amount))[:50]
+            top = sorted(top + [(-int(amount[k]), int(ids[k])) for k in best])[:50]
+            last = np.zeros(256, np.int64) - 1
+            np.maximum.at(last, shop, np.arange(len(shop)))
+            latest.update((k, (int(ids[last[k]]), int(amount[last[k]]))) for k in range(256) if last[k] >= 0)
+    pq.write_table(pa.table({"shop": range(256), "zone": [i % 8 for i in range(256)]}), folder / "shops.parquet",
+                   row_group_size=65536, compression="zstd")
     return {
-        "Filtered sum": [[filtered_sum]],
-        "Group totals": [[k, totals[k]] for k in sorted(totals)],
-        "Distinct buyers": [[len(buyers_seen)]],
-        "Top 50": [[i, a] for _, i, a in top],
-        "Join and group": [[k, zones[k]] for k in sorted(zones)],
+        "Filtered sum": [[filtered]],
+        "Group totals": [[k, int(totals[k])] for k in sorted(latest)],
+        "Distinct buyers": [[int(seen.sum())]],
+        "Top 50": [[i, -amount] for amount, i in top],
+        "Join and group": [[k, int(totals[k::8].sum())] for k in range(8)],
         "Latest per shop": [[k, *latest[k]] for k in sorted(latest)],
     }
 
@@ -99,7 +83,28 @@ def polars_query(pl, case):
         return (sales.join(pl.scan_parquet("shops.parquet"), on="shop")
                 .group_by("zone").agg(amount.sum().alias("total")).sort("zone"))
     if case == "Latest per shop":
-        return sales.filter(pl.col("id") == pl.col("id").max().over("shop")).select("shop", "id", "amount").sort("shop")
+        return sales.group_by("shop").agg(pl.col("id").max(), amount.max_by("id")).sort("shop")
+    raise ValueError(case)
+
+
+def pandas_query(pd, case):
+    def sales(*columns, **options):
+        return pd.read_parquet("sales.parquet", columns=list(columns), **options)
+    if case == "Filtered sum":
+        return sales("amount", filters=[("amount", ">=", 950)])[["amount"]].sum().to_frame().T
+    if case == "Group totals":
+        return sales("shop", "amount").groupby("shop", as_index=False)["amount"].sum()
+    if case == "Distinct buyers":
+        return pd.DataFrame({"buyers": [sales("buyer")["buyer"].nunique()]})
+    if case == "Top 50":
+        return sales("id", "amount").nlargest(50, "amount", keep="all").sort_values(
+            ["amount", "id"], ascending=[False, True]).head(50)
+    if case == "Join and group":
+        return (sales("shop", "amount").merge(pd.read_parquet("shops.parquet"), on="shop")
+                .groupby("zone", as_index=False)["amount"].sum())
+    if case == "Latest per shop":
+        rows = sales("shop", "id", "amount")
+        return rows.loc[rows.groupby("shop")["id"].idxmax()].sort_values("shop")
     raise ValueError(case)
 
 
@@ -116,6 +121,16 @@ def worker(engine, case, folder):
         def execute():
             return polars_query(pl, case).collect(engine="streaming").to_arrow()
         engine_version = pl.__version__
+    elif engine == "pandas":
+        import io
+        import pandas as pd
+        # pandas loads its Parquet reader only when it is first asked for a file.
+        tiny = io.BytesIO()
+        pd.DataFrame({"i": [1]}).to_parquet(tiny)
+        pa.Table.from_pandas(pd.read_parquet(tiny, filters=[("i", ">=", 0)]))
+        def execute():
+            return pa.Table.from_pandas(pandas_query(pd, case), preserve_index=False)
+        engine_version = pd.__version__
     else:
         import importlib
         module = importlib.import_module(engine)
@@ -130,7 +145,14 @@ def worker(engine, case, folder):
         engine_version = module.__version__
     cpu = time.process_time_ns()
     start = time.perf_counter_ns()
-    result = execute()
+    try:
+        result = execute()
+    except Exception as error:
+        # An engine that keeps to a limit may refuse, which is a result like any other.
+        if isinstance(error, MemoryError) or str(error).startswith("Out of Memory Error"):
+            print(json.dumps(dict(refused=str(error).splitlines()[0][:200], version=engine_version)))
+            return
+        raise
     wall = time.perf_counter_ns() - start
     cpu = time.process_time_ns() - cpu
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -151,10 +173,38 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def run(out, count, runs):
+def prepare(folder, count):
+    """Make the inputs, or take those an earlier call left in `folder`."""
+    kept = folder / "answers.json"
+    if kept.exists():
+        kept = json.loads(kept.read_text())
+        if kept["rows"] != count:
+            sys.exit(f"{folder} holds {kept['rows']} rows; choose another --data")
+        return kept["answers"]
+    folder.mkdir(parents=True, exist_ok=True)
+    answers = generate(folder, count)
+    kept.write_text(json.dumps({"rows": count, "answers": answers}))
+    return answers
+
+
+def warm(folder):
+    """Read the inputs once, so that each trial finds them in the file cache whatever ran before it."""
+    for path in folder.glob("*.parquet"):
+        with path.open("rb", buffering=0) as stream:
+            while stream.read(1 << 24):
+                pass
+
+
+def run(out, count, runs, data, minutes):
+    if data:
+        return measure(out, count, runs, data.resolve(), minutes)
+    with tempfile.TemporaryDirectory() as temp:
+        return measure(out, count, runs, Path(temp), minutes)
+
+
+def measure(out, count, runs, folder, minutes):
     import guard
-    if out.exists():
-        sys.exit(f"Choose a new output path; {out} already exists")
+    began = time.monotonic()
     out.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, POLARS_MAX_THREADS="2", POLARS_ASYNC_THREAD_COUNT="2", OPENBLAS_NUM_THREADS="1")
     for key in ("PYTHONPATH", "MONODONS_LIB", "MONODONS_AS_DUCKDB"):
@@ -167,53 +217,71 @@ def run(out, count, runs):
                     if line.startswith("model name")), platform.machine())
         ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     library = ROOT / "build" / ("libmonodons.dylib" if sys.platform == "darwin" else "libmonodons.so")
+    answers = prepare(folder, count)
     report = dict(started=datetime.now(timezone.utc).isoformat(), platform=platform.platform(), cpu=cpu,
                   ram_bytes=ram, python=platform.python_version(), pyarrow=version("pyarrow"), rows=count,
-                  threads=2, sql_memory_limit="512MB", polars_memory_limit=None, runs=runs,
-                  script_sha256=digest(Path(__file__)), library_sha256=digest(library), sql=SQL, trials=[])
-    with tempfile.TemporaryDirectory() as temp:
-        folder = Path(temp)
-        answers = generate(folder, count)
-        report["inputs"] = {p.name: digest(p) for p in sorted(folder.glob("*.parquet"))}
-        for lap in range(runs):
-            for k, case in enumerate(SQL):
-                for slot in range(len(ENGINES)):
-                    engine = ENGINES[(lap + k + slot) % len(ENGINES)]
-                    cmd = [sys.executable, "-I", str(Path(__file__).resolve()), "--worker", engine, case, temp]
-                    why, _, _, _, output = guard.run(cmd, seconds=60, cap=8, env=env, check_exit=True)
-                    trial = dict(case=case, engine=engine, run=lap + 1, position=slot + 1, status=why or "ok")
-                    if not why:
-                        try:
-                            data = json.loads(output.splitlines()[-1])
-                            rows = data.pop("rows")
-                            trial.update(data, result_rows=len(rows))
-                            if rows != answers[case]:
-                                trial["status"] = "mismatch"
-                        except (IndexError, KeyError, ValueError, TypeError):
-                            trial["status"] = "invalid output"
-                    if trial["status"] != "ok":
-                        print(case, engine, lap + 1, trial["status"], file=sys.stderr)
-                        if why:
-                            print(output.decode(errors="replace")[-500:], file=sys.stderr)
-                    report["trials"].append(trial)
-                    pending = out.with_suffix(".partial")
-                    pending.write_text(json.dumps(report, indent=2) + "\n")
-                    pending.replace(out)
+                  threads=2, sql_memory_limit="512MB", process_cap_gb=CAP_GB, deadline_seconds=DEADLINE, runs=runs,
+                  script_sha256=digest(Path(__file__)), library_sha256=digest(library), sql=SQL,
+                  inputs={p.name: digest(p) for p in sorted(folder.glob("*.parquet"))}, trials=[])
+    if out.exists():
+        old = json.loads(out.read_text())
+        if any(old.get(k) != v for k, v in report.items() if k not in ("started", "trials")):
+            sys.exit(f"{out} was measured in another way; choose a new output path")
+        report = old
+    plan = [(lap, case, slot, ENGINES[(lap + k + slot) % len(ENGINES)])
+            for lap in range(runs) for k, case in enumerate(SQL) for slot in range(len(ENGINES))]
+    for lap, case, slot, engine in plan[len(report["trials"]):]:
+        if minutes and time.monotonic() - began > minutes * 60:
+            print(len(report["trials"]), "of", len(plan), "trials; call again to go on")
+            return 3
+        trial = dict(case=case, engine=engine, run=lap + 1, position=slot + 1)
+        if any(t["case"] == case and t["engine"] == engine and t["status"] == "memory" for t in report["trials"]):
+            # It would take the machine's memory again, and disturb the others, to no other end.
+            trial.update(status="memory", repeated=False)
+        else:
+            warm(folder)
+            cmd = [sys.executable, "-I", str(Path(__file__).resolve()), "--worker", engine, case, str(folder)]
+            why, _, _, _, output = guard.run(cmd, seconds=DEADLINE, cap=CAP_GB, env=env, check_exit=True)
+            trial["status"] = why or "ok"
+            if not why:
+                try:
+                    data = json.loads(output.splitlines()[-1])
+                    rows = data.pop("rows", None)
+                    trial.update(data)
+                    if "refused" in data:
+                        trial["status"] = "memory"
+                    else:
+                        trial["result_rows"] = len(rows)
+                        if rows != answers[case]:
+                            trial["status"] = "mismatch"
+                except (IndexError, KeyError, ValueError, TypeError):
+                    trial["status"] = "invalid output"
+            if trial["status"] != "ok":
+                print(case, engine, lap + 1, trial["status"], file=sys.stderr)
+                if why:
+                    print(output.decode(errors="replace")[-500:], file=sys.stderr)
+        report["trials"].append(trial)
+        pending = out.with_suffix(".partial")
+        pending.write_text(json.dumps(report, indent=2) + "\n")
+        pending.replace(out)
     bad = sum(r["status"] != "ok" for r in report["trials"])
-    print(len(report["trials"]), "trials,", bad, "failed")
-    return int(bool(bad))
+    wrong = sum(r["status"] not in ("ok", "memory") for r in report["trials"])
+    print(len(report["trials"]), "trials,", bad, "failed,", bad - wrong, "of them for want of memory")
+    return int(bool(wrong))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", nargs=3, help=argparse.SUPPRESS)
-    parser.add_argument("--rows", type=int, default=10000000)
-    parser.add_argument("--runs", type=int, default=6)
+    parser.add_argument("--rows", type=int, default=10_000_000)
+    parser.add_argument("--runs", type=int, default=8)
     parser.add_argument("--out", type=Path, default=Path("build/benchmark.json"))
+    parser.add_argument("--data", type=Path, help="keep the inputs in this folder, 8 GB for a billion rows")
+    parser.add_argument("--minutes", type=float, help="stop after this long; the same command goes on later")
     args = parser.parse_args()
     if args.worker:
         worker(*args.worker)
-    elif not 1000 <= args.rows <= 100000000 or not 1 <= args.runs <= 30:
-        parser.error("use 1000–100000000 rows and 1–30 runs")
+    elif not 1000 <= args.rows <= 1_000_000_000 or not 1 <= args.runs <= 30:
+        parser.error("use 1000–1000000000 rows and 1–30 runs")
     else:
-        sys.exit(run(args.out, args.rows, args.runs))
+        sys.exit(run(args.out, args.rows, args.runs, args.data, args.minutes))

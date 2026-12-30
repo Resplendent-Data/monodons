@@ -1,0 +1,315 @@
+/// The headline with the quick start, the documentation, and its search. Plain type, no parts:
+/// only what can be switched or pressed looks like it.
+namespace monodons_site
+
+/// Zero-size marks the page reads back to know where a section starts.
+pub const MARK_BENCH: u32 = 3u32
+pub const MARK_PLAY: u32 = 4u32
+pub const MARK_DOCS: u32 = 5u32
+
+const AGENT: str = "Set up Monodons from https://github.com/Resplendent-Data/monodons and read its skill."
+const SKILL: str = "npx skills add Resplendent-Data/monodons"
+const UV: str = "uv add monodons"
+
+pub fn draw_intro(s: Model, mut v: ui.View<Msg>, w: f32) {
+    let split = w >= 980.0
+    if split {
+        let qw: f32 = 500.0
+        let tw = w - qw - 72.0
+        v.row("intro", ui.Box { w: .Fixed { pt: w }, h: .Hug, justify: .SpaceBetween, align: .Center }, |mut v| {
+            draw_headline(mut v, tw, 54.0)
+            draw_quickstart(s, mut v, qw)
+        })
+    } else {
+        v.col("intro", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 28.0 }, |mut v| {
+            draw_headline(mut v, w, if w < 480.0 { 36.0 } else { 48.0 })
+            draw_quickstart(s, mut v, w)
+        })
+    }
+}
+
+fn draw_headline(mut v: ui.View<Msg>, w: f32, size: f32) {
+    v.col("head", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 20.0 }, |mut v| {
+        let lines = wrap("Analytical SQL that runs inside your program", w, size, F_SEMI)
+        // The lines sit closer than their boxes, as large type should.
+        let box_h = line_h(size)
+        let pitch = (size * 1.08).ceil()
+        v.stack("h1", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: pitch * lines.len().to_f32() + box_h - pitch } }, |mut v| {
+            for i in 0..lines.len() {
+                let top = i.to_f32() * pitch
+                v.col("l$i", ui.Box { w: .Fixed { pt: w }, h: .Hug, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0, specified: true } }, |mut v| {
+                    text_in(mut v, "t", lines[i], w, size, F_SEMI, c_ink(), .Left)
+                })
+            }
+        })
+        para(mut v, "lead", "Query Parquet files and Arrow tables from Python or Blood. There is no server, and sorts and joins too big for memory go to disk.", min_f32(w, 540.0), 17.0, F_REG, c_soft(), 27.0)
+    })
+}
+
+fn draw_quickstart(s: Model, mut v: ui.View<Msg>, w: f32) {
+    let pad: f32 = if w < 480.0 { 14.0 } else { 20.0 }
+    let iw = w - pad * 2.0
+    let size: f32 = if w < 480.0 { 13.0 } else { 15.0 }
+    let pitch: f32 = if w < 480.0 { 21.0 } else { 24.0 }
+    let tw = iw - 40.0
+    let rows = wrap(AGENT, tw, size, F_MONO).len()
+    let glass_h = 40.0 + rows.to_f32() * pitch
+    let h = pad + glass_h + 18.0 + 52.0 + pad + BODY_LIP
+    let text = match s.setup_tab { 0u64 => AGENT, 1u64 => SKILL, _ => UV }
+    v.stack("start", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
+        paint_body(mut v, w, h)
+        v.col("in", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 18.0, pad: ui.Insets.all(pad) }, |mut v| {
+            v.stack("glass", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: glass_h } }, |mut v| {
+                paint_glass(mut v, iw, glass_h)
+                v.col("in", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: glass_h }, justify: .Center, pad: ui.Insets.xy(20.0, 0.0) }, |mut v| {
+                    if s.setup_tab == 0 {
+                        para(mut v, "cmd", text, tw, size, F_MONO, c_ink(), pitch)
+                    } else {
+                        draw_code(mut v, "cmd", text, .Shell, tw, size, pitch, 1.0)
+                    }
+                })
+            })
+            v.row("keys", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: GAP }, |mut v| {
+                let kw = (iw - GAP * 3.0) / 4.0
+                hw_key(s, mut v, "a", "Agent", kw, 52.0, 15.0, s.setup_tab == 0, .Dark, Msg.SetSetupTab(0u64))
+                hw_key(s, mut v, "s", "Skill", kw, 52.0, 15.0, s.setup_tab == 1, .Dark, Msg.SetSetupTab(1u64))
+                hw_key(s, mut v, "u", "uv", kw, 52.0, 15.0, s.setup_tab == 2, .Dark, Msg.SetSetupTab(2u64))
+                hw_key(s, mut v, "c", if s.copied_key == "setup" { "Copied" } else { "Copy" }, kw, 52.0, 16.0, false, .Hot, Msg.CopyText("setup", text.clone()))
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------- Documentation
+
+fn title(mut v: ui.View<Msg>, s: str) { label(mut v, "title", s, 28.0, F_SEMI, c_ink()) }
+
+fn prose(mut v: ui.View<Msg>, key: str, s: str, w: f32) { para(mut v, key, s, w, 16.0, F_REG, c_soft(), 26.0) }
+
+/// A name with what it means, under a hairline.
+fn entry(mut v: ui.View<Msg>, key: str, name: str, about: str, w: f32) {
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 14.0 }, |mut v| {
+        hline(mut v, "hr")
+        if w >= 600.0 {
+            v.row("r", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 24.0 }, |mut v| {
+                para(mut v, "n", name, 216.0, 15.0, F_MED, c_ink(), 24.0)
+                para(mut v, "a", about, w - 240.0, 15.0, F_REG, c_soft(), 24.0)
+            })
+        } else {
+            v.col("r", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 4.0 }, |mut v| {
+                para(mut v, "n", name, w, 15.0, F_MED, c_ink(), 24.0)
+                para(mut v, "a", about, w, 15.0, F_REG, c_soft(), 24.0)
+            })
+        }
+    })
+}
+
+fn code(s: Model, mut v: ui.View<Msg>, key: str, text: str, lang: Lang, w: f32) {
+    let size: f32 = if w < 480.0 { 12.0 } else { 14.0 }
+    let pitch: f32 = if w < 480.0 { 19.0 } else { 22.0 }
+    let box_st = v.style(ui.Style { bg: .Some(c_well()), radius: 10.0 })
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, style: box_st, pad: ui.Insets { left: 20.0, top: 10.0, right: 20.0, bottom: 18.0, specified: true } }, |mut v| {
+        v.row("bar", ui.Box { w: .Fixed { pt: w - 40.0 }, h: .Hug, justify: .End }, |mut v| {
+            link(mut v, "copy", if s.copied_key == key { "Copied" } else { "Copy" }, 14.0, F_MED, c_muted(), Msg.CopyText(key.clone(), text.clone()))
+        })
+        draw_code(mut v, "code", text, lang, w - 40.0, size, pitch, 1.0)
+    })
+}
+
+fn choice(mut v: ui.View<Msg>, key: str, names: [str], at: u64, make: fn(u64) -> Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 24.0 }, |mut v| {
+        for i in 0..names.len() {
+            v.col("c$i", ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                link(mut v, "l", names[i], 16.0, F_MED, if i == at { c_ink() } else { c_muted() }, make(i))
+                let st = v.style(ui.Style { bg: .Some(if i == at { c_hot() } else { ui.Color.clear() }), radius: 1.0 })
+                v.rect("u", ui.Box { w: .Fixed { pt: text_w(names[i], 16.0, F_MED).ceil() }, h: .Fixed { pt: 2.0 }, style: st })
+            })
+        }
+    })
+}
+
+fn pick_install(i: u64) -> Msg { Msg.SetInstallBlood(i == 1) }
+fn pick_example(i: u64) -> Msg { Msg.SetExampleParquet(i == 1) }
+
+pub fn draw_docs(s: Model, mut v: ui.View<Msg>, w: f32) {
+    let entries = doc_entries()
+    let split = w >= 860.0
+    // Room for a short page to stay at the top, so that the names never move from under the pointer.
+    let least = max_f32(v.height() - 264.0, 0.0)
+    if split {
+        v.row("docs", ui.Box { w: .Fixed { pt: w }, h: .Hug, min_h: least, gap: 72.0 }, |mut v| {
+            v.col("nav", ui.Box { w: .Fixed { pt: 190.0 }, h: .Hug, pad: ui.Insets.xy(0.0, 2.0) }, |mut v| {
+                for i in 0..entries.len() {
+                    // The groups of the search are told apart by a gap alone.
+                    if i > 0 && entries[i].group != entries[i - 1].group {
+                        v.rect("g$i", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 } })
+                    }
+                    link(mut v, "n$i", entries[i].title, 16.0, F_MED, if i == s.doc_tab { c_hot() } else { c_soft() }, Msg.SetDocTab(i))
+                }
+            })
+            draw_doc(s, mut v, min_f32(w - 262.0, 760.0))
+        })
+    } else {
+        v.col("docs", ui.Box { w: .Fixed { pt: w }, h: .Hug, min_h: least, gap: 28.0 }, |mut v| {
+            // As many names to a line as fit.
+            let rows: Vec<Vec<u64>> = [[]]
+            let used: f32 = 0.0
+            for i in 0..entries.len() {
+                let nw = text_w(entries[i].title, 16.0, F_MED) + 22.0
+                if used + nw > w + 22.0 {
+                    rows.push([])
+                    used = 0.0
+                }
+                rows[rows.len() - 1].push(i)
+                used += nw
+            }
+            v.col("nav", ui.Box { w: .Fixed { pt: w }, h: .Hug }, |mut v| {
+                for r in 0..rows.len() {
+                    v.row("r$r", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 21.0 }, |mut v| {
+                        for i in rows[r] {
+                            link(mut v, "n$i", entries[i].title, 16.0, F_MED, if i == s.doc_tab { c_hot() } else { c_soft() }, Msg.SetDocTab(i))
+                        }
+                    })
+                }
+            })
+            draw_doc(s, mut v, w)
+        })
+    }
+}
+
+fn draw_doc(s: Model, mut v: ui.View<Msg>, w: f32) {
+    v.col("doc", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 22.0 }, |mut v| {
+        match s.doc_tab {
+            0u64 => {
+                title(mut v, "Install")
+                prose(mut v, "p1", "Monodons is a developer preview. Python gets a ready-made wheel from PyPI. A Blood program builds it from a checkout, with Blood 0.0.28.", w)
+                choice(mut v, "which", ["Python 3.12+", "Blood"], if s.install_blood { 1u64 } else { 0u64 }, pick_install)
+                let py = "uv init --bare\nuv add monodons\nuv run python -c \"import monodons; print(monodons.__version__)\""
+                let bl = "git clone https://github.com/Resplendent-Data/monodons\ncd monodons\ncurl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28\nexport PATH=\"$$HOME/.blood/bin:$$PATH\"\nblood pkg fetch\nmkdir -p build\nblood build monodons_demo.main -o build/demo\n./build/demo"
+                code(s, mut v, "install", if s.install_blood { bl } else { py }, .Shell, w)
+                entry(mut v, "mac", "macOS 15 or later", "Apple silicon. Building from source needs the Xcode command line tools.", w)
+                entry(mut v, "linux", "Linux, glibc 2.36+", "Debian 12 or Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). Building needs clang-19, lld-19, git, curl and tzdata.", w)
+                entry(mut v, "skill", "Coding agents", "skills/monodons/SKILL.md is one file with all an agent needs: installing, querying, embedding in Blood, and what differs from DuckDB.", w)
+            },
+            1u64 => {
+                title(mut v, "First query")
+                prose(mut v, "p1", "Revenue for each shop, from three orders. Save it as sales.py and run uv run python sales.py.", w)
+                choice(mut v, "which", ["Arrow", "Parquet"], if s.example_parquet { 1u64 } else { 0u64 }, pick_example)
+                let arrow = "import monodons\nimport pyarrow as pa\n\nsales = pa.table({\n    \"shop\": [\"San Juan\", \"Ponce\", \"San Juan\"],\n    \"amount\": [25, 40, 35],\n})\nwith monodons.connect() as db:\n    db.register(\"sales\", sales)\n    print(db.execute(\"\"\"\n        SELECT shop, sum(amount) AS revenue\n        FROM sales\n        GROUP BY shop ORDER BY shop\n    \"\"\").fetchall())\n\n# [('Ponce', 40), ('San Juan', 60)]"
+                let parquet = "import monodons\nimport pyarrow as pa\nimport pyarrow.parquet as pq\nfrom tempfile import TemporaryDirectory\n\nsales = pa.table({\n    \"shop\": [\"San Juan\", \"Ponce\", \"San Juan\"],\n    \"amount\": [25, 40, 35],\n})\nwith TemporaryDirectory() as tmp, monodons.connect() as db:\n    path = tmp + \"/sales.parquet\"\n    pq.write_table(sales, path)\n    print(db.execute(\"\"\"\n        SELECT shop, sum(amount) AS revenue\n        FROM read_parquet(?)\n        GROUP BY shop ORDER BY shop\n    \"\"\", [path]).fetchall())\n\n# [('Ponce', 40), ('San Juan', 60)]"
+                code(s, mut v, "query", if s.example_parquet { parquet } else { arrow }, .Python, w)
+            },
+            2u64 => {
+                title(mut v, "Python API")
+                prose(mut v, "p1", "monodons.connect() opens a database in memory; give it a file path to keep tables. A connection holds one result at a time, so read it before you run the next statement.", w)
+                let ex = "import monodons\n\nwith monodons.connect() as db:\n    result = db.execute(\"\"\"\n        SELECT i FROM range(5) t(i)\n        WHERE i > ? ORDER BY i\n    \"\"\", [1])\n    print(result.fetchmany(2))  # [(2,), (3,)]\n    print(result.fetchall())    # [(4,)]"
+                code(s, mut v, "python", ex, .Python, w)
+                entry(mut v, "e1", "register(name, data)", "Gives an Arrow table a name in SQL. Its buffers must stay valid and unchanged until the query is done. unregister(name) takes it back.", w)
+                entry(mut v, "e2", "execute(query, parameters)", "Fills in values for ? or $$name. A parameter cannot stand for the name of a table or column.", w)
+                entry(mut v, "e3", "fetchone(), fetchmany(n), fetchall()", "One row as a tuple, some rows, or all that are left.", w)
+                entry(mut v, "e4", "to_arrow_table(), to_arrow_reader(n)", "What is left as a PyArrow table, or in batches of n rows.", w)
+            },
+            3u64 => {
+                title(mut v, "Blood API")
+                prose(mut v, "p1", "The engine runs inside a Blood program, without Python. Ask is_ok(row) before reading a value, as it may be NULL; at(row) says where the value is stored, which differs in constant columns.", w)
+                let ex = "db.run(\"SELECT i::BIGINT FROM range(?) t(i) ORDER BY i\", [(\"1\", monodons.e_int(n))])?\nwhile db.next()? is .Some(batch) {\n    let col = batch.cols[0]\n    for row in 0..batch.n {\n        if col.is_ok(row) { std.sys.Stdio.write_out(\"$${col.i[col.at(row)]}\\n\")? }\n    }\n}"
+                code(s, mut v, "blood", ex, .Blood, w)
+                entry(mut v, "e1", "Add the package", "Name your program and the engine in one workspace.blood, copy the dependency from examples/blood/package.blood, and run blood pkg lock.", w)
+                entry(mut v, "e2", "Allow native code", "Set allow_ffi, and provide monodons.Web, monodons.Mem and std.tasks.PoolTasks.", w)
+                entry(mut v, "e3", "Open, run, close", "monodons.Conn.start(\"\", settings)? opens a database. Call run once for each statement, next until it returns .None, then close.", w)
+            },
+            4u64 => {
+                title(mut v, "Memory and disk")
+                prose(mut v, "p1", "Set limits when you open the database. When memory runs short, sorts and joins move to disk by themselves.", w)
+                let ex = "import monodons\n\nconfig = {\"threads\": \"2\", \"memory_limit\": \"512MB\"}\nwith monodons.connect(config=config) as db:\n    count = db.execute(\"SELECT count(*) FROM range(1000)\")\n    print(count.fetchone())  # (1000,)"
+                code(s, mut v, "memory", ex, .Python, w)
+                entry(mut v, "e1", "temp_directory", "Must be on a real disk. Keep max_temp_directory_size below its free space.", w)
+                entry(mut v, "e2", "memory_limit", "Covers the engine. The process can use more: threads, mapped files, your own program, and Arrow results you hold.", w)
+            },
+            5u64 => {
+                title(mut v, "Compatibility")
+                prose(mut v, "p1", "Monodons covers part of the SQL and Python API of DuckDB 2.0.1. Run your queries on both before you switch. Blood is pre-alpha, and APIs can still change.", w)
+                entry(mut v, "e1", "SQL", "Joins, grouping, windows, QUALIFY, CTEs and transactions work. Not every type and expression does. DuckDB extensions do not load.", w)
+                entry(mut v, "e2", "Results", "Hashes, the last digits of floating-point sums, and error messages can differ. Add a tie-breaker to ORDER BY where order matters.", w)
+                entry(mut v, "e3", "Existing DuckDB code", "import duckdb stays DuckDB. Put the installed monodons/shim folder first on PYTHONPATH to run that code on Monodons.", w)
+                entry(mut v, "e4", "Files", "Database files are not interchangeable; use Parquet. HTTP and S3 need byte-range support, and OpenSSL 3 on Linux.", w)
+                entry(mut v, "e5", "Untrusted SQL", "SQL can read local files and reach remote services. Run what you do not trust in a restricted process, or in WebAssembly.", w)
+            },
+            6u64 => {
+                let rep = s.reports[size_index(s.bench_size)]
+                title(mut v, "Method")
+                prose(mut v, "p1", "Each query runs in a process of its own. The clock starts before the query is built and stops when the whole Arrow table is in memory. The number shown is the median of eight runs, with the engines taking turns to go first.", w)
+                if rep.system_line.len() > 0 { entry(mut v, "e0", "Machine and versions", rep.system_line, w) }
+                entry(mut v, "e1", "Not timed", "Imports and connecting. The files are read once before each run, so that they are in the system's cache.", w)
+                entry(mut v, "e2", "Limits", "Two threads each, though pandas uses one for most of its work. Monodons and DuckDB get 512 MB. Polars, which streams, and pandas have no such setting; any process is stopped at 32 GB or two minutes.", w)
+                entry(mut v, "e3", "Memory and CPU", "Peak memory of the whole process, Python included, and CPU time over all its threads.", w)
+                entry(mut v, "e4", "Answers", "Checked in order against answers worked out apart from all four. After one failed run an engine shows what went wrong instead of a number.", w)
+                entry(mut v, "e6", "Not covered", "Remote files, heavy text, and queries that spill to disk. The tables hold integers only.", w)
+            },
+            7u64 => {
+                title(mut v, "Where others win")
+                entry(mut v, "b1", "Distinct", "Polars is 6 to 24% faster than Monodons 0.3.2 at all three sizes, and pandas uses less processor time.", w)
+                entry(mut v, "b2", "Latest at 1 billion rows", "Monodons 0.3.2 runs out of its 512 MB. DuckDB finishes in 13.6 s within the same limit, and Polars in 7.2 s.", w)
+                prose(mut v, "p1", "Six queries cannot show every weakness. In our wider comparisons Monodons was not first here either:", w)
+                entry(mut v, "e1", "Text keys in Arrow", "Polars can be 10 to 40% faster at grouping by text, or counting distinct texts.", w)
+                entry(mut v, "e2", "Very short Arrow scans", "Under a millisecond, Polars often starts sooner and takes less extra memory.", w)
+                entry(mut v, "e3", "One Parquet row group", "Monodons unpacks the columns of a row group one after another, so more threads help Polars more.", w)
+                entry(mut v, "e4", "Many threads, little data", "DuckDB sometimes peaks lower in memory.", w)
+            },
+            _ => {
+                title(mut v, "Reproduce")
+                prose(mut v, "p1", "Run this on a quiet machine, in a checkout built for Python. A billion rows take 8 GB of disk and about half an hour. Each report holds the SHA-256 of the inputs, the script and the library. A timeout, an error or a wrong answer stays in the report.", w)
+                let sh = "uv pip install duckdb==2.0.1 polars==2.2.0 pandas==3.1.2 pyarrow==27.0.0\nfor n in 10000000 100000000 1000000000; do\n  .venv/bin/python tools/benchmark.py --rows \"$$n\" --out \"build/$$n.json\"\ndone"
+                code(s, mut v, "reproduce", sh, .Shell, w)
+                v.row("raw", ui.Box { w: .Hug, h: .Hug, gap: 24.0 }, |mut v| {
+                    link(mut v, "a", "10000000.json", 16.0, F_MED, c_soft(), Msg.DownloadFile("10000000.json"))
+                    link(mut v, "b", "100000000.json", 16.0, F_MED, c_soft(), Msg.DownloadFile("100000000.json"))
+                    link(mut v, "c", "1000000000.json", 16.0, F_MED, c_soft(), Msg.DownloadFile("1000000000.json"))
+                })
+            },
+        }
+    })
+}
+
+/// The search that `/` opens, over everything else.
+pub fn draw_search_overlay(s: Model, mut v: ui.View<Msg>) {
+    if !s.search_open { return }
+    let scrim = v.style(ui.Style {
+        bg: .Some(rgba(0x060607u32, 0.82)), overlay: true, blocks_input: true,
+        pad: ui.Insets { left: 16.0, top: 88.0, right: 16.0, bottom: 16.0, specified: true },
+    })
+    let mw = max_f32(min_f32(560.0, v.width() - 32.0), 280.0)
+    let modal = v.style(ui.Style {
+        radius: 14.0, bg: .Some(rgb(0x1B1B1Du32)), border_w: 1.0, border: .Some(rgb(0x303033u32)),
+        shadow_blur: 40.0, shadow_dy: 20.0, shadow_alpha: 0.6,
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true },
+    })
+    let field = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 8.0), radius: 8.0, bg: .Some(rgb(0x0C0C0Du32)), color: .Some(c_ink()),
+        font: ui.Font { size_pt: 16.0, face: F_REG, explicit_face: true },
+    })
+    let entries = doc_entries()
+    let q = ascii_lower(s.search_field.value.trim())
+    v.col("search-scrim", ui.Box { w: .Fill, h: .Fill, align: .Center, style: scrim }, |mut v| {
+        v.col("search-modal", ui.Box { w: .Fixed { pt: mw }, h: .Hug, gap: 8.0, style: modal }, |mut v| {
+            v.text_field("search-input", "Search the documentation", s.search_field,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field }, |move ch| { Msg.SearchEdit(move ch) })
+            let found: u64 = 0
+            for i in 0..entries.len() {
+                let e = entries[i]
+                if q.len() > 0 && !ascii_lower("${e.title} ${e.group} ${e.summary}").contains(q) { continue }
+                found += 1
+                let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0), radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0x2A2A2Du32)) })
+                v.col("m$i", ui.Box { w: .Fill, h: .Hug, style: st }, |mut v| {
+                    label(mut v, "t", e.title, 16.0, F_MED, c_ink())
+                })
+                v.on_click(Msg.JumpDoc(i))
+            }
+            if found == 0 {
+                v.col("none", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 8.0) }, |mut v| {
+                    label(mut v, "t", "Nothing found", 16.0, F_REG, c_muted())
+                })
+            }
+        })
+    })
+}

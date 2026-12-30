@@ -1,0 +1,219 @@
+/// The benchmark instrument: recorded trials from one machine.
+namespace monodons_site
+
+const CASES: u64 = 6u64
+const LANES: u64 = 4u64
+
+struct Lane {
+    name: str
+    /// Why there is no value, if there is none.
+    why: str = ""
+    value: f64 = 0.0
+    lit: ui.Color
+}
+
+/// How the lamps get to a new value: quicker while somebody has a slider in the hand.
+fn sweep(held: bool) -> motion.Token {
+    if held { return motion.Token { enter: motion.Spring { duration: 0.28, bounce: 0.1 }, exit: motion.Spring { duration: 0.28, bounce: 0.0 } } }
+    motion.Token { enter: motion.Spring { duration: 0.5, bounce: 0.1 }, exit: motion.Spring { duration: 0.42, bounce: 0.0 } }
+}
+
+const SWITCH_ROWS: u64 = 1u64
+const SWITCH_SHOW: u64 = 2u64
+
+/// A slider was touched: the display follows it from name to name.
+pub fn slid(mut s: Model, t: Touch) {
+    if t.which == SWITCH_ROWS {
+        let i = s.slide.follow(t, size_index(s.bench_size))
+        s.bench_size = size_at(i)
+    } else {
+        let i = s.slide.follow(t, measure_index(s.bench_measure))
+        s.bench_measure = measure_at(i)
+    }
+}
+
+fn pick_size(i: u64) -> Msg { Msg.SetSize(size_at(i)) }
+fn pick_measure(i: u64) -> Msg { Msg.SetMeasure(measure_at(i)) }
+fn size_at(i: u64) -> SizeChoice { if i == 0 { .M10 } else if i == 1 { .M100 } else { .B1 } }
+fn measure_at(i: u64) -> Measure { if i == 0 { .Wall } else if i == 1 { .Cpu } else { .Mem } }
+fn measure_index(m: Measure) -> u64 { match m { .Wall => 0u64, .Cpu => 1u64, .Mem => 2u64 } }
+
+fn lanes_of(s: Model, rep: BenchReport) -> Vec<Lane> {
+    let out: Vec<Lane> = [
+        Lane { name: "Monodons", lit: c_hot() },
+        Lane { name: "DuckDB", lit: rgb(0xE4E1DAu32) },
+        Lane { name: "Polars", lit: rgb(0xA8A49Du32) },
+        Lane { name: "pandas", lit: rgb(0x7D7A74u32) },
+    ]
+    if s.bench_tab < rep.cases.len() {
+        let got: view Vec<EngineMetric> = rep.cases[s.bench_tab].engines
+        for i in 0..min_u64(out.len(), got.len()) {
+            out[i].why = got[i].why.clone()
+            if got[i].why == "" { out[i].value = got[i].val(s.bench_measure) }
+        }
+    }
+    out
+}
+
+/// What the display says about where its numbers come from.
+fn origin(runs: u64, compact: bool) -> str {
+    if runs == 0 { "" } else if compact { "M4 Max, native, median of ${runs} runs" } else { "Apple M4 Max, native code, median of ${runs} runs" }
+}
+
+/// The unit for values up to `most`, how many of ours make one of it, and the digits after the point.
+fn scale_of(m: Measure, most: f64) -> (str, f64, u64) {
+    if m == .Mem { ("MiB", 1.0, 0u64) } else if most >= 1000.0 { ("s", 1000.0, 2u64) } else { ("ms", 1.0, 1u64) }
+}
+
+fn draw_lane(s: Model, mut v: ui.View<Msg>, key: str, lane: Lane, most: f64, w: f32, compact: bool) {
+    let part: f32 = if lane.why == "" && s.bench_on && most > 0.0 { (lane.value / most).to_f32() } else { 0.0 }
+    let is_ours = lane.lit == c_hot()
+    let name_col = if is_ours { c_ink() } else { c_soft() }
+    let face = if is_ours { F_SEMI } else { F_MED }
+    let (unit, per, dec) = scale_of(s.bench_measure, most)
+    let tall: f32 = if compact { 20.0 } else { 30.0 }
+    let read_w = digits_w(5u64, tall)
+    let unit_w: f32 = if compact { 30.0 } else { 34.0 }
+    let bar_h: f32 = if compact { 18.0 } else { 30.0 }
+
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 9.0 }, |mut v| {
+        let shown = v.spring("part", part, sweep(s.slide.which != 0))
+        // The digits roll with the lamps and stop exactly on the recorded value.
+        let near = shown - part
+        let text = if !s.bench_on { "" } else if near < 0.0005 && near > -0.0005 {
+            fmt_fixed(lane.value / per, dec)
+        } else {
+            fmt_fixed(shown.to_f64() * most / per, dec)
+        }
+        v.row("top", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: tall }, align: .Center }, |mut v| {
+            let name_w: f32 = 104.0
+            text_in(mut v, "n", lane.name, name_w, 16.0, face, name_col, .Left)
+            let bar_w = w - name_w - read_w - unit_w - 20.0
+            if compact {
+                v.rect("sp", ui.Box { w: .Fixed { pt: bar_w + 20.0 }, h: .Fixed { pt: 1.0 } })
+            } else {
+                lamps(mut v, "bar", bar_w, bar_h, shown, lane.lit, is_ours)
+                v.rect("sp", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 1.0 } })
+            }
+            if lane.why != "" {
+                text_in(mut v, "why", lane.why, read_w + unit_w, if compact { 14.0 } else { 16.0 }, F_MED, c_soft(), .Right)
+            } else {
+                digits(mut v, "read", text, 5u64, tall, lane.lit)
+                text_in(mut v, "u", unit, unit_w, 14.0, F_REG, c_muted(), .Left)
+            }
+        })
+        if compact { lamps(mut v, "bar", w, bar_h, shown, lane.lit, is_ours) }
+    })
+}
+
+pub fn draw_bench(s: Model, mut v: ui.View<Msg>, w: f32) {
+    let rep = s.reports[size_index(s.bench_size)]
+    let compact = w < 640.0
+    let wide = w >= 940.0
+    let pad: f32 = if compact { 14.0 } else { 24.0 }
+    let iw = w - pad * 2.0
+    let dp: f32 = if compact { 16.0 } else { 28.0 }
+    let dw = iw - dp * 2.0
+    let sql_size: f32 = if compact { 12.0 } else { 13.0 }
+    let sql_pitch: f32 = if compact { 18.0 } else { 21.0 }
+
+    // The glass keeps room for the longest query, so that the keys never move.
+    let sql_lines: u64 = 1
+    for i in 0..rep.cases.len() { sql_lines = max_u64(sql_lines, code_lines(rep.cases[i].sql, dw, sql_size).len()) }
+    let head_h: f32 = if compact { 46.0 } else { 24.0 }
+    let lane_h: f32 = if compact { 47.0 } else { 30.0 }
+    let lane_gap: f32 = if compact { 18.0 } else { 18.0 }
+    let glass_h = dp * 2.0 + head_h + 26.0 + lane_h * LANES.to_f32() + lane_gap * (LANES - 1).to_f32() + 28.0 + sql_lines.to_f32() * sql_pitch
+
+    let key_h: f32 = if compact { 52.0 } else { 60.0 }
+    let deck_h: f32 = if wide { key_h } else if compact { key_h * 2.0 + GAP + 20.0 + 56.0 * 2.0 + 14.0 } else { key_h + 20.0 + 56.0 }
+    let h = pad + glass_h + 22.0 + deck_h + pad + BODY_LIP
+
+    let lanes = lanes_of(s, rep)
+    let most: f64 = 0.0
+    for l in lanes { if l.value > most { most = l.value } }
+
+    v.stack("bench", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
+        paint_body(mut v, w, h)
+        v.col("in", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 22.0, pad: ui.Insets.all(pad) }, |mut v| {
+            v.stack("glass", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: glass_h } }, |mut v| {
+                paint_glass(mut v, iw, glass_h)
+                v.col("shown", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: glass_h }, pad: ui.Insets.all(dp) }, |mut v| {
+                    let title = if s.bench_tab < rep.cases.len() { "${rep.cases[s.bench_tab].name}, ${size_rows_str(s.bench_size)} rows" } else { "Loading" }
+                    if compact {
+                        v.col("head", ui.Box { w: .Fixed { pt: dw }, h: .Fixed { pt: head_h } }, |mut v| {
+                            text_in(mut v, "t", title, dw, 15.0, F_MED, c_ink(), .Left)
+                            text_in(mut v, "o", origin(rep.runs, compact), dw, 13.0, F_REG, c_muted(), .Left)
+                        })
+                    } else {
+                        v.row("head", ui.Box { w: .Fixed { pt: dw }, h: .Fixed { pt: head_h }, align: .Center, justify: .SpaceBetween }, |mut v| {
+                            label(mut v, "t", title, 16.0, F_MED, c_ink())
+                            label(mut v, "o", origin(rep.runs, compact), 14.0, F_REG, c_muted())
+                        })
+                    }
+                    v.rect("g1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 26.0 } })
+                    v.col("lanes", ui.Box { w: .Fixed { pt: dw }, h: .Hug, gap: lane_gap }, |mut v| {
+                        for i in 0..lanes.len() {
+                            draw_lane(s, mut v, "e$i", lanes[i], most, dw, compact)
+                        }
+                    })
+                    v.rect("g2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 28.0 } })
+                    if s.bench_tab < rep.cases.len() {
+                        draw_code(mut v, "sql", rep.cases[s.bench_tab].sql, .Sql, dw, sql_size, sql_pitch, 0.8)
+                    }
+                })
+            })
+            draw_deck(s, mut v, iw, key_h, wide, compact)
+        })
+    })
+}
+
+fn draw_query_keys(s: Model, mut v: ui.View<Msg>, w: f32, h: f32, in_row: u64) {
+    let names: [str; 6] = ["Filter", "Group", "Distinct", "Top 50", "Join", "Latest"]
+    let kw = (w - GAP * (in_row - 1).to_f32()) / in_row.to_f32()
+    v.col("queries", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: GAP }, |mut v| {
+        for r in 0..CASES / in_row {
+            v.row("r$r", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: GAP }, |mut v| {
+                for c in 0..in_row {
+                    let i = r * in_row + c
+                    hw_key(s, mut v, "q$i", names[i], kw, h, 15.0, s.bench_tab == i, .Dark, Msg.SetBenchTab(i))
+                }
+            })
+        }
+    })
+}
+
+fn draw_switches(s: Model, mut v: ui.View<Msg>, a: f32, b: f32) {
+    hw_switch(s, mut v, SWITCH_ROWS, "rows", ["10M", "100M", "1B"], size_index(s.bench_size), a, pick_size)
+    hw_switch(s, mut v, SWITCH_SHOW, "show", ["Time", "CPU", "Memory"], measure_index(s.bench_measure), b, pick_measure)
+}
+
+fn draw_deck(s: Model, mut v: ui.View<Msg>, iw: f32, key_h: f32, wide: bool, compact: bool) {
+    if wide {
+        let a: f32 = 66.0
+        let b: f32 = 82.0
+        let between: f32 = 32.0
+        v.row("deck", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: between, align: .Center }, |mut v| {
+            draw_query_keys(s, mut v, iw - (a + b) * 3.0 - between * 2.0, key_h, CASES)
+            draw_switches(s, mut v, a, b)
+        })
+        return
+    }
+    v.col("deck", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 20.0 }, |mut v| {
+        draw_query_keys(s, mut v, iw, key_h, if compact { 3u64 } else { CASES })
+        if compact {
+            v.col("sw", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 14.0 }, |mut v| { draw_switches(s, mut v, iw / 3.0, iw / 3.0) })
+        } else {
+            let cell = (iw - 24.0) / 6.0
+            v.row("sw", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 24.0 }, |mut v| { draw_switches(s, mut v, cell, cell) })
+        }
+    })
+}
+
+pub fn draw_bench_notes(mut v: ui.View<Msg>) {
+    v.row("notes", ui.Box { w: .Hug, h: .Hug, gap: 24.0 }, |mut v| {
+        link(mut v, "m", "Method", 14.0, F_MED, c_soft(), Msg.JumpDoc(6u64))
+        link(mut v, "o", "Where others win", 14.0, F_MED, c_soft(), Msg.JumpDoc(7u64))
+        link(mut v, "r", "Raw trials", 14.0, F_MED, c_soft(), Msg.JumpDoc(8u64))
+    })
+}

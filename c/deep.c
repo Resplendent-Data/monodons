@@ -1,3 +1,4 @@
+#ifndef __wasm__
 // Room for deep recursion. Parsing, binding and working out a nested expression all go down one level at a time, and nobody
 // knows how much is left of the caller's stack. So statements run on a stack of their own, on the same thread, and Blood's
 // workers get larger ones. Only the pages that are touched take memory.
@@ -98,3 +99,4 @@ void monodons_deep_ease(void) {
     madvise(mine + GUARD, most - GUARD, MADV_DONTNEED);
 #endif
 }
+#endif

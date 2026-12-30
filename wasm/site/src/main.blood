@@ -1,0 +1,439 @@
+/// monodons.com: one Blood program drawn by `ui.web`, with `monodons.wasm` in a worker beside it.
+namespace monodons_site
+
+/// The page puts the logo's SVG in this slot.
+pub const PORTAL_LOGO: u32 = 1u32
+
+pub enum Msg {
+    PowerOn
+    SetBenchTab(u64)
+    SetSize(SizeChoice)
+    SetMeasure(Measure)
+    Slid(Touch)
+    SetSetupTab(u64)
+    SetDocTab(u64)
+    SetInstallBlood(bool)
+    SetExampleParquet(bool)
+    JumpDoc(u64)
+    PickPreset(u64)
+    RunSql
+    PickLocalFile
+    CopyText(str, str)
+    ClearCopied
+    OpenUrl(str)
+    DownloadFile(str)
+    OpenSearch
+    FocusSearch
+    CloseSearch
+    SearchEdit(ui.FieldChange)
+    ScrollSection(str)
+    Refresh
+}
+
+pub struct Model {
+    /// The key under the finger, so that it can follow it down.
+    pressed: ui.Id = ui.NO_KEY
+
+    bench_size: SizeChoice = .B1
+    bench_measure: Measure = .Wall
+    bench_tab: u64 = 4u64
+    bench_on: bool = false
+    slide: Slide = Slide {}
+    reports: Vec<BenchReport> = []
+
+    setup_tab: u64 = 0u64
+    doc_tab: u64 = 0u64
+    install_blood: bool = false
+    example_parquet: bool = false
+    copied_key: str = ""
+
+    engine_ready: bool = false
+    preset_idx: u64 = 0u64
+    sql_text: str = ""
+    sql_res: SqlResult = SqlResult {}
+
+    search_open: bool = false
+    search_field: ui.TextField = ui.TextField {}
+
+    /// What the page has to do for us, polled after each frame.
+    actions: Vec<str> = []
+}
+
+fn make_model(reduced: bool) -> Model {
+    let first = sql_presets()[0].sql.clone()
+    let m = Model {
+        bench_on: reduced,
+        reports: [BenchReport {}, BenchReport {}, BenchReport {}],
+        sql_text: first.clone(),
+    }
+    m.actions.push("sync_editor:${first}")
+    m
+}
+
+pub fn draw(s: Model, mut v: ui.View<Msg>) {
+    let vp = max_f32(v.width(), 320.0)
+    let side: f32 = if vp < 560.0 { 14.0 } else { 32.0 }
+    let w = min_f32(vp - side * 2.0, 1200.0).floor()
+
+    if s.search_open {
+        v.key(.Escape, ui.Mods {}, Msg.CloseSearch)
+    } else {
+        v.key(.Char { ch: '/' }, ui.Mods {}, Msg.OpenSearch)
+    }
+
+    let ground = v.style(ui.Style { bg: .Some(c_void()) })
+    v.stack("app-root", ui.Box { w: .Fill, h: .Fill, style: ground }, |mut v| {
+        v.col("shell", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            draw_header(mut v, w)
+            let st = v.style(ui.Style { bg: .Some(c_void()), overscroll: .Stretch, clip_children: true })
+            v.scroll("page-scroll", ui.Box { w: .Fill, h: .Fill, style: st }, |mut v| {
+                v.col("center", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 0.0, top: 44.0, right: 0.0, bottom: 40.0, specified: true } }, |mut v| {
+                    v.col("page", ui.Box { w: .Fixed { pt: w }, h: .Hug }, |mut v| {
+                        draw_intro(s, mut v, w)
+                        gap(mut v, "g1", 52.0)
+                        v.surface("m1", MARK_BENCH, .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 })
+                        draw_bench(s, mut v, w)
+                        gap(mut v, "g2", 22.0)
+                        draw_bench_notes(mut v)
+                        gap(mut v, "g3", 72.0)
+                        v.surface("m2", MARK_PLAY, .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 })
+                        label(mut v, "h2", "Run it here", 28.0, F_SEMI, c_ink())
+                        gap(mut v, "g4", 10.0)
+                        para(mut v, "p2", "The engine itself, compiled to WebAssembly. Your files stay on your machine.", w, 16.0, F_REG, c_soft(), 26.0)
+                        gap(mut v, "g5", 26.0)
+                        draw_playground(s, mut v, w)
+                        gap(mut v, "g6", 84.0)
+                        v.surface("m3", MARK_DOCS, .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 })
+                        draw_docs(s, mut v, w)
+                        gap(mut v, "g7", 84.0)
+                        draw_footer(s, mut v, w)
+                    })
+                })
+            })
+        })
+        draw_search_overlay(s, mut v)
+    })
+}
+
+fn gap(mut v: ui.View<Msg>, key: str, h: f32) { v.rect(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: h } }) }
+
+const REPO: str = "https://github.com/Resplendent-Data/monodons"
+
+fn draw_header(mut v: ui.View<Msg>, w: f32) {
+    v.col("header", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, align: .Center }, |mut v| {
+        v.row("in", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 63.0 }, justify: .SpaceBetween, align: .Center }, |mut v| {
+            v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                v.surface("logo", PORTAL_LOGO, .Fixed { pt: 32.0 }, .Fixed { pt: 32.0 })
+                label(mut v, "name", "monodons", 20.0, F_SEMI, c_ink())
+            })
+            v.row("nav", ui.Box { w: .Hug, h: .Hug, gap: 28.0, align: .Center }, |mut v| {
+                if w >= 640.0 {
+                    link(mut v, "b", "Benchmarks", 15.0, F_MED, c_soft(), Msg.ScrollSection("bench"))
+                    link(mut v, "p", "Playground", 15.0, F_MED, c_soft(), Msg.ScrollSection("play"))
+                }
+                link(mut v, "d", "Docs", 15.0, F_MED, c_soft(), Msg.ScrollSection("docs"))
+                if w >= 640.0 { link(mut v, "s", "Search", 15.0, F_MED, c_soft(), Msg.OpenSearch) }
+                link(mut v, "g", "GitHub", 15.0, F_MED, c_soft(), Msg.OpenUrl(REPO))
+            })
+        })
+        hline(mut v, "hr")
+    })
+}
+
+fn draw_footer(s: Model, mut v: ui.View<Msg>, w: f32) {
+    hline(mut v, "foot-hr")
+    gap(mut v, "foot-g", 18.0)
+    v.row("foot", ui.Box { w: .Fixed { pt: w }, h: .Hug, justify: .SpaceBetween, align: .Center }, |mut v| {
+        if w >= 640.0 { label(mut v, "a", "Apache 2.0. This page is written in Blood too.", 14.0, F_REG, c_muted()) }
+        v.row("links", ui.Box { w: .Hug, h: .Hug, gap: 24.0 }, |mut v| {
+            link(mut v, "p", "PyPI", 14.0, F_MED, c_soft(), Msg.OpenUrl("https://pypi.org/project/monodons/"))
+            link(mut v, "g", "GitHub", 14.0, F_MED, c_soft(), Msg.OpenUrl(REPO))
+            link(mut v, "l", "llms.txt", 14.0, F_MED, c_soft(), Msg.OpenUrl("llms.txt"))
+            link(mut v, "s", "Report a vulnerability", 14.0, F_MED, c_soft(), Msg.OpenUrl("${REPO}/security/advisories/new"))
+        })
+    })
+}
+
+fn run_sql(mut s: Model) {
+    if s.sql_text.trim().len() == 0 || !s.engine_ready { return }
+    s.sql_res.running = true
+    s.actions.push("run_sql:${s.sql_text}")
+}
+
+pub fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        Msg.PowerOn => { s.bench_on = true }
+        Msg.SetBenchTab(i) => { s.bench_tab = i }
+        Msg.SetSize(sz) => { s.bench_size = sz }
+        Msg.SetMeasure(m) => { s.bench_measure = m }
+        Msg.Slid(t) => { slid(mut s, t) }
+        Msg.SetSetupTab(t) => { s.setup_tab = t }
+        Msg.SetDocTab(i) => { s.doc_tab = i }
+        Msg.SetInstallBlood(b) => { s.install_blood = b }
+        Msg.SetExampleParquet(b) => { s.example_parquet = b }
+        Msg.JumpDoc(i) => {
+            s.doc_tab = i
+            s.search_open = false
+            s.actions.push("scroll_to:docs")
+        }
+        Msg.PickPreset(i) => {
+            let presets = sql_presets()
+            if i < presets.len() {
+                s.preset_idx = i
+                s.sql_text = presets[i].sql.clone()
+                s.actions.push("sync_editor:${s.sql_text}")
+                run_sql(mut s)
+            }
+        }
+        Msg.RunSql => { run_sql(mut s) }
+        Msg.PickLocalFile => { s.actions.push("pick_file:") }
+        Msg.CopyText(key, text) => {
+            s.copied_key = move key
+            s.actions.push("copy:${text}")
+            cmds.after(std.time.millis(1800), Msg.ClearCopied)
+        }
+        Msg.ClearCopied => { s.copied_key = "" }
+        Msg.OpenUrl(url) => { s.actions.push("open:${url}") }
+        Msg.DownloadFile(file) => { s.actions.push("download:${file}") }
+        Msg.OpenSearch => {
+            s.search_open = true
+            s.search_field.set("")
+            cmds.after(std.time.millis(16), Msg.FocusSearch)
+        }
+        Msg.FocusSearch => {
+            if s.search_open {
+                cmds.focus(ui.key("app-root").child("search-scrim").child("search-modal").child("search-input"))
+            }
+        }
+        Msg.CloseSearch => { s.search_open = false }
+        Msg.SearchEdit(ch) => { let _ = s.search_field.apply_change(ch) }
+        Msg.ScrollSection(sec) => { s.actions.push("scroll_to:${sec}") }
+        Msg.Refresh => {}
+    }
+    cmds
+}
+
+// ---------------------------------------------------------------- What the page calls
+
+struct State {
+    model: Model
+    surface: ui.web.Surface<Msg>
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
+    std.hot.box_new<State>(State {
+        model: make_model(reduced),
+        surface: ui.web.Surface.open_with_capacity<Msg>(2048u64, width, height, reduced),
+    })
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool {
+    std.hot.try_box_drop<State>(handle)
+}
+
+@export("step_surface")
+pub fn step_surface(
+    handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32],
+) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let h = s.surface.step_with(mut s.model, now_ns, kind, mods, a, b, draw, on)
+    let held = s.surface.win.pressed()
+    // A drag can end without a word, when the browser takes the pointer away.
+    let lost = s.model.slide.which != 0 && !s.surface.win.is_dragging()
+    if held != s.model.pressed || lost {
+        s.model.pressed = held
+        if lost { s.model.slide = Slide {} }
+        ui.dispatch_with(mut s.surface.win, mut s.model, Msg.Refresh, draw, on)
+        h = s.surface.step_with(mut s.model, now_ns, ui.engine.EV_TICK, 0u32, 0i32, 0i32, draw, on)
+    }
+    ui.web.write_header(h, mut header)
+}
+
+@export("edit_surface")
+pub fn edit_surface(
+    handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8],
+) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, draw, on)
+}
+
+/// Takes the recorded trials of one size: 0 is 10 million rows, 1 is 100 million, 2 is 1 billion.
+@export("site_load_bench")
+pub fn site_load_bench(handle: u64, size_idx: u32, payload: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let ix = size_idx.to_u64()
+    if ix >= s.model.reports.len() { return 0u32 }
+    s.model.reports[ix] = parse_bench_wire(std.text.from_utf8_lossy(payload))
+    ui.dispatch_with(mut s.surface.win, mut s.model, if ix == size_index(s.model.bench_size) { Msg.PowerOn } else { Msg.Refresh }, draw, on)
+    1u32
+}
+
+/// The engine in the worker is ready; the first example runs at once, so there is something to see.
+@export("site_set_engine")
+pub fn site_set_engine(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.engine_ready = true
+    // A browser compiles WebAssembly as it runs; without a run before, the first times would show
+    // that. The example on screen goes first, so that nobody waits for the others.
+    let all = sql_presets()
+    s.model.actions.push("warm_sql:${all[0].sql}")
+    ui.dispatch_with(mut s.surface.win, mut s.model, Msg.RunSql, draw, on)
+    for i in 1..all.len() { s.model.actions.push("warm_sql:${all[i].sql}") }
+    1u32
+}
+
+@export("site_set_sql_result")
+pub fn site_set_sql_result(handle: u64, status: u32, elapsed_us: u64, payload: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.sql_res = parse_sql_result(status, elapsed_us, std.text.from_utf8_lossy(payload))
+    ui.dispatch_with(mut s.surface.win, mut s.model, Msg.Refresh, draw, on)
+    1u32
+}
+
+/// The text in the page's own editor. `picked` is 1 when it reads a file just opened.
+@export("site_set_editor_text")
+pub fn site_set_editor_text(handle: u64, sql: [u8], picked: u32) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.sql_text = std.text.from_utf8_lossy(sql)
+    // Edited text is none of the examples any more: their keys come up.
+    let was = s.model.preset_idx
+    s.model.preset_idx = if picked != 0u32 { 5u64 } else { 99u64 }
+    if was != s.model.preset_idx { ui.dispatch_with(mut s.surface.win, mut s.model, Msg.Refresh, draw, on) }
+    1u32
+}
+
+/// The colours of the SQL in the editor: one number for each run, its ink in the top byte (the order
+/// of `Ink`) and its length in bytes below. 0 where there are more than fit; the text stays plain then.
+@export("site_ink")
+pub fn site_ink(sql: [u8], mut out: [u32]) -> u32 {
+    let runs = ink_runs(std.text.from_utf8_lossy(sql), .Sql)
+    if runs.len() > out.len() { return 0u32 }
+    for i in 0..runs.len() {
+        let ink: u32 = match runs[i].ink { .Plain => 0u32, .Word => 1u32, .Call => 2u32, .Type => 3u32, .Text => 4u32, .Num => 5u32, .Note => 6u32 }
+        out[i] = (ink << 24) | (runs[i].to - runs[i].from).to_u32()
+    }
+    runs.len().to_u32()
+}
+
+/// Whether the pointer is over something that can be pressed.
+@export("site_over")
+pub fn site_over(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.surface.win.hovered().is_none() { 0u32 } else { 1u32 }
+}
+
+@export("site_trigger_run")
+pub fn site_trigger_run(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    ui.dispatch_with(mut s.surface.win, mut s.model, Msg.RunSql, draw, on)
+    1u32
+}
+
+/// Takes the next thing the page has to do, such as `copy:…`; returns its length, 0 for none.
+@export("site_poll_action")
+pub fn site_poll_action(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if s.model.actions.len() == 0 { return 0u32 }
+    let act = s.model.actions.remove(0) ?? ""
+    let b: [u8] = act
+    let n = min_u64(b.len(), out.len())
+    for i in 0..n { out[i] = b[i] }
+    n.to_u32()
+}
+
+// Standard `ui.web` frame plane readers
+@export("read_surface_text")
+pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_text(mut out[0u64..len])
+}
+@export("read_surface_quads")
+pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_quads(mut out[0u64..len])
+}
+@export("read_surface_tris")
+pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_tris(mut out[0u64..len])
+}
+@export("read_surface_icons")
+pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_icons(mut out[0u64..len])
+}
+@export("read_surface_runs")
+pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_runs(mut out[0u64..len])
+}
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_glyphs(mut out[0u64..len])
+}
+@export("read_surface_strokes")
+pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_strokes(mut out[0u64..len])
+}
+@export("read_surface_images")
+pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_images(mut out[0u64..len])
+}
+@export("read_surface_clips")
+pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_clips(mut out[0u64..len])
+}
+@export("read_surface_controls")
+pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_controls(mut out[0u64..len])
+}
+@export("read_surface_names")
+pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_names(mut out[0u64..len])
+}
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_surfaces(mut out[0u64..len])
+}

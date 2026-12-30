@@ -1,3 +1,4 @@
+#ifndef __wasm__
 // Memory in large blocks. The allocators of macOS and glibc keep what was freed, often several times what is in use, and all
 // of it counts against a container. Here large blocks go back to the system when they are freed, but for a few that wait for
 // the next one to ask. Blood's runtime and the C files beside this one get these functions in place of the system's, since the
@@ -1563,3 +1564,4 @@ static void in_child(void) {
     unlocked();
 }
 __attribute__((constructor)) static void at_fork(void) { pthread_atfork(locked, unlocked, in_child); }
+#endif

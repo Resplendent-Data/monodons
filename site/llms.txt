@@ -8,7 +8,7 @@
 
 ## Install and verify
 
-- [README](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/README.md): `pip install monodons`, supported machines, installation from source and expected output.
+- [README](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/README.md): `uv add monodons`, supported machines, installation from source and expected output.
 - [Machine-readable index](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/docs/index.json): versions, wheel addresses, and paths and test commands relative to the repository root.
 - [Installed smoke test](https://raw.githubusercontent.com/Resplendent-Data/monodons/main/tests/preview.py): verify the actual installed package with Python isolated mode.
 

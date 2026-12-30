@@ -1,0 +1,196 @@
+/// Recorded measurements, the example queries, and what the search finds.
+namespace monodons_site
+
+@derive(Copy, Eq)
+pub enum Measure { Wall, Cpu, Mem }
+
+@derive(Copy, Eq)
+pub enum SizeChoice { M10, M100, B1 }
+
+pub fn size_index(s: SizeChoice) -> u64 {
+    match s { .M10 => 0u64, .M100 => 1u64, .B1 => 2u64 }
+}
+
+pub fn size_rows_str(s: SizeChoice) -> str {
+    match s { .M10 => "10 million", .M100 => "100 million", .B1 => "1 billion" }
+}
+
+/// The medians of one engine on one query, in milliseconds and MiB, or why there are none.
+pub struct EngineMetric {
+    why: str = "No result"
+    wall_ms: f64 = 0.0
+    cpu_ms: f64 = 0.0
+    mem_mib: f64 = 0.0
+}
+
+pub fn EngineMetric.val(e: EngineMetric, m: Measure) -> f64 {
+    match m { .Wall => e.wall_ms, .Cpu => e.cpu_ms, .Mem => e.mem_mib }
+}
+pub struct BenchCase {
+    name: str = ""
+    sql: str = ""
+    engines: Vec<EngineMetric> = []
+}
+
+pub struct BenchReport {
+    loaded: bool = false
+    runs: u64 = 0
+    system_line: str = ""
+    cases: Vec<BenchCase> = []
+}
+
+fn parse_f64_or(s: str, def: f64) -> f64 {
+    std.num.parse_f64(s) ?? def
+}
+
+/// Reads what `app.js` makes of a report. Lines end in \x1e and fields in \x1f: first the rows, the runs and the machine, then for
+/// each query its name, its SQL, and for each engine why it has no result, its time, CPU time and memory.
+pub fn parse_bench_wire(raw: str) -> BenchReport {
+    let lines = raw.split("\x1e")
+    if lines.len() < 2 { return BenchReport {} }
+    let head = lines[0].split("\x1f")
+    if head.len() < 3 { return BenchReport {} }
+    let rep = BenchReport {
+        loaded: true,
+        runs: std.num.parse_u64(head[1]) ?? 0,
+        system_line: head[2].clone(),
+        cases: [],
+    }
+    for i in 1..lines.len() {
+        let f = lines[i].split("\x1f")
+        if f.len() < 2 { continue }
+        let c = BenchCase { name: f[0].clone(), sql: f[1].clone(), engines: [] }
+        let k: u64 = 2
+        while k + 4 <= f.len() {
+            c.engines.push(EngineMetric {
+                why: f[k].clone(), wall_ms: parse_f64_or(f[k + 1], 0.0), cpu_ms: parse_f64_or(f[k + 2], 0.0), mem_mib: parse_f64_or(f[k + 3], 0.0),
+            })
+            k += 4
+        }
+        rep.cases.push(move c)
+    }
+    rep
+}
+
+/// A number of at least 0 with `decimals` digits after the point, 0 to 2.
+pub fn fmt_fixed(v: f64, decimals: u64) -> str {
+    let clamped = if v < 0.0 { 0.0 } else { v }
+    let div: u64 = if decimals == 2 { 100u64 } else if decimals == 1 { 10u64 } else { 1u64 }
+    let scaled = (clamped * div.to_f64() + 0.5).to_u64()
+    let whole = scaled / div
+    let frac = scaled % div
+    if decimals == 0 { "${whole}" } else if decimals == 2 && frac < 10 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+// ---------------------------------------------------------------- Example queries
+
+pub struct SqlPreset {
+    label: str
+    sql: str
+}
+
+pub fn sql_presets() -> Vec<SqlPreset> {
+    [
+        SqlPreset {
+            label: "Revenue",
+            sql: "SELECT sh.city, sh.region, count(*) AS orders, round(sum(s.amount), 2) AS revenue\nFROM 'sales.parquet' s\nJOIN 'shops.parquet' sh USING (shop_id)\nGROUP BY sh.city, sh.region\nORDER BY revenue DESC",
+        },
+        SqlPreset {
+            label: "Best sale",
+            sql: "SELECT sh.city, s.order_id, s.category, s.amount\nFROM 'sales.parquet' s\nJOIN 'shops.parquet' sh USING (shop_id)\nQUALIFY row_number() OVER (PARTITION BY sh.city ORDER BY s.amount DESC, s.order_id) = 1\nORDER BY s.amount DESC",
+        },
+        SqlPreset {
+            label: "Category",
+            sql: "SELECT category, count(*) AS orders, count(DISTINCT buyer) AS buyers,\n       round(avg(amount), 2) AS avg_ticket, round(sum(amount), 2) AS total\nFROM 'sales.parquet'\nGROUP BY category\nORDER BY total DESC",
+        },
+        SqlPreset {
+            label: "Road trip",
+            sql: "CREATE OR REPLACE TABLE island_stops (city VARCHAR, km INTEGER);\nINSERT INTO island_stops VALUES\n  ('San Juan', 0), ('Caguas', 33), ('Ponce', 114), ('Mayagüez', 158), ('Arecibo', 228);\nSELECT city, km, km - lag(km, 1, 0) OVER (ORDER BY km) AS leg_km\nFROM island_stops ORDER BY km;",
+        },
+        SqlPreset {
+            label: "10M rows",
+            sql: "SELECT count(*) AS matched, sum(i) AS total\nFROM range(10000000) t(i)\nWHERE i % 7 = 0",
+        },
+    ]
+}
+
+// ---------------------------------------------------------------- Documentation Catalog
+
+pub struct DocEntry {
+    id: str
+    title: str
+    group: str
+    summary: str
+}
+
+pub fn doc_entries() -> Vec<DocEntry> {
+    [
+        DocEntry { id: "install", title: "Install", group: "Start", summary: "uv add monodons, PyPI wheels, Native Blood 0.0.28, macOS 15+, Debian 12, Ubuntu 24.04, agent skill." },
+        DocEntry { id: "query", title: "First query", group: "Start", summary: "Revenue per Puerto Rican shop (San Juan, Ponce) from Arrow tables or Parquet via read_parquet(?)." },
+        DocEntry { id: "python", title: "Python API", group: "Reference", summary: "connect(), register(name, data), execute(query, parameters), fetchone(), fetchall(), to_arrow_table(), to_arrow_reader()." },
+        DocEntry { id: "blood", title: "Blood API", group: "Reference", summary: "Native Blood embedding without Python: workspace.blood, allow_ffi, monodons.Conn.start, db.run, db.next, is_ok, at." },
+        DocEntry { id: "memory", title: "Memory and disk", group: "Reference", summary: "threads, memory_limit, temp_directory, max_temp_directory_size, disk spilling for large sorts and joins." },
+        DocEntry { id: "compat", title: "Compatibility", group: "Reference", summary: "DuckDB 2.0.1 SQL subset, monodons/shim PYTHONPATH switch, Parquet interchange, HTTP/S3 byte-range reads, trust model." },
+        DocEntry { id: "method", title: "Method", group: "Benchmarks", summary: "Isolated processes, warm cache, median of 6 rotated runs, 2 threads, 512 MB limit, exact Python answer verification." },
+        DocEntry { id: "others", title: "Where others win", group: "Benchmarks", summary: "Where Polars or DuckDB lead: distinct, latest per key at 1 billion rows, text keys in Arrow, very short Arrow scans, single Parquet row group, many threads." },
+        DocEntry { id: "reproduce", title: "Reproduce", group: "Benchmarks", summary: "Run tools/benchmark.py locally with uv pip install duckdb polars pyarrow and download raw JSON trial reports." },
+    ]
+}
+
+// ---------------------------------------------------------------- SQL Result Model
+
+pub struct SqlResult {
+    running: bool = false
+    has_result: bool = false
+    is_error: bool = false
+    elapsed_ms: f64 = 0.0
+    total_rows: u64 = 0
+    stmt_count: u64 = 0
+    error_kind: str = ""
+    error_msg: str = ""
+    cols: Vec<str> = []
+    types: Vec<str> = []
+    rows: Vec<Vec<str>> = []
+}
+
+pub fn parse_sql_result(status: u32, elapsed_us: u64, raw: str) -> SqlResult {
+    let res = SqlResult {
+        running: false,
+        has_result: true,
+        is_error: status != 0u32,
+        elapsed_ms: elapsed_us.to_f64() / 1000.0,
+    }
+    let parts = raw.split("\x1f")
+    if status != 0u32 || (parts.len() > 0 && parts[0] == "err") {
+        res.is_error = true
+        res.error_kind = if parts.len() > 1 { parts[1].clone() } else { "Error" }
+        res.error_msg = if parts.len() > 2 { parts[2].clone() } else { raw.clone() }
+        return res
+    }
+    if parts.len() >= 6 {
+        if parts[1].len() > 0 {
+            for c in parts[1].split("\x1c") { res.cols.push(c.clone()) }
+        }
+        if parts[2].len() > 0 {
+            for t in parts[2].split("\x1c") { res.types.push(t.clone()) }
+        }
+        if parts[3].len() > 0 {
+            for line in parts[3].split("\x1d") {
+                if line.len() == 0 { continue }
+                let row: Vec<str> = []
+                for cell in line.split("\x1c") {
+                    if cell.len() == 1 {
+                        let b: [u8] = cell
+                        if b[0] == 0u8 { row.push("NULL") } else { row.push(cell.clone()) }
+                    } else {
+                        row.push(cell.clone())
+                    }
+                }
+                res.rows.push(move row)
+            }
+        }
+        res.total_rows = std.num.parse_u64(parts[4]) ?? res.rows.len()
+        res.stmt_count = std.num.parse_u64(parts[5]) ?? 1
+    }
+    res
+}

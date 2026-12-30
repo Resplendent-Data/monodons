@@ -3,357 +3,74 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <meta name="description" content="Monodons is an analytical SQL engine that runs inside your program. Query Parquet and Arrow from Python or Blood, and compare its speed and memory with DuckDB and Polars.">
-  <title>Monodons · Analytical SQL inside your program</title>
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0c0c0d">
+  <meta name="description" content="Monodons is an analytical SQL engine that runs inside your Python or Blood program. Try it in your browser.">
+  <title>Monodons: analytical SQL inside your program</title>
   <link rel="canonical" href="https://monodons.com/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://monodons.com/">
-  <meta property="og:title" content="Monodons · Analytical SQL inside your program">
-  <meta property="og:description" content="Query Parquet and Arrow from Python or Blood, without a server.">
+  <meta property="og:title" content="Monodons: analytical SQL inside your program">
+  <meta property="og:description" content="Query Parquet and Arrow from Python or Blood, without a server. Runs in your browser too.">
   <meta property="og:image" content="https://monodons.com/card.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="alternate" type="text/plain" href="llms.txt" title="For language models">
   <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/ibm-plex-sans-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/ibm-plex-sans-500.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/ibm-plex-sans-600.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/ibm-plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/ibm-plex-mono-600.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
-  <script src="results.js" defer></script>
 </head>
-<body id="top">
-  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-    <symbol id="mark" viewBox="0 0 64 64"><path fill-rule="evenodd" d="M11.4 32.6C15 38 20.6 38.4 25 34.4C29.6 30.2 32.6 26.6 38.4 26.6C44.4 26.6 48.4 31 48.4 37C48.4 49.6 38.6 59 26 59C14.4 59 7 49.4 6.4 34.4C2.8 32.5 .6 28.5 .6 22C4.4 22.4 7 24 8.6 27C10.2 23.8 13.2 22 18 21.6C18 27.6 15.2 31 11.4 32.6ZM38.6 35a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8"/><path class="tusk" d="M63.4 .6 43.2 25.2Q46.6 27 48.6 30.2Z"/></symbol>
-    <symbol id="magnifier" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
-    <symbol id="rows" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
-    <symbol id="clip" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="1.5"/><path d="M5 15H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 3h9a1.5 1.5 0 0 1 1.5 1.5V5"/></symbol>
-    <symbol id="check" viewBox="0 0 24 24"><path d="M4.5 12.5 9.5 17.5 19.5 6.5"/></symbol>
-  </svg>
-  <header>
-    <button id="menu" type="button" aria-label="Navigation" aria-expanded="false" aria-controls="contents" hidden><svg class="icon"><use href="#rows"/></svg></button>
-    <a class="brand" href="#top"><svg aria-hidden="true"><use href="#mark"/></svg>monodons</a>
-    <nav class="tabs" aria-label="Main">
-      <a href="#start">Docs</a>
-      <a href="#results">Benchmarks</a>
-      <a href="https://github.com/Resplendent-Data/monodons">GitHub</a>
-    </nav>
-    <button type="button" id="search" aria-label="Search documentation" aria-haspopup="dialog" hidden>
-      <svg class="icon"><use href="#magnifier"/></svg><span>Search</span><kbd>/</kbd>
-    </button>
-    <button id="theme" type="button" aria-label="Dark mode" aria-pressed="false" hidden>
-      <svg class="icon moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></svg>
-      <svg class="icon sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
-    </button>
-  </header>
-  <main>
-    <div class="hero">
-      <section id="overview">
-        <h1>Analytical SQL that runs inside your program.</h1>
-        <p class="lead">Query Parquet files and Arrow tables from Python or Blood. There is no server to run, and large sorts and joins can spill to disk.</p>
-        <div class="snippet setup">
-          <div class="toolbar">
-            <fieldset>
-              <legend class="sr-only">Get started</legend>
-              <label><input type="radio" name="setup" value="prompt" checked>Ask your agent</label>
-              <label><input type="radio" name="setup" value="skill">Skill</label>
-              <label><input type="radio" name="setup" value="uv">uv</label>
-            </fieldset>
-          </div>
-          <pre><code><span class="prompt-only">Set up Monodons from <span class="url">https://github.com/Resplendent-Data/monodons</span> and read its skill.</span><span class="skill-only">npx skills add Resplendent-Data/monodons</span><span class="uv-only">uv add monodons</span></code></pre>
+<body>
+  <a class="plain" href="llms.txt">This page as plain text</a>
+  <p class="plain" id="status" role="status"></p>
+  <div id="surface" data-height="auto" data-capture-scroll="true" role="application" aria-label="Monodons interactive WebAssembly site">
+    <canvas id="back" aria-hidden="true"></canvas>
+    <canvas id="labels" aria-hidden="true"></canvas>
+    <div id="portals">
+      <div id="portal-logo" aria-hidden="true">
+        <svg viewBox="0 0 64 64" width="34" height="34" xmlns="http://www.w3.org/2000/svg">
+          <path fill="#efede7" fill-rule="evenodd" d="M11.4 32.6C15 38 20.6 38.4 25 34.4C29.6 30.2 32.6 26.6 38.4 26.6C44.4 26.6 48.4 31 48.4 37C48.4 49.6 38.6 59 26 59C14.4 59 7 49.4 6.4 34.4C2.8 32.5 .6 28.5 .6 22C4.4 22.4 7 24 8.6 27C10.2 23.8 13.2 22 18 21.6C18 27.6 15.2 31 11.4 32.6ZM38.6 35a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8"/>
+          <path fill="#f4481f" d="M63.4 .6 43.2 25.2Q46.6 27 48.6 30.2Z"/>
+        </svg>
+      </div>
+      <div id="portal-sql">
+        <div>
+          <pre id="sql-ink" aria-hidden="true"></pre>
+          <textarea id="sql" aria-label="SQL query editor" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off"></textarea>
         </div>
-        <div class="snippet glance">
-          <div class="toolbar">
-            <fieldset>
-              <legend class="sr-only">Language</legend>
-              <label><input type="radio" name="glance" value="python" checked>Python</label>
-              <label><input type="radio" name="glance" value="blood">Blood</label>
-            </fieldset>
-          </div>
-          <pre><code><span class="python-only"><span class="kw">import</span> monodons
-
-<span class="kw">with</span> monodons.connect() <span class="kw">as</span> db:
-    rows = db.execute(<span class="str">"""</span>
-        <span class="sql">SELECT</span> shop, sum(amount)
-        <span class="sql">FROM</span> read_parquet(?)
-        <span class="sql">GROUP BY</span> shop <span class="sql">ORDER BY</span> shop
-    <span class="str">"""</span>, [<span class="str">"sales.parquet"</span>]).fetchall()</span><span class="blood-only"><span class="kw">let</span> db = monodons.Conn.start(<span class="str">""</span>, settings)?
-db.run(<span class="str">"</span><span class="sql">SELECT</span> count(*) <span class="sql">FROM</span> 'sales.parquet'<span class="str">"</span>, [])?
-<span class="kw">while</span> db.next()? <span class="kw">is</span> .Some(batch) {
-    <span class="kw">let</span> col = batch.cols[0]
-    std.sys.Stdio.write_out(<span class="str">"${col.i[col.at(0)]}\n"</span>)?
-}
-db.close()?</span></code></pre>
-          <div class="output"><a href="#query">Sample file</a> <code class="python-only">[('Ponce', 40), ('San Juan', 60)]</code><code class="blood-only">3</code></div>
-        </div>
-      </section>
-      <section id="results">
-        <h2>Six queries on Parquet</h2>
-        <div class="controls">
-          <fieldset><legend class="sr-only">Input rows</legend>
-            <label><input type="radio" name="size" value="10000">10K rows</label>
-            <label><input type="radio" name="size" value="10000000">10M</label>
-            <label><input type="radio" name="size" value="100000000" checked>100M</label>
-          </fieldset>
-          <fieldset><legend class="sr-only">Measure</legend>
-            <label><input type="radio" name="measure" value="wall_ns" checked>Latency</label>
-            <label><input type="radio" name="measure" value="cpu_ns">CPU</label>
-            <label><input type="radio" name="measure" value="peak_rss_bytes">Memory</label>
-          </fieldset>
-        </div>
-        <div id="charts"></div>
-        <noscript><p>The charts need JavaScript. The <a href="#reproduce">raw trials</a> do not.</p></noscript>
-        <p class="caption"><span id="units"></span> <span id="summary" role="status">Loading the measured trials…</span></p>
-        <p class="caption"><a href="#method">How we measured</a><a href="#others">Where other engines win</a></p>
-      </section>
-    </div>
-    <div class="docs">
-      <nav id="contents" aria-label="Documentation">
-        <strong>Start</strong>
-        <a href="#start">Install</a>
-        <a href="#query">First query</a>
-        <strong>Reference</strong>
-        <a href="#python">Python API</a>
-        <a href="#blood">Blood API</a>
-        <a href="#memory">Memory and disk</a>
-        <a href="#compatibility">Compatibility</a>
-        <strong>Benchmarks</strong>
-        <a href="#results">Results</a>
-        <a href="#method">Method</a>
-        <a href="#others">Where other engines win</a>
-        <a href="#reproduce">Reproduce</a>
-      </nav>
-      <div class="sections">
-      <section id="start">
-        <div class="text">
-          <h2>Install</h2>
-          <p>Monodons 0.3.2 is a developer preview. For Python, install the ready-made wheel from <a href="https://pypi.org/project/monodons/">PyPI</a>. To embed it in a Blood program, build it from a checkout.</p>
-          <p>The <a href="https://github.com/Resplendent-Data/monodons/blob/main/skills/monodons/SKILL.md">agent skill</a> is one file with everything a coding agent needs: installation, queries, embedding in Blood and the differences from DuckDB.</p>
-          <p>To build, you also need a C toolchain and Blood 0.0.28, which the install script puts into <code>~/.blood</code>.</p>
-          <dl>
-            <dt>macOS 15+</dt>
-            <dd>Apple silicon. To build, install the Xcode command line tools.</dd>
-            <dt>Linux</dt>
-            <dd>glibc 2.36+, such as Debian 12 or Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). To build on Debian 12, install <code>clang-19</code>, <code>lld-19</code>, <code>git</code>, <code>curl</code> and <code>tzdata</code>, and put <code>/usr/lib/llvm-19/bin</code> first on <code>PATH</code>.</dd>
-          </dl>
-        </div>
-        <div class="side">
-          <div class="snippet">
-            <div class="toolbar">
-              <fieldset>
-                <legend class="sr-only">Installation target</legend>
-                <label><input type="radio" name="target" value="python" checked>Python 3.12+</label>
-                <label><input type="radio" name="target" value="blood">Native Blood</label>
-              </fieldset>
-            </div>
-            <pre><code><span class="python-only">uv init --bare
-uv add monodons
-uv run python -c \
-  <span class="str">"import monodons; print(monodons.__version__)"</span></span><span class="blood-only">git clone https://github.com/Resplendent-Data/monodons
-cd monodons
-curl -fsSL https://blood-lang.org/install.sh |
-  sh -s -- --version 0.0.28
-export PATH="$HOME/.blood/bin:$PATH"
-blood pkg fetch
-mkdir -p build
-blood build monodons_demo.main -o build/demo
-./build/demo</span></code></pre>
-            <div class="output"><span>Prints</span> <code class="python-only">0.3.2</code><code class="blood-only">0, 1 and 2, one per line</code></div>
-          </div>
-        </div>
-      </section>
-      <section id="query">
-        <div class="text">
-          <h2>First query</h2>
-          <p>Compute revenue per shop from three orders. Run it with <code>uv run python</code>.</p>
-          <p>The Arrow version registers a table that is already in memory. The Parquet version writes the same rows to a temporary file and binds its path to <code>read_parquet(?)</code>.</p>
-        </div>
-        <div class="side">
-          <div class="snippet example">
-            <div class="toolbar">
-              <fieldset>
-                <legend class="sr-only">Python example input</legend>
-                <label><input type="radio" name="example" value="arrow" checked>Arrow</label>
-                <label><input type="radio" name="example" value="parquet">Parquet</label>
-              </fieldset>
-            </div>
-            <pre><code><span class="kw">import</span> monodons
-<span class="kw">import</span> pyarrow <span class="kw">as</span> pa
-<span class="parquet-only"><span class="kw">import</span> pyarrow.parquet <span class="kw">as</span> pq
-<span class="kw">from</span> tempfile <span class="kw">import</span> TemporaryDirectory
-</span>
-sales = pa.table({
-    <span class="str">"shop"</span>: [<span class="str">"San Juan"</span>, <span class="str">"Ponce"</span>, <span class="str">"San Juan"</span>],
-    <span class="str">"amount"</span>: [25, 40, 35],
-})
-<span class="kw">with</span> <span class="parquet-only">TemporaryDirectory() <span class="kw">as</span> tmp, </span>monodons.connect() <span class="kw">as</span> db:
-    <span class="arrow-only">db.register(<span class="str">"sales"</span>, sales)</span><span class="parquet-only">path = tmp + <span class="str">"/sales.parquet"</span>
-    pq.write_table(sales, path)</span>
-    print(db.execute(<span class="str">"""</span>
-        <span class="sql">SELECT</span> shop, sum(amount) <span class="sql">AS</span> revenue
-        <span class="sql">FROM</span> <span class="arrow-only">sales</span><span class="parquet-only">read_parquet(?)</span>
-        <span class="sql">GROUP BY</span> shop <span class="sql">ORDER BY</span> shop
-    <span class="str">"""</span><span class="parquet-only">, [path]</span>).fetchall())</code></pre>
-            <div class="output"><span>Prints</span> <code>[('Ponce', 40), ('San Juan', 60)]</code></div>
-          </div>
-        </div>
-      </section>
-      <section id="python">
-        <div class="text">
-          <h2>Python API</h2>
-          <p><code>monodons.connect()</code> opens an in-memory database. Give it a file path to keep tables. A connection owns its active result, so read that before you run another statement.</p>
-          <dl>
-            <dt><code>register(name, data)</code></dt>
-            <dd>Expose an Arrow table to SQL. Keep its buffers valid and unchanged until the query finishes. <code>unregister(name)</code> removes it.</dd>
-            <dt><code>execute(query, parameters)</code></dt>
-            <dd>Bind values with <code>?</code> or <code>$name</code>. Parameters cannot replace SQL identifiers.</dd>
-            <dt><code>fetchone()</code>, <code>fetchall()</code></dt>
-            <dd>Read one row as a tuple, or all remaining rows.</dd>
-            <dt><code>to_arrow_table()</code></dt>
-            <dd>Return the remaining result as a PyArrow table.</dd>
-            <dt><code>to_arrow_reader(batch_size)</code></dt>
-            <dd>Read the remaining result in batches. Keep the connection open, and close the reader before the next statement.</dd>
-          </dl>
-        </div>
-        <div class="side">
-          <div class="snippet">
-            <div class="toolbar"><span>Python</span></div>
-            <pre><code><span class="kw">import</span> monodons
-
-<span class="kw">with</span> monodons.connect() <span class="kw">as</span> db:
-    result = db.execute(<span class="str">"""</span>
-        <span class="sql">SELECT</span> i <span class="sql">FROM</span> range(5) t(i)
-        <span class="sql">WHERE</span> i &gt; ? <span class="sql">ORDER BY</span> i
-    <span class="str">"""</span>, [1])
-    print(result.fetchmany(2))  <span class="comment"># [(2,), (3,)]</span>
-    print(result.fetchall())    <span class="comment"># [(4,)]</span></code></pre>
-          </div>
-        </div>
-      </section>
-      <section id="blood">
-        <div class="text">
-          <h2>Blood API</h2>
-          <p>The native package runs without Python. Choose Native Blood under <a href="#start">Install</a> to build the demo, whose source is <a href="https://github.com/Resplendent-Data/monodons/tree/main/examples/blood"><code>examples/blood</code></a>.</p>
-          <p>Check <code>is_ok(row)</code> for NULL before you read a value. <code>at(row)</code> gives its physical position, also in constant columns.</p>
-        </div>
-        <ol class="side">
-          <li>List your app and the engine in one <code>workspace.blood</code>. Copy the dependency from <code>examples/blood/package.blood</code>, adjust its path and run <code>blood pkg lock</code> at the workspace root.</li>
-          <li>Review the native services, then enable <code>allow_ffi</code>. Provide <code>monodons.Web</code>, <code>monodons.Mem</code> and <code>std.tasks.PoolTasks</code>.</li>
-          <li>Open a connection with <code>monodons.Conn.start("", settings)?</code>. Call <code>run</code> once per statement and <code>next</code> until it returns <code>.None</code>. Handle errors from both, and close the connection.</li>
-        </ol>
-        <div class="snippet wide">
-          <div class="toolbar"><span>Blood, reading a BIGINT column</span></div>
-          <pre><code>db.run(<span class="str">"</span><span class="sql">SELECT</span> i::BIGINT <span class="sql">FROM</span> range(?) t(i) <span class="sql">ORDER BY</span> i<span class="str">"</span>, [(<span class="str">"1"</span>, monodons.e_int(n))])?
-<span class="kw">while</span> db.next()? <span class="kw">is</span> .Some(batch) {
-    <span class="kw">let</span> col = batch.cols[0]
-    <span class="kw">for</span> row <span class="kw">in</span> 0..batch.n {
-        <span class="kw">if</span> col.is_ok(row) { std.sys.Stdio.write_out(<span class="str">"${col.i[col.at(row)]}\n"</span>)? }
-    }
-}</code></pre>
-        </div>
-      </section>
-      <section id="memory">
-        <div class="text">
-          <h2>Memory and disk</h2>
-          <p>Pass settings when you open the database. This one gets two threads and 512 MB.</p>
-          <p>Large sorts and joins can spill to disk. Point <code>temp_directory</code> at a real disk and keep <code>max_temp_directory_size</code> below its free space.</p>
-          <p>The process can use more than <code>memory_limit</code>: threads, file mappings, your own program and returned Arrow buffers come on top.</p>
-        </div>
-        <div class="side">
-          <div class="snippet">
-            <div class="toolbar"><span>Python</span></div>
-            <pre><code><span class="kw">import</span> monodons
-
-config = {<span class="str">"threads"</span>: <span class="str">"2"</span>, <span class="str">"memory_limit"</span>: <span class="str">"512MB"</span>}
-<span class="kw">with</span> monodons.connect(config=config) <span class="kw">as</span> db:
-    count = db.execute(<span class="str">"</span><span class="sql">SELECT</span> count(*) <span class="sql">FROM</span> range(1000)<span class="str">"</span>)
-    print(count.fetchone())  <span class="comment"># (1000,)</span></code></pre>
-          </div>
-        </div>
-      </section>
-      <section id="compatibility">
-        <div class="text">
-          <h2>Compatibility</h2>
-          <p>Monodons answers a subset of DuckDB 2.0.1 SQL and offers a subset of its Python interface. Test your queries on both engines before you switch. The compiler is pre-alpha and the APIs can still change.</p>
-        </div>
-        <dl class="side">
-          <dt>SQL</dt>
-          <dd>Joins, grouping, windows and transactions work. Coverage varies by type and expression. DuckDB extensions are not supported.</dd>
-          <dt>Results</dt>
-          <dd>Hashes, last digits of floating-point results and error messages can differ. Add a tie breaker to <code>ORDER BY</code> if row order matters.</dd>
-          <dt>Python</dt>
-          <dd><code>import duckdb</code> stays DuckDB after you install Monodons. To run existing code on Monodons, put the installed folder <code>monodons/shim</code> first on <code>PYTHONPATH</code>.</dd>
-          <dt>Files</dt>
-          <dd>The database formats differ, so exchange data as Parquet. Back up database files before you upgrade. Reading over HTTP or from S3-compatible storage needs byte-range support and, on Linux, the system's OpenSSL 3.</dd>
-          <dt>Trust</dt>
-          <dd>SQL can read files and reach remote services. Use trusted inputs, and run anything else in a separate, restricted process.</dd>
-        </dl>
-      </section>
-      <section id="method">
-        <div class="text">
-          <h2>Method</h2>
-          <p>Each query runs in its own process. The engine first returns one unrelated row. The clock starts before the query is built and stops when the full Arrow result is in memory.</p>
-          <p>Bars show the median of six runs, and engine order rotates between runs. Small differences can be noise.</p>
-          <p class="caption" id="system"></p>
-        </div>
-        <dl class="side">
-          <dt>Not timed</dt>
-          <dd>Imports and connection setup. The file cache stays warm.</dd>
-          <dt>Memory</dt>
-          <dd>Peak resident memory of the whole process, including the interpreter and imported libraries.</dd>
-          <dt>CPU</dt>
-          <dd>Time added up over all threads.</dd>
-          <dt>Limits</dt>
-          <dd>Two worker threads each. Monodons and DuckDB get 512 MB. Polars streams, but has no equivalent limit.</dd>
-          <dt>Answers</dt>
-          <dd>Python computes every expected value itself and compares it in order. Physical types can differ. One failed run takes that query out of the ranking.</dd>
-          <dt>Not covered</dt>
-          <dd>Remote files, heavy text and data larger than host memory. The inputs are made-up integers on one machine. Spilled bytes are not measured.</dd>
-        </dl>
-      </section>
-      <section id="others">
-        <div class="text">
-          <h2>Where other engines win</h2>
-          <p>Six queries cannot show every weakness. In our wider private comparisons with Polars and DuckDB, Monodons was not first in these cases.</p>
-        </div>
-        <dl class="side">
-          <dt>Text keys in Arrow</dt>
-          <dd>Polars can be 10–40% faster at grouping or counting distinct values by text.</dd>
-          <dt>Very short scans</dt>
-          <dd>On Arrow scans of about a millisecond, Polars often starts sooner and uses less extra memory.</dd>
-          <dt>One Parquet row group</dt>
-          <dd>Monodons unpacks its columns one after another, so extra threads help Polars more.</dd>
-          <dt>Many threads, little data</dt>
-          <dd>DuckDB sometimes needs less memory.</dd>
-        </dl>
-      </section>
-      <section id="reproduce">
-        <div class="text">
-          <h2>Reproduce</h2>
-          <p>Run this on a quiet machine from a checkout, <a href="https://github.com/Resplendent-Data/monodons#python-from-source">built for Python</a>. Each report records hashes of the inputs, the script and the library. A timeout, error or wrong answer stays in the file and makes the command fail.</p>
-          <p class="downloads">Raw trials (JSON): <a href="10000.json" download>10K rows</a> <a href="10000000.json" download>10M</a> <a href="100000000.json" download>100M</a></p>
-        </div>
-        <div class="side">
-          <div class="snippet">
-            <div class="toolbar"><span>Shell</span></div>
-            <pre><code>uv pip install \
-  duckdb==2.0.1 polars==2.2.0 pyarrow==27.0.0
-for n in 10000 10000000 100000000; do
-  .venv/bin/python tools/benchmark.py \
-    --rows "$n" --runs 6 --out "build/$n.json"
-done</code></pre>
-          </div>
-        </div>
-      </section>
       </div>
     </div>
-  </main>
-  <footer><span>Monodons 0.3.2, Apache 2.0</span><a href="https://pypi.org/project/monodons/">PyPI</a><a href="https://github.com/Resplendent-Data/monodons">GitHub</a><a href="llms.txt">llms.txt</a><a href="https://github.com/Resplendent-Data/monodons/security/advisories/new">Report a vulnerability</a><a href="#top">Back to top</a></footer>
-  <span id="copy-status" class="sr-only" role="status"></span>
-  <dialog aria-label="Search documentation">
-    <form method="dialog">
-      <svg class="icon"><use href="#magnifier"/></svg>
-      <input type="search" aria-label="Search docs" placeholder="Search docs" autocomplete="off" autofocus>
-      <button type="submit" aria-label="Close search">Esc</button>
-    </form>
-    <div id="matches"></div>
-  </dialog>
+    <div id="access"></div>
+    <div id="boot-veil" aria-live="polite">Loading</div>
+  </div>
+  <input id="local-file-input" type="file" accept=".parquet,.csv,.tsv,.json,.ndjson" hidden>
+  <p id="error" role="alert" hidden></p>
+  <script type="module" src="app.js"></script>
+  <noscript>
+    <main class="fallback">
+      <h1>Analytical SQL that runs inside your program</h1>
+      <p>Query Parquet files and Arrow tables from Python or Blood, without a server. This page needs JavaScript and WebAssembly; the text below does not.</p>
+      <h2>Quickstart</h2>
+      <pre><code>uv add monodons</code></pre>
+      <pre><code>npx skills add Resplendent-Data/monodons</code></pre>
+      <p>Agent prompt: <code>Set up Monodons from https://github.com/Resplendent-Data/monodons and read its skill.</code></p>
+      <h2>First query</h2>
+      <pre><code>import monodons, pyarrow as pa
+sales = pa.table({"shop": ["San Juan", "Ponce", "San Juan"], "amount": [25, 40, 35]})
+with monodons.connect() as db:
+    db.register("sales", sales)
+    print(db.execute("SELECT shop, sum(amount) AS revenue FROM sales GROUP BY shop ORDER BY shop").fetchall())</code></pre>
+      <h2>Raw benchmark trials</h2>
+      <ul>
+        <li><a href="10000000.json">10 million rows</a></li>
+        <li><a href="100000000.json">100 million rows</a></li>
+        <li><a href="1000000000.json">1 billion rows</a></li>
+        <li><a href="llms.txt">llms.txt</a></li>
+      </ul>
+    </main>
+  </noscript>
 </body>
 </html>

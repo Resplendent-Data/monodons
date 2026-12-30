@@ -9,6 +9,8 @@ The following components retain their original notices and terms:
   Unicode license and the upstream distribution's third-party notices.
   The Parquet reader includes code adapted from Blood's pkg/parquet
   v0.0.20 (src/parquet/LICENSE).
+  The website is drawn by its pkg/ui: abi.js, editor.js, host.js, render.js,
+  trap.js, window.js and ui.wgsl in site/ are adapted from it.
 * DuckDB 2.0.1: function, type and setting catalog data, definitions of
   built-in views and macros, error messages, and code adapted from DuckDB,
   including its type-combination rules, histogram binning and hash function.

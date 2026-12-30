@@ -3,5 +3,6 @@ build/
 .blood/
 __pycache__/
 *.parquet
+!site/data/*.parquet
 *.db
 .env

@@ -3,22 +3,28 @@
 Build the library and install the [differential dependencies](../README.md#differential-tests). Run from the repository root on a quiet machine:
 
 ```sh
-for n in 10000 10000000 100000000; do
-  .venv/bin/python tools/benchmark.py --rows "$n" --runs 6 --out "build/$n.json"
+uv pip install pandas==3.1.2
+for n in 10000000 100000000 1000000000; do
+  .venv/bin/python tools/benchmark.py --rows "$n" --out "build/$n.json"
 done
 ```
 
-The [harness](../tools/benchmark.py) refuses to overwrite a report. It saves each trial before continuing. Preserve failed attempts when retrying. A complete size has 108 trials: six queries, three engines, six repetitions. Each worker has a 60-second deadline and an 8 GB memory guard. Exit status is nonzero on failures. Keep failed trials out of rankings and show the reason.
+A billion rows take 8 GB of disk and about half an hour. `--data FOLDER` keeps the inputs, and with `--minutes N` the [harness](../tools/benchmark.py) stops after that long; the same command then goes on where it stopped. It saves each trial before continuing, and refuses to add to a report that was measured in another way. A complete size has 192 trials: six queries, four engines, eight repetitions. Each worker has a deadline of 120 seconds and is stopped at 32 GB. An engine that runs out of memory gets the status `memory`, and its remaining trials of that query carry `repeated: false` instead of filling the machine again. Any other failure makes the exit status nonzero. Keep failed trials out of rankings and show the reason.
 
-The data generator uses deterministic integer arithmetic, 256 shops and eight zones. It writes Zstandard Parquet with 65,536-row groups. Python computes each expected result independently. Each engine must return every expected integer, in order. Integral Arrow decimals compare exactly to integers. This test does not compare physical types or field names.
+The data generator uses deterministic integer arithmetic, 256 shops and eight zones. It writes Zstandard Parquet with 65,536-row groups. The generator computes each expected result itself, without any of the engines. Each engine must return every expected integer, in order. Integral Arrow decimals compare exactly to integers. This test does not compare physical types or field names.
 
-Each fresh process imports its engine, runs one unrelated one-row query and materializes it as Arrow. Timings include planning and materializing the benchmark query as Arrow. Python comparison happens afterward. Monodons and DuckDB run SQL. Polars runs lazy expressions with streaming enabled. The latest-row query uses the maximum unique ID per shop in Polars and a row-number window in SQL. This compares ways to answer the same question, including their different plans.
+Each fresh process imports its engine, runs one unrelated one-row query and materializes it as Arrow. Timings include planning and materializing the benchmark query as Arrow. Python comparison happens afterward. Monodons and DuckDB run SQL. Polars runs lazy expressions with streaming enabled. pandas runs eagerly, reads only the columns a query needs, and gives the filter to its Parquet reader. The latest-row query uses `max_by` in Polars and `idxmax` in pandas, the fastest ways we found there. Both SQL engines run the same row-number window, as people write it; `arg_max` with `GROUP BY` is somewhat faster in both. This compares ways to answer the same question, including their different plans.
 
-The report records wall and process CPU nanoseconds, whole-process peak resident bytes through result materialization, engine versions, machine details and hashes. Peak RSS includes startup costs. The file cache is not flushed. `spill_bytes: null` means unmeasured. These runs stay within the machine's RAM and cannot establish behavior on inputs larger than host memory. Compare medians and inspect all trials before interpreting small differences.
+The report records wall and process CPU nanoseconds, whole-process peak resident bytes through result materialization (physical memory, so not what macOS compressed), engine versions, machine details and hashes. Peak RSS includes startup costs. Each trial reads the inputs once beforehand, so that they are in the file cache. `spill_bytes: null` means unmeasured. These runs exercise in-memory workloads over local files and cannot establish behavior on larger-than-memory inputs. Compare medians and inspect all trials before interpreting small differences.
 
 ## Where other engines win
 
-Six queries cannot show every weakness. In wider private comparisons with Polars and DuckDB, Monodons was not first in these cases:
+In the included reports of Monodons 0.3.2:
+
+- Distinct buyers: Polars is 6–24% faster at all three sizes, and pandas uses less processor time.
+- Latest per shop at a billion rows: Monodons runs out of its 512 MB. DuckDB finishes in 13.6 s within the same limit, and Polars in 7.2 s. At 100 million rows DuckDB needs less memory (108 MB against 178 MB).
+
+Six queries cannot show every weakness. In wider private comparisons with Polars and DuckDB, Monodons was not first in these cases either:
 
 - Grouping or counting distinct values by text in Arrow memory: Polars can be 10–40% faster.
 - Short scans of Arrow memory that take about a millisecond: Polars often starts sooner and uses less extra memory.
@@ -29,4 +35,4 @@ Six queries cannot show every weakness. In wider private comparisons with Polars
 
 Serve the [site](../site/index.html) from the repository root with `python3 -m http.server --bind 127.0.0.1 --directory site 8000` and open `http://127.0.0.1:8000/`. The site reads the included JSON snapshots. It never sends your measurements anywhere.
 
-With PyArrow 27.0.0, run `.venv/bin/python tools/check_benchmarks.py` to regenerate the inputs and check hashes, trial order, measurement fields and result counts for the included reports. To check your own three reports instead, add `build` as the last argument. The integrity check cannot reverify individual result values from timings alone; rerun the benchmark for that.
+With PyArrow 27.0.0, run `.venv/bin/python tools/check_benchmarks.py` to regenerate the inputs and check hashes, trial order, measurement fields and result counts for the included reports. To check your own three reports instead, add `build` as an argument, and after it the row counts you want. The integrity check cannot reverify individual result values from timings alone; rerun the benchmark for that.

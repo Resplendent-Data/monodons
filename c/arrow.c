@@ -1,3 +1,4 @@
+#ifndef __wasm__
 // Rows in and out through the Arrow C data interface, which every dataframe library speaks.
 #include <math.h>
 #include <pthread.h>
@@ -1841,3 +1842,4 @@ void monodons_arrow_rest(uint64_t conn, uint64_t schema, uint64_t out, uint64_t 
     *r = (Rest){conn, (struct ArrowSchema *)(uintptr_t)schema, (int32_t *)(uintptr_t)state, SOME};
     *s = (struct ArrowArrayStream){rest_schema, rest_next, rest_error, rest_release, r};
 }
+#endif

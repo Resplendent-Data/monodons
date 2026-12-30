@@ -1,0 +1,311 @@
+/// Colours for code: SQL, Python, Blood and shell. The documentation, the benchmark display and the
+/// SQL editor all use this; the editor asks through `site_ink`.
+namespace monodons_site
+
+@derive(Copy, Eq)
+pub enum Lang { Sql, Python, Blood, Shell }
+
+@derive(Copy, Eq)
+pub enum Ink { Plain, Word, Call, Type, Text, Num, Note }
+
+/// Bytes `from` to `to` in one colour.
+@derive(Copy)
+pub struct Run {
+    ink: Ink
+    from: u64
+    to: u64
+}
+
+const SQL_WORDS: str = " all alter analyze and anti any as asc asof attach begin between by case cast check column columns commit constraint copy create cross cube current default delete desc describe detach distinct drop else end escape except exclude exists explain fetch filter following for foreign from full glob group grouping having if ilike in inner insert intersect interval into is join key lateral left like limit macro materialized natural not nulls offset on or order outer over partition pivot positional pragma preceding primary qualify range recursive references rename replace returning right rollback rollup row rows sample schema select semi set sets show similar summarize table temp temporary then to transaction try_cast unbounded union unique unpivot update using values view when where window with within "
+const SQL_TYPES: str = " bigint bit blob bool boolean char date datetime decimal double float hugeint int integer json list map numeric real smallint struct text time timestamp timestamptz tinyint ubigint uhugeint uinteger usmallint utinyint uuid varchar "
+/// These words are functions too, as in range(10), left('Ponce', 2) or date('2026-01-06').
+const SQL_BOTH: str = " range left right replace glob if date list map text json struct "
+/// After these a name with brackets is a table with its columns, not a call.
+const SQL_NAMES: str = " table into view as exists with recursive "
+const PYTHON_WORDS: str = " and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield "
+const BLOOD_WORDS: str = " break catch const continue defer else enum fails fn for if impl import in is let match move mut namespace pub return struct test try use while "
+const SHELL_WORDS: str = " case do done elif else esac export fi for if in then while "
+
+fn listed(words: str, w: str) -> bool { w.len() > 0 && words.contains(" ${w} ") }
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128u8 }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+fn put(mut out: Vec<Run>, ink: Ink, from: u64, to: u64) {
+    if to <= from { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].ink == ink && out[n - 1].to == from {
+        out[n - 1].to = to
+        return
+    }
+    out.push(Run { ink, from, to })
+}
+
+/// Whether `mark` stands at `i`.
+fn at(b: [u8], i: u64, mark: str) -> bool {
+    let m: [u8] = mark
+    if i + m.len() > b.len() { return false }
+    for k in 0..m.len() { if b[i + k] != m[k] { return false } }
+    true
+}
+
+/// Where the text that opened before `i` ends, past its closing `mark`; the end where it stays open.
+fn close(b: [u8], i: u64, mark: str, escapes: bool) -> u64 {
+    let k = i
+    while k < b.len() {
+        if escapes && b[k] == '\\' {
+            k += 2
+            continue
+        }
+        if at(b, k, mark) { return k + mark.len() }
+        k += 1
+    }
+    b.len()
+}
+
+fn holds_sql(s: str) -> bool {
+    let t = s.trim()
+    for w in ["SELECT ", "WITH ", "CREATE ", "INSERT ", "COPY "] { if t.starts_with(w) { return true } }
+    false
+}
+
+/// A text of Python or Blood, `mark` long quotes at both ends. SQL in it is coloured as SQL.
+fn quoted(mut out: Vec<Run>, code: str, from: u64, to: u64, mark: u64) {
+    if to >= from + mark * 2 && holds_sql(code[from + mark..to - mark]) {
+        put(mut out, .Text, from, from + mark)
+        for r in ink_runs(code[from + mark..to - mark], .Sql) { put(mut out, r.ink, r.from + from + mark, r.to + from + mark) }
+        put(mut out, .Text, to - mark, to)
+    } else {
+        put(mut out, .Text, from, to)
+    }
+}
+
+/// Splits `code` into runs that cover all of it, in order. Never fails: code is coloured while it is typed.
+pub fn ink_runs(code: str, lang: Lang) -> Vec<Run> {
+    let b: [u8] = code
+    let n = b.len()
+    let out: Vec<Run> = []
+    let i: u64 = 0
+    // The last word or sign in lower case, "a" for any plain name; blanks and comments do not count.
+    let last: str = ""
+    // Whether a shell command comes next.
+    let first = true
+    while i < n {
+        let c = b[i]
+        let from = i
+        if is_blank(c) {
+            if c == '\n' { first = true }
+            i += 1
+            put(mut out, .Plain, from, i)
+            continue
+        }
+
+        let note = match lang {
+            .Sql => at(b, i, "--"),
+            .Blood => at(b, i, "//"),
+            .Python => c == '#',
+            .Shell => c == '#' && (i == 0 || is_blank(b[i - 1])),
+        }
+        if note {
+            while i < n && b[i] != '\n' { i += 1 }
+            put(mut out, .Note, from, i)
+            continue
+        }
+        if lang == .Sql && at(b, i, "/*") {
+            i = close(b, i + 2, "*/", false)
+            put(mut out, .Note, from, i)
+            continue
+        }
+
+        if lang == .Sql {
+            // A doubled quote inside is two texts side by side, which look the same.
+            if c == '\'' {
+                i = close(b, i + 1, "'", false)
+                put(mut out, .Text, from, i)
+                last = "a"
+                continue
+            }
+            if at(b, i, "$$$$") {
+                i = close(b, i + 2, "$$$$", false)
+                put(mut out, .Text, from, i)
+                last = "a"
+                continue
+            }
+            if c == '"' {
+                i = close(b, i + 1, "\"", false)
+                put(mut out, .Plain, from, i)
+                last = "a"
+                continue
+            }
+        } else if c == '"' || (c == '\'' && lang != .Blood) {
+            let mark: str = if at(b, i, "\"\"\"") { "\"\"\"" } else if c == '"' { "\"" } else { "'" }
+            i = min_u64(close(b, i + mark.len(), mark, true), n)
+            if lang == .Shell { put(mut out, .Text, from, i) } else { quoted(mut out, code, from, i, mark.len()) }
+            last = "a"
+            first = false
+            continue
+        }
+
+        if lang == .Shell {
+            if c == ';' || c == '|' || c == '&' {
+                i += 1
+                put(mut out, .Plain, from, i)
+                first = true
+                continue
+            }
+            if c == '$' {
+                i += 1
+                while i < n && (is_letter(b[i]) || is_digit(b[i])) { i += 1 }
+                put(mut out, .Num, from, i)
+                first = false
+                continue
+            }
+            while i < n && !is_blank(b[i]) && b[i] != ';' && b[i] != '|' && b[i] != '"' && b[i] != '$' { i += 1 }
+            let word = code[from..i]
+            if word == "\\" {
+                put(mut out, .Plain, from, i)
+            } else if first && listed(SHELL_WORDS, word) || word == "in" {
+                put(mut out, .Word, from, i)
+                // What follows `do` or `then` is a command; what follows `for` or `export` is a name.
+                first = word == "do" || word == "then" || word == "else" || word == "if" || word == "while"
+            } else {
+                put(mut out, if first { .Call } else if c == '-' { .Type } else { .Plain }, from, i)
+                first = false
+            }
+            continue
+        }
+
+        if is_digit(c) {
+            while i < n && (is_digit(b[i]) || b[i] == '_' || (b[i] == '.' && i + 1 < n && is_digit(b[i + 1]))) { i += 1 }
+            if i + 1 < n && (b[i] == 'e' || b[i] == 'E') && is_digit(b[i + 1]) {
+                i += 1
+                while i < n && is_digit(b[i]) { i += 1 }
+            }
+            // As in 10u32.
+            while lang == .Blood && i < n && (is_letter(b[i]) || is_digit(b[i])) { i += 1 }
+            put(mut out, .Num, from, i)
+            last = "a"
+            continue
+        }
+
+        if is_letter(c) {
+            while i < n && (is_letter(b[i]) || is_digit(b[i])) { i += 1 }
+            let word = code[from..i]
+            let k = i
+            while k < n && is_blank(b[k]) { k += 1 }
+            let called = k < n && b[k] == '('
+            let ink: Ink = .Plain
+            if lang == .Sql {
+                let w = ascii_lower(word)
+                if last == "." { ink = if called { .Call } else { .Plain } }
+                else if w == "true" || w == "false" || w == "null" { ink = .Num }
+                else if called && listed(SQL_BOTH, w) && last != "or" && last != "::" { ink = .Call }
+                else if listed(SQL_WORDS, w) { ink = .Word }
+                else if listed(SQL_TYPES, w) { ink = .Type }
+                // A name after a name or a bracket is an alias: `range(5) t(i)`.
+                else if called && last != "a" && last != ")" && !listed(SQL_NAMES, last) { ink = .Call }
+                last = if ink == .Word { move w } else { "a" }
+            } else {
+                let words = if lang == .Python { PYTHON_WORDS } else { BLOOD_WORDS }
+                let big = c >= 'A' && c <= 'Z'
+                if word == "True" || word == "False" || word == "None" || word == "true" || word == "false" { ink = .Num }
+                else if last != "." && listed(words, word) { ink = .Word }
+                else if big { ink = .Type }
+                else if called { ink = .Call }
+                last = "a"
+            }
+            put(mut out, ink, from, i)
+            continue
+        }
+
+        i += 1
+        last = if c == ':' && last == ":" { "::" } else { code[from..i].clone() }
+        put(mut out, .Plain, from, i)
+    }
+    out
+}
+
+pub fn ink_color(ink: Ink) -> ui.Color {
+    match ink {
+        .Plain => c_ink(),
+        .Word => rgb(0xFF8155u32),
+        .Call => rgb(0xF0C274u32),
+        .Type => rgb(0x8FC7BDu32),
+        .Text => rgb(0xB4CB8Cu32),
+        .Num => rgb(0xE5A6B8u32),
+        .Note => c_muted(),
+    }
+}
+
+/// One line on the page: bytes `from` to `to` of the code, set in by `lead` letters.
+@derive(Copy)
+pub struct Line {
+    lead: u64
+    from: u64
+    to: u64
+}
+
+/// The lines of `code` in a box `w` wide. One that is too long goes on below, set in by two more.
+pub fn code_lines(code: str, w: f32, size: f32) -> Vec<Line> {
+    let b: [u8] = code
+    let room = max_u64((w / (size * 0.6)).to_u64(), 16u64)
+    let out: Vec<Line> = []
+    let start: u64 = 0
+    while start <= b.len() {
+        let end = start
+        while end < b.len() && b[end] != '\n' { end += 1 }
+        let indent = start
+        while indent < end && b[indent] == ' ' { indent += 1 }
+        let step = indent - start + 2
+        let from = start
+        let lead: u64 = 0
+        while end - from > room - lead {
+            let cut = from + room - lead
+            let k = cut
+            while k > from && b[k] != ' ' { k -= 1 }
+            if k > max_u64(from, indent) { cut = k }
+            out.push(Line { lead, from, to: cut })
+            from = cut
+            while from < end && b[from] == ' ' { from += 1 }
+            lead = min_u64(step, room / 2)
+        }
+        out.push(Line { lead, from, to: end })
+        start = end + 1
+    }
+    out
+}
+
+/// `code` in colours, `pitch` from line to line. `strength` dims it where it is not the main thing.
+pub fn draw_code(mut v: ui.View<Msg>, key: str, code: str, lang: Lang, w: f32, size: f32, pitch: f32, strength: f32) {
+    let lines = code_lines(code, w, size)
+    let runs = ink_runs(code, lang)
+    let font = ui.Font { size_pt: size, face: F_MONO, explicit_face: true, line_height: line_h(size) }
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug }, |mut v| {
+        let r: u64 = 0
+        for k in 0..lines.len() {
+            let line = lines[k]
+            v.stack("l$k", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: pitch } }, |mut v| {
+                let col = line.lead
+                while r < runs.len() && runs[r].to <= line.from { r += 1 }
+                let q = r
+                while q < runs.len() && runs[q].from < line.to {
+                    let run = runs[q]
+                    let from = max_u64(run.from, line.from)
+                    let to = min_u64(run.to, line.to)
+                    let part = code[from..to]
+                    let wide = text_w(part, size, F_MONO)
+                    if part.trim().len() > 0 {
+                        v.paint_text(part, ui.PaintText {
+                            at: ui.Rect.new(col.to_f32() * size * 0.6, (pitch - line_h(size)) / 2.0, wide + 2.0, line_h(size)),
+                            color: ink_color(run.ink).with_alpha(strength), font,
+                        })
+                    }
+                    col += (wide / (size * 0.6)).round().to_u64()
+                    q += 1
+                }
+            })
+        }
+    })
+    v.describe_label(code)
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "monodons_wasm"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "monodons_wasm_*",
+        ]
+    }
+    deps: [
+        Dep { name: "monodons", source: .Path { path: "../.." }, caps: [.Fs, .Clock], allow_ffi: true }
+    ]
+}

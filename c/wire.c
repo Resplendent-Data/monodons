@@ -1,3 +1,4 @@
+#ifndef __wasm__
 // HTTP/1.1 over sockets, as far as reading files needs it: see `wire.h`. TLS is OpenSSL's, which is loaded when the first https address is asked
 // for. Nothing here waits, but for `own_wait`; names are looked up by threads of their own, since nothing else can do that without waiting.
 #define _GNU_SOURCE
@@ -1086,3 +1087,4 @@ static void own_wait(long ms) {
     }
 }
 const Net monodons_own_net = {own_load, 0, own_boot, own_start, own_stop, own_status, own_leads, own_turn, own_ended, own_wait, own_wake, &busy, own_forked};
+#endif

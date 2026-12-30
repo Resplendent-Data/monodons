@@ -1,0 +1,183 @@
+/// WebAssembly SQL engine bridge for running Monodons directly in a browser Web Worker.
+namespace monodons_wasm
+
+shareable extern service WasmHost {
+    fn vfs_put(path: [u8], data: [u8]) -> i32 = "monodons_wasm_vfs_put";
+    fn vfs_remove(path: [u8]) -> i32 = "monodons_wasm_vfs_remove";
+    fn vfs_clear() = "monodons_wasm_vfs_clear";
+    fn set_clock(ns: u64) = "monodons_wasm_set_clock";
+    fn seed_rng(seed: u64) = "monodons_wasm_seed_rng";
+}
+
+struct Session {
+    conn: monodons.Conn
+    out: Vec<u8> = []
+}
+
+const US: str = "\x1f"
+const RS: str = "\x1d"
+const FS: str = "\x1c"
+
+fn utf8(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+@export("monodons_wasm_version")
+pub fn wasm_version(mut out: [u8]) -> u32 {
+    let v: [u8] = monodons.VERSION
+    let n = v.len().min_with(out.len())
+    for i in 0..n { out[i] = v[i] }
+    v.len().to_u32()
+}
+
+@export("monodons_wasm_seed")
+pub fn wasm_seed(seed: u64, now_ns: u64) {
+    provide { WasmHost } {
+        WasmHost.seed_rng(seed)
+        WasmHost.set_clock(now_ns)
+    }
+}
+
+@export("monodons_wasm_vfs_put_file")
+pub fn wasm_vfs_put_file(path: [u8], data: [u8]) -> i32 {
+    provide { WasmHost } { WasmHost.vfs_put(path, data) }
+}
+
+@export("monodons_wasm_vfs_remove_file")
+pub fn wasm_vfs_remove_file(path: [u8]) -> i32 {
+    provide { WasmHost } { WasmHost.vfs_remove(path) }
+}
+
+@export("monodons_wasm_vfs_clear_all")
+pub fn wasm_vfs_clear_all() {
+    provide { WasmHost } { WasmHost.vfs_clear() }
+}
+
+@export("monodons_wasm_open")
+pub fn wasm_open() -> u64 {
+    provide { monodons.Web, monodons.Mem } {
+        let r = try {
+            let set = monodons.Settings {}
+            set.put("threads", ["1"])?
+            set.put("memory_limit", ["256MB"])?
+            set.put("error_on_division_by_zero", ["false"])?
+            set.put("timezone", ["UTC"])?
+            monodons.Conn.start("", set)?
+        }
+        match move r {
+            .Ok(conn) => std.hot.box_new<Session>(Session { conn: move conn, out: [] }),
+            .Err(_) => 0u64,
+        }
+    }
+}
+
+@export("monodons_wasm_close")
+pub fn wasm_close(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    provide { monodons.Web, monodons.Mem } {
+        let _ = try s.conn.close(false)
+    }
+    let _ = std.hot.try_box_drop<Session>(handle)
+    1u32
+}
+
+fn push_chunk(mut out: Vec<u8>, c: monodons.Chunk, most: u64, env: monodons.Env) {
+    let limit = c.n.min_with(most)
+    for i in 0..limit {
+        for k in 0..c.cols.len() {
+            if k > 0 { out.push_str(FS) }
+            if c.cols[k].is_ok(i) {
+                monodons.push_val(mut out, c.cols[k], i, env)
+            } else {
+                out.push_byte(0u8)
+            }
+        }
+        out.push_str(RS)
+    }
+}
+
+/// Runs one or more semicolon-separated SQL statements on `handle`.
+/// Stores the serialized result in `Session.out` and returns its byte length:
+///   "ok\x1f<col1\x1ccol2...>\x1f<type1\x1ctype2...>\x1f<rows>\x1f<total_rows>\x1f<stmt_count>"
+///   "err\x1f<kind>\x1f<message>"
+@export("monodons_wasm_exec")
+pub fn wasm_exec(handle: u64, sql: [u8], max_rows: u64, now_us: i64) -> u64 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u64 }
+    defer { std.hot.box_put<Session>(handle, move s) }
+    s.out.clear()
+    let text = utf8(sql)
+    let limit = if max_rows == 0 { 500u64 } else { max_rows }
+    provide {
+        WasmHost,
+        monodons.Web,
+        monodons.Mem,
+        std.tasks.Tasks.Deterministic,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+    } {
+        if now_us > 0 {
+            WasmHost.set_clock(now_us.to_u64() * 1000u64)
+            s.conn.now = now_us
+        }
+        let run_res = try {
+            let split = monodons.split_script(text)?
+            let stmts: Vec<str> = []
+            for part in split.split("\x1e") {
+                if part.len() == 0 { continue }
+                let fields = part.split("\x1f")
+                if fields.len() >= 3 {
+                    let a = std.num.parse_u64(fields[1]) ?? 0
+                    let b = std.num.parse_u64(fields[2]) ?? 0
+                    if b > a && b <= text.len() {
+                        let piece = text[a..b].trim()
+                        if piece.len() > 0 { stmts.push(piece.clone()) }
+                    }
+                }
+            }
+            if stmts.len() == 0 {
+                s.out.push_str("ok${US}${US}${US}${US}0${US}0")
+            } else {
+                for idx in 0..stmts.len() {
+                    if idx > 0 {
+                        while s.conn.next()? is .Some(_) {}
+                    }
+                    s.conn.run(stmts[idx], [])?
+                }
+                let rows: Vec<u8> = []
+                let total: u64 = 0
+                while s.conn.next()? is .Some(chunk) {
+                    if total < limit {
+                        push_chunk(mut rows, chunk, limit - total, s.conn.live[0].env)
+                    }
+                    total += chunk.n
+                }
+                s.out.push_str("ok$US")
+                if s.conn.live.len() > 0 {
+                    s.out.push_str(std.text.join(s.conn.live[0].names, FS))
+                    s.out.push_str(US)
+                    for i in 0..s.conn.live[0].types.len() {
+                        if i > 0 { s.out.push_str(FS) }
+                        s.out.push_str(s.conn.live[0].types[i].show())
+                    }
+                } else {
+                    s.out.push_str(US)
+                }
+                s.out.push_str(US)
+                s.out.append_copy(rows)
+                s.out.push_str("${US}${total}${US}${stmts.len()}")
+            }
+        }
+        if run_res is .Err(e) {
+            s.out.clear()
+            s.out.push_str("err${US}${e.kind}${US}${e.msg}")
+        }
+    }
+    s.out.len()
+}
+
+@export("monodons_wasm_result_copy")
+pub fn wasm_result_copy(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Session>(handle, move s) }
+    let n = s.out.len().min_with(out.len())
+    for i in 0..n { out[i] = s.out[i] }
+    n.to_u32()
+}

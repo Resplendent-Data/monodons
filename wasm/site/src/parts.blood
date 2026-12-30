@@ -1,0 +1,278 @@
+/// The parts the site's instruments are built from: a matte body, sunken glass, keys that travel,
+/// slide switches, rows of lamps, and seven-segment digits.
+///
+/// Light comes from straight above everywhere. Each part has a fixed size and paints itself as flat
+/// marks on one node, so nothing here can stretch or drift out of line.
+namespace monodons_site
+
+const GAP: f32 = 8.0
+const KEY_TRAVEL: f32 = 4.0
+const BODY_LIP: f32 = 7.0
+const DIGIT_GAP: f32 = 0.31
+
+// Slots of the materials drawn in `site/ui.wgsl`.
+const M_GLOW: u32 = 1u32
+const M_GLASS: u32 = 2u32
+const M_MATTE: u32 = 3u32
+const M_SHADOW: u32 = 4u32
+
+@derive(Copy, Eq)
+pub enum Tone { Dark, Hot }
+
+fn flat(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius })
+}
+
+fn made_of(mut v: ui.View<Msg>, material: u32, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: ui.Color, amount: f32, edge: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(x, y, w, h), fill, radius, material, border_w: amount, border_color: edge,
+    })
+}
+
+fn shadow(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, alpha: f32) {
+    let g = blur * 3.0
+    made_of(mut v, M_SHADOW, x - g, y - g, w + g * 2.0, h + g * 2.0, radius, rgba(0x000000u32, alpha), blur, rgb(0x000000u32))
+}
+
+/// The body of an instrument, on the box just opened, `w` by `h` with its lower lip.
+pub fn paint_body(mut v: ui.View<Msg>, w: f32, h: f32) {
+    shadow(mut v, 6.0, 26.0, w - 12.0, h - 20.0, 24.0, 30.0, 0.55)
+    shadow(mut v, 2.0, 6.0, w - 4.0, h - 4.0, 24.0, 5.0, 0.6)
+    made_of(mut v, M_MATTE, 0.0, 8.0, w, h - 8.0, 22.0, rgb(0x101011u32), 0.3, rgba(0xFFFFFFu32, 0.004))
+    made_of(mut v, M_MATTE, 0.0, 0.0, w, h - BODY_LIP, 22.0, rgb(0x212123u32), 0.42, rgba(0xFFFFFFu32, 0.055))
+}
+
+/// A glass window sunk into the body, on the box just opened.
+pub fn paint_glass(mut v: ui.View<Msg>, w: f32, h: f32) {
+    made_of(mut v, M_GLASS, 0.0, 0.0, w, h, 12.0, rgb(0x070708u32), 12.0, rgba(0xFFFFFFu32, 0.045))
+}
+
+fn press_spring() -> motion.Token {
+    motion.Token { enter: motion.Spring { duration: 0.09, bounce: 0.0 }, exit: motion.Spring { duration: 0.2, bounce: 0.28 } }
+}
+
+/// A key in its slot. It follows the finger down; `on` keeps it latched low with its lamp lit.
+pub fn hw_key(s: Model, mut v: ui.View<Msg>, key: str, name: str, w: f32, h: f32, size: f32, on: bool, tone: Tone, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let held = s.pressed == id
+    let over = v.hover_within(id)
+    let hot = tone == .Hot
+    let depth: f32 = if held { 1.0 } else if on { 0.7 } else { 0.0 }
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
+        let y = 2.0 + v.spring("down", depth, press_spring()) * KEY_TRAVEL
+        let cap_h = h - 5.0 - KEY_TRAVEL
+        made_of(mut v, M_GLASS, 0.0, 0.0, w, h, 10.0, rgb(0x060607u32), 5.0, rgba(0xFFFFFFu32, 0.03))
+        // The key's side shows below the cap until it is pushed in.
+        flat(mut v, 2.0, y + 6.0, w - 4.0, h - y - 8.0, 8.0, if hot { rgb(0x8A2208u32) } else { rgb(0x161617u32) })
+        let fill = if hot {
+            if over { rgb(0xFF5A30u32) } else { c_hot() }
+        } else if over { rgb(0x3D3D41u32) } else { rgb(0x343437u32) }
+        made_of(mut v, M_MATTE, 2.0, y, w - 4.0, cap_h, 8.0, fill, if hot { 0.22 } else { 0.5 }, rgba(0xFFFFFFu32, if hot { 0.28 } else { 0.10 }))
+        let mid = y + cap_h / 2.0
+        if !hot {
+            let lx = w / 2.0 - 8.0
+            let ly = y + 9.0
+            if on {
+                made_of(mut v, M_GLOW, lx - 9.0, ly - 9.0, 34.0, 21.0, 9.0, rgba(0xF4481Fu32, 0.5), 9.0, c_hot())
+                flat(mut v, lx, ly, 16.0, 3.0, 1.5, rgb(0xFF6A3Du32))
+            } else {
+                flat(mut v, lx, ly, 16.0, 3.0, 1.5, rgb(0x1A1A1Cu32))
+            }
+            mid += 5.0
+        }
+        let ink = if hot { c_hot_ink() } else if on || over { c_ink() } else { c_soft() }
+        v.col("face", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets { left: 0.0, top: mid - line_h(size) / 2.0, right: 0.0, bottom: 0.0, specified: true } }, |mut v| {
+            text_in(mut v, "t", name, w, size, if hot { F_SEMI } else { F_MED }, ink, .Center)
+        })
+    })
+    v.on_click(move msg)
+    // The loud keys do something at once; the others stay down.
+    if !hot { v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "") }
+}
+
+/// A slide switch in somebody's hand. Places are in cells from its left end, so that they do not depend on its size.
+pub struct Slide {
+    /// Which switch, or 0 for none.
+    which: u64 = 0u64
+    at: f32 = 0.0
+    /// Cells a second.
+    speed: f32 = 0.0
+    /// How far into the slider it is held.
+    grip: f32 = 0.5
+    /// When it was taken and last moved, and where it was before.
+    began: u64 = 0u64
+    moved: u64 = 0u64
+    from: u64 = 0u64
+}
+
+/// What a finger does to a switch: where it is, where the slider was drawn then, and the last place there is.
+pub struct Touch {
+    which: u64
+    kind: ui.DragKind
+    x: f32
+    shown: f32
+    now: u64
+    last: u64
+}
+
+/// Moves the slider with the finger, and says which name it stands at. `was` is the one so far.
+pub fn Slide.follow(mut h: Slide, t: Touch, was: u64) -> u64 {
+    let last = t.last.to_f32()
+    if t.kind == .Start {
+        // Held where it was taken; anywhere else the slider comes under the finger.
+        let on_it = t.x >= t.shown && t.x < t.shown + 1.0
+        h = Slide { which: t.which, grip: if on_it { t.x - t.shown } else { 0.5 }, began: if on_it { 0u64 } else { t.now }, moved: t.now, from: was }
+        h.at = clamp_f32(t.x - h.grip, 0.0, last)
+    }
+    if h.which != t.which { return was }
+    if t.kind == .Cancel {
+        let from = h.from
+        h = Slide {}
+        return from
+    }
+    let to = clamp_f32(t.x - h.grip, 0.0, last)
+    let secs = (t.now - min_u64(h.moved, t.now)).to_f64() / 1000000000.0
+    if t.kind == .Move && secs > 0.0 { h.speed = h.speed * 0.4 + ((to - h.at).to_f64() / secs).to_f32() * 0.6 }
+    h.at = to
+    if t.kind == .End {
+        // Let go in full swing it goes on; held still first it does not.
+        let on = if secs > 0.06 { 0.0 } else { h.speed * 0.09 }
+        h = Slide {}
+        return (clamp_f32(to + on, 0.0, last) + 0.5).floor().to_u64()
+    }
+    if t.kind == .Move { h.moved = t.now }
+    // A little past the middle, so that a finger that rests there does not make it flutter.
+    let off = to - was.to_f32()
+    if off > 0.55 || off < -0.55 { (to + 0.5).floor().to_u64() } else { was }
+}
+
+/// Tells the page that a hand is over a slider, or has it.
+pub const MARK_GRAB: u32 = 6u32
+pub const MARK_HOLD: u32 = 7u32
+
+/// A slide switch: names engraved on the body, a ridged slider under them that can be slid, thrown or sent to a name.
+pub fn hw_switch(s: Model, mut v: ui.View<Msg>, which: u64, key: str, names: [str], at: u64, cell: f32, make: fn(u64) -> Msg) {
+    let n = names.len()
+    let w = cell * n.to_f32()
+    let far = cell * (n - 1).to_f32()
+    let held = s.slide.which == which
+    let over = v.hover_within(v.scope_id().child(key))
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 56.0 } }, |mut v| {
+        let now = v.now_ns
+        // In the hand it keeps up with the finger, once it has come to it. Let go, it leaves at the speed it had.
+        let pull = if !held { motion.Spring { duration: 0.26, bounce: 0.18 } } else if now - min_u64(s.slide.began, now) > 120000000u64 { motion.Spring { duration: 0.035, bounce: 0.0 } } else { motion.Spring { duration: 0.12, bounce: 0.0 } }
+        let sprung = v.spring("slide", if held { s.slide.at * cell } else { at.to_f32() * cell }, motion.Token { enter: pull, exit: pull })
+        // The slot ends there, however hard it is thrown.
+        let x = clamp_f32(sprung, -1.0, far + 1.0)
+        let up = v.spring("up", if held { 1.0 } else { 0.0 }, press_spring())
+        made_of(mut v, M_GLASS, 0.0, 28.0, w, 26.0, 8.0, rgb(0x060607u32), 6.0, rgba(0xFFFFFFu32, 0.035))
+        for i in 0..n { flat(mut v, (i.to_f32() + 0.5) * cell - 2.0, 39.0, 4.0, 4.0, 2.0, rgb(0x232325u32)) }
+        shadow(mut v, x + 4.0, 33.0 + up, cell - 8.0, 18.0, 6.0, 4.0 + up * 3.0, 0.7)
+        flat(mut v, x + 3.0, 33.0, cell - 6.0, 19.0, 6.0, rgb(0x19191Bu32))
+        made_of(mut v, M_MATTE, x + 3.0, 31.0, cell - 6.0, 19.0, 6.0, if held { rgb(0x5A5A5Fu32) } else if over { rgb(0x505054u32) } else { rgb(0x47474Bu32) }, 0.5, rgba(0xFFFFFFu32, 0.14))
+        for i in 0..5u64 {
+            let rx = x + cell / 2.0 - 9.0 + i.to_f32() * 4.5
+            flat(mut v, rx - 1.0, 35.0, 1.0, 11.0, 0.5, rgba(0xFFFFFFu32, 0.13))
+            flat(mut v, rx, 35.0, 1.5, 11.0, 0.5, rgb(0x1B1B1Du32))
+        }
+        if held || over { v.surface("hand", if held { MARK_HOLD } else { MARK_GRAB }, .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 }) }
+        v.row("cells", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 56.0 } }, |mut v| {
+            for i in 0..n {
+                v.col("c$i", ui.Box { w: .Fixed { pt: cell }, h: .Fixed { pt: 56.0 } }, |mut v| {
+                    let st = v.style(ui.Style {
+                        color: .Some(if i == at { c_ink() } else { c_muted() }),
+                        hover_color: .Some(c_ink()),
+                        font: ui.Font { size_pt: 14.0, face: F_MED, explicit_face: true, align: .Center, line_height: 21.0 },
+                        text_align: .Some(.Center), inherit_hover: true, skip_text_measure: true,
+                    })
+                    v.text_box("t", names[i], .Fixed { pt: cell }, .Fixed { pt: 21.0 }, st)
+                })
+                // The keyboard's way. A pointer comes by the drag, a click being one that goes nowhere.
+                v.on_click(make(i))
+                v.on_drag(|ev| {
+                    .Some(Msg.Slid(Touch { which, kind: ev.kind, x: i.to_f32() + (ev.x - ev.rect.x) / cell, shown: x / cell, now, last: n - 1 }))
+                })
+                v.describe(if i == at { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+        })
+    })
+}
+
+/// A row of lamps `w` wide, lit from the left up to `part` of its length.
+pub fn lamps(mut v: ui.View<Msg>, key: str, w: f32, h: f32, part: f32, lit: ui.Color, glow: bool) {
+    let pitch: f32 = 8.0
+    let n = ((w + 3.0) / pitch).floor()
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
+        let on = clamp_f32(part, 0.0, 1.0) * n
+        if glow && on > 0.5 {
+            made_of(mut v, M_GLOW, -16.0, -16.0, on * pitch + 29.0, h + 32.0, 16.0, lit.with_alpha(0.16), 16.0, lit)
+        }
+        for i in 0..n.to_u64() {
+            let a = clamp_f32(on - i.to_f32(), 0.0, 1.0)
+            let x = i.to_f32() * pitch
+            if a < 1.0 { flat(mut v, x, 0.0, 5.0, h, 1.5, rgb(0x18181Au32)) }
+            if a > 0.0 { flat(mut v, x, 0.0, 5.0, h, 1.5, lit.with_alpha(a)) }
+        }
+    })
+    v.decorative()
+}
+
+pub fn digits_w(n: u64, h: f32) -> f32 { h * (0.54 + DIGIT_GAP) * n.to_f32() }
+
+/// Which of the segments a to g a digit lights, as bits 0 to 6.
+fn segments(c: u8) -> u8 {
+    match c {
+        '0' => 0x3Fu8, '1' => 0x06u8, '2' => 0x5Bu8, '3' => 0x4Fu8, '4' => 0x66u8,
+        '5' => 0x6Du8, '6' => 0x7Du8, '7' => 0x07u8, '8' => 0x7Fu8, '9' => 0x6Fu8,
+        '-' => 0x40u8, _ => 0u8,
+    }
+}
+
+/// `text` on a seven-segment display of `n` digits, set to the right. Unlit segments stay faintly
+/// visible, as they do on a real one.
+pub fn digits(mut v: ui.View<Msg>, key: str, text: str, n: u64, h: f32, lit: ui.Color) {
+    let t = h * 0.115
+    let w = h * 0.54
+    let step = w + h * DIGIT_GAP
+    let all = digits_w(n, h)
+    v.stack(key, ui.Box { w: .Fixed { pt: all }, h: .Fixed { pt: h } }, |mut v| {
+        let chars: Vec<u8> = []
+        let dots: Vec<bool> = []
+        let b: [u8] = text
+        for i in 0..b.len() {
+            if b[i] == '.' {
+                if dots.len() > 0 { dots[dots.len() - 1] = true }
+            } else {
+                chars.push(b[i])
+                dots.push(false)
+            }
+        }
+        let off = rgb(0x161618u32)
+        for i in 0..n {
+            let x = i.to_f32() * step
+            let k = i + chars.len()
+            let c: u8 = if k >= n { chars[k - n] } else { ' ' }
+            let dot = k >= n && dots[k - n]
+            let bits = segments(c)
+            let half = h / 2.0
+            let side = half - t * 1.5
+            let r = t * 0.42
+            let spots: [(f32, f32, f32, f32); 7] = [
+                (x + t * 0.7, 0.0, w - t * 1.4, t),
+                (x + w - t, t * 0.85, t, side),
+                (x + w - t, half + t * 0.65, t, side),
+                (x + t * 0.7, h - t, w - t * 1.4, t),
+                (x, half + t * 0.65, t, side),
+                (x, t * 0.85, t, side),
+                (x + t * 0.7, half - t / 2.0, w - t * 1.4, t),
+            ]
+            for q in 0..7u64 {
+                let (sx, sy, sw, sh) = spots[q]
+                let is_lit = (bits.to_u64() >> q) & 1u64 == 1u64
+                flat(mut v, sx, sy, sw, sh, r, if is_lit { lit } else { off })
+            }
+            flat(mut v, x + w + h * 0.095, h - t * 1.1, t * 1.1, t * 1.1, t * 0.55, if dot { lit } else { off })
+        }
+    })
+    v.describe_label(text)
+}

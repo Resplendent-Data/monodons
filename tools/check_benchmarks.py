@@ -1,4 +1,5 @@
-"""Check the public synthetic benchmark snapshots against the harness and reference answers."""
+"""Check the public synthetic benchmark snapshots against the harness and reference answers. usage: check_benchmarks.py [folder] [rows ...]
+A billion rows take 8 GB of disk and some minutes to make again."""
 import json
 from pathlib import Path
 import sys
@@ -7,15 +8,19 @@ import tempfile
 import benchmark
 
 
-def check(folder):
+SIZES = (10_000_000, 100_000_000, 1_000_000_000)
+
+
+def check(folder, sizes):
     script = benchmark.digest(Path(benchmark.__file__))
     libraries = set()
-    for size in (10000, 10000000, 100000000):
+    for size in sizes:
         data = json.loads((folder / f"{size}.json").read_bytes())
         if data["script_sha256"] != script or data["sql"] != benchmark.SQL:
             raise ValueError("Harness or queries changed")
         if (data["rows"], data["runs"], data["threads"], data["sql_memory_limit"],
-                data["polars_memory_limit"]) != (size, 6, 2, "512MB", None):
+                data["process_cap_gb"], data["deadline_seconds"]) != (
+                size, 8, 2, "512MB", benchmark.CAP_GB, benchmark.DEADLINE):
             raise ValueError("Unexpected benchmark configuration")
         libraries.add(data["library_sha256"])
         with tempfile.TemporaryDirectory() as d:
@@ -27,8 +32,8 @@ def check(folder):
         bad = 0
         for n in range(data["runs"]):
             for k, case in enumerate(benchmark.SQL):
-                for slot in range(3):
-                    engine = benchmark.ENGINES[(n + k + slot) % 3]
+                for slot in range(len(benchmark.ENGINES)):
+                    engine = benchmark.ENGINES[(n + k + slot) % len(benchmark.ENGINES)]
                     trial = next(trials, None)
                     if not trial or (trial["case"], trial["engine"], trial["run"], trial["position"]) != (
                             case, engine, n + 1, slot + 1):
@@ -49,4 +54,4 @@ def check(folder):
 
 
 if __name__ == "__main__":
-    check(Path(sys.argv[1] if len(sys.argv) > 1 else "site"))
+    check(Path(sys.argv[1] if len(sys.argv) > 1 else "site"), [int(n) for n in sys.argv[2:]] or SIZES)

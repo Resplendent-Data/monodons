@@ -1,0 +1,156 @@
+/// The SQL instrument: an editor and its result, both behind glass, run by `monodons.wasm`.
+namespace monodons_site
+
+/// The page puts its own text box in this slot, so that typing, selecting and undo are native.
+pub const PORTAL_SQL_EDITOR: u32 = 2u32
+
+const PANE_H: f32 = 324.0
+
+fn is_number(ty: str) -> bool {
+    ty.contains("INT") || ty.starts_with("DECIMAL") || ty == "DOUBLE" || ty == "FLOAT"
+}
+
+pub fn draw_playground(s: Model, mut v: ui.View<Msg>, w: f32) {
+    let compact = w < 640.0
+    let split = w >= 900.0
+    let pad: f32 = if compact { 14.0 } else { 24.0 }
+    let iw = w - pad * 2.0
+    let edit_h: f32 = if split { PANE_H } else { 214.0 }
+    let panes_h = if split { PANE_H } else { edit_h + 16.0 + PANE_H }
+    let deck_h: f32 = if split { 60.0 } else if compact { 52.0 * 2.0 + GAP + 20.0 + 60.0 } else { 60.0 + 20.0 + 60.0 }
+    let h = pad + panes_h + 22.0 + deck_h + pad + BODY_LIP
+
+    v.stack("play", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
+        paint_body(mut v, w, h)
+        v.col("in", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 22.0, pad: ui.Insets.all(pad) }, |mut v| {
+            if split {
+                let ew = ((iw - 16.0) * 0.5).floor()
+                v.row("panes", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 16.0 }, |mut v| {
+                    draw_editor(mut v, ew, edit_h)
+                    draw_result(s, mut v, iw - 16.0 - ew, PANE_H)
+                })
+            } else {
+                v.col("panes", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 16.0 }, |mut v| {
+                    draw_editor(mut v, iw, edit_h)
+                    draw_result(s, mut v, iw, PANE_H)
+                })
+            }
+            let busy = s.sql_res.running
+            if split {
+                let run: f32 = 148.0
+                v.row("deck", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 24.0 }, |mut v| {
+                    draw_example_keys(s, mut v, iw - run - 24.0, 60.0, 6u64)
+                    hw_key(s, mut v, "run", "RUN", run, 60.0, 22.0, busy, .Hot, Msg.RunSql)
+                })
+            } else {
+                v.col("deck", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 20.0 }, |mut v| {
+                    draw_example_keys(s, mut v, iw, if compact { 52.0 } else { 60.0 }, if compact { 3u64 } else { 6u64 })
+                    hw_key(s, mut v, "run", "RUN", iw, 60.0, 22.0, busy, .Hot, Msg.RunSql)
+                })
+            }
+        })
+    })
+}
+
+fn draw_example_keys(s: Model, mut v: ui.View<Msg>, w: f32, h: f32, in_row: u64) {
+    let presets = sql_presets()
+    let kw = (w - GAP * (in_row - 1).to_f32()) / in_row.to_f32()
+    v.col("examples", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: GAP }, |mut v| {
+        for r in 0..6u64 / in_row {
+            v.row("r$r", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: GAP }, |mut v| {
+                for c in 0..in_row {
+                    let i = r * in_row + c
+                    if i < presets.len() {
+                        hw_key(s, mut v, "p$i", presets[i].label, kw, h, 15.0, s.preset_idx == i, .Dark, Msg.PickPreset(i))
+                    } else {
+                        hw_key(s, mut v, "p$i", "Open file", kw, h, 15.0, s.preset_idx == i, .Dark, Msg.PickLocalFile)
+                    }
+                }
+            })
+        }
+    })
+}
+
+fn draw_editor(mut v: ui.View<Msg>, w: f32, h: f32) {
+    v.stack("editor", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
+        paint_glass(mut v, w, h)
+        v.surface("sql", PORTAL_SQL_EDITOR, .Fixed { pt: w }, .Fixed { pt: h })
+    })
+}
+
+fn draw_result(s: Model, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let res = s.sql_res
+    let st = v.style(ui.Style { radius: 12.0, clip_children: true })
+    let iw = w - 40.0
+    v.stack("result", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }, |mut v| {
+        paint_glass(mut v, w, h)
+        v.col("in", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(20.0), gap: 16.0 }, |mut v| {
+            v.row("top", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: 22.0 }, justify: .SpaceBetween, align: .Center }, |mut v| {
+                v.row("time", ui.Box { w: .Hug, h: .Hug, align: .Center }, |mut v| {
+                    digits(mut v, "ms", if res.has_result { fmt_fixed(res.elapsed_ms, 2) } else { "" }, 6u64, 22.0, if res.is_error { c_err() } else { c_hot() })
+                    label(mut v, "u", "ms", 14.0, F_REG, c_muted())
+                })
+                let shown = min_u64(res.rows.len(), 8u64)
+                let note = if !s.engine_ready { "Loading Monodons" }
+                    else if res.is_error { "${res.error_kind} error" }
+                    else if !res.has_result { "" }
+                    else if res.total_rows == 1 { "1 row" }
+                    else if res.total_rows > shown { "First ${shown} of ${res.total_rows} rows" }
+                    else { "${res.total_rows} rows" }
+                label(mut v, "n", note, 14.0, F_REG, if res.is_error { c_err() } else { c_muted() })
+            })
+            if res.is_error {
+                v.col("err", ui.Box { w: .Fixed { pt: iw }, h: .Hug }, |mut v| {
+                    let lines = res.error_msg.split("\n")
+                    for i in 0..min_u64(lines.len(), 8u64) {
+                        // The line with the caret must stay in step with the one above it.
+                        if text_w(lines[i], 13.0, F_MONO) <= iw || lines[i].starts_with("LINE") || lines[i].starts_with(" ") {
+                            label(mut v, "l$i", lines[i], 13.0, F_MONO, c_err())
+                        } else {
+                            para(mut v, "l$i", lines[i], iw, 13.0, F_MONO, c_err(), 20.0)
+                        }
+                    }
+                })
+            } else if res.has_result && res.cols.len() > 0 {
+                draw_table(res, mut v, iw)
+            }
+        })
+    })
+}
+
+fn draw_table(res: SqlResult, mut v: ui.View<Msg>, w: f32) {
+    let shown = min_u64(res.rows.len(), 8u64)
+    let widths: Vec<f32> = []
+    let sum: f32 = 0.0
+    let fit: u64 = 0
+    for c in 0..res.cols.len() {
+        let cw = text_w(res.cols[c], 13.0, F_MED)
+        for r in 0..shown {
+            if c < res.rows[r].len() { cw = max_f32(cw, text_w(res.rows[r][c], 13.0, F_MONO)) }
+        }
+        cw = min_f32(cw.ceil() + 1.0, 260.0)
+        if sum + cw > w && fit > 0 { break }
+        sum += cw
+        widths.push(cw)
+        fit += 1
+    }
+    // Spread the columns over the glass, but never further apart than the eye can follow.
+    let gap: f32 = if fit > 1 { clamp_f32((w - sum) / (fit - 1).to_f32(), 12.0, 132.0) } else { 0.0 }
+    v.col("table", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 7.0 }, |mut v| {
+        v.row("head", ui.Box { w: .Hug, h: .Hug, gap }, |mut v| {
+            for c in 0..fit {
+                let right = c < res.types.len() && is_number(res.types[c])
+                text_in(mut v, "h$c", res.cols[c], widths[c], 13.0, F_MED, c_muted(), if right { .Right } else { .Left })
+            }
+        })
+        for r in 0..shown {
+            v.row("r$r", ui.Box { w: .Hug, h: .Hug, gap }, |mut v| {
+                for c in 0..fit {
+                    let right = c < res.types.len() && is_number(res.types[c])
+                    let cell = if c < res.rows[r].len() { res.rows[r][c].clone() } else { "" }
+                    text_in(mut v, "d$c", cell, widths[c], 13.0, F_MONO, if cell == "NULL" { c_muted() } else { c_ink() }, if right { .Right } else { .Left })
+                }
+            })
+        }
+    })
+}
