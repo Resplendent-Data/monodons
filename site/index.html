@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <meta name="description" content="Monodons is an analytical SQL engine that runs inside your program. Query Parquet and Arrow from Python or Blood, and compare its speed and memory with DuckDB and Polars.">
   <title>Monodons · Analytical SQL inside your program</title>
   <link rel="canonical" href="https://monodons.com/">
@@ -23,6 +24,8 @@
     <symbol id="mark" viewBox="0 0 64 64"><path fill-rule="evenodd" d="M11.4 32.6C15 38 20.6 38.4 25 34.4C29.6 30.2 32.6 26.6 38.4 26.6C44.4 26.6 48.4 31 48.4 37C48.4 49.6 38.6 59 26 59C14.4 59 7 49.4 6.4 34.4C2.8 32.5 .6 28.5 .6 22C4.4 22.4 7 24 8.6 27C10.2 23.8 13.2 22 18 21.6C18 27.6 15.2 31 11.4 32.6ZM38.6 35a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8"/><path class="tusk" d="M63.4 .6 43.2 25.2Q46.6 27 48.6 30.2Z"/></symbol>
     <symbol id="magnifier" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
     <symbol id="rows" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+    <symbol id="clip" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="1.5"/><path d="M5 15H4a1.5 1.5 0 0 1-1.5-1.5v-9A1.5 1.5 0 0 1 4 3h9a1.5 1.5 0 0 1 1.5 1.5V5"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="M4.5 12.5 9.5 17.5 19.5 6.5"/></symbol>
   </svg>
   <header>
     <button id="menu" type="button" aria-label="Navigation" aria-expanded="false" aria-controls="contents" hidden><svg class="icon"><use href="#rows"/></svg></button>
@@ -48,12 +51,13 @@
         <div class="snippet setup">
           <div class="toolbar">
             <fieldset>
-              <legend class="sr-only">For coding agents</legend>
+              <legend class="sr-only">Get started</legend>
               <label><input type="radio" name="setup" value="prompt" checked>Ask your agent</label>
-              <label><input type="radio" name="setup" value="skill">Install the skill</label>
+              <label><input type="radio" name="setup" value="skill">Skill</label>
+              <label><input type="radio" name="setup" value="uv">uv</label>
             </fieldset>
           </div>
-          <pre><code><span class="prompt-only">Set up Monodons from https://github.com/Resplendent-Data/monodons and read its skill.</span><span class="skill-only">npx skills add Resplendent-Data/monodons</span></code></pre>
+          <pre><code><span class="prompt-only">Set up Monodons from <span class="url">https://github.com/Resplendent-Data/monodons</span> and read its skill.</span><span class="skill-only">npx skills add Resplendent-Data/monodons</span><span class="uv-only">uv add monodons</span></code></pre>
         </div>
         <div class="snippet glance">
           <div class="toolbar">
@@ -66,15 +70,15 @@
           <pre><code><span class="python-only"><span class="kw">import</span> monodons
 
 <span class="kw">with</span> monodons.connect() <span class="kw">as</span> db:
-    rows = db.execute("""
-        SELECT shop, sum(amount)
-        FROM read_parquet(?)
-        GROUP BY shop ORDER BY shop
-    """, ["sales.parquet"]).fetchall()</span><span class="blood-only"><span class="kw">let</span> db = monodons.Conn.start("", settings)?
-db.run("SELECT count(*) FROM 'sales.parquet'", [])?
+    rows = db.execute(<span class="str">"""</span>
+        <span class="sql">SELECT</span> shop, sum(amount)
+        <span class="sql">FROM</span> read_parquet(?)
+        <span class="sql">GROUP BY</span> shop <span class="sql">ORDER BY</span> shop
+    <span class="str">"""</span>, [<span class="str">"sales.parquet"</span>]).fetchall()</span><span class="blood-only"><span class="kw">let</span> db = monodons.Conn.start(<span class="str">""</span>, settings)?
+db.run(<span class="str">"</span><span class="sql">SELECT</span> count(*) <span class="sql">FROM</span> 'sales.parquet'<span class="str">"</span>, [])?
 <span class="kw">while</span> db.next()? <span class="kw">is</span> .Some(batch) {
     <span class="kw">let</span> col = batch.cols[0]
-    std.sys.Stdio.write_out("${col.i[col.at(0)]}\n")?
+    std.sys.Stdio.write_out(<span class="str">"${col.i[col.at(0)]}\n"</span>)?
 }
 db.close()?</span></code></pre>
           <div class="output"><a href="#query">Sample file</a> <code class="python-only">[('Bay', 60), ('Pier', 40)]</code><code class="blood-only">3</code></div>
@@ -139,10 +143,10 @@ db.close()?</span></code></pre>
                 <label><input type="radio" name="target" value="blood">Native Blood</label>
               </fieldset>
             </div>
-            <pre><code><span class="python-only">python3 -m venv .venv
-.venv/bin/python -m pip install monodons
-.venv/bin/python -c \
-  "import monodons; print(monodons.__version__)"</span><span class="blood-only">git clone https://github.com/Resplendent-Data/monodons
+            <pre><code><span class="python-only">uv init --bare
+uv add monodons
+uv run python -c \
+  <span class="str">"import monodons; print(monodons.__version__)"</span></span><span class="blood-only">git clone https://github.com/Resplendent-Data/monodons
 cd monodons
 curl -fsSL https://blood-lang.org/install.sh |
   sh -s -- --version 0.0.26
@@ -158,7 +162,7 @@ blood build monodons_demo.main -o build/demo
       <section id="query">
         <div class="text">
           <h2>First query</h2>
-          <p>Compute revenue per shop from three orders. Run it with <code>.venv/bin/python</code>.</p>
+          <p>Compute revenue per shop from three orders. Run it with <code>uv run python</code>.</p>
           <p>The Arrow version registers a table that is already in memory. The Parquet version writes the same rows to a temporary file and binds its path to <code>read_parquet(?)</code>.</p>
         </div>
         <div class="side">
@@ -176,17 +180,17 @@ blood build monodons_demo.main -o build/demo
 <span class="kw">from</span> tempfile <span class="kw">import</span> TemporaryDirectory
 </span>
 sales = pa.table({
-    "shop": ["Bay", "Pier", "Bay"],
-    "amount": [25, 40, 35],
+    <span class="str">"shop"</span>: [<span class="str">"Bay"</span>, <span class="str">"Pier"</span>, <span class="str">"Bay"</span>],
+    <span class="str">"amount"</span>: [25, 40, 35],
 })
 <span class="kw">with</span> <span class="parquet-only">TemporaryDirectory() <span class="kw">as</span> tmp, </span>monodons.connect() <span class="kw">as</span> db:
-    <span class="arrow-only">db.register("sales", sales)</span><span class="parquet-only">path = tmp + "/sales.parquet"
+    <span class="arrow-only">db.register(<span class="str">"sales"</span>, sales)</span><span class="parquet-only">path = tmp + <span class="str">"/sales.parquet"</span>
     pq.write_table(sales, path)</span>
-    print(db.execute("""
-        SELECT shop, sum(amount) AS revenue
-        FROM <span class="arrow-only">sales</span><span class="parquet-only">read_parquet(?)</span>
-        GROUP BY shop ORDER BY shop
-    """<span class="parquet-only">, [path]</span>).fetchall())</code></pre>
+    print(db.execute(<span class="str">"""</span>
+        <span class="sql">SELECT</span> shop, sum(amount) <span class="sql">AS</span> revenue
+        <span class="sql">FROM</span> <span class="arrow-only">sales</span><span class="parquet-only">read_parquet(?)</span>
+        <span class="sql">GROUP BY</span> shop <span class="sql">ORDER BY</span> shop
+    <span class="str">"""</span><span class="parquet-only">, [path]</span>).fetchall())</code></pre>
             <div class="output"><span>Prints</span> <code>[('Bay', 60), ('Pier', 40)]</code></div>
           </div>
         </div>
@@ -214,10 +218,10 @@ sales = pa.table({
             <pre><code><span class="kw">import</span> monodons
 
 <span class="kw">with</span> monodons.connect() <span class="kw">as</span> db:
-    result = db.execute("""
-        SELECT i FROM range(5) t(i)
-        WHERE i &gt; ? ORDER BY i
-    """, [1])
+    result = db.execute(<span class="str">"""</span>
+        <span class="sql">SELECT</span> i <span class="sql">FROM</span> range(5) t(i)
+        <span class="sql">WHERE</span> i &gt; ? <span class="sql">ORDER BY</span> i
+    <span class="str">"""</span>, [1])
     print(result.fetchmany(2))  <span class="comment"># [(2,), (3,)]</span>
     print(result.fetchall())    <span class="comment"># [(4,)]</span></code></pre>
           </div>
@@ -236,11 +240,11 @@ sales = pa.table({
         </ol>
         <div class="snippet wide">
           <div class="toolbar"><span>Blood, reading a BIGINT column</span></div>
-          <pre><code>db.run("SELECT i::BIGINT FROM range(?) t(i) ORDER BY i", [("1", monodons.e_int(n))])?
+          <pre><code>db.run(<span class="str">"</span><span class="sql">SELECT</span> i::BIGINT <span class="sql">FROM</span> range(?) t(i) <span class="sql">ORDER BY</span> i<span class="str">"</span>, [(<span class="str">"1"</span>, monodons.e_int(n))])?
 <span class="kw">while</span> db.next()? <span class="kw">is</span> .Some(batch) {
     <span class="kw">let</span> col = batch.cols[0]
     <span class="kw">for</span> row <span class="kw">in</span> 0..batch.n {
-        <span class="kw">if</span> col.is_ok(row) { std.sys.Stdio.write_out("${col.i[col.at(row)]}\n")? }
+        <span class="kw">if</span> col.is_ok(row) { std.sys.Stdio.write_out(<span class="str">"${col.i[col.at(row)]}\n"</span>)? }
     }
 }</code></pre>
         </div>
@@ -257,9 +261,9 @@ sales = pa.table({
             <div class="toolbar"><span>Python</span></div>
             <pre><code><span class="kw">import</span> monodons
 
-config = {"threads": "2", "memory_limit": "512MB"}
+config = {<span class="str">"threads"</span>: <span class="str">"2"</span>, <span class="str">"memory_limit"</span>: <span class="str">"512MB"</span>}
 <span class="kw">with</span> monodons.connect(config=config) <span class="kw">as</span> db:
-    count = db.execute("SELECT count(*) FROM range(1000)")
+    count = db.execute(<span class="str">"</span><span class="sql">SELECT</span> count(*) <span class="sql">FROM</span> range(1000)<span class="str">"</span>)
     print(count.fetchone())  <span class="comment"># (1000,)</span></code></pre>
           </div>
         </div>
@@ -329,7 +333,7 @@ config = {"threads": "2", "memory_limit": "512MB"}
         <div class="side">
           <div class="snippet">
             <div class="toolbar"><span>Shell</span></div>
-            <pre><code>.venv/bin/python -m pip install \
+            <pre><code>uv pip install \
   duckdb==2.0.1 polars==2.2.0 pyarrow==27.0.0
 for n in 10000 250000 1000000; do
   .venv/bin/python tools/benchmark.py \
@@ -341,7 +345,8 @@ done</code></pre>
       </div>
     </div>
   </main>
-  <footer><span>Monodons 0.3.1, Apache 2.0</span><a href="https://github.com/Resplendent-Data/monodons">GitHub</a><a href="https://github.com/Resplendent-Data/monodons/security/advisories/new">Report a vulnerability</a><a href="#top">Back to top</a></footer>
+  <footer><span>Monodons 0.3.1, Apache 2.0</span><a href="https://pypi.org/project/monodons/">PyPI</a><a href="https://github.com/Resplendent-Data/monodons">GitHub</a><a href="llms.txt">llms.txt</a><a href="https://github.com/Resplendent-Data/monodons/security/advisories/new">Report a vulnerability</a><a href="#top">Back to top</a></footer>
+  <span id="copy-status" class="sr-only" role="status"></span>
   <dialog aria-label="Search documentation">
     <form method="dialog">
       <svg class="icon"><use href="#magnifier"/></svg>

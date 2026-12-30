@@ -10,23 +10,56 @@ const measures = {
 const reports = new Map();
 
 const theme = $("#theme");
-function setTheme(dark) {
+const schemeMeta = $('meta[name="color-scheme"]');
+const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+function readTheme() {
+  try { return localStorage.getItem("monodons-theme"); } catch { return null; }
+}
+function setTheme(dark, stored) {
   document.documentElement.dataset.theme = dark ? "dark" : "light";
+  if (schemeMeta) schemeMeta.content = stored || "light dark";
   theme.setAttribute("aria-pressed", String(dark));
 }
 theme.hidden = false;
-let wanted;
-try { wanted = localStorage.getItem("monodons-theme"); } catch { /* Storage is optional. */ }
-setTheme(wanted ? wanted === "dark" : matchMedia("(prefers-color-scheme: dark)").matches);
+const initial = readTheme();
+setTheme(initial ? initial === "dark" : darkQuery.matches, initial);
 theme.addEventListener("click", () => {
-  setTheme(theme.getAttribute("aria-pressed") !== "true");
-  try { localStorage.setItem("monodons-theme", document.documentElement.dataset.theme); } catch {}
+  const nextDark = theme.getAttribute("aria-pressed") !== "true";
+  const next = nextDark ? "dark" : "light";
+  const matchesSystem = nextDark === darkQuery.matches;
+  try {
+    if (matchesSystem) localStorage.removeItem("monodons-theme");
+    else localStorage.setItem("monodons-theme", next);
+  } catch {}
+  setTheme(nextDark, matchesSystem ? null : next);
 });
+darkQuery.addEventListener("change", () => {
+  const stored = readTheme();
+  if (!stored) setTheme(darkQuery.matches, null);
+});
+window.addEventListener("storage", event => {
+  if (event.key !== "monodons-theme") return;
+  const stored = event.newValue;
+  setTheme(stored ? stored === "dark" : darkQuery.matches, stored);
+});
+
+const copyStatus = $("#copy-status");
+let lastCopyAnnouncement = "";
+function makeIcon(href, cls) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", `icon ${cls}`);
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", href);
+  svg.append(use);
+  return svg;
+}
 
 for (const snippet of document.querySelectorAll(".snippet")) {
   const button = add(snippet.querySelector(".toolbar"), "button", undefined, "copy");
   button.type = "button";
-  button.textContent = "Copy";
+  button.append(makeIcon("#clip", "clip-icon"), makeIcon("#check", "check-icon"));
+  const label = add(button, "span", "Copy");
   let reset;
   button.addEventListener("click", async () => {
     const code = snippet.querySelector("pre code");
@@ -41,12 +74,20 @@ for (const snippet of document.querySelectorAll(".snippet")) {
       copied = document.execCommand?.("copy");
       if (copied) selection.removeAllRanges();
     }
+    const text = copied ? "Copied" : "Selected";
     button.classList.add("done");
-    button.textContent = copied ? "Copied" : "Selected";
+    label.textContent = text;
+    if (copyStatus) {
+      let msg = text;
+      if (msg === lastCopyAnnouncement) msg += "\u00A0";
+      lastCopyAnnouncement = msg;
+      copyStatus.textContent = msg;
+    }
     clearTimeout(reset);
     reset = setTimeout(() => {
       button.classList.remove("done");
-      button.textContent = "Copy";
+      label.textContent = "Copy";
+      if (copyStatus) copyStatus.textContent = "";
     }, 1800);
   });
 }
@@ -186,7 +227,9 @@ function render(report, key) {
       add(row, "span", s.title);
       const bar = add(row, "div", undefined, "bar");
       if (s.value !== null) add(bar, "i").style.width = `${max ? 100 * s.value / max : 0}%`;
-      add(row, "b", s.value === null ? "Failed" : format(s.value));
+      const val = add(row, "span", undefined, "val");
+      add(val, "b", s.value === null ? "Failed" : format(s.value));
+      if (s.value !== null) add(val, "span", unit, "unit");
     }
     const more = add(panel, "div", undefined, "trials");
     add(more, "pre", sql.replace("FROM sales", "FROM read_parquet('sales.parquet')")
