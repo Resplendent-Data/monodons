@@ -1,11 +1,13 @@
 namespace monodons
 
 // When one input of a join turns out small, its keys go down to the scans that feed the other inputs, so those read
-// only what can match.
+// only what can match. What its largest and smallest values say of a condition like `a.x >= b.y` goes down whatever its size.
 
 /// How many key values are worth passing along to any scan. A large one is worth more of them.
 const KEYS: u64 = 4096
 const MOST_KEYS: u64 = 1048576
+/// What share of an input the ends of another may keep at most to be worth asking each of its rows for.
+const ENDS_KEEP: f64 = 0.9
 
 /// What a condition is `among` where it holds, so that conditions go down the way keys do.
 fn just_true() -> Col {
@@ -197,6 +199,114 @@ fn Run.pass_keys(r: Run, mut p: Plan, j: u64, t: Table, done: Vec<bool>, streame
     }
 }
 
+fn plain_range(x: Col) -> (Col, Col) { if x.konst || x.dict || x.apart() { col_range(x.clone().flat()) } else { col_range(x) } }
+fn has_some(x: Col) -> bool {
+    for i in 0..x.n { if x.is_ok(i) { return true } }
+    false
+}
+/// The greatest value of `e` over the first `n` chunks of a table, or the least: a null when there is none, and nothing when that is not known.
+fn farthest(t: Table, n: u64, e: Expr, most: bool, env: Env) -> Option<Col> needs { Store } fails { Err } {
+    let ends = Col.new(e.ty)
+    for k in 0..n {
+        let c = t.chunks[k]
+        if c.n == 0 { continue }
+        let .Ok(v) = (try eval(e, c, env)) else { return .None }
+        let (lo, hi) = plain_range(v.col(c))
+        if lo.n == 0 {
+            // It has nulls only, or a NaN.
+            if has_some(v.col(c)) { return .None }
+        } else if most { ends.push_from(hi, 0) } else { ends.push_from(lo, 0) }
+    }
+    if ends.n == 0 {
+        ends.push_null()
+        return .Some(ends)
+    }
+    let (lo, hi) = col_range(ends)
+    if lo.n == 0 { .None } else if most { .Some(hi) } else { .Some(lo) }
+}
+/// Whether `<` puts values of a type in the order that `col_range` finds the ends of.
+fn has_ends(t: Type) -> bool {
+    !t.picky() && match t.k { .Int | .Huge | .UHuge | .Dec | .Float | .Str | .Date | .Time | .Ts | .TsTz | .TimeNs | .TsNs | .TzNs => true, _ => false }
+}
+/// Takes rows away from `p`, whose slots start at `to`, that cannot meet the condition `e` when the slots at `at..at + w` are the rows of `t`: of
+/// `a.x >= b.y` with all of `a` at hand `y <= max(x)` is left. With `gaps` the rows of `t` may come as nulls as well. Says whether any went.
+fn Run.within_ends(r: Run, mut p: Plan, to: u64, t: Table, at: u64, w: u64, gaps: bool, e: Expr) -> bool needs { Store } fails { Err } {
+    if e.k != .Func { return false }
+    let all: Vec<(str, Expr, Expr)> = []
+    match e.name {
+        "<" | "<=" | ">" | ">=" => all.push((e.name.clone(), e.kids[0].clone(), e.kids[1].clone())),
+        "between" => {
+            all.push((">=", e.kids[0].clone(), e.kids[1].clone()))
+            all.push(("<=", e.kids[0].clone(), e.kids[2].clone()))
+        }
+        _ => {}
+    }
+    let some = false
+    for (op, a, b) in all {
+        if !a.ty.same(b.ty) || !has_ends(a.ty) || !quiet(a) || !quiet(b) || !sure(a) || !sure(b) { continue }
+        let left = only_of(a, to, to + p.width())
+        let (own, far) = if left { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+        let how = if left { op.clone() } else { mirrored(op).clone() }
+        // What a join leaves null stays null in a column itself only.
+        if !only_of(far, at, at + w) || !only_of(own, to, to + p.width()) || gaps && far.k != .Ref { continue }
+        own = moved_down(own, to)
+        far = moved_down(far, at)
+        let most = how == "<" || how == "<="
+        // More rows only move an end outwards. So where that of the first ones leaves out too little, nobody has to look at the others.
+        let some_are = t.chunks.len().min_with(1)
+        let .Some(near) = farthest(t, some_are, far, most, r.g.env)? else { continue }
+        let .Some(q) = r.leaves_out(p, typed(e_2(how, own.clone(), e_const(move near)), t_bool())) else { continue }
+        if t.chunks.len() > some_are {
+            let .Some(end) = farthest(t, t.chunks.len(), far, most, r.g.env)? else { continue }
+            let .Some(x) = r.leaves_out(p, typed(e_2(how, move own, e_const(move end)), t_bool())) else { continue }
+            q = x.clone()
+        }
+        p = q.clone()
+        some = true
+    }
+    some
+}
+/// What `pass_keys` does for keys, for conditions that compare input `j` with one not read yet. It matters most where keys leave much to look at,
+/// as the nulls do that match each other in IS NOT DISTINCT FROM: the join would try every pair of them. Says whether anything was passed.
+fn Run.pass_ends(r: Run, mut p: Plan, j: u64, t: Table, done: Vec<bool>, streamed: bool) -> bool needs { Store } fails { Err } {
+    let at = if j == 0 { p.id } else { p.steps[j - 1].at }
+    let w = p.kids[j].width()
+    let gaps = j > 0 && !must_match(p.steps[j - 1])
+    // The inputs that lose rows, and by which conditions.
+    let found: Vec<(u64, Expr)> = []
+    // Those whose rows are of no use without a joined row.
+    let open: Vec<u64> = []
+    if !streamed { open.push(0) }
+    for i in 0..p.steps.len() { if !done[i] && p.steps[i].jk == .Inner && must_match(p.steps[i]) { open.push(i + 1) } }
+    if j == 0 || (p.steps[j - 1].jk == .Inner || p.steps[j - 1].jk == .Left) && !p.steps[j - 1].mark && !p.steps[j - 1].single {
+        for e in p.exprs { for o in open { if o != j { found.push((o, e.clone())) } } }
+    }
+    for i in 0..p.steps.len() {
+        let s = p.steps[i]
+        if i + 1 == j {
+            if must_match(s) { for e in s.cond { for o in open { if o < j { found.push((o, e.clone())) } } } }
+        } else if !done[i] && !s.mark && !s.single && !s.null_aware {
+            // A stored row that no other can find.
+            for e in s.cond { found.push((i + 1, e.clone())) }
+        }
+    }
+    let some = false
+    for (o, e) in move found {
+        let to = if o == 0 { p.id } else { p.steps[o - 1].at }
+        let q = std.mem.replace(mut p.kids[o], Plan { k: .Single })
+        let hit = r.within_ends(mut q, to, t, at, w, gaps, e)?
+        p.kids[o] = move q
+        if hit { some = true }
+    }
+    some
+}
+/// The plan without the rows for which `e` does not hold, if that makes it smaller by much.
+fn Run.leaves_out(r: Run, p: Plan, e: Expr) -> Option<Plan> {
+    let q = p.clone()
+    keep_keys(mut q, e, just_true())
+    if est(r.g, q) <= est(r.g, p) * ENDS_KEEP { .Some(q) } else { .None }
+}
+
 /// Input `j + 1` of a star was the last to be read of those that give the parts of a key `coalesce(a, b)`: what is looked up by
 /// that is among the values of one of them.
 fn Run.pass_either(r: Run, mut p: Plan, j: u64, builds: Vec<Table>, done: Vec<bool>) needs { Store, std.tasks.Tasks } fails { Err } {
@@ -280,6 +390,7 @@ fn Run.star_inputs(mut r: Run, mut p: Plan, ends: bool) -> (Vec<Pipe>, Vec<Table
             r.pass_keys(mut p, i + 1, t, done, false)?
             passed = true
         }
+        if r.pass_ends(mut p, i + 1, t, done, false)? { passed = true }
         builds[i] = r.pack_input(p, i, move t, lean)?
         if move lean is .Some(x) { outs[i] = .Some(x.out) }
     }
@@ -314,6 +425,7 @@ fn Run.star_inputs(mut r: Run, mut p: Plan, ends: bool) -> (Vec<Pipe>, Vec<Table
             if all && t.n == 0 && !p.steps.any({ s => s.null_aware }) { return ([], [], [], []) }
             if all && t.n > 0 {
                 r.pass_keys(mut p, 0, t, done, true)?
+                let _ = r.pass_ends(mut p, 0, t, done, true)?
                 passed = true
             }
             let m = slices(t)
@@ -340,6 +452,8 @@ fn Run.star_inputs(mut r: Run, mut p: Plan, ends: bool) -> (Vec<Pipe>, Vec<Table
         done[i] = true
         passed = t.n <= MOST_KEYS
         if passed { r.pass_keys(mut p, i + 1, t, done, true)? }
+        // A large stream that nobody has looked at yet can still leave rows out.
+        if r.pass_ends(mut p, i + 1, t, done, ps is .Some(_))? { passed = true }
         builds[i] = r.pack_input(p, i, move t, lean)?
         if move lean is .Some(x) { outs[i] = .Some(x.out) }
         r.pass_either(mut p, i, builds, done)?

@@ -541,6 +541,13 @@ fn told_often(c: Col, sel: [u32]) -> bool {
     for i in sel { if i != SKIP { n += (off[i.to_u64() + 1] - off[i.to_u64()]).to_u64() } }
     n >= c.b.len() * 2
 }
+/// Bytes per row that gathering `sel` (`found` of `n` rows non-null) from `c` will take.
+/// Constants and dictionary-coded texts do not grow with `n` beyond their codes, so splitting a frame for them only copies their text again.
+fn col_wide(c: Col, sel: [u32], found: u64, n: u64) -> u64 {
+    if c.n == 0 || c.konst || (c.n == 1 && found == n) { return 0 }
+    if (c.dict && c.off.len() > 0 && (c.off.len() - 1) * 2 <= n + 64) || told_often(c, sel) { return 5 }
+    c.bytes() / c.n * found / n
+}
 fn matched(sel: [u32]) -> u64 {
     let n: u64 = 0
     for i in sel { n += if i != SKIP { 1 } else { 0 } }
@@ -566,16 +573,20 @@ const RUN: u64 = 64
 /// is in pieces, which nobody but a join can read.
 fn take_run(c: Col, sel: Vec<u32>) -> Col {
     let n = sel.len()
-    if n < RUN || c.konst { return c.take(sel) }
-    if sel[0] == sel[n - 1] && sel[0] == sel[n / 2] {
-        let other: u32 = 0
-        for x in sel { other = other | (x ^ sel[0]) }
-        if other == 0 {
-            return c.take([sel[0]]).repeated(n)
+    if n == 0 || c.konst { return c.take(sel) }
+    if c.n == 1 { return c.take([0]).repeated(n) }
+    if n >= RUN {
+        if sel[0] == sel[n - 1] && sel[0] == sel[n / 2] {
+            let other: u32 = 0
+            for x in sel { other = other | (x ^ sel[0]) }
+            if other == 0 {
+                return c.take([sel[0]]).repeated(n)
+            }
         }
+        if n == c.n && !c.apart() && sel[0] == 0 && sel[n - 1].to_u64() == n - 1 && is_identity(sel, n) { return c.clone() }
     }
-    if n == c.n && !c.apart() && sel[0] == 0 && sel[n - 1].to_u64() == n - 1 && is_identity(sel, n) { return c.clone() }
     if told_often(c, sel) { return coded(c, sel) }
+    if n < RUN { return c.take(sel) }
     // Rows that find many keep one copy of their text for all of these.
     if c.ty.phys() == .S && c.kids.len() == 0 && !c.dict { if long_runs(sel) is .Some((firsts, codes)) {
         let d = c.take(firsts)
@@ -729,14 +740,20 @@ pub fn Star.step(s: Star, mut frames: Vec<Frame>, mut base: Chunk, mut raw: Opti
             let last = frames.len() == 0
             if f.n > 1 {
                 // Wide rows leave a few at a time, since the stream's own chunk stays in memory until the last of them.
-                let wide = if last && f.whole { 0 } else { base.bytes() / base.n.max_with(1) }
+                let wide: u64 = 0
+                if !(last && f.whole) {
+                    for k in 0..s.types.len() { if s.outs[k] && s.from[k] == 0 {
+                        let c = base.cols[s.place(k)]
+                        wide += if f.whole { c.bytes() / base.n.max_with(1) } else { col_wide(c, f.idx[0], f.n, f.n) }
+                    } }
+                }
                 // Rows without a match take nothing, however long the stored ones are.
                 let found: Vec<u64> = []
                 for i in 0..s.steps.len() { found.push(if f.gaps[i + 1] { matched(f.idx[i + 1]) } else { f.n }) }
                 for k in 0..s.types.len() { if s.outs[k] && s.from[k] > 0 {
                     let t = s.steps[s.from[k] - 1]
                     if t.out is .Some(x) { if t.out_of(k) is .Some(_) { wide += x.wide / x.field.len() + 1 } }
-                    if k - t.at < t.j.rows.cols.len() { wide += t.j.rows.cols[k - t.at].bytes() / t.j.rows.n.max_with(1) * found[s.from[k] - 1] / f.n }
+                    if k - t.at < t.j.rows.cols.len() { wide += col_wide(t.j.rows.cols[k - t.at], f.idx[s.from[k]], found[s.from[k] - 1], f.n) }
                     if k + s.made.len() >= s.types.len() { wide += 8 }
                 } }
                 let fit = (PIECE / wide.max_with(1)).max_with(1)

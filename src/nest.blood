@@ -188,29 +188,32 @@ fn Groups.scatter(g: Groups) -> Scatter {
     out.hs = move hs
     out
 }
-/// The same for tables that all find their groups by the place of one key and keep no rows: a partition is a range of the key,
+/// The same for tables that all find their groups by their places and keep no rows: a partition is a range of the first key,
 /// and there is nothing to hash.
 @overflow(wrap)
 fn by_place(own: Vec<Latest>) -> Option<Vec<Scatter>> {
     let (lo, hi) = (std.i64.MAX, std.i64.MIN)
     for b in own {
-        if !b.g.near.on || b.g.near.w.len() != 1 { return .None }
+        if !b.g.near.on || b.g.near.w.len() == 0 { return .None }
         if b.g.near.w[0] == 0 { continue }
         let top = b.g.near.lo[0] + (b.g.near.w[0] - 1).to_i64()
         if b.g.near.lo[0] < lo { lo = b.g.near.lo[0] }
         if top > hi { hi = top }
     }
     if lo > hi || (hi - lo).to_u64() > 1 << 40 { return .None }
+    if own[0].g.near.w.len() > 1 && (hi - lo).to_u64() < 16 { return .None }
     let wide = (hi - lo).to_u64() / SPLIT + 1
     let out: Vec<Scatter> = []
     for b in own {
         let s = Scatter { sel: Vec.with_capacity(b.g.n), from: [0] }
         let map: [u32] = b.g.near.map
-        // The first place is that of NULL.
+        let stride: u64 = 1
+        for k in 1..b.g.near.w.len() { stride *= b.g.near.w[k] + 1 }
+        // The first stride places are those of NULL in the first key.
         let less = if b.g.near.w[0] == 0 { 0 } else { (b.g.near.lo[0] - lo).to_u64() }
         let p: u64 = 0
         for m in 1..SPLIT + 1 {
-            let end = (m * wide).max_with(less) - less + 1
+            let end = ((m * wide).max_with(less) - less + 1) * stride
             while p < end && p < map.len {
                 if map[p] != 0 { s.sel.push(map[p] - 1) }
                 p += 1

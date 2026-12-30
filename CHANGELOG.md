@@ -1,5 +1,13 @@
 # Release notes
 
+## 0.3.2 · Developer preview
+
+- Monodons is built with Blood 0.0.28, and its source also compiles with 0.0.26. The source of 0.3.1 does not compile with 0.0.28.
+- Parquet cardinality estimation now bounds dictionary-encoded columns from their per-row byte width and avoids `1 / rows` guesses on equality filters when distinct counts are absent, preventing fact-table hash builds in multi-table joins.
+- Direct-indexed grouping scales up to larger integer key spaces (including multi-key `GROUP BY`) and merges per-thread tables by key range without hashing when memory allows.
+- Join ordering and execution fixes: inequality join conditions (`>=`, `BETWEEN`) push min/max bounds down to narrow the other side; join inputs waiting on a future equality key stay behind inputs that unlock it; wide dictionary-coded strings are sized by code width rather than expanded per chunk.
+- Database files and the Python package work as in 0.3.1.
+
 ## 0.3.1 · Developer preview
 
 - Linux no longer needs libcurl. Monodons now sends its own HTTP requests and uses the system's OpenSSL 3 for TLS, which Debian 12, Ubuntu 24.04 and the official Python images already have. In our tests, reading 300 small files over HTTPS takes 18% to 35% less time than in 0.3.0. On Linux, only `http://` proxies are supported.

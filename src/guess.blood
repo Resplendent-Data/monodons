@@ -28,12 +28,14 @@ fn FileMeta.spread_of(fm: FileMeta, at: u64, gs: [u64]) -> Spread {
     let ty = fm.fields[at].ty
     let leaf: i64 = if fm.inside { -1 } else { fm.meta.nodes[at].leaf }
     let ranged = true
+    let has_nulls = true
     let seen: f64 = 0.0
     let nulls: f64 = 0.0
     let most: f64 = -1.0
     let sum: f64 = 0.0
     let widths: f64 = 0.0
     let n: f64 = 0.0
+    let plain: u64 = 0
     let step = (gs.len + LOOK - 1) / LOOK
     let k: u64 = 0
     while k < gs.len {
@@ -41,8 +43,9 @@ fn FileMeta.spread_of(fm: FileMeta, at: u64, gs: [u64]) -> Spread {
         k += step
         n += 1.0
         seen += fm.group_rows(g).to_f64()
+        if !fm.inside { plain += fm.plain(g, at) }
         let (none, least, top) = fm.range(g, at)
-        if none is .Some(x) { nulls += x.to_f64() }
+        if none is .Some(x) { nulls += x.to_f64() } else { has_nulls = false }
         let a: Option<f64> = if least is .Some(c) { number_of(c) } else { .None }
         let b: Option<f64> = if top is .Some(c) { number_of(c) } else { .None }
         if a is .Some(x) && b is .Some(y) {
@@ -69,6 +72,14 @@ fn FileMeta.spread_of(fm: FileMeta, at: u64, gs: [u64]) -> Spread {
     if ranged && ty.phys() == .I {
         if s.hi - s.lo + 1.0 < all * 2.0 { s.sure = true }
         s.ndv = s.ndv.min(s.hi - s.lo + 1.0)
+    }
+    if !s.sure && !fm.inside && has_nulls && plain > 0 && seen > nulls {
+        // Dictionary-encoded columns take as many bits per non-null value as their dictionary needs.
+        let bits = (plain.to_f64() * 8.0 / (seen - nulls).max(1.0)).to_u64()
+        if bits < 20 && (ty.phys() == .S || bits < 16) {
+            s.ndv = s.ndv.min((1u64 << bits).to_f64().max(2.0))
+            s.sure = true
+        }
     }
     if ty.phys() == .B {
         s.ndv = 2.0
@@ -152,11 +163,11 @@ fn pass_share(e: Expr, have: Vec<Option<Spread>>) -> f64 {
     if e.k != .Func { return 0.4 }
     let s: Option<Spread> = if e.kids.len() > 0 && e.kids[0].k == .Ref && e.kids[0].idx < have.len() { have[e.kids[0].idx].clone() } else { .None }
     match e.name {
-        "=" => if s is .Some(x) && e.kids[1].k == .Const { (1.0 - x.nulls) / x.ndv } else { 0.05 },
-        "<>" => if s is .Some(x) && e.kids[1].k == .Const { (1.0 - x.nulls) * (1.0 - 1.0 / x.ndv).max(0.1) } else { 0.8 },
-        "in" => if s is .Some(x) { ((e.kids.len() - 1).to_f64() / x.ndv).min(1.0) } else { 0.15 },
+        "=" => if s is .Some(x) && e.kids[1].k == .Const { if x.sure { (1.0 - x.nulls) / x.ndv } else { (1.0 - x.nulls) * (1.0 / x.ndv).max(0.05) } } else { 0.05 },
+        "<>" => if s is .Some(x) && e.kids[1].k == .Const { if x.sure { (1.0 - x.nulls) * (1.0 - 1.0 / x.ndv).max(0.1) } else { (1.0 - x.nulls) * 0.8 } } else { 0.8 },
+        "in" => if s is .Some(x) { if x.sure { ((e.kids.len() - 1).to_f64() / x.ndv).min(1.0) } else { (1.0 - x.nulls) * ((e.kids.len() - 1).to_f64() / x.ndv).max(0.15).min(1.0) } } else { 0.15 },
         // Keys of another input may all be found here, or none of them: that these rows were cut down always shows.
-        "in_set" => if s is .Some(x) { (e.kids[1].lit[0].n.to_f64() / x.ndv).min(0.9) } else { 0.15 },
+        "in_set" => if s is .Some(x) { if x.sure { (e.kids[1].lit[0].n.to_f64() / x.ndv).min(0.9) } else { 0.15 } } else { 0.15 },
         "isnotnull" => if s is .Some(x) { (1.0 - x.nulls).max(0.01) } else { 0.9 },
         "isnull" => if s is .Some(x) { x.nulls.max(0.01) } else { 0.1 },
         "and" => pass_all(e.kids, have),

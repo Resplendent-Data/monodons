@@ -272,7 +272,7 @@ fn linked_to(i: u64, class: Vec<Vec<Expr>>, rest: Vec<Expr>, own: Vec<u64>, have
     false
 }
 /// How well input `i` hangs together with those already joined: 5 by an equality, 4 by several of which one has to hold, 3 by any other
-/// condition, 1 by none. One less where an equality will do so once others are there: before that it only makes pairs which that drops.
+/// condition, 2 by none; 1 or 0 where an equality will connect it once others are there, since before that it only makes pairs that drops.
 fn tie_to(i: u64, class: Vec<Vec<Expr>>, rest: Vec<Expr>, own: Vec<u64>, have: Vec<bool>) -> u64 {
     if linked_to(i, class, rest, own, have) { return 5 }
     let some = false
@@ -287,7 +287,7 @@ fn tie_to(i: u64, class: Vec<Vec<Expr>>, rest: Vec<Expr>, own: Vec<u64>, have: V
         if one_of_keys(e, i, own, have) { return 4 }
         some = true
     }
-    (if some { 3 } else { 1 }) - (if later { 1 } else { 0 })
+    (if later { 0 } else { 2 }) + (if some { 1 } else { 0 })
 }
 fn is_only(of: Vec<u64>, i: u64) -> bool { of.len() == 1 && of[0] == i }
 /// Whether a condition asks for one of several equalities between input `i` and those already joined, each of which can be looked up.
@@ -326,7 +326,7 @@ fn lonely(r: Region, root: u64, size: Vec<f64>, class: Vec<Vec<Expr>>, rest: Vec
         let n = size[i].max(1.0)
         if tie < 5 {
             times = times * n
-            rows = if tie > 1 { (rows * n / 32.0).max(1.0) } else { rows * n }
+            rows = if tie == 4 || tie % 2 == 1 { (rows * n / 32.0).max(1.0) } else { rows * n }
             pairs += rows
         } else { rows = rows.min(n) }
         have[i] = true

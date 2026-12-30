@@ -1,4 +1,4 @@
-# Compatibility in 0.3.1
+# Compatibility in 0.3.2
 
 Monodons is independent software. DuckDB 2.0.1 is the comparison target. Run your own trusted examples on both engines before relying on matching behavior.
 

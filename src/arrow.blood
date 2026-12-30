@@ -71,7 +71,7 @@ pub fn unsealed(s: str) -> str { if s.contains("\x1b") { s.replace("\x1b1", "\x1
 fn describe_type(ty: Type, name: str, tz: str, mut out: str) {
     let kids: u64 = if ty.k == .Struct { ty.kids.len() } else if ty.k == .List || ty.k == .Map { 1 } else { 0 }
     out.push("${arrow_kind(ty, tz).0}\x1f${sealed(name)}\x1f$kids\x1f")
-    if ty.k == .Struct { for i in 0..ty.kids.len() { describe_type(ty.kids[i], if unnamed(ty) { "element${i + 1}" } else { ty.names[i] }, tz, mut out) } }
+    if ty.k == .Struct { for i in 0..ty.kids.len() { describe_type(ty.kids[i], if unnamed(ty) { "element${i + 1}" } else { ty.names[i].clone() }, tz, mut out) } }
     if ty.k == .List { describe_type(ty.kids[0], if ty.fix > 0 { "" } else { "l" }, tz, mut out) }
     if ty.k == .Map { describe_type(child_type(ty), "entries", tz, mut out) }
 }

@@ -1,6 +1,6 @@
 # Embed Monodons in Blood
 
-This application uses Monodons directly. It needs Blood 0.0.26 and a native C toolchain. It runs without Python, a database server or a separate Monodons library.
+This application uses Monodons directly. It needs Blood 0.0.28 and a native C toolchain. It runs without Python, a database server or a separate Monodons library.
 
 From the repository root:
 

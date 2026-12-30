@@ -538,7 +538,7 @@ fn Groups.make_near(mut g: Groups, vals: Vec<Val>, c: Chunk) -> bool {
             }
             let wide = if a > b { 0 } else { (b - a).to_u64() }
             // A key that has only been NULL so far has no width.
-            let room = if a > b { 0 } else if wide >= 1048576 { 1048576 } else { wide + 1 }
+            let room = if a > b { 0 } else if wide >= 4194304 { 4194304 } else { wide + 1 }
             lo.push(if a > b { 0 } else { a })
             w.push(room)
             size = (size * (room + 1)).min_with(4194304)
@@ -552,7 +552,10 @@ fn Groups.make_near(mut g: Groups, vals: Vec<Val>, c: Chunk) -> bool {
         let at: Vec<u32> = Vec.filled(g.n, 0)
         for k in 0..g.keys.len() { g.near.places(k, g.keys[k], mut at) }
         for i in 0..at.len() { g.near.map[at[i].to_u64()] = i.to_u32() + 1 }
-        if size <= g.near.most { g.reserve(size - g.n.min_with(size)) }
+        if size <= g.near.most {
+            let want = size.min_with(262144)
+            if want > g.n { g.reserve(want - g.n) }
+        }
         return true
     }
     g.near = Direct { off: true }

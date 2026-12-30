@@ -2,7 +2,7 @@
 
 This file is for work on the engine. To use Monodons in another project, read `skills/monodons/SKILL.md` instead.
 
-Read `README.md` first. Build from the repository root with Blood 0.0.26. Use a separate Python 3.12+ virtual environment. Keep `python/shim` off `PYTHONPATH` during development, so that `import duckdb` is DuckDB.
+Read `README.md` first. Build from the repository root with Blood 0.0.28. Use a separate Python 3.12+ virtual environment. Keep `python/shim` off `PYTHONPATH` during development, so that `import duckdb` is DuckDB.
 
 - Python build: `blood pkg fetch` then `sh tools/py.sh`. The loader looks beside the installed module, then under `build/`.
 - Smoke test: `.venv/bin/python tools/preview.py`. For an installed wheel use `.venv/bin/python -I tests/preview.py` instead.

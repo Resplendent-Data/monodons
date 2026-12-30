@@ -339,8 +339,11 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
                 }
                 let all = (rows + src.n - done).to_f64() / w.share(n)
                 if small && rows == c.n {
-                    let most = (all / crew.len().to_f64() / EACH).min(262144.0)
-                    if r.spares(most * (crew.len() * (20 + aggs.len() * 8)).to_f64()) { own[s].g.near.most = most.to_u64() }
+                    let cap = (4194304.0 / crew.len().to_f64()).min(2097152.0)
+                    let each_slot = (4 + p.exprs.len() * 8 + aggs.len() * 16).to_f64()
+                    let room_cap = if r.lim.memory == 0 { cap } else { (r.room().to_f64() / 4.0 - r.used.load(.Relaxed).to_f64()).max(0.0) / (crew.len().to_f64() * each_slot) }
+                    let most = (all / crew.len().to_f64() / EACH).min(cap).min(room_cap)
+                    if most >= 1024.0 { own[s].g.near.most = most.to_u64() }
                 }
                 // Groups that are found without a hash stay with the worker, as long as each has many rows.
                 let stays = own[s].g.near.on && own[s].g.near.map.len() <= own[s].g.near.most

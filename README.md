@@ -30,14 +30,14 @@ In a virtual environment with Python 3.12 or newer:
 python -m pip install monodons
 ```
 
-There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.1 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.1) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
+There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.2 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.2) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
 
 ## Python from source
 
 Targets: Python 3.12+, macOS 15+ on Apple silicon, Linux glibc 2.36+ on arm64 or x86-64-v3 (AVX2). On macOS, install the Xcode command line tools. On Debian 12, install `clang-19`, `lld-19`, `git`, `curl` and `tzdata`, and put `/usr/lib/llvm-19/bin` first on `PATH`. Then install the pinned Blood compiler:
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 

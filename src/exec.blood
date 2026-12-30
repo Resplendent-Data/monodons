@@ -328,6 +328,10 @@ fn Run.pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } 
                 let most = (est(r.g, given) / 2.0).to_u64().max_with(KEYS).min_with(MOST_KEYS)
                 for q in 0..p.rkeys.len() { if r.keys_for(build, p.rkeys[q], given, p.exprs[q], most)? is .Some(v) { keep_keys(mut given, p.exprs[q], v) } }
             }
+            if (p.jk == .Right || p.jk == .Inner || p.jk == .Cross || p.jk == .Semi) && !p.asof && !p.mark && !p.single && !p.null_aware {
+                let lw = p.kids[0].width()
+                for e in p.cond { let _ = r.within_ends(mut given, 0, build, lw, p.kids[1].width(), false, e)? }
+            }
             let was = build.bytes() + (if splits(p) { build.n * INDEX } else { 0 })
             let lap = r.lap()
             let jp = join_plan(p)

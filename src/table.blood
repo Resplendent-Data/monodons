@@ -1306,7 +1306,7 @@ fn save_file(id: u64, db: str, c: Catalog) needs { Mem } fails { Err } {
         p.num(t.cons.len())
         for k in t.cons {
             p.text(k.kind)
-            p.text(if k.is_link() { "${k.to}\0${std.text.join(k.keys, "\0")}" } else if k.apart { "," } else { k.text })
+            p.text(if k.is_link() { "${k.to}\0${std.text.join(k.keys, "\0")}" } else if k.apart { "," } else { k.text.clone() })
             p.num(k.cols.len())
             for x in k.cols { p.text(x) }
         }
