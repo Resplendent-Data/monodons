@@ -984,7 +984,9 @@ fn bind_call(mut cx: Cx, e: Expr) -> Expr needs { Store } fails { Err } {
     if e.name == "current_setting" && e.kids.len() == 1 {
         let .Some(key) = e.kids[0].str_const() else { fail bind_err("Key name for current_setting needs to be a constant string") }
         let own = known_setting(low(key))
-        if own is .None || cx.set.get(setting_key(key)) == "" && !eq_ci(key, "schema") && !eq_ci(key, "search_path") && !eq_ci(key, "temp_directory") {
+        // What was set to NULL has its type all the same.
+        let nulled = eq_ci(key, "parquet_prefetch_column_gap") && cx.set.vals.find_index({ x => eq_ci(x.0, key) }) is .Some(_)
+        if own is .None || !nulled && cx.set.get(setting_key(key)) == "" && !eq_ci(key, "schema") && !eq_ci(key, "search_path") && !eq_ci(key, "temp_directory") {
             if first_value(mut cx, key)? is .Some(v) { return v }
             if own is .None { fail Err { kind: "Catalog", msg: "unrecognized configuration parameter \"$key\"" } }
         }

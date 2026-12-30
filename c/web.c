@@ -1,4 +1,4 @@
-// Ranged reads over HTTP(S) and S3 through libcurl.
+// Ranged reads over HTTP(S) and S3. How one answer is got from one address is behind `wire.h`.
 //
 // One background thread owns every transfer and keeps connections open between queries. A session belongs to one connection of the
 // database: it says which bytes it will need ("ask"), copies them out ("read"), which waits only for what has not arrived, and says
@@ -7,10 +7,10 @@
 // No byte is handed out before the answer it came in was looked at: it has to be the bytes asked for, of a file as long as before, of
 // the same version (ETag, or else the time of its last change). What was cut short is asked for again from there on.
 #define _GNU_SOURCE  // strcasestr
-#include <curl/curl.h>
+#include "wire.h"
 #include <ctype.h>
-#include <dlfcn.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,41 +24,17 @@
 
 void monodons_file_forget(uint64_t ses);
 
-#undef curl_easy_setopt
-#undef curl_easy_getinfo
-#undef curl_multi_setopt
-
-// libcurl is loaded when the first distant file is read, so programs that never read one do not need it.
-#define CURL_CALLS(X) \
-    X(global_init) X(easy_init) X(easy_setopt) X(easy_getinfo) X(easy_cleanup) \
-    X(easy_strerror) X(slist_append) X(slist_free_all) X(multi_init) X(multi_setopt) \
-    X(multi_add_handle) X(multi_remove_handle) X(multi_perform) X(multi_info_read) X(multi_poll) \
-    X(multi_wakeup)
-#define X(f) static __typeof__(curl_##f) *lib_##f;
-CURL_CALLS(X)
-#undef X
-static int load(void) {
-    static const char *const at[] = {"libcurl.so.4", "/usr/lib/libcurl.4.dylib", "libcurl.4.dylib", "libcurl-gnutls.so.4"};
-    void *lib = NULL;
-    for (size_t i = 0; !lib && i < sizeof at / sizeof *at; i++) lib = dlopen(at[i], RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return 0;
-#define X(f) if (!(*(void **)&lib_##f = dlsym(lib, "curl_" #f))) return 0;
-    CURL_CALLS(X)
-#undef X
-    return 1;
-}
-
 enum { QUEUED, RUNNING, DONE, FAILED };
 enum { UNSEEN, BYTES, PAGE, NOTHING };   // what the body of an answer is
 #define PIECE (4u * 1024 * 1024)         // the most that one request asks for
-#define GAP (512u * 1024)                // bytes nobody needs are fetched too where that saves a request
+#define GAP (512u * 1024)                // so many bytes nobody needs are fetched too where that saves a request, if nobody says how many
 #define EACH 64                          // transfers at once for a session
 #define MAX_TRIES 5
 #define ERR 300
 
 // How to reach the buckets whose addresses begin with `scope`.
 typedef struct Access { struct Access *next; char *scope, *endpoint, *region, *key, *secret, *token; int host, plain; } Access;
-typedef struct Setup { struct Access *access; char *ca, *proxy, *proxy_user; int tries, patience, keep; } Setup;
+typedef struct Setup { struct Access *access; char *ca, *proxy, *proxy_user; int tries, patience, keep; uint64_t gap; } Setup;
 
 typedef struct File {
     struct File *next;                   // with the same hash
@@ -90,11 +66,10 @@ typedef struct Seg {
     int body, enough, odd, ahead;        // see above; nothing more is needed; it may go better next time; counted as held
     int quiet;                           // the last try got no answer
     Answer ans;
-    CURL *h;
-    struct curl_slist *hdr;
+    Wire *wire;
     char page[600];                      // how an error page begins
     size_t paged;
-    char err[ERR], said[CURL_ERROR_SIZE];   // what went wrong, and what libcurl has to say about it
+    char err[ERR], said[WIRE_SAID];      // what went wrong, and what else there is to say about it
 } Seg;
 #define SHELF 1024
 typedef struct Session {
@@ -115,7 +90,7 @@ typedef struct Session {
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ended = PTHREAD_COND_INITIALIZER;    // for a session whose transfers have to end first
-static CURLM *multi;
+static const Net *net;                   // how the servers are asked
 static Session *sessions;
 static int active, most_active = 256;    // when so many run, a session only gets its share on top
 enum { MOST_OPEN = 2048 };
@@ -195,8 +170,8 @@ static char *print(const char *f, ...) {
 }
 
 // Signs a GET of `url` (AWS Signature Version 4), whose path and query are already written the way they are signed. Ranges are left out
-// of it, so nobody between has to leave them alone.
-static struct curl_slist *sign(const Access *a, const char *region, const char *url) {
+// of it, so nobody between has to leave them alone. Returns the lines of the request that say so.
+static char *sign(const Access *a, const char *region, const char *url) {
     const char *host = strstr(url, "://") + 3, *path = host + strcspn(host, "/?"), *q = strchr(path, '?');
     size_t hn = (size_t)(path - host), pn = q ? (size_t)(q - path) : strlen(path);
     // The port is only named where it is not the usual one.
@@ -222,12 +197,9 @@ static struct curl_slist *sign(const Access *a, const char *region, const char *
     mac(k, 32, "aws4_request", k);
     mac(k, 32, text, k);
     hex(k, sig);
-    char *auth = print("Authorization: AWS4-HMAC-SHA256 Credential=%s/%s/%s/s3/aws4_request, SignedHeaders=%s, Signature=%s", a->key, day, region, names, sig), *date = print("x-amz-date: %s", at);
-    struct curl_slist *l = lib_slist_append(NULL, auth);
-    l = lib_slist_append(l, date);
-    l = lib_slist_append(l, "x-amz-content-sha256: UNSIGNED-PAYLOAD");
-    if (*a->token) { char *h = print("x-amz-security-token: %s", a->token); l = lib_slist_append(l, h); free(h); }
-    free(token); free(can); free(text); free(first); free(auth); free(date);
+    char *l = print("Authorization: AWS4-HMAC-SHA256 Credential=%s/%s/%s/s3/aws4_request, SignedHeaders=%s, Signature=%s\r\nx-amz-date: %s\r\nx-amz-content-sha256: UNSIGNED-PAYLOAD\r\n%s%s%s",
+        a->key, day, region, names, sig, at, *a->token ? "x-amz-security-token: " : "", a->token, *a->token ? "\r\n" : "");
+    free(token); free(can); free(text); free(first);
     return l;
 }
 
@@ -369,11 +341,11 @@ static int header(const char *b, size_t n, const char *name, char **value) {
     *value = dup_n(v, (size_t)(e - v));
     return 1;
 }
-static size_t on_header(char *b, size_t z, size_t n, void *u) {
+static const char ZONE[] = "abcdefghijklmnopqrstuvwxyz0123456789-";       // what a region can be made of; it becomes a part of the name of a host
+static void on_head(void *u, const char *b, size_t n) {
     Seg *s = u;
     Answer *a = &s->ans;
     char *v = NULL;
-    n *= z;
     s->moved = now();
     if (n > 5 && !strncmp(b, "HTTP/", 5)) ans_clear(a);
     else if (header(b, n, "content-range:", &v)) {
@@ -389,9 +361,8 @@ static size_t on_header(char *b, size_t z, size_t n, void *u) {
     else if (header(b, n, "retry-after:", &v)) a->retry = isdigit((unsigned char)*v) ? atol(v) : 1;
     else if (header(b, n, "etag:", &v)) { put(&a->etag, v); v = NULL; }
     else if (header(b, n, "last-modified:", &v)) { put(&a->when, v); v = NULL; }
-    else if (header(b, n, "x-amz-bucket-region:", &v)) { put(&a->region, v); v = NULL; }
+    else if (header(b, n, "x-amz-bucket-region:", &v)) { size_t k = strspn(v, ZONE); if (k && k < 40 && !v[k]) { put(&a->region, v); v = NULL; } }
     free(v);
-    return n;
 }
 static int says(Seg *s, const char *f, ...) {
     va_list a;
@@ -495,15 +466,26 @@ static int judge(Seg *s, long code) {
     return BYTES;
 }
 static void look(Seg *s) {
-    long code = 0;
-    (*lib_easy_getinfo)(s->h, CURLINFO_RESPONSE_CODE, &code);
+    long code = net->status(s->wire);
     pthread_mutex_lock(&mu);
     s->body = s->ses->closed ? NOTHING : judge(s, code);
     pthread_mutex_unlock(&mu);
 }
-static size_t on_body(char *b, size_t z, size_t n, void *u) {
+// `n` more bytes are there.
+static void come(Seg *s, size_t n) {
+    __atomic_store_n(&s->got, s->got + n, __ATOMIC_SEQ_CST);
+    // Whoever waits for the first of these bytes need not wait for the last, nor be woken before they are there. That is looked at without the
+    // lock, since these are thousands of times a second: he writes down what he wants and then looks at `got`, here it is the other way round, so
+    // one of the two sees the other. And the end of a transfer wakes him whatever was seen.
+    if (!s->whole && s->got >= __atomic_load_n(&s->wants, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&mu);
+        s->wants = UINT64_MAX;
+        pthread_cond_broadcast(&s->came);
+        pthread_mutex_unlock(&mu);
+    }
+}
+static int on_body(void *u, const char *b, size_t n) {
     Seg *s = u;
-    size_t all = n *= z;
     s->moved = now();
     if (!s->body) look(s);
     if (s->body == NOTHING) return 0;
@@ -511,7 +493,7 @@ static size_t on_body(char *b, size_t z, size_t n, void *u) {
         size_t k = sizeof s->page - 1 - s->paged < n ? sizeof s->page - 1 - s->paged : n;
         memcpy(s->page + s->paged, b, k);
         s->paged += k;
-        return n;
+        return 1;
     }
     if (s->pass) {
         uint64_t k = s->pass < n ? s->pass : n;
@@ -535,25 +517,33 @@ static size_t on_body(char *b, size_t z, size_t n, void *u) {
         }
     }
     memcpy(s->buf + s->got, b, n);
-    __atomic_store_n(&s->got, s->got + n, __ATOMIC_SEQ_CST);
-    // Whoever waits for the first of these bytes need not wait for the last, nor be woken before they are there. That is looked at without the
-    // lock, since these are thousands of times a second: he writes down what he wants and then looks at `got`, here it is the other way round, so
-    // one of the two sees the other. And the end of a transfer wakes him whatever was seen.
-    if (!s->whole && s->got >= __atomic_load_n(&s->wants, __ATOMIC_SEQ_CST)) {
-        pthread_mutex_lock(&mu);
-        s->wants = UINT64_MAX;
-        pthread_cond_broadcast(&s->came);
-        pthread_mutex_unlock(&mu);
-    }
-    return s->enough ? 0 : all;
+    come(s, n);
+    return !s->enough;
 }
+// Bytes that belong here one after the other need no other place first.
+static char *room_for(void *u, size_t *n) {
+    Seg *s = u;
+    if (!s->body) look(s);
+    if (s->body != BYTES || s->pass || s->got >= s->len) return NULL;
+    *n = (size_t)(s->len - s->got);
+    return (char *)s->buf + s->got;
+}
+static int on_room(void *u, size_t n, int more) {
+    Seg *s = u;
+    s->moved = now();
+    // All of the file is on its way, of which this was the part that is wanted.
+    if (more && s->got + n == s->len && !s->whole && !s->ans.ranged) s->enough = 1;
+    come(s, n);
+    return !s->enough;
+}
+static const Taker taker = {on_head, on_body, room_for, on_room};
 
 // ---------------------------------------------------------------- requests
 
 static void start(Seg *s) {
     Session *q = s->ses;
     File *f = s->file;
-    char range[64], *line;
+    char range[64], *lines = NULL;
     if (!s->buf) {
         s->room = s->len ? s->len : 1;
         s->buf = malloc(s->room);
@@ -572,70 +562,36 @@ static void start(Seg *s) {
     q->running++;
     q->requests++;
     active++;
-    CURL *h = s->h = lib_easy_init();
     size_t bucket = bucket_at(f->url);
     char *url = f->via ? strdup(f->via) : address(q->set, f);
-    // A bucket key can contain literal . and .. segments. Send the same path we sign.
-    if (bucket) (*lib_easy_setopt)(h, CURLOPT_PATH_AS_IS, 1L);
-    (*lib_easy_setopt)(h, CURLOPT_URL, may_ask(url) ? url : "refused:");
-    if (!s->whole) {
-        if (s->tail && f->plain) snprintf(range, sizeof range, "0-0");
-        else if (s->tail) snprintf(range, sizeof range, "-%llu", (unsigned long long)s->len);
-        else snprintf(range, sizeof range, "%llu-%llu", (unsigned long long)(s->at + s->got), (unsigned long long)(s->at + s->len - 1));
-        (*lib_easy_setopt)(h, CURLOPT_RANGE, range);
-    }
+    if (s->tail && f->plain) snprintf(range, sizeof range, "0-0");
+    else if (s->tail) snprintf(range, sizeof range, "-%llu", (unsigned long long)s->len);
+    else snprintf(range, sizeof range, "%llu-%llu", (unsigned long long)(s->at + s->got), (unsigned long long)(s->at + s->len - 1));
     // The first try gives up soon on a server that says nothing, which another one mostly answers at once; the last one does not.
     int last = s->tries >= q->set->tries;
     s->patience = q->set->patience ? q->set->patience : last || s->tries > 3 ? 30 : 2 << s->tries;
     s->moved = now();
     run[active - 1] = s;
-    (*lib_easy_setopt)(h, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
-    (*lib_easy_setopt)(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    (*lib_easy_setopt)(h, CURLOPT_NOSIGNAL, 1L);
-    (*lib_easy_setopt)(h, CURLOPT_TCP_KEEPALIVE, 1L);
-    // Something in between may have forgotten all the connections that were kept, and tells nobody.
-    if (s->quiet) (*lib_easy_setopt)(h, CURLOPT_FRESH_CONNECT, 1L);
-    (*lib_easy_setopt)(h, CURLOPT_CONNECTTIMEOUT_MS, (s->patience < (last ? 15 : 5) ? s->patience : last ? 15 : 5) * 1000L);
-    (*lib_easy_setopt)(h, CURLOPT_BUFFERSIZE, 262144L);
-    *s->said = 0;
-    (*lib_easy_setopt)(h, CURLOPT_ERRORBUFFER, s->said);
-    // Certificates are read again after a while, since the file may have got new ones; libcurl would go by the old ones for a day.
-    (*lib_easy_setopt)(h, CURLOPT_CA_CACHE_TIMEOUT, 300L);
-    if (*q->set->ca) (*lib_easy_setopt)(h, CURLOPT_CAINFO, q->set->ca);
-    const char *no = getenv("no_proxy") ? getenv("no_proxy") : getenv("NO_PROXY");
-    if (*q->set->proxy) {
-        (*lib_easy_setopt)(h, CURLOPT_PROXY, q->set->proxy);
-        if (*q->set->proxy_user) (*lib_easy_setopt)(h, CURLOPT_PROXYUSERPWD, q->set->proxy_user);
-    } else {
-        line = print("%s%s127.0.0.1,localhost,::1", no ? no : "", no && *no ? "," : "");
-        (*lib_easy_setopt)(h, CURLOPT_NOPROXY, line);
-        free(line);
-    }
-    (*lib_easy_setopt)(h, CURLOPT_HEADERFUNCTION, on_header);
-    (*lib_easy_setopt)(h, CURLOPT_HEADERDATA, s);
-    (*lib_easy_setopt)(h, CURLOPT_WRITEFUNCTION, on_body);
-    (*lib_easy_setopt)(h, CURLOPT_WRITEDATA, s);
-    (*lib_easy_setopt)(h, CURLOPT_PRIVATE, s);
-    s->hdr = NULL;
     // Nobody else gets to see the signature: a bucket that sends us on is not followed blindly, see `finish`.
     const Access *a = bucket ? access_to(q->set, f->url) : NULL;
-    if (a && *a->key) s->hdr = sign(a, region_of(f, a), url);
+    if (a && *a->key) lines = sign(a, region_of(f, a), url);
     // Every range must come from the version the footer came from. A file that an earlier query read may be as it was.
-    if (strong_etag(f->etag) && !s->whole) {
-        line = print("%s: %s", f->checked ? "If-Match" : "If-None-Match", f->etag);
-        s->hdr = lib_slist_append(s->hdr, line);
-        free(line);
-    }
-    if (s->hdr) (*lib_easy_setopt)(h, CURLOPT_HTTPHEADER, s->hdr);
+    if (strong_etag(f->etag) && !s->whole) put(&lines, print("%s%s: %s\r\n", lines ? lines : "", f->checked ? "If-Match" : "If-None-Match", f->etag));
+    *s->said = 0;
+    Ask ask = {
+        .url = may_ask(url) ? url : "refused:", .range = s->whole ? NULL : range, .lines = lines ? lines : "", .ca = q->set->ca,
+        .proxy = q->set->proxy, .proxy_user = q->set->proxy_user, .beside = *q->set->proxy ? "" : "127.0.0.1,localhost,::1",
+        .as_is = bucket > 0,                               // a key can contain literal . and .. segments, and the path that is signed is the one to send
+        .fresh = s->quiet,                                 // something in between may have forgotten all the connections that were kept, and tells nobody
+        .patience = (s->patience < (last ? 15 : 5) ? s->patience : last ? 15 : 5) * 1000, .who = s, .said = s->said};
+    s->wire = net->start(&ask);
+    free(lines);
     free(url);
-    lib_multi_add_handle(multi, h);
 }
 
 static void stop(Seg *s) {
-    lib_multi_remove_handle(multi, s->h);
-    lib_easy_cleanup(s->h);
-    lib_slist_free_all(s->hdr);
-    s->h = NULL;
+    net->stop(s->wire);
+    s->wire = NULL;
     s->ses->running--;
     active--;
     for (int i = 0; i < active; i++) if (run[i] == s) { run[i] = run[active]; break; }
@@ -659,16 +615,20 @@ static int near_host(const char *a, const char *b) {       // the same server, h
     size_t z = sizeof zone - 1;
     return !strncmp(a, "https:", 6) && !strncmp(b, "https:", 6) && n > z && m > z && !memchr(y, '@', m) && !strncasecmp(x + n - z, zone, z) && !strncasecmp(y + m - z, zone, z);
 }
-// What libcurl calls an error. What is wrong with a certificate only its longer text says, which for others may name addresses.
-static void fault(Seg *s, CURLcode rc) {
-#ifdef __APPLE__
-    // The libcurl of macOS waits with select(), which knows no file from 1024 on. It gives such a connection up although the server took it.
-    int low = rc == CURLE_COULDNT_CONNECT ? open("/dev/null", O_RDONLY | O_CLOEXEC) : 0;
+// Programs look for these words, which are those of libcurl, as in DuckDB's errors.
+static const char *const SAYS[] = {
+    [WIRE_FINE] = "No error", [WIRE_ADDRESS] = "URL using bad/illegal format or missing URL", [WIRE_SCHEME] = "Unsupported protocol", [WIRE_HOST] = "Could not resolve hostname",
+    [WIRE_CONNECT] = "Could not connect to server", [WIRE_LATE] = "Timeout was reached", [WIRE_NOTHING] = "Server returned nothing (no headers, no data)",
+    [WIRE_SHORT] = "Transferred a partial file", [WIRE_SEND] = "Failed sending data to the peer", [WIRE_RECEIVE] = "Failure when receiving data from the peer",
+    [WIRE_STOPPED] = "Failed writing received data to disk/application", [WIRE_ODD] = "Weird server reply", [WIRE_TLS] = "SSL connect error",
+    [WIRE_CERTIFICATE] = "SSL peer certificate or SSH remote key was not OK", [WIRE_AUTHORITIES] = "Problem with the SSL CA cert (path? access rights?)",
+    [WIRE_NO_TLS] = "https needs OpenSSL 3 (libssl.so.3), which is not installed", [WIRE_PROXY] = "Could not use the proxy"};
+static void fault(Seg *s, int how) {
+    // Such a connection is given up although the server took it.
+    int low = net->files && how == WIRE_CONNECT ? open("/dev/null", O_RDONLY | O_CLOEXEC) : 0;
     if (low > 0) close(low);
-    if (low >= FD_SETSIZE) { snprintf(s->err, ERR, "This process has %d files open, and with so many the libcurl of macOS reaches no server", FD_SETSIZE); return; }
-#endif
-    int tls = rc == CURLE_PEER_FAILED_VERIFICATION || rc == CURLE_SSL_CACERT_BADFILE || rc == CURLE_SSL_CONNECT_ERROR;
-    snprintf(s->err, ERR, tls && *s->said ? "%s (%s)" : "%s", lib_easy_strerror(rc), s->said);
+    if (low >= net->files && net->files) { snprintf(s->err, ERR, "This process has %d files open, and with so many the libcurl of macOS reaches no server", net->files); return; }
+    snprintf(s->err, ERR, *s->said ? "%s (%s)" : "%s", SAYS[how], s->said);
 }
 // Where not every file may be read, a server may only lead to one that may, or a bucket to where the same file is.
 static int may_lead(const Session *q, const File *f, const char *was, const char *to) {
@@ -692,23 +652,24 @@ static Seg *end_of(File *f) {
     if (f->known && strong_etag(f->etag)) for (Seg *s = f->segs; s; s = s->next) if (s->state == DONE && !s->tail && !s->whole && s->at + s->len == f->size) return s;
     return NULL;
 }
-static void finish(Seg *s, CURLcode rc) {
+static void finish(Seg *s, int how) {
     Session *q = s->ses;
     File *f = s->file;
-    long code = 0;
-    char *to = NULL;
-    (*lib_easy_getinfo)(s->h, CURLINFO_RESPONSE_CODE, &code);
-    (*lib_easy_getinfo)(s->h, CURLINFO_REDIRECT_URL, &to);
-    if (to) to = strdup(to);
-    if (!s->body) s->body = q->closed ? NOTHING : judge(s, code);
+    long code = net->status(s->wire);
+    char *to = net->leads(s->wire);
+    // What did not come through before its body has said nothing yet that could be relied on.
+    if (!s->body) s->body = q->closed || how != WIRE_FINE ? NOTHING : judge(s, code);
     stop(s);
-    s->quiet = rc == CURLE_OPERATION_TIMEDOUT;
+    s->quiet = how == WIRE_LATE;
     s->state = FAILED;
-    if (s->body == BYTES && s->whole && s->ans.length < 0 && rc == CURLE_OK) { f->size = s->len = s->got; f->known = 1; }
+    if (s->body == BYTES && s->whole && s->ans.length < 0 && how == WIRE_FINE) { f->size = s->len = s->got; f->known = 1; }
     if (s->body == BYTES) {
-        if (s->enough) rc = CURLE_OK;
+        if (s->enough) how = WIRE_FINE;
         q->bytes += s->got;
-        if (s->got == s->len && (rc == CURLE_OK || !s->whole)) {
+        // Where it turns out that the server counts otherwise than it says, nobody knows whether the bytes before that were right, and some may have
+        // been read already.
+        if (how == WIRE_ODD) { fault(s, how); count(s); free(to); return; }
+        if (s->got == s->len && (how == WIRE_FINE || !s->whole)) {
             s->state = DONE;
             if (!s->whole) s->hops = 0;
             if (q->most < EACH) q->most++;
@@ -719,14 +680,14 @@ static void finish(Seg *s, CURLcode rc) {
         }
         // Cut short. What came is right, so the rest is asked for; that is no failure as long as it gets somewhere.
         if (!s->whole && s->got * 16 > s->len && s->turns < 40) s->tries = s->tries > 1 ? s->tries - 1 : 1;
-        if (rc == CURLE_OK) rc = CURLE_PARTIAL_FILE;
+        if (how == WIRE_FINE) how = WIRE_SHORT;
         if (s->tries < q->set->tries) { again(s, 0.05 * s->tries); free(to); return; }
-        fault(s, rc);
+        fault(s, how);
         count(s);
         free(to);
         return;
     }
-    if (code == 304 && !f->checked && f->etag && rc == CURLE_OK) {
+    if (code == 304 && !f->checked && f->etag && how == WIRE_FINE) {
         // If-None-Match also matches weak tags. Only the same strong tag confirms the bytes of a range.
         Seg *x = end_of(f);
         if (x && s->ans.etag && !strcmp(f->etag, s->ans.etag)) {
@@ -768,18 +729,18 @@ static void finish(Seg *s, CURLcode rc) {
             free(to);
             return;
         }
-        if (f->plain == 0 && (code == 400 && !strstr(s->page, "<Region>") || code == 416 || code == 501 || rc == CURLE_GOT_NOTHING && s->tries > 1)) { f->plain = 1; again(s, 0); free(to); return; }
+        if (f->plain == 0 && (code == 400 && !strstr(s->page, "<Region>") || code == 416 || code == 501 || how == WIRE_NOTHING && s->tries > 1)) { f->plain = 1; again(s, 0); free(to); return; }
     }
     // The bucket is somewhere else and says where.
     char *zone = strstr(s->page, "<Region>");
-    if (zone && !s->ans.region) { size_t n = strspn(zone + 8, "abcdefghijklmnopqrstuvwxyz0123456789-"); if (n && n < 40) s->ans.region = dup_n(zone + 8, n); }
+    if (zone && !s->ans.region) { size_t n = strspn(zone + 8, ZONE); if (n && n < 40) s->ans.region = dup_n(zone + 8, n); }
     if (bucket_at(f->url) && s->ans.region && strcmp(s->ans.region, region_of(f, access_to(q->set, f->url))) && !f->region && (code == 301 || code == 307 || code == 400 || code == 403)) {
         put(&f->region, strdup(s->ans.region));
         again(s, 0);
         free(to);
         return;
     }
-    if (code >= 300 && code < 400 && to && rc == CURLE_OK) {
+    if (code >= 300 && code < 400 && to && how == WIRE_FINE) {
         char *was = f->via ? strdup(f->via) : address(q->set, f);
         int safe = !strncmp(to, "https:", 6) || (!strncmp(to, "http:", 5) && !strncmp(was, "http:", 5));
         if (bucket_at(f->url) && !near_host(was, to)) says(s, "HTTP status %ld: the bucket is on another server", code);
@@ -808,14 +769,14 @@ static void finish(Seg *s, CURLcode rc) {
         char *c = strstr(s->page, "<Code>");
         size_t n = c ? strspn(c + 6, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") : 0;
         if (code == 412 || code == 416 && f->known) snprintf(s->err, ERR, "%s", CHANGED);
-        else if (rc != CURLE_OK && code < 300) fault(s, rc);
+        else if (how != WIRE_FINE && code < 300) fault(s, how);
         else if (strstr(s->page, "Request has expired")) snprintf(s->err, ERR, "HTTP status %ld (the signed address has expired)", code);
         else if (n && n < 60 && !strncmp(c + 6 + n, "</Code>", 7)) snprintf(s->err, ERR, "HTTP status %ld (%.*s)", code, (int)n, c + 6);
         else snprintf(s->err, ERR, "HTTP status %ld", code);
         // Some turn connections away when there are too many.
-        int busy = code == 429 || code == 503 || strstr(s->page, "SlowDown") != NULL || q->running > 4 && !code && (rc == CURLE_COULDNT_CONNECT || rc == CURLE_RECV_ERROR || rc == CURLE_SEND_ERROR || rc == CURLE_GOT_NOTHING);
+        int busy = code == 429 || code == 503 || strstr(s->page, "SlowDown") != NULL || q->running > 4 && !code && (how == WIRE_CONNECT || how == WIRE_RECEIVE || how == WIRE_SEND || how == WIRE_NOTHING);
         int retry = busy || code == 408 || code == 425 || code == 500 || code == 502 || code == 504 || code >= 520 && code < 530 || strstr(s->page, "<Code>RequestTimeout</Code>")
-            || (code < 300 && rc != CURLE_OK && rc != CURLE_UNSUPPORTED_PROTOCOL && rc != CURLE_URL_MALFORMAT && rc != CURLE_PEER_FAILED_VERIFICATION && rc != CURLE_SSL_CACERT_BADFILE);
+            || (code < 300 && how != WIRE_FINE && how != WIRE_SCHEME && how != WIRE_ADDRESS && how != WIRE_CERTIFICATE && how != WIRE_AUTHORITIES && how != WIRE_NO_TLS && how != WIRE_PROXY);
         double wait = 0.05 * (1 << (s->tries < 5 ? s->tries : 5)) * (1 + (rand() % 100) / 100.0);
         // Too much at once: less from now on, and no sooner than it says.
         if (busy) q->most = q->most / 2 > 4 ? q->most / 2 : 4;
@@ -825,11 +786,11 @@ static void finish(Seg *s, CURLcode rc) {
     count(s);
 }
 // The same, and wakes who waits for it. Nobody drops a piece that has such.
-static void end(Seg *s, CURLcode rc) {
+static void end(Seg *s, int how) {
     int some = s->waiters;
     // The reader can end the statement after the last byte but before this completion. Keep a finished range for shed().
-    if (s->ses->closed && !some && (rc != CURLE_OK || s->body != BYTES || s->whole || s->got != s->len)) { stop(s); drop(s); return; }
-    finish(s, rc);
+    if (s->ses->closed && !some && (how != WIRE_FINE || s->body != BYTES || s->whole || s->got != s->len)) { stop(s); drop(s); return; }
+    finish(s, how);
     if (some) pthread_cond_broadcast(&s->came);
 }
 
@@ -871,21 +832,19 @@ static long begin_some(void) {
 }
 static void *work(void *arg) {
     (void)arg;
+    // OpenSSL writes to connections that the server may have closed, and the signal for that would end the whole program.
+    sigset_t pipes;
+    sigemptyset(&pipes);
+    sigaddset(&pipes, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipes, NULL);
     for (;;) {
         pthread_mutex_lock(&mu);
         long wait = begin_some();
         pthread_mutex_unlock(&mu);
-        int still, left, news = 0;
-        lib_multi_perform(multi, &still);
-        CURLMsg *m;
+        int how, news = 0;
+        net->turn();
         pthread_mutex_lock(&mu);
-        while ((m = lib_multi_info_read(multi, &left))) if (m->msg == CURLMSG_DONE) {
-            Seg *s;
-            CURLcode rc = m->data.result;
-            (*lib_easy_getinfo)(m->easy_handle, CURLINFO_PRIVATE, &s);
-            end(s, rc);
-            news = 1;
-        }
+        for (Seg *s; (s = net->ended(&how)); news = 1) end(s, how);
         // A server that says nothing for long is given up.
         double t = now();
         for (int i = 0; i < active; i++) {
@@ -896,13 +855,13 @@ static void *work(void *arg) {
             }
             double left = s->moved + s->patience - t;
             if (left > 0) { if (left * 1000 < wait) wait = (long)(left * 1000) + 1; continue; }
-            end(s, CURLE_OPERATION_TIMEDOUT);
+            end(s, WIRE_LATE);
             news = 1;
             i--;
         }
         if (news) pthread_cond_broadcast(&ended);
         pthread_mutex_unlock(&mu);
-        if (!news) lib_multi_poll(multi, NULL, 0, (int)wait, NULL);
+        if (!news) net->wait(wait);
         // Transfers of a session that ended are dropped here, since only this thread may touch them.
         pthread_mutex_lock(&mu);
         for (Session *q = sessions; q; q = q->next) if (q->closed && q->running) {
@@ -923,6 +882,39 @@ static void setup_free(Setup *s) {
     free(s->ca); free(s->proxy); free(s->proxy_user);
     free(s);
 }
+// A forked child has only the thread that forked, so the others may be in the middle of nothing then. Who has one of the two locks may wait for the other: whoever
+// cannot get both gives back the one he has.
+static void before_fork(void) {
+    for (;;) {
+        pthread_mutex_lock(&mu);
+        pthread_mutex_t *busy = net ? net->busy : NULL;
+        if (!busy || !pthread_mutex_trylock(busy)) return;
+        pthread_mutex_unlock(&mu);
+        pthread_mutex_lock(busy);
+        if (!pthread_mutex_trylock(&mu)) return;
+        pthread_mutex_unlock(busy);
+    }
+}
+static void after_fork(void) { if (net && net->busy) pthread_mutex_unlock(net->busy); pthread_mutex_unlock(&mu); }
+// In the child nobody waits, and nothing is on its way. Who needs one of those pieces finds that it is not there, and asks for it.
+static void in_child(void) {
+    const pthread_cond_t none = PTHREAD_COND_INITIALIZER;
+    ended = none;
+    active = 0;
+    for (Session *q = sessions; q; q = q->next) {
+        q->running = 0;
+        for (int i = 0; q->any && i < SHELF; i++) for (File *f = q->files[i]; f; f = f->next) for (Seg *s = f->segs, *n; s; s = n) {
+            n = s->next;
+            s->came = none;
+            s->waiters = 0;
+            if (s->state < DONE) drop(s); else count(s);
+        }
+    }
+    if (net && net->forked) net->forked();
+    after_fork();
+}
+// Not when the library is loaded: what is registered last comes first, and who has this lock may ask for memory, for which `heap.c` has locks of its own.
+static void heed_forks(void) { pthread_atfork(before_fork, after_fork, in_child); }
 static char *field(const char **p, char end) {
     size_t n = 0;
     while ((*p)[n] && (*p)[n] != end && (*p)[n] != '\n') n++;
@@ -935,7 +927,7 @@ static char *field(const char **p, char end) {
 static int number(const char **p) { char *s = field(p, '\t'); int n = atoi(s); free(s); return n; }
 static const char *env(const char *a, const char *b) { const char *v = getenv(a); if (!v && b) v = getenv(b); return v ? v : ""; }
 // How distant files are reached. The first line: how often to try, how many seconds to wait, whether to keep the ends of files for the next
-// query (1) and without asking whether they are as they were (2), a file with certificates, a proxy and its user. Then a line for each
+// query (1) and without asking whether they are as they were (2), a file with certificates, a proxy and its user, and the gap. Then a line for each
 // access: scope, endpoint, region, key, secret, token, whether buckets are hosts (1) or paths (-1), whether to do without TLS.
 void monodons_web_setup(uint64_t ses, const uint8_t *cfg, size_t n) {
     Session *q = (Session *)(uintptr_t)ses;
@@ -950,6 +942,9 @@ void monodons_web_setup(uint64_t ses, const uint8_t *cfg, size_t n) {
     s->ca = field(&p, '\t');
     s->proxy = field(&p, '\t');
     s->proxy_user = field(&p, '\t');
+    char *gap = field(&p, '\t');
+    s->gap = *gap ? strtoull(gap, NULL, 10) : GAP;
+    free(gap);
     while (*p == '\n') {
         p++;
         if (!*p) break;
@@ -994,6 +989,8 @@ uint64_t monodons_web_open(const uint8_t *cfg, size_t n) {
     q->most = EACH;
     q->budget = 64u << 20;
     q->largest = 1u << 30;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, heed_forks);
     monodons_web_setup((uint64_t)(uintptr_t)q, cfg, n);
     pthread_mutex_lock(&mu);
     q->next = sessions;
@@ -1052,7 +1049,7 @@ static void shed(Session *q, uint64_t keep) {
 static void empty(Session *q, uint64_t keep) {
     q->closed = 1;
     if (q->running && owner == getpid()) {
-        lib_multi_wakeup(multi);
+        net->wake();
         while (q->running) pthread_cond_wait(&ended, &mu);
     }
     shed(q, keep);
@@ -1092,33 +1089,29 @@ void monodons_web_close(uint64_t ses) {
     free(q);
 }
 
-// Called with the lock held, before the first request of a process.
-static int boot(void) {
+// Called with the lock held, before the first request of a process. Returns what is missing, or NULL.
+static const char *boot(void) {
     if (owner != getpid()) {                         // first use, or a forked child that has no worker thread
-        if (!lib_multi_poll && !load()) return 0;
+        const Net *n = &monodons_own_net;
+#ifdef __APPLE__
+        // Tests ask for the other one here as well.
+        if (!getenv("MONODONS_OWN_NET")) n = &monodons_apple_net;
+#endif
+        const char *no = net ? NULL : n->load();
+        if (no) return no;
+        if (!net) net = n;
         owner = getpid();
-        for (Session *q = sessions; q; q = q->next) {
-            q->running = 0;
-            for (int i = 0; i < SHELF; i++) for (File *f = q->files[i]; f; f = f->next) for (Seg *s = f->segs; s; s = s->next) if (s->state == RUNNING) enqueue(s);
-        }
-        active = 0;
         struct rlimit r;
         if (getrlimit(RLIMIT_NOFILE, &r)) r.rlim_cur = MOST_OPEN * 3 + 32;
-#ifdef __APPLE__
-        if (r.rlim_cur > FD_SETSIZE) r.rlim_cur = FD_SETSIZE;    // see `fault`
-#endif
+        if (net->files && r.rlim_cur > (rlim_t)net->files) r.rlim_cur = (rlim_t)net->files;    // see `fault`
         if (r.rlim_cur < MOST_OPEN * 3 + 32) most_open = r.rlim_cur > 56 ? (int)(r.rlim_cur - 32) / 3 : 8;
         if (most_active > most_open - most_open / 8) most_active = most_open - most_open / 8;
-        lib_global_init(CURL_GLOBAL_DEFAULT);
-        multi = lib_multi_init();
-        (*lib_multi_setopt)(multi, CURLMOPT_MAXCONNECTS, (long)(most_active < 128 ? most_active : 128));
-        // Those that are kept for later make way for new ones: with few files there is no room for both.
-        (*lib_multi_setopt)(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, (long)most_open);
+        net->boot(&taker, most_active < 128 ? most_active : 128, most_open);
         pthread_t th;
         pthread_create(&th, NULL, work, NULL);
         pthread_detach(th);
     }
-    return 1;
+    return NULL;
 }
 
 static File *file_of(Session *q, const uint8_t *url, size_t n) {
@@ -1141,12 +1134,13 @@ static Seg *add(Session *q, File *f, uint64_t at, uint64_t len, int uses, int ta
     s->ahead = 1;
     if (tail) { s->at = UINT64_MAX; }                // after all whose place is known
     insert(s);
-    if (boot()) {
+    const char *no = boot();
+    if (!no) {
         enqueue(s);
-        lib_multi_wakeup(multi);
+        net->wake();
     } else {
         s->state = FAILED;
-        snprintf(s->err, ERR, "libcurl is not installed");
+        snprintf(s->err, ERR, "%s", no);
     }
     return s;
 }
@@ -1173,7 +1167,7 @@ static void lease(File *f, uint64_t at, uint64_t to, int by) {
         if (s->uses == 0 && !s->waiters && s->at + s->len != f->size) {
             if (s->state != RUNNING) { drop(s); continue; }
             // Ending a transfer costs a connection, so one that is nearly done may finish.
-            if (s->len - __atomic_load_n(&s->got, __ATOMIC_RELAXED) > 1024 * 1024) { s->stop = 1; lib_multi_wakeup(multi); }
+            if (s->len - __atomic_load_n(&s->got, __ATOMIC_RELAXED) > 1024 * 1024) { s->stop = 1; net->wake(); }
         }
         count(s);
     }
@@ -1186,7 +1180,7 @@ static int await(Seg *s, uint64_t upto, uint8_t *err, size_t cap) {
     if (s->state == QUEUED) {
         unline(s);
         enqueue(s);
-        lib_multi_wakeup(multi);
+        net->wake();
     }
     int there;
     for (;;) {
@@ -1230,9 +1224,10 @@ void monodons_web_ask(uint64_t ses, const uint8_t *url, size_t un, const uint64_
     qsort(v, n, 16, by_at);
     pthread_mutex_lock(&mu);
     File *f = file_of(q, url, un);
+    uint64_t gap = q->set->gap;
     for (size_t i = 0, j; i < n; i = j) {
         uint64_t to = v[i * 2] + v[i * 2 + 1];
-        for (j = i + 1; j < n && v[j * 2] <= to + GAP; j++) if (v[j * 2] + v[j * 2 + 1] > to) to = v[j * 2] + v[j * 2 + 1];
+        for (j = i + 1; j < n && (v[j * 2] <= to || v[j * 2] - to <= gap); j++) if (v[j * 2] + v[j * 2 + 1] > to) to = v[j * 2] + v[j * 2 + 1];
         fetch(q, f, v[i * 2], to, (int)soon);
     }
     for (size_t i = 0; i < n; i++) if (v[i * 2 + 1]) lease(f, v[i * 2], v[i * 2] + v[i * 2 + 1], 1);
@@ -1246,7 +1241,7 @@ void monodons_web_skip(uint64_t ses, const uint8_t *url, size_t un, const uint64
     File *f = file_of(q, url, un);
     uint64_t was = q->held;
     for (size_t i = 0; i + 1 < n; i += 2) if (spans[i + 1]) lease(f, spans[i], spans[i] + spans[i + 1], -1);
-    if (q->line && q->held < was) lib_multi_wakeup(multi);
+    if (q->line && q->held < was) net->wake();
     pthread_mutex_unlock(&mu);
 }
 // Whether spans that were asked for have come, or failed.

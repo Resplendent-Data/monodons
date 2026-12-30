@@ -120,14 +120,14 @@ db.close()?</span></code></pre>
       <section id="start">
         <div class="text">
           <h2>Install</h2>
-          <p>Monodons 0.3.0 is a developer preview. For Python, install the ready-made wheel from <a href="https://pypi.org/project/monodons/">PyPI</a>. To embed it in a Blood program, build it from a checkout.</p>
+          <p>Monodons 0.3.1 is a developer preview. For Python, install the ready-made wheel from <a href="https://pypi.org/project/monodons/">PyPI</a>. To embed it in a Blood program, build it from a checkout.</p>
           <p>The <a href="https://github.com/Resplendent-Data/monodons/blob/main/skills/monodons/SKILL.md">agent skill</a> is one file with everything a coding agent needs: installation, queries, embedding in Blood and the differences from DuckDB.</p>
           <p>To build, you also need a C toolchain and Blood 0.0.26, which the install script puts into <code>~/.blood</code>.</p>
           <dl>
             <dt>macOS 15+</dt>
             <dd>Apple silicon. To build, install the Xcode command line tools.</dd>
             <dt>Linux</dt>
-            <dd>glibc 2.36+, such as Debian 12 or Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). To build on Debian 12, install <code>clang-19</code>, <code>lld-19</code>, <code>libcurl4-openssl-dev</code>, <code>git</code>, <code>curl</code> and <code>tzdata</code>, and put <code>/usr/lib/llvm-19/bin</code> first on <code>PATH</code>.</dd>
+            <dd>glibc 2.36+, such as Debian 12 or Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). To build on Debian 12, install <code>clang-19</code>, <code>lld-19</code>, <code>git</code>, <code>curl</code> and <code>tzdata</code>, and put <code>/usr/lib/llvm-19/bin</code> first on <code>PATH</code>.</dd>
           </dl>
         </div>
         <div class="side">
@@ -151,7 +151,7 @@ blood pkg fetch
 mkdir -p build
 blood build monodons_demo.main -o build/demo
 ./build/demo</span></code></pre>
-            <div class="output"><span>Prints</span> <code class="python-only">0.3.0</code><code class="blood-only">0, 1 and 2, one per line</code></div>
+            <div class="output"><span>Prints</span> <code class="python-only">0.3.1</code><code class="blood-only">0, 1 and 2, one per line</code></div>
           </div>
         </div>
       </section>
@@ -277,7 +277,7 @@ config = {"threads": "2", "memory_limit": "512MB"}
           <dt>Python</dt>
           <dd><code>import duckdb</code> stays DuckDB after you install Monodons. To run existing code on Monodons, put the installed folder <code>monodons/shim</code> first on <code>PYTHONPATH</code>.</dd>
           <dt>Files</dt>
-          <dd>The database formats differ, so exchange data as Parquet. Back up database files before you upgrade. Reading over HTTP or from S3-compatible storage needs libcurl and byte-range support.</dd>
+          <dd>The database formats differ, so exchange data as Parquet. Back up database files before you upgrade. Reading over HTTP or from S3-compatible storage needs byte-range support and, on Linux, the system's OpenSSL 3.</dd>
           <dt>Trust</dt>
           <dd>SQL can read files and reach remote services. Use trusted inputs, and run anything else in a separate, restricted process.</dd>
         </dl>
@@ -341,7 +341,7 @@ done</code></pre>
       </div>
     </div>
   </main>
-  <footer><span>Monodons 0.3.0, Apache 2.0</span><a href="https://github.com/Resplendent-Data/monodons">GitHub</a><a href="https://github.com/Resplendent-Data/monodons/security/advisories/new">Report a vulnerability</a><a href="#top">Back to top</a></footer>
+  <footer><span>Monodons 0.3.1, Apache 2.0</span><a href="https://github.com/Resplendent-Data/monodons">GitHub</a><a href="https://github.com/Resplendent-Data/monodons/security/advisories/new">Report a vulnerability</a><a href="#top">Back to top</a></footer>
   <dialog aria-label="Search documentation">
     <form method="dialog">
       <svg class="icon"><use href="#magnifier"/></svg>

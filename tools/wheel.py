@@ -39,7 +39,8 @@ with monodons.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
 
 Wheels support Python 3.12 and later on macOS 15+ (Apple silicon) and Linux with glibc 2.36+ (arm64, or x86-64-v3 with AVX2). Monodons is independent of DuckDB and of the `narwhals` dataframe library.
 """
-fields = ["Metadata-Version: 2.4", "Name: monodons", f"Version: {version}", "Summary: Embedded analytical SQL engine for Parquet and Arrow, written in Blood", "Author: The Monodons Authors", "Keywords: sql,analytics,parquet,arrow,olap",
+LINKS = {"Homepage": "https://monodons.com", "Source": "https://github.com/Resplendent-Data/monodons", "Issues": "https://github.com/Resplendent-Data/monodons/issues", "Changelog": "https://github.com/Resplendent-Data/monodons/blob/main/CHANGELOG.md"}
+fields = ["Metadata-Version: 2.4", "Name: monodons", f"Version: {version}", "Summary: Embedded analytical SQL engine for Parquet and Arrow, written in Blood", "Author: The Monodons Authors", "Keywords: sql,analytics,parquet,arrow,olap", *(f"Project-URL: {name}, {url}" for name, url in LINKS.items()),
           "Requires-Python: >=3.12", "Requires-Dist: pyarrow", "License-Expression: Apache-2.0", *(f"License-File: {name}" for name in notices),
           "Classifier: Development Status :: 3 - Alpha", "Classifier: Intended Audience :: Developers", "Classifier: Operating System :: MacOS :: MacOS X", "Classifier: Operating System :: POSIX :: Linux", "Classifier: Programming Language :: Python :: 3", "Classifier: Topic :: Database :: Database Engines/Servers",
           "Description-Content-Type: text/markdown"]

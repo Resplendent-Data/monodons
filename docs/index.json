@@ -1,14 +1,14 @@
 {
   "name": "monodons",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "repository": "https://github.com/Resplendent-Data/monodons",
   "website": "https://monodons.com",
   "skill": "npx skills add Resplendent-Data/monodons",
   "pip": "python -m pip install monodons",
   "wheels": {
-    "macos-arm64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.0/monodons-0.3.0-py3-none-macosx_15_0_arm64.whl",
-    "linux-arm64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.0/monodons-0.3.0-py3-none-manylinux_2_36_aarch64.whl",
-    "linux-x86_64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.0/monodons-0.3.0-py3-none-manylinux_2_36_x86_64.whl"
+    "macos-arm64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.1/monodons-0.3.1-py3-none-macosx_15_0_arm64.whl",
+    "linux-arm64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.1/monodons-0.3.1-py3-none-manylinux_2_36_aarch64.whl",
+    "linux-x86_64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.1/monodons-0.3.1-py3-none-manylinux_2_36_x86_64.whl"
   },
   "stage": "developer-preview",
   "license": "Apache-2.0",

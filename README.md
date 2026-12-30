@@ -30,11 +30,11 @@ In a virtual environment with Python 3.12 or newer:
 python -m pip install monodons
 ```
 
-There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.0 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.0) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
+There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.1 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.1) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
 
 ## Python from source
 
-Targets: Python 3.12+, macOS 15+ on Apple silicon, Linux glibc 2.36+ on arm64 or x86-64-v3 (AVX2). On macOS, install the Xcode command line tools. On Debian 12, install `clang-19`, `lld-19`, `libcurl4-openssl-dev`, `git`, `curl` and `tzdata`, and put `/usr/lib/llvm-19/bin` first on `PATH`. Then install the pinned Blood compiler:
+Targets: Python 3.12+, macOS 15+ on Apple silicon, Linux glibc 2.36+ on arm64 or x86-64-v3 (AVX2). On macOS, install the Xcode command line tools. On Debian 12, install `clang-19`, `lld-19`, `git`, `curl` and `tzdata`, and put `/usr/lib/llvm-19/bin` first on `PATH`. Then install the pinned Blood compiler:
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
@@ -109,7 +109,7 @@ This runs the smoke test, 700 generated Python API walks, 40 Arrow layouts and 8
 
 - `memory_limit` controls the database's budget. Allow extra memory for threads, the host process, Arrow results and file mappings. A process can exceed this setting. Give spills a disk-backed temporary directory and set `max_temp_directory_size` below the available disk budget.
 - SQL can read and write files and contact remote services. Use process isolation for workloads that require a trust boundary. Database files can retain deleted values.
-- Use `tzdata` for named time zones and `libcurl` for remote reads. A missing native library usually means the build failed or the interpreter is loading a different package. Inspect `monodons.__file__` and unset `MONODONS_LIB` when testing a normal build.
+- Use `tzdata` for named time zones. Remote reads over TLS on Linux use the system's OpenSSL 3 (`libssl3` and `ca-certificates` on Debian), which most images already have. A missing native library usually means the build failed or the interpreter is loading a different package. Inspect `monodons.__file__` and unset `MONODONS_LIB` when testing a normal build.
 - This is an independent implementation. SQL features, Python methods, error messages, floating-point results, hashes and the order of tied rows can differ. Monodons database files use their own format. Use Parquet for interchange.
 
 ## License

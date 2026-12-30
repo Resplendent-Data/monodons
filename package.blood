@@ -5,7 +5,7 @@ Package {
     entry: "monodons.main"
     ffi: Ffi {
         symbols: ["monodons_*"]
-        common: Link { c_sources: ["c/level.c", "c/heap.c", "c/web.c", "c/file.c", "c/mem.c", "c/edit.c", "c/arrow.c", "c/deep.c"] }
+        common: Link { c_sources: ["c/level.c", "c/heap.c", "c/web.c", "c/wire.c", "c/apple.c", "c/file.c", "c/mem.c", "c/edit.c", "c/arrow.c", "c/deep.c"] }
     }
     deps: [
         Dep { name: "brotli", source: .Blood }

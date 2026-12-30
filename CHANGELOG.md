@@ -1,5 +1,14 @@
 # Release notes
 
+## 0.3.1 · Developer preview
+
+- Linux no longer needs libcurl. Monodons now sends its own HTTP requests and uses the system's OpenSSL 3 for TLS, which Debian 12, Ubuntu 24.04 and the official Python images already have. In our tests, reading 300 small files over HTTPS takes 18% to 35% less time than in 0.3.0. On Linux, only `http://` proxies are supported.
+- On Linux, small reads from servers that send the header and the body of an answer separately, as Python's `http.server` does, no longer wait 40 ms each.
+- Answers with malformed headers or chunk sizes end in an error on Linux instead of being read as far as they go.
+- A process forked while other threads read remote files no longer hangs on its own remote reads.
+- `NO_PROXY=*` is honoured on macOS too.
+- `SET parquet_prefetch_column_gap` works as in DuckDB: it says how many unneeded bytes may be read to save a request.
+
 ## 0.3.0 · Developer preview
 
 - Query Arrow and Parquet in Python, or embed the engine directly in a Blood workspace.

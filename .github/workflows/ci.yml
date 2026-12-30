@@ -16,7 +16,7 @@ jobs:
       - name: Install native build dependencies
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends ca-certificates clang-19 git libcurl4-openssl-dev lld-19 tzdata
+          apt-get install -y --no-install-recommends ca-certificates clang-19 git lld-19 tzdata
           ln -s /usr/bin/clang-19 /usr/local/bin/clang
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

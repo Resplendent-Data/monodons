@@ -176,6 +176,7 @@ fn known_setting(name: str) -> Option<str> {
         "preserve_insertion_order" => "true",
         "allow_community_extensions" | "autoinstall_known_extensions" | "autoload_known_extensions" | "allow_unsigned_extensions" | "allow_persistent_secrets" => "false",
         "enable_external_file_cache" => "true",
+        "parquet_prefetch_column_gap" => "",
         "enable_http_metadata_cache" | "enable_object_cache" | "parquet_metadata_cache" => "false",
         "search_path" | "schema" => "",
         "enable_optimizer" => "true",
@@ -232,7 +233,8 @@ fn setting_value(cx: Cx, name: str) -> Expr {
         "timezone" => e_str(cx.tz),
         "threads" => e_cast(e_int(cx.cores.to_i64()), t_big()),
         "memory_limit" => e_str(size_text(cx.room)),
-        "asof_loop_join_threshold" | "pivot_limit" => e_cast(e_int(std.num.parse_i64(v) ?? 0), t_uint(64)),
+        "parquet_prefetch_column_gap" if v == "" => e_cast(e_null(), t_uint(64)),
+        "asof_loop_join_threshold" | "pivot_limit" | "parquet_prefetch_column_gap" => e_cast(e_int(std.num.parse_i64(v) ?? 0), t_uint(64)),
         _ => if v == "true" || v == "false" { e_bool(v == "true") } else { e_str(v) },
     }
 }
@@ -260,7 +262,8 @@ pub fn Settings.put(mut s: Settings, name0: str, vals: Vec<str>) fails { Err } {
     if known_setting(name) is .None { fail if listed_setting(name0)? is .Some(_) { unsupported("the setting $name0") } else { Err { kind: "Catalog", msg: "unrecognized configuration parameter \"$name0\"" } } }
     s.changeable(name)?
     let one = if vals.len() > 0 { vals[0].clone() } else { "" }
-    if name == "pivot_limit" {
+    let none = name == "parquet_prefetch_column_gap" && (one == "" || eq_ci(one, "null"))
+    if name == "pivot_limit" || name == "parquet_prefetch_column_gap" && !none {
         let n: Option<u64> = try std.num.parse_u64(one)
         if n is .None { fail Err { kind: "Invalid Input", msg: "Failed to cast value: Could not convert string '$one' to UINT64" } }
     }
@@ -271,6 +274,7 @@ pub fn Settings.put(mut s: Settings, name0: str, vals: Vec<str>) fails { Err } {
     if name == "enable_external_access" && !s.on(name) && low(one) != "false" && one != "0" { fail Err { kind: "Invalid Input", msg: "Cannot enable external access while database is running" } }
     if (name == "allowed_paths" || name == "allowed_directories") && !s.on("enable_external_access") { fail Err { kind: "Invalid Input", msg: "Cannot change $name when enable_external_access is disabled" } }
     let vals = vals.clone()
+    if none { vals = [""] }
     if name == "default_order" || name == "default_null_order" { vals = [order_word(name, one)?] }
     for (n, v) in mut s.vals { if n == name {
         v = vals.clone()
@@ -376,7 +380,7 @@ fn Settings.access(s: Settings) -> str {
     let tries = s.get("http_retries")
     let keep = if !s.on("enable_external_file_cache") { "0" } else if s.on("enable_http_metadata_cache") { "2" } else { "1" }
     let user = s.plain("http_proxy_username")
-    let head = "${if tries == "" { "-1" } else { tries }}\t${s.plain("http_timeout")}\t$keep\t${s.plain("ca_cert_file")}\t${s.plain("http_proxy")}\t${if user == "" { "" } else { "$user:${s.plain("http_proxy_password")}" }}\n"
+    let head = "${if tries == "" { "-1" } else { tries }}\t${s.plain("http_timeout")}\t$keep\t${s.plain("ca_cert_file")}\t${s.plain("http_proxy")}\t${if user == "" { "" } else { "$user:${s.plain("http_proxy_password")}" }}\t${s.plain("parquet_prefetch_column_gap")}\n"
     let style = low(s.plain("s3_url_style"))
     let ssl = s.list("s3_use_ssl")
     "$head\t${s.plain("s3_endpoint")}\t${s.plain("s3_region")}\t${s.plain("s3_access_key_id")}\t${s.plain("s3_secret_access_key")}\t${s.plain("s3_session_token")}\t${if style == "vhost" { "1" } else if style == "path" { "-1" } else { "0" }}\t${if ssl.len() > 0 && ssl[0] != "" && !s.on("s3_use_ssl") { "1" } else { "0" }}\n"

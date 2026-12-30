@@ -7,7 +7,7 @@ description: Install, use and embed Monodons, an analytical SQL engine that runs
 
 Monodons runs analytical SQL inside your process. There is no server. Its SQL and Python API follow DuckDB 2.0.1 and cover a part of it, so write DuckDB SQL and check the [differences](#what-differs-from-duckdb) first.
 
-This skill describes version 0.3.0, a developer preview. Use it with SQL and data you trust, and back up its database files before an upgrade.
+This skill describes version 0.3.1, a developer preview. Use it with SQL and data you trust, and back up its database files before an upgrade.
 
 ## Install for Python
 
@@ -16,7 +16,7 @@ python -m pip install monodons
 python -c "import monodons; print(monodons.__version__)"
 ```
 
-The second command prints `0.3.0`. The minor version may change the API, so pin `monodons==0.3.0` in a requirements file.
+The second command prints `0.3.1`. The minor version may change the API, so pin `monodons==0.3.1` in a requirements file.
 
 You need Python 3.12 or newer on one of these machines:
 
@@ -92,7 +92,7 @@ If an error says `Not implemented Error`, the engine lacks that feature and your
 
 ## Read from S3 or HTTP
 
-`read_parquet('s3://bucket/path/*.parquet')` and `https://` addresses need libcurl (`libcurl4` on Debian) and a server that supports byte ranges.
+`read_parquet('s3://bucket/path/*.parquet')` and `https://` addresses need a server that supports byte ranges, and on Linux OpenSSL 3 with certificates (`libssl3` and `ca-certificates` on Debian), which the official Python images have.
 
 Keys come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_REGION`. Profiles in `~/.aws` and instance roles are not read. Settings such as `s3_region` and `s3_access_key_id` take precedence. For other S3-compatible storage add `s3_endpoint`, `s3_url_style` (`path`) and `s3_use_ssl`. Pass them in `config`, and keep keys out of SQL and logs.
 
@@ -112,7 +112,7 @@ You need a C toolchain and Blood 0.0.26. Python is not needed. Ask before you ru
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
 export PATH="$HOME/.blood/bin:$PATH"
-git clone --depth 1 --branch v0.3.0 https://github.com/Resplendent-Data/monodons
+git clone --depth 1 --branch v0.3.1 https://github.com/Resplendent-Data/monodons
 ```
 
 `workspace.blood`:

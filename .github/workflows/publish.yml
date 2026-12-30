@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release whose wheels to publish, such as v0.3.0
+        description: Release whose wheels to publish, such as v0.3.1
         required: true
         type: string
 permissions: {}
