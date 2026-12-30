@@ -97,7 +97,7 @@ article h3 { margin:0; font-size:15px; line-height:20px; font-weight:500 }
 article button { font-size:13px; line-height:20px; color:var(--muted); text-decoration:underline; text-decoration-color:var(--line); text-underline-offset:3px }
 article button:hover, article button[aria-expanded="true"] { color:var(--ink); text-decoration-color:var(--hot) }
 .verdict { font-size:13px; line-height:18px; color:var(--muted) }
-.row { display:grid; grid-template-columns:82px minmax(0,1fr) 88px; align-items:center; font:13px/20px var(--mono); font-variant-numeric:tabular-nums; color:var(--muted) }
+.row { display:grid; grid-template-columns:82px minmax(0,1fr) 96px; align-items:center; font:13px/20px var(--mono); font-variant-numeric:tabular-nums; color:var(--muted) }
 .row .val { text-align:right; white-space:nowrap }
 .row b { font-weight:400 }
 .row .unit { margin-left:3px; font-size:11px; color:var(--muted) }

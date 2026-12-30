@@ -10,7 +10,7 @@ import benchmark
 def check(folder):
     script = benchmark.digest(Path(benchmark.__file__))
     libraries = set()
-    for size in (10000, 250000, 1000000):
+    for size in (10000, 10000000, 100000000):
         data = json.loads((folder / f"{size}.json").read_bytes())
         if data["script_sha256"] != script or data["sql"] != benchmark.SQL:
             raise ValueError("Harness or queries changed")

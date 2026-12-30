@@ -89,8 +89,8 @@ db.close()?</span></code></pre>
         <div class="controls">
           <fieldset><legend class="sr-only">Input rows</legend>
             <label><input type="radio" name="size" value="10000">10K rows</label>
-            <label><input type="radio" name="size" value="250000">250K</label>
-            <label><input type="radio" name="size" value="1000000" checked>1M</label>
+            <label><input type="radio" name="size" value="10000000">10M</label>
+            <label><input type="radio" name="size" value="100000000" checked>100M</label>
           </fieldset>
           <fieldset><legend class="sr-only">Measure</legend>
             <label><input type="radio" name="measure" value="wall_ns" checked>Latency</label>
@@ -305,7 +305,7 @@ config = {<span class="str">"threads"</span>: <span class="str">"2"</span>, <spa
           <dt>Answers</dt>
           <dd>Python computes every expected value itself and compares it in order. Physical types can differ. One failed run takes that query out of the ranking.</dd>
           <dt>Not covered</dt>
-          <dd>Remote files, heavy text and data larger than memory. The inputs are made-up integers on one machine. Spilled bytes are not measured.</dd>
+          <dd>Remote files, heavy text and data larger than host memory. The inputs are made-up integers on one machine. Spilled bytes are not measured.</dd>
         </dl>
       </section>
       <section id="others">
@@ -328,14 +328,14 @@ config = {<span class="str">"threads"</span>: <span class="str">"2"</span>, <spa
         <div class="text">
           <h2>Reproduce</h2>
           <p>Run this on a quiet machine from a checkout, <a href="https://github.com/Resplendent-Data/monodons#python-from-source">built for Python</a>. Each report records hashes of the inputs, the script and the library. A timeout, error or wrong answer stays in the file and makes the command fail.</p>
-          <p class="downloads">Raw trials (JSON): <a href="10000.json" download>10K rows</a> <a href="250000.json" download>250K</a> <a href="1000000.json" download>1M</a></p>
+          <p class="downloads">Raw trials (JSON): <a href="10000.json" download>10K rows</a> <a href="10000000.json" download>10M</a> <a href="100000000.json" download>100M</a></p>
         </div>
         <div class="side">
           <div class="snippet">
             <div class="toolbar"><span>Shell</span></div>
             <pre><code>uv pip install \
   duckdb==2.0.1 polars==2.2.0 pyarrow==27.0.0
-for n in 10000 250000 1000000; do
+for n in 10000 10000000 100000000; do
   .venv/bin/python tools/benchmark.py \
     --rows "$n" --runs 6 --out "build/$n.json"
 done</code></pre>

@@ -29,31 +29,56 @@ SQL = {
 
 def generate(folder, n):
     import pyarrow as pa
+    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
-    # Fixed integer arithmetic keeps the inputs and exact reference results portable.
-    amounts, buyers, shops = [], [], []
-    totals, zones, latest = Counter(), Counter(), {}
-    for i in range(n):
-        rand = (i * 2654435761 + 1013904223) & 0xffffffff
-        shop, amount = (rand >> 16) % 256, (rand >> 3) % 1000
-        shops.append(shop)
-        amounts.append(amount)
-        buyers.append(rand % 50021)
-        totals[shop] += amount
-        zones[shop % 8] += amount
-        latest[shop] = (i, amount)
-    tables = {
-        "sales": pa.table({"id": range(n), "shop": shops, "amount": amounts, "buyer": buyers}),
-        "shops": pa.table({"shop": range(256), "zone": [i % 8 for i in range(256)]}),
-    }
-    for name, table in tables.items():
-        pq.write_table(table, folder / f"{name}.parquet", row_group_size=65536, compression="zstd")
+    # Fixed integer arithmetic in 1M-row chunks keeps the inputs and exact reference results portable up to 100M rows.
+    chunk = 65536 * 16
+    schema = pa.schema([("id", pa.int64()), ("shop", pa.int64()), ("amount", pa.int64()), ("buyer", pa.int64())])
+    totals, buyers_seen, latest = Counter(), set(), {}
+    filtered_sum = 0
+    top = []
+    c_mul = pa.scalar(2654435761, pa.int64())
+    c_add = pa.scalar(1013904223, pa.int64())
+    c_mask = pa.scalar(0xffffffff, pa.int64())
+    c_255 = pa.scalar(255, pa.int64())
+    c_1000 = pa.scalar(1000, pa.int64())
+    c_50021 = pa.scalar(50021, pa.int64())
+    c_950 = pa.scalar(950, pa.int64())
+    shops_table = pa.table({"shop": pa.array(range(256), pa.int64()), "zone": pa.array([i % 8 for i in range(256)], pa.int64())})
+    pq.write_table(shops_table, folder / "shops.parquet", row_group_size=65536, compression="zstd")
+    with pq.ParquetWriter(folder / "sales.parquet", schema, compression="zstd") as writer:
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            ids = pa.array(range(start, end), pa.int64())
+            rand = pc.bit_wise_and(pc.add(pc.multiply(ids, c_mul), c_add), c_mask)
+            shop = pc.bit_wise_and(pc.shift_right(rand, 16), c_255)
+            r3 = pc.shift_right(rand, 3)
+            amount = pc.subtract(r3, pc.multiply(pc.divide(r3, c_1000), c_1000))
+            buyer = pc.subtract(rand, pc.multiply(pc.divide(rand, c_50021), c_50021))
+            batch = pa.table({"id": ids, "shop": shop, "amount": amount, "buyer": buyer})
+            writer.write_table(batch, row_group_size=65536)
+            filtered_sum += pc.sum(pc.filter(amount, pc.greater_equal(amount, c_950))).as_py() or 0
+            agg = batch.group_by("shop").aggregate([("amount", "sum"), ("id", "max")])
+            for s, tot, mx in zip(agg["shop"].to_pylist(), agg["amount_sum"].to_pylist(), agg["id_max"].to_pylist()):
+                totals[s] += tot
+                latest[s] = (mx, amount[mx - start].as_py())
+            if len(buyers_seen) < 50021:
+                buyers_seen.update(pc.unique(buyer).to_pylist())
+            if len(top) < 50 or top[-1][2] < 999:
+                cutoff = top[-1][2] if len(top) == 50 else 0
+                mask = pc.greater_equal(amount, pa.scalar(cutoff, pa.int64()))
+                top.extend((-a, i, a) for i, a in zip(pc.filter(ids, mask).to_pylist(), pc.filter(amount, mask).to_pylist()))
+                top.sort()
+                del top[50:]
+    zones = Counter()
+    for s, tot in totals.items():
+        zones[s % 8] += tot
     return {
-        "Filtered sum": [[sum(x for x in amounts if x >= 950)]],
+        "Filtered sum": [[filtered_sum]],
         "Group totals": [[k, totals[k]] for k in sorted(totals)],
-        "Distinct buyers": [[len(set(buyers))]],
-        "Top 50": [[i, amounts[i]] for i in sorted(range(n), key=lambda i: (-amounts[i], i))[:50]],
+        "Distinct buyers": [[len(buyers_seen)]],
+        "Top 50": [[i, a] for _, i, a in top],
         "Join and group": [[k, zones[k]] for k in sorted(zones)],
         "Latest per shop": [[k, *latest[k]] for k in sorted(latest)],
     }
@@ -155,7 +180,7 @@ def run(out, count, runs):
                 for slot in range(len(ENGINES)):
                     engine = ENGINES[(lap + k + slot) % len(ENGINES)]
                     cmd = [sys.executable, "-I", str(Path(__file__).resolve()), "--worker", engine, case, temp]
-                    why, _, _, _, output = guard.run(cmd, seconds=15, cap=2, env=env, check_exit=True)
+                    why, _, _, _, output = guard.run(cmd, seconds=60, cap=8, env=env, check_exit=True)
                     trial = dict(case=case, engine=engine, run=lap + 1, position=slot + 1, status=why or "ok")
                     if not why:
                         try:
@@ -182,13 +207,13 @@ def run(out, count, runs):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", nargs=3, help=argparse.SUPPRESS)
-    parser.add_argument("--rows", type=int, default=250000)
+    parser.add_argument("--rows", type=int, default=10000000)
     parser.add_argument("--runs", type=int, default=6)
     parser.add_argument("--out", type=Path, default=Path("build/benchmark.json"))
     args = parser.parse_args()
     if args.worker:
         worker(*args.worker)
-    elif not 1000 <= args.rows <= 1000000 or not 1 <= args.runs <= 30:
-        parser.error("use 1000–1000000 rows and 1–30 runs")
+    elif not 1000 <= args.rows <= 100000000 or not 1 <= args.runs <= 30:
+        parser.error("use 1000–100000000 rows and 1–30 runs")
     else:
         sys.exit(run(args.out, args.rows, args.runs))
