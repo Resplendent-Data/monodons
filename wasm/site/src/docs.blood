@@ -248,10 +248,8 @@ fn draw_doc(s: Model, mut v: ui.View<Msg>, w: f32) {
             },
             7u64 => {
                 title(mut v, "Where others win")
-                entry(mut v, "b1", "Distinct", "Polars is 6 to 24% faster than Monodons 0.3.2 at all three sizes, and pandas uses less processor time.", w)
-                entry(mut v, "b2", "Latest at 1 billion rows", "Monodons 0.3.2 runs out of its 512 MB. DuckDB finishes in 13.6 s within the same limit, and Polars in 7.2 s.", w)
-                prose(mut v, "p1", "Six queries cannot show every weakness. In our wider comparisons Monodons was not first here either:", w)
-                entry(mut v, "e1", "Text keys in Arrow", "Polars can be 10 to 40% faster at grouping by text, or counting distinct texts.", w)
+                prose(mut v, "p1", "Monodons 0.3.3 leads all six included Parquet queries in time, CPU and memory at 10M, 100M and 1B rows. Six integer queries cannot show every weakness; in our wider comparisons Polars or DuckDB still lead here:", w)
+                entry(mut v, "e1", "Text keys in Arrow", "Polars can be 10 to 40% faster at grouping by text in Arrow memory.", w)
                 entry(mut v, "e2", "Very short Arrow scans", "Under a millisecond, Polars often starts sooner and takes less extra memory.", w)
                 entry(mut v, "e3", "One Parquet row group", "Monodons unpacks the columns of a row group one after another, so more threads help Polars more.", w)
                 entry(mut v, "e4", "Many threads, little data", "DuckDB sometimes peaks lower in memory.", w)

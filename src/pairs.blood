@@ -26,6 +26,8 @@ struct Pile {
     off: Vec<u32> = []
     b: Vec<u8> = []
     sure: u64 = 0
+    /// Do not thin again until `xs.len()` reaches this, when thinning dropped almost nothing.
+    skip: u64 = 0
     /// How many were put here, those that went since included.
     came: u64 = 0
 }
@@ -135,7 +137,580 @@ const HANDFUL: u64 = 32768
 const MET: u64 = 4096
 /// How many bytes a pile has at least when what is there twice goes.
 const THICK: u64 = 16384
+/// Maximum bits in one worker's ungrouped DISTINCT bitset (8 MiB = 64M values).
+const BITS_CAP: u64 = 67108864
+/// Above this many distinct values in a worker-local set, hand off to piles if >90% of rows are new.
+const FLAT_FAR: u64 = 32768
+/// Maximum distinct values kept in one worker's ungrouped hash set before handing off to piles.
+const FLAT_MAX: u64 = 131072
+/// Maximum long-string bytes kept in one worker's ungrouped text set before handing off to piles.
+const TEXT_BYTES: u64 = 8388608
 const SPREAD: u64 = 0x9E3779B97F4A7C15
+
+/// One bit per whole number from `lo` (aligned to 64) onward, for ungrouped `count(DISTINCT)`.
+@derive(std.Default)
+struct BitSet {
+    lo: i64 = 0
+    words: Vec<u64> = []
+    rows: u64 = 0
+    limit: u64 = 0
+    on: bool = false
+    off: bool = false
+}
+fn BitSet.bytes(b: BitSet) -> u64 { b.words.cap() * 8 }
+fn BitSet.count(b: BitSet) -> u64 {
+    if !b.on { return 0 }
+    let sum: u64 = 0
+    for w in b.words { sum += w.popcount() }
+    sum
+}
+@overflow(wrap)
+fn BitSet.grow_to(mut b: BitSet, lo: i64, hi: i64) -> bool {
+    let cap_bits = (b.rows * 1024 + 65536).min_with(b.limit)
+    if cap_bits < 64 {
+        b.off = true
+        return false
+    }
+    let cap_words = cap_bits / 64
+    let new_lo = if b.on && b.lo < lo { b.lo } else { lo }
+    let base = new_lo & -64i64
+    let d_hi = hi.to_u64() - base.to_u64()
+    if d_hi >= cap_words * 64 {
+        b.off = true
+        return false
+    }
+    let need_hi = (d_hi >> 6) + 1
+    let shift: u64 = 0
+    let need = need_hi
+    if b.on {
+        let d_old = b.lo.to_u64() - base.to_u64()
+        if (d_old >> 6) > cap_words {
+            b.off = true
+            return false
+        }
+        shift = d_old >> 6
+        let need_old = shift + b.words.len()
+        if need_old > cap_words {
+            b.off = true
+            return false
+        }
+        need = need_hi.max_with(need_old)
+    }
+    if !b.on {
+        b.lo = base
+        b.words = Vec.filled(need, 0)
+        b.on = true
+        return true
+    }
+    if shift == 0 {
+        if need > b.words.len() {
+            let target = need.max_with((b.words.len() * 2).min_with(cap_words))
+            b.words.reserve(target - b.words.len())
+            while b.words.len() < target { b.words.push(0) }
+        }
+        return true
+    }
+    let avail = cap_words - need
+    let max_down = (base.to_u64() - std.i64.MIN.to_u64()) >> 6
+    let extra = (b.words.len() / 2).min_with(avail).min_with(max_down)
+    base = (base.to_u64() - extra * 64).to_i64()
+    shift += extra
+    need += extra
+    let next: Vec<u64> = Vec.filled(need, 0)
+    for i in 0..b.words.len() { next[shift + i] = b.words[i] }
+    b.lo = base
+    b.words = move next
+    true
+}
+@overflow(wrap)
+fn BitSet.add(mut b: BitSet, x: Col, n: u64) -> bool {
+    if b.off { return false }
+    if n == 0 { return true }
+    let lo: i64 = 0
+    let hi: i64 = -1
+    if x.konst {
+        if !x.is_ok(0) { return true }
+        lo = x.i[0]
+        hi = x.i[0]
+    } else {
+        let (a, z) = least_most(x)
+        if a > z { return true }
+        lo = a
+        hi = z
+    }
+    b.rows += n
+    if !(b.on && lo >= b.lo && (hi.to_u64() - b.lo.to_u64()) < b.words.len() * 64) {
+        if !b.grow_to(lo, hi) { return false }
+    }
+    let base = b.lo.to_u64()
+    let words = b.words.slice_mut(0, b.words.len())
+    if x.konst {
+        let q = x.i[0].to_u64() - base
+        words[q >> 6] = words[q >> 6] | (1u64 << (q & 63))
+        return true
+    }
+    let xs: [i64] = x.i[0..n]
+    let ok: [u8] = x.ok
+    if ok.len == 0 {
+        for v in xs {
+            let q = v.to_u64() - base
+            words[q >> 6] = words[q >> 6] | (1u64 << (q & 63))
+        }
+    } else {
+        for i in 0..n { if ok[i] != 0 {
+            let q = xs[i].to_u64() - base
+            words[q >> 6] = words[q >> 6] | (1u64 << (q & 63))
+        } }
+    }
+    true
+}
+@overflow(wrap)
+fn BitSet.merge(mut a: BitSet, b: BitSet) -> bool {
+    if !b.on { return true }
+    if !a.on {
+        a.lo = b.lo
+        a.words = b.words.clone()
+        a.on = true
+        return true
+    }
+    let cap_words = a.limit.max_with(b.limit).max_with(a.words.len() * 64).max_with(b.words.len() * 64) / 64
+    let new_lo = if b.lo < a.lo { b.lo } else { a.lo }
+    let off_a = (a.lo.to_u64() - new_lo.to_u64()) >> 6
+    let off_b = (b.lo.to_u64() - new_lo.to_u64()) >> 6
+    if off_a > cap_words || off_b > cap_words { return false }
+    let need = (off_a + a.words.len()).max_with(off_b + b.words.len())
+    if need > cap_words { return false }
+    if off_a == 0 {
+        if need > a.words.len() {
+            a.words.reserve(need - a.words.len())
+            while a.words.len() < need { a.words.push(0) }
+        }
+        let to = a.words.slice_mut(0, a.words.len())
+        for i in 0..b.words.len() { to[off_b + i] = to[off_b + i] | b.words[i] }
+        return true
+    }
+    let next: Vec<u64> = Vec.filled(need, 0)
+    {
+        let to = next.slice_mut(0, need)
+        for i in 0..a.words.len() { to[off_a + i] = a.words[i] }
+        for i in 0..b.words.len() { to[off_b + i] = to[off_b + i] | b.words[i] }
+    }
+    a.lo = new_lo
+    a.words = move next
+    true
+}
+@overflow(wrap)
+fn BitSet.drain_to_flat(b: BitSet, mut s: FlatSet) {
+    if !b.on { return }
+    let cnt = b.count()
+    if cnt == 0 { return }
+    s.seen += b.rows
+    if (s.n + cnt) * 2 >= s.slots.len() { s.widen_to((s.n + cnt) * 2 + 1) }
+    let base = b.lo.to_u64()
+    for w in 0..b.words.len() {
+        let x = b.words[w]
+        let at = base + w * 64
+        while x != 0 {
+            s.add_one(at + x.trailing_zeros())
+            x = x & (x - 1)
+        }
+    }
+}
+@overflow(wrap)
+fn BitSet.drain_to_pairs(b: BitSet, mut p: Pairs) {
+    if !b.on { return }
+    let cnt = b.count()
+    if cnt == 0 { return }
+    p.expect(p.xs.len() + cnt)
+    let base = b.lo.to_u64()
+    for w in 0..b.words.len() {
+        let x = b.words[w]
+        let at = base + w * 64
+        while x != 0 {
+            p.add(at + x.trailing_zeros(), 0)
+            x = x & (x - 1)
+        }
+    }
+}
+@overflow(wrap)
+fn BitSet.drain_to_queue(b: BitSet, mut q: Queue) {
+    if !b.on { return }
+    let cnt = b.count()
+    if cnt == 0 { return }
+    q.xs.reserve(cnt)
+    let base = b.lo.to_u64()
+    for w in 0..b.words.len() {
+        let x = b.words[w]
+        let at = base + w * 64
+        while x != 0 {
+            q.xs.push(at + x.trailing_zeros())
+            x = x & (x - 1)
+        }
+    }
+}
+
+/// Open-addressed set of 64-bit values for ungrouped `count(DISTINCT)`. 0 marks empty slots; `has_zero` records 0 itself.
+@derive(std.Default)
+struct FlatSet {
+    slots: Vec<u64> = []
+    n: u64 = 0
+    seen: u64 = 0
+    has_zero: bool = false
+    by: u64 = 64
+}
+fn FlatSet.count(s: FlatSet) -> u64 { s.n + (if s.has_zero { 1 } else { 0 }) }
+fn FlatSet.bytes(s: FlatSet) -> u64 { s.slots.cap() * 8 }
+fn FlatSet.too_big(s: FlatSet, cap: u64) -> bool {
+    let c = s.count()
+    c > cap || (c > FLAT_FAR && c * 10 > s.seen * 9)
+}
+@overflow(wrap)
+fn FlatSet.widen_to(mut s: FlatSet, least: u64) {
+    let size: u64 = 256
+    let by: u64 = 56
+    while size < least {
+        size *= 2
+        by -= 1
+    }
+    let old = std.mem.replace(mut s.slots, Vec.filled(size, 0))
+    s.by = by
+    let mask = size - 1
+    let to = s.slots.slice_mut(0, size)
+    for v in old {
+        if v == 0 { continue }
+        let h = spread(v) >> by
+        while to[h] != 0 { h = (h + 1) & mask }
+        to[h] = v
+    }
+}
+fn FlatSet.widen(mut s: FlatSet) { s.widen_to((s.slots.len() * 2).max_with(256)) }
+@inline
+@overflow(wrap)
+fn FlatSet.add_one(mut s: FlatSet, v: u64) {
+    if v == 0 {
+        s.has_zero = true
+        return
+    }
+    if s.slots.len() == 0 || s.n * 2 >= s.slots.len() { s.widen() }
+    let mask = s.slots.len() - 1
+    let h = spread(v) >> s.by
+    let cur = s.slots[h]
+    while cur != 0 && cur != v {
+        h = (h + 1) & mask
+        cur = s.slots[h]
+    }
+    if cur != 0 { return }
+    s.slots[h] = v
+    s.n += 1
+}
+@inline(always)
+@overflow(wrap)
+fn FlatSet.first_new(s: FlatSet, xs: [i64], from: u64) -> (u64, u64) {
+    let slots: [u64] = s.slots
+    let (mask, by, has_zero) = (slots.len - 1, s.by, s.has_zero)
+    let i = from
+    while i < xs.len {
+        let v = xs[i].to_u64()
+        if v == 0 {
+            if !has_zero { return (i, slots.len) }
+        } else {
+            let h = spread(v) >> by
+            let cur = slots[h]
+            while cur != 0 && cur != v {
+                h = (h + 1) & mask
+                cur = slots[h]
+            }
+            if cur == 0 { return (i, h) }
+        }
+        i += 1
+    }
+    (i, 0)
+}
+fn FlatSet.add_all(mut s: FlatSet, xs: [i64]) {
+    if xs.len == 0 { return }
+    s.seen += xs.len
+    if s.slots.len() == 0 { s.widen() }
+    let i: u64 = 0
+    while true {
+        let (at, h) = s.first_new(xs, i)
+        if at == xs.len { return }
+        if h == s.slots.len() { s.has_zero = true } else {
+            s.slots[h] = xs[at].to_u64()
+            s.n += 1
+            if s.n * 2 >= s.slots.len() { s.widen() }
+        }
+        i = at + 1
+    }
+}
+fn FlatSet.add_col(mut s: FlatSet, x: Col, n: u64) {
+    if n == 0 { return }
+    if x.konst {
+        if !x.is_ok(0) { return }
+        s.seen += n
+        s.add_one(if x.ty.phys() == .F { f_bits(x.f[0]) } else { x.i[0].to_u64() })
+        return
+    }
+    if x.ok.len() == 0 && x.ty.phys() != .F {
+        s.add_all(x.i[0..n])
+        return
+    }
+    let ok: [u8] = x.ok
+    if x.ty.phys() == .F {
+        let fs: [f64] = x.f[0..n]
+        for i in 0..n { if ok.len == 0 || ok[i] != 0 {
+            s.seen += 1
+            s.add_one(f_bits(fs[i]))
+        } }
+    } else {
+        let xs: [i64] = x.i[0..n]
+        for i in 0..n { if ok[i] != 0 {
+            s.seen += 1
+            s.add_one(xs[i].to_u64())
+        } }
+    }
+}
+fn FlatSet.merge(mut a: FlatSet, b: FlatSet) {
+    let cnt = b.count()
+    if cnt == 0 { return }
+    if (a.n + b.n) * 2 >= a.slots.len() { a.widen_to((a.n + b.n) * 2 + 1) }
+    if b.has_zero { a.has_zero = true }
+    for v in b.slots { if v != 0 { a.add_one(v) } }
+}
+fn FlatSet.drain_to_queue(s: FlatSet, mut q: Queue) {
+    let cnt = s.count()
+    if cnt == 0 { return }
+    q.xs.reserve(cnt)
+    if s.has_zero { q.xs.push(0) }
+    for v in s.slots { if v != 0 { q.xs.push(v) } }
+}
+fn FlatSet.drain_to_pairs(s: FlatSet, mut p: Pairs) {
+    let cnt = s.count()
+    if cnt == 0 { return }
+    p.expect(p.xs.len() + cnt)
+    if s.has_zero { p.add(0, 0) }
+    for v in s.slots { if v != 0 { p.add(v, 0) } }
+}
+
+/// Packs a 0..7 byte slice losslessly into a non-zero u64 (byte 0 holds len + 1, bytes 1..7 hold the text).
+@inline
+@overflow(wrap)
+fn pack_short_tail(b: [u8], a: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { v = v | (b[a + k].to_u64() << (k * 8)) }
+    (v << 8) | (n + 1)
+}
+@inline(always)
+@overflow(wrap)
+fn pack_short(b: [u8], a: u64, n: u64) -> u64 {
+    if a + 8 <= b.len { ((std.bytes.load_u64_le(b, a) & ((1u64 << (n * 8)) - 1)) << 8) | (n + 1) } else { pack_short_tail(b, a, n) }
+}
+
+/// Worker-local set of texts for ungrouped `count(DISTINCT)`.
+/// Texts of 0..7 bytes are packed into `short`; longer texts live in `off`/`b`, indexed by 40-bit hash tags in `slots`.
+@derive(std.Default)
+struct TextSet {
+    short: FlatSet = FlatSet {}
+    slots: Vec<u64> = []
+    off: Vec<u32> = []
+    b: Vec<u8> = []
+    hs: Vec<u64> = []
+    by: u64 = 64
+    seen: u64 = 0
+}
+fn TextSet.count(t: TextSet) -> u64 { t.short.count() + t.hs.len() }
+fn TextSet.bytes(t: TextSet) -> u64 { t.short.bytes() + t.slots.cap() * 8 + t.off.cap() * 4 + t.b.cap() + t.hs.cap() * 8 }
+fn TextSet.too_big(t: TextSet, cap: u64, text_cap: u64) -> bool {
+    let c = t.count()
+    c > cap || t.b.len() > text_cap || (c > FLAT_FAR && c * 10 > t.seen * 9)
+}
+@inline
+@overflow(wrap)
+fn same_long(a: [u8], a0: u64, b: [u8], b0: u64, n: u64) -> bool {
+    let differ = (std.bytes.load_u64_le(a, a0) ^ std.bytes.load_u64_le(b, b0)) | (std.bytes.load_u64_le(a, a0 + n - 8) ^ std.bytes.load_u64_le(b, b0 + n - 8))
+    if n <= 16 || differ != 0 { return differ == 0 }
+    let at: u64 = 8
+    while at + 8 < n {
+        if std.bytes.load_u64_le(a, a0 + at) != std.bytes.load_u64_le(b, b0 + at) { return false }
+        at += 8
+    }
+    true
+}
+@inline
+fn long_slot(h: u64, off: u64, len: u64, idx: u64) -> u64 {
+    let tag = h & 0xFFFFFF0000000000
+    if len < 0xFFFF && off <= 0xFFFFFF { tag | (len << 24) | off } else { tag | (0xFFFFu64 << 24) | (idx + 1) }
+}
+@overflow(wrap)
+fn TextSet.widen_long_to(mut t: TextSet, least: u64) {
+    let size: u64 = 256
+    let by: u64 = 56
+    while size < least {
+        size *= 2
+        by -= 1
+    }
+    t.slots = Vec.filled(size, 0)
+    t.by = by
+    let mask = size - 1
+    let to = t.slots.slice_mut(0, size)
+    for i in 0..t.hs.len() {
+        let h = t.hs[i]
+        let a = t.off[i].to_u64()
+        let len = t.off[i + 1].to_u64() - a
+        let p = h >> by
+        while to[p] != 0 { p = (p + 1) & mask }
+        to[p] = long_slot(h, a, len, i)
+    }
+}
+fn TextSet.widen_long(mut t: TextSet) { t.widen_long_to((t.slots.len() * 2).max_with(256)) }
+@overflow(wrap)
+fn TextSet.add_long(mut t: TextSet, b: [u8], a: u64, e: u64, h: u64) {
+    if t.off.len() == 0 { t.off.push(0) }
+    if t.slots.len() == 0 || t.hs.len() * 2 >= t.slots.len() { t.widen_long() }
+    let mask = t.slots.len() - 1
+    let len = e - a
+    let tag = h & 0xFFFFFF0000000000
+    let want = tag | ((if len < 0xFFFF { len } else { 0xFFFF }) << 24)
+    let over = tag | (0xFFFFu64 << 24)
+    let p = h >> t.by
+    loop {
+        let s = t.slots[p]
+        if s == 0 {
+            let off = t.b.len()
+            t.b.push_bytes(b[a..e])
+            t.off.push(place(t.b.len()))
+            let idx = t.hs.len()
+            t.hs.push(h)
+            t.slots[p] = long_slot(h, off, len, idx)
+            return
+        }
+        let hi = s & 0xFFFFFFFFFF000000
+        if hi == want && len < 0xFFFF {
+            if same_long(t.b, s & 0xFFFFFF, b, a, len) { return }
+        } else if hi == over {
+            let idx = (s & 0xFFFFFF) - 1
+            if same_text(t.b, t.off[idx].to_u64(), t.off[idx + 1].to_u64(), b, a, e) { return }
+        }
+        p = (p + 1) & mask
+    }
+}
+fn TextSet.add_slice(mut t: TextSet, b: [u8], a: u64, e: u64) {
+    let len = e - a
+    if len <= 7 { t.short.add_one(pack_short(b, a, len)) } else { t.add_long(b, a, e, hash_bytes(b[a..e])) }
+}
+@inline(always)
+@overflow(wrap)
+fn TextSet.first_new(t: TextSet, b: [u8], off: [u32], ok: [u8], n: u64, from: u64) -> (u64, u64, u64) {
+    let sslots: [u64] = t.short.slots
+    let (smask, sby) = (sslots.len - 1, t.short.by)
+    let lslots: [u64] = t.slots
+    let (lmask, lby) = (lslots.len - 1, t.by)
+    let (tb, toff): ([u8], [u32]) = (t.b, t.off)
+    let has_null = ok.len > 0
+    let i = from
+    while i < n {
+        if has_null && ok[i] == 0 {
+            i += 1
+            continue
+        }
+        let a = off[i].to_u64()
+        let e = off[i + 1].to_u64()
+        let len = e - a
+        if len <= 7 {
+            let v = pack_short(b, a, len)
+            let h = spread(v) >> sby
+            let cur = sslots[h]
+            while cur != 0 && cur != v {
+                h = (h + 1) & smask
+                cur = sslots[h]
+            }
+            if cur == 0 { return (i, 1, v) }
+        } else {
+            let h = hash_bytes(b[a..e])
+            let tag = h & 0xFFFFFF0000000000
+            let want = tag | ((if len < 0xFFFF { len } else { 0xFFFF }) << 24)
+            let over = tag | (0xFFFFu64 << 24)
+            let p = h >> lby
+            let s = lslots[p]
+            let hit = false
+            while s != 0 {
+                let hi = s & 0xFFFFFFFFFF000000
+                if hi == want && len < 0xFFFF {
+                    if same_long(tb, s & 0xFFFFFF, b, a, len) {
+                        hit = true
+                        break
+                    }
+                } else if hi == over {
+                    let idx = (s & 0xFFFFFF) - 1
+                    if same_text(tb, toff[idx].to_u64(), toff[idx + 1].to_u64(), b, a, e) {
+                        hit = true
+                        break
+                    }
+                }
+                p = (p + 1) & lmask
+                s = lslots[p]
+            }
+            if !hit { return (i, 2, h) }
+        }
+        i += 1
+    }
+    (n, 0, 0)
+}
+fn TextSet.add_col(mut t: TextSet, x: Col, n: u64) {
+    if n == 0 { return }
+    if x.konst {
+        if !x.is_ok(0) { return }
+        t.seen += n
+        let s = x.str_at(0)
+        t.add_slice(s, 0, s.len)
+        return
+    }
+    if x.dict {
+        t.seen += n
+        let seen = x.seen_words()
+        let b: [u8] = x.b
+        let off: [u32] = x.off
+        for k in 0..seen.len() { if seen[k] != 0 { t.add_slice(b, off[k].to_u64(), off[k + 1].to_u64()) } }
+        return
+    }
+    t.seen += n
+    if t.short.slots.len() == 0 { t.short.widen() }
+    if t.slots.len() == 0 { t.widen_long() }
+    if t.off.len() == 0 { t.off.push(0) }
+    let (b, off, ok): ([u8], [u32], [u8]) = (x.b, x.off, x.ok)
+    let i: u64 = 0
+    while i < n {
+        let (at, kind, val) = t.first_new(b, off, ok, n, i)
+        if kind == 0 { return }
+        if kind == 1 { t.short.add_one(val) } else { t.add_long(b, off[at].to_u64(), off[at + 1].to_u64(), val) }
+        i = at + 1
+    }
+}
+fn TextSet.merge(mut a: TextSet, b: TextSet) {
+    FlatSet.merge(mut a.short, b.short)
+    if b.hs.len() == 0 { return }
+    if a.off.len() == 0 { a.off.push(0) }
+    if (a.hs.len() + b.hs.len()) * 2 >= a.slots.len() { a.widen_long_to((a.hs.len() + b.hs.len()) * 2 + 1) }
+    for i in 0..b.hs.len() { a.add_long(b.b, b.off[i].to_u64(), b.off[i + 1].to_u64(), b.hs[i]) }
+}
+fn TextSet.to_col(t: TextSet, ty: Type) -> Col {
+    let c = Col.new(ty)
+    for v in t.short.slots {
+        if v == 0 { continue }
+        let len = (v & 0xFF) - 1
+        let raw = v >> 8
+        for k in 0..len { c.b.push(((raw >> (k * 8)) & 0xFF).to_u8()) }
+        c.end_s()
+    }
+    for i in 0..t.hs.len() { c.push_s(t.b[t.off[i].to_u64()..t.off[i + 1].to_u64()]) }
+    c
+}
+fn TextSet.drain_to_queue(t: TextSet, mut q: Queue, ty: Type) {
+    if t.count() == 0 { return }
+    let c = t.to_col(ty)
+    let hs: Vec<u64> = Vec.filled(c.n, 0)
+    hash_col(c, mut hs)
+    q.texts.push(Texts { c: move c, hs })
+}
 
 @inline(always)
 @overflow(wrap)
@@ -147,8 +722,158 @@ fn Agg.may_pair(st: Agg) -> bool {
     let p = st.a.kids[0].ty.phys()
     p == .I || p == .F || p == .S && st.a.kids[0].ty.k != .Json
 }
+/// Whether an ungrouped `count(DISTINCT)` can keep a dense bitset of signed whole numbers.
+fn Agg.may_bits(st: Agg) -> bool {
+    if !st.may_pair() || st.pairs_texts() { return false }
+    let t = st.a.kids[0].ty
+    t.phys() == .I && !(t.k == .Int && t.s == 0 && t.p == 64)
+}
+fn Agg.fast_distinct(st: Agg) -> bool { st.bits.len() > 0 || st.flat.len() > 0 || st.texts.len() > 0 }
+/// Switches an empty ungrouped `count(DISTINCT)` to a worker-local bitset, flat set or text set.
+fn Agg.use_fast_distinct(mut st: Agg, bit_cap: u64, flat_cap: u64, text_cap: u64) {
+    st.flat_cap = flat_cap
+    st.text_cap = text_cap
+    if st.may_bits() {
+        st.pairs.clear()
+        st.bits.push(BitSet { limit: bit_cap })
+    } else if !st.pairs_texts() {
+        st.pairs.clear()
+        st.flat.push(FlatSet {})
+    } else {
+        st.set.clear()
+        st.texts.push(TextSet {})
+    }
+}
+/// Feeds a chunk to an ungrouped fast `count(DISTINCT)` state, spilling to `Queue` when needed.
+fn Agg.add_fast_distinct(mut st: Agg, x: Col, n: u64) {
+    if st.queue.len() > 0 {
+        if st.pairs_texts() { Queue.add_texts(mut st.queue[0], x, n, []) } else { Queue.add(mut st.queue[0], x, n, []) }
+        return
+    }
+    if st.bits.len() > 0 {
+        if BitSet.add(mut st.bits[0], x, n) { return }
+        let b = std.mem.take(mut st.bits[0])
+        st.bits.clear()
+        let s = FlatSet {}
+        BitSet.drain_to_flat(b, mut s)
+        st.flat.push(move s)
+    }
+    if st.flat.len() > 0 {
+        FlatSet.add_col(mut st.flat[0], x, n)
+        if st.pairing && FlatSet.too_big(st.flat[0], st.flat_cap) { st.line_up(true) }
+        return
+    }
+    if st.texts.len() > 0 {
+        TextSet.add_col(mut st.texts[0], x, n)
+        if st.pairing && TextSet.too_big(st.texts[0], st.flat_cap, st.text_cap) { st.line_up(true) }
+    }
+}
+/// Merges another worker's ungrouped fast `count(DISTINCT)` state into `st`.
+fn Agg.merge_fast_distinct(mut st: Agg, o: Agg) {
+    if o.bits.len() > 0 {
+        if st.bits.len() > 0 {
+            if BitSet.merge(mut st.bits[0], o.bits[0]) { return }
+            let a = std.mem.take(mut st.bits[0])
+            st.bits.clear()
+            let s = FlatSet {}
+            BitSet.drain_to_flat(a, mut s)
+            BitSet.drain_to_flat(o.bits[0], mut s)
+            st.flat.push(move s)
+            return
+        }
+        if st.flat.len() > 0 {
+            BitSet.drain_to_flat(o.bits[0], mut st.flat[0])
+            return
+        }
+        if st.kept() == 0 {
+            st.pairs.clear()
+            st.bits.push(o.bits[0].clone())
+            return
+        }
+        BitSet.drain_to_pairs(o.bits[0], mut st.pairs[0])
+        return
+    }
+    if o.flat.len() > 0 {
+        if st.bits.len() > 0 {
+            let a = std.mem.take(mut st.bits[0])
+            st.bits.clear()
+            let s = FlatSet {}
+            BitSet.drain_to_flat(a, mut s)
+            FlatSet.merge(mut s, o.flat[0])
+            st.flat.push(move s)
+            return
+        }
+        if st.flat.len() > 0 {
+            FlatSet.merge(mut st.flat[0], o.flat[0])
+            return
+        }
+        if st.kept() == 0 {
+            st.pairs.clear()
+            st.flat.push(o.flat[0].clone())
+            return
+        }
+        FlatSet.drain_to_pairs(o.flat[0], mut st.pairs[0])
+        return
+    }
+    if o.texts.len() > 0 {
+        if st.texts.len() > 0 {
+            TextSet.merge(mut st.texts[0], o.texts[0])
+            return
+        }
+        if st.kept() == 0 {
+            st.set.clear()
+            st.texts.push(o.texts[0].clone())
+            return
+        }
+        let col = o.texts[0].to_col(st.a.kids[0].ty.clone())
+        let m = col.n
+        let of = Col { ty: t_big(), n: m, i: Vec.filled(m, 0) }
+        st.add_values([Val { at: 0 }], Chunk { n: m, cols: [move col] }, move of, 0, [], [])
+        return
+    }
+    if o.pairs.len() > 0 {
+        if st.bits.len() > 0 {
+            let a = std.mem.take(mut st.bits[0])
+            st.bits.clear()
+            let s = FlatSet {}
+            BitSet.drain_to_flat(a, mut s)
+            for v in o.pairs[0].xs { s.add_one(v) }
+            st.flat.push(move s)
+        } else if st.flat.len() > 0 {
+            for v in o.pairs[0].xs { st.flat[0].add_one(v) }
+        }
+        return
+    }
+    if o.set.len() > 0 && st.texts.len() > 0 {
+        TextSet.add_col(mut st.texts[0], o.set[0].keys[1], o.set[0].n)
+    }
+}
 /// Goes over from a table of different values to a queue.
 fn Agg.line_up(mut st: Agg, alone: bool) {
+    if st.bits.len() > 0 {
+        let b = std.mem.take(mut st.bits[0])
+        st.bits.clear()
+        let q = Queue {}
+        BitSet.drain_to_queue(b, mut q)
+        st.queue.push(move q)
+        return
+    }
+    if st.flat.len() > 0 {
+        let s = std.mem.take(mut st.flat[0])
+        st.flat.clear()
+        let q = Queue {}
+        FlatSet.drain_to_queue(s, mut q)
+        st.queue.push(move q)
+        return
+    }
+    if st.texts.len() > 0 {
+        let t = std.mem.take(mut st.texts[0])
+        st.texts.clear()
+        let q = Queue {}
+        TextSet.drain_to_queue(t, mut q, st.a.kids[0].ty.clone())
+        st.queue.push(move q)
+        return
+    }
     if st.pairs.len() > 0 {
         let p = std.mem.take(mut st.pairs[0])
         st.queue.push(Queue { xs: move p.xs, gs: if alone { [] } else { move p.gs } })
@@ -411,10 +1136,15 @@ fn Pile.add_texts(mut p: Pile, hs: [u64], of: [u32], t: Texts, to: [u32], mut ta
 /// processor's cache for that, so it is not done all the time.
 fn Pile.make_room(mut p: Pile, n: u64, mut t: Tables) {
     if p.xs.len() + n <= p.xs.cap() { return }
-    if p.xs.len() * 8 + p.gs.len() * 4 + p.b.len() >= THICK { p.thin(mut t) }
+    if p.xs.len() >= p.skip && p.xs.len() * 8 + p.gs.len() * 4 + p.b.len() >= THICK {
+        let was = p.xs.len()
+        p.thin(mut t)
+        // If almost every row in this pile was unique, avoid re-hashing the whole pile on every growth step.
+        p.skip = if p.xs.len() * 10 >= was * 9 { p.xs.len() * 4 } else { 0 }
+    }
     // At least a third of the room is free then, so a pair is only moved a few times.
     if p.xs.len() / 2 * 3 + n <= p.xs.cap() { return }
-    let more = (p.xs.len() / 2 + n).max_with(128)
+    let more = (if p.skip > 0 { p.xs.len() } else { p.xs.len() / 2 } + n).max_with(128)
     p.xs.reserve(more)
     if p.gs.len() > 0 || p.gs.cap() > 0 { p.gs.reserve(more) }
 }

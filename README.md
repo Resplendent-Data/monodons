@@ -30,7 +30,7 @@ In a virtual environment with Python 3.12 or newer:
 python -m pip install monodons
 ```
 
-There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.2 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.2) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
+There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.3 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.3) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
 
 ## Python from source
 

@@ -19,14 +19,11 @@ The report records wall and process CPU nanoseconds, whole-process peak resident
 
 ## Where other engines win
 
-In the included reports of Monodons 0.3.2:
+In the included reports of Monodons 0.3.3, Monodons leads all six Parquet queries in wall time, processor time and peak memory at 10 million, 100 million and 1 billion rows.
 
-- Distinct buyers: Polars is 6–24% faster at all three sizes, and pandas uses less processor time.
-- Latest per shop at a billion rows: Monodons runs out of its 512 MB. DuckDB finishes in 13.6 s within the same limit, and Polars in 7.2 s. At 100 million rows DuckDB needs less memory (108 MB against 178 MB).
+Six integer queries cannot show every weakness. In wider private comparisons with Polars and DuckDB, Monodons was not first in these cases:
 
-Six queries cannot show every weakness. In wider private comparisons with Polars and DuckDB, Monodons was not first in these cases either:
-
-- Grouping or counting distinct values by text in Arrow memory: Polars can be 10–40% faster.
+- Grouping by text in Arrow memory: Polars can be 10–40% faster.
 - Short scans of Arrow memory that take about a millisecond: Polars often starts sooner and uses less extra memory.
 - Rows clustered in one Parquet row group: Monodons unpacks its columns one after another, so more threads help Polars more.
 - Many threads on small inputs: DuckDB sometimes needs less memory.

@@ -691,11 +691,26 @@ fn Run.gather(mut r: Run, ps: Vec<Pipe>, types: Vec<Type>, keys: Vec<Expr>, forc
         let w = Walk.new()
         let held: u64 = 0
         let open: u64 = 0
+        // How many rows it has gathered, how many of those it dropped again, and at how many to look for more of them.
+        let rows: u64 = 0
+        let beaten: u64 = 0
+        let look = SIFT_ROWS
         let bad = try { loop {
             let .Some(c) = r.pull(ps, next, n, mut w)? else { break }
             if shelf.len() > 0 { r.shelve(mut shelf[0], move c, w.seq, keys)? } else {
                 open += c.bytes() + c.n * later
+                rows += c.n
                 out.push(Part { at: w.seq, c })
+                if rows >= look && w.tops.len() > 0 {
+                    let gone = r.sift(ps, mut out, mut w.tops)?
+                    beaten += gone
+                    rows -= gone
+                    look = SIFT_ROWS.max_with(rows * 4)
+                    if gone > 0 {
+                        open = rows * later
+                        for x in out { open += x.c.bytes() }
+                    }
+                }
             }
             let size = open + (if shelf.len() > 0 { shelf[0].bytes() } else { 0 })
             let more = size - held.min_with(size)
@@ -713,17 +728,19 @@ fn Run.gather(mut r: Run, ps: Vec<Pipe>, types: Vec<Type>, keys: Vec<Expr>, forc
         }
         r.put_rest(mut shelf)? }
         r.let_go(mut w)
-        (out, shelf, bad)
+        (out, shelf, beaten, bad)
     })
     let parts: Vec<Part> = []
     let shelves: Vec<Shelf> = []
-    for (out, shelf, bad) in move got {
+    let beaten: u64 = 0
+    for (out, shelf, less, bad) in move got {
         if bad is .Err(e) { fail e.clone() }
+        beaten += less
         for x in move out { parts.push(move x) }
         for x in move shelf { shelves.push(move x) }
     }
     let more = parts_rows(parts) + shelf_rows(shelves)
-    r.all_in(next, ps, "what a step stores", more)?
+    r.all_in(next, ps, "what a step stores", more + beaten)?
     r.used_up(ps)
     if shelves.len() > 0 {
         r.shelve_all(mut shelves[0], move parts, keys)?

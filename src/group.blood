@@ -258,6 +258,16 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
         for t in stypes { own.push(Latest.of(Groups.new(t, aggs), wants_first(p))) }
         for x in mut own { Groups.heed(mut x.g, r.g.env.flag) }
         for s in 0..sets.len() { for k in 0..aggs.len() { own[s].g.aggs[k].pairing = pools[s].piles[k].len() > 0 } }
+        if sets.len() == 1 && sets[0].len() == 0 {
+            let w_n = crew.len().max_with(1)
+            let n_fast: u64 = 0
+            for ps in pools[0].piles { if ps.len() > 0 { n_fast += 1 } }
+            let div = w_n * n_fast.max_with(1)
+            let bit_cap = if r.lim.memory == 0 { BITS_CAP } else { (r.room() / (16 * div)).min_with(BITS_CAP / 8) * 8 }
+            let flat_cap = if r.lim.memory == 0 { FLAT_MAX } else { (r.room() / (32 * div * 16)).min_with(FLAT_MAX) }
+            let text_cap = if r.lim.memory == 0 { TEXT_BYTES } else { (r.room() / (16 * div)).min_with(TEXT_BYTES) }
+            for k in 0..aggs.len() { if pools[0].piles[k].len() > 0 { Agg.use_fast_distinct(mut own[0].g.aggs[k], bit_cap, flat_cap, text_cap) } }
+        }
         let dealt: Vec<Dealing> = Vec.filled(sets.len(), Dealing {})
         let shared: Vec<bool> = Vec.filled(sets.len(), false)
         let grown: Vec<Growth> = Vec.filled(sets.len(), Growth {})
@@ -309,7 +319,7 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
                     if !told { let _ = silent.fetch_add(1, .Relaxed) }
                     break
                 }
-                step = if sets.len() > 1 && only is .None { FIRST_LOOK } else if pairs && own[0].g.aggs.find_index({ a => a.queue.len() > 0 }) is .Some(_) { HANDFUL } else { c.n }
+                step = if sets.len() > 1 && only is .None { FIRST_LOOK } else if pairs && own[0].g.aggs.find_index({ a => a.queue.len() > 0 }) is .Some(_) { HANDFUL } else if sets.len() == 1 && sets[0].len() == 0 && own[0].g.aggs.find_index({ a => a.fast_distinct() }) is .Some(_) { c.n.min_with(131072) } else { c.n }
                 if r.lim.memory > 0 { step = step.min_with((c.n.to_f64() * (r.room() / (r.threads * 4)).to_f64() / c.bytes().max_with(1).to_f64()).to_u64() + 1024) }
                 src = move c
             }

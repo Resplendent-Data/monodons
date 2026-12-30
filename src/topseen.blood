@@ -27,6 +27,8 @@ const NO_WORD: u64 = 0xFFFFFFFFFFFFFFFF
 /// After how many rows to ask first, and how many bytes are too many in any case.
 const TOP_ASK: u64 = 32768
 const SEEN_BYTES: u64 = 33554432
+/// From how many rows on a worker looks through those it gathered for ones that were beaten since.
+const SIFT_ROWS: u64 = 32768
 
 /// How many rows of each partition a filter over windows leaves at most.
 fn top_of(p: Plan) -> Option<u64> {
@@ -140,6 +142,39 @@ fn TopSeen.pick(mut t: TopSeen, q: TopRows, c: Chunk, morsel: u64, env: Env) -> 
         if !worth_it(groups.to_f64(), t.seen.to_f64(), q.rows.max(t.seen.to_f64()), k.to_f64()) { t.stop() }
     }
     if out.len() == c.n { .None } else { .Some(out) }
+}
+/// The rows of `c`, all of which it has seen, that are still among the best of their partition.
+fn TopSeen.still(mut t: TopSeen, q: TopRows, c: Chunk, env: Env) -> Vec<u32> needs { Store } fails { Err } {
+    let ids: Vec<u32> = []
+    if q.keys.len() > 0 {
+        let vals: Vec<Val> = []
+        for e in q.keys { vals.push(eval(e, c, env)?) }
+        t.g.assign(vals, c, 0, mut ids)
+    }
+    let v = eval(q.by.e, c, env)?
+    let how = Wording { desc: q.by.desc, nulls_first: q.by.nulls_first, nullable: t.nullable, exact: false, skip: [] }
+    let out = identity32(c.n)
+    let ws = how.words(v.col(c), out, true, [])
+    if ids.len() > 0 { out.retain({ i => ws[i.to_u64()] <= t.worst[ids[i.to_u64()].to_u64()] }) } else { out.retain({ i => ws[i.to_u64()] <= t.worst[0] }) }
+    out
+}
+/// Drops the rows of `parts` that were beaten after a worker gathered them, and returns how many. In a table in order of time each
+/// batch has the latest row of every partition so far: without this one of each would stay for every batch, millions of them.
+fn Run.sift(r: Run, ps: Vec<Pipe>, mut parts: Vec<Part>, mut tops: Vec<TopSeen>) -> u64 needs { Store } fails { Err } {
+    if ps.len() == 0 || ps[0].ops.len() == 0 { return 0 }
+    let id = ps[0].ops[ps[0].ops.len() - 1]
+    for p in ps { if p.ops.len() == 0 || p.ops[p.ops.len() - 1] != id { return 0 } }
+    let .Top(q) = r.ops[id] else { return 0 }
+    let .Some(z) = tops.find_index({ t => t.id == id && !t.off }) else { return 0 }
+    let gone: u64 = 0
+    for x in mut parts {
+        let s = tops[z].still(q, x.c, r.g.env)?
+        if s.len() == x.c.n { continue }
+        gone += x.c.n - s.len()
+        x.c = if s.len() == 0 { Chunk { n: 0, cols: [] } } else { x.c.take(s) }
+    }
+    parts.retain({ x => x.c.n > 0 })
+    gone
 }
 /// Whether enough of `all` rows are not among the `k` best ones at the time they come, when the first `seen` ones have `groups`
 /// partitions.

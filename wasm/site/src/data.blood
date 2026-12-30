@@ -132,7 +132,7 @@ pub fn doc_entries() -> Vec<DocEntry> {
         DocEntry { id: "memory", title: "Memory and disk", group: "Reference", summary: "threads, memory_limit, temp_directory, max_temp_directory_size, disk spilling for large sorts and joins." },
         DocEntry { id: "compat", title: "Compatibility", group: "Reference", summary: "DuckDB 2.0.1 SQL subset, monodons/shim PYTHONPATH switch, Parquet interchange, HTTP/S3 byte-range reads, trust model." },
         DocEntry { id: "method", title: "Method", group: "Benchmarks", summary: "Isolated processes, warm cache, median of 6 rotated runs, 2 threads, 512 MB limit, exact Python answer verification." },
-        DocEntry { id: "others", title: "Where others win", group: "Benchmarks", summary: "Where Polars or DuckDB lead: distinct, latest per key at 1 billion rows, text keys in Arrow, very short Arrow scans, single Parquet row group, many threads." },
+        DocEntry { id: "others", title: "Where others win", group: "Benchmarks", summary: "Where Polars or DuckDB lead: text keys in Arrow, very short Arrow scans, single Parquet row group, many threads." },
         DocEntry { id: "reproduce", title: "Reproduce", group: "Benchmarks", summary: "Run tools/benchmark.py locally with uv pip install duckdb polars pyarrow and download raw JSON trial reports." },
     ]
 }

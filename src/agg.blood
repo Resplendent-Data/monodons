@@ -65,6 +65,12 @@ pub struct Agg {
     pairing: bool = false
     queue: Vec<Queue> = []
     known: Vec<i64> = []
+    /// Ungrouped `count(DISTINCT)` fast states: dense integer bitset, flat open-addressed u64 set, or text set.
+    bits: Vec<BitSet> = []
+    flat: Vec<FlatSet> = []
+    texts: Vec<TextSet> = []
+    flat_cap: u64 = 0
+    text_cap: u64 = 0
 }
 
 /// Whether a histogram's bins are an actual constant list of at most BINS_FEW values.
@@ -168,7 +174,12 @@ fn Agg.set_args(st: Agg) -> Vec<u64> {
     out
 }
 /// How many rows are kept, and the group of one.
-fn Agg.kept(st: Agg) -> u64 { if st.pairs.len() > 0 { st.pairs[0].xs.len() } else if st.set.len() > 0 { st.set[0].n } else { st.gid.len() } }
+fn Agg.kept(st: Agg) -> u64 {
+    if st.bits.len() > 0 { return st.bits[0].count() }
+    if st.flat.len() > 0 { return st.flat[0].count() }
+    if st.texts.len() > 0 { return st.texts[0].count() }
+    if st.pairs.len() > 0 { st.pairs[0].xs.len() } else if st.set.len() > 0 { st.set[0].n } else { st.gid.len() }
+}
 fn Agg.kept_by(st: Agg, r: u64) -> u32 { if st.pairs.len() > 0 { st.pairs[0].gs[r] } else if st.set.len() > 0 { st.set[0].keys[0].i[r].to_u32() } else { st.gid[r] } }
 /// Whether the order of its rows can change what an aggregate that keeps them says, past the last digits of a float.
 fn in_order(a: Expr) -> bool {
@@ -884,8 +895,8 @@ fn Agg.keep(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32], seq0: u64, seqs: [i
         return
     }
     let skip = st.a.name != "list" && st.a.name != "first" && st.a.name != "last" && st.a.name != "json_group_array" && st.a.name != "json_group_object" && !st.a.name.ends_with("nulls_last") && !st.a.name.ends_with("_null")
-    // Which words a dictionary's rows use takes no copy of those that are not NULL.
-    if !skip || st.by_word(vals[0].col(c), g) || !vals[0].col(c).has_nulls() {
+    // Which words a dictionary's rows use takes no copy of those that are not NULL, and fast ungrouped DISTINCT skips NULLs inline.
+    if !skip || st.by_word(vals[0].col(c), g) || (st.fast_distinct() && st.queue.len() == 0) || !vals[0].col(c).has_nulls() {
         st.keep_all(vals, c, g, seq0, seqs)
         return
     }
@@ -992,6 +1003,10 @@ fn Agg.keep_all(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32], seq0: u64, seqs
     st.put_constants(vals, c)
     if st.piles.len() > 0 {
         Piles.add(mut st.piles[0], vals[0].col(c), c.n, g)
+        return
+    }
+    if st.fast_distinct() || (st.queue.len() > 0 && st.pairs.len() == 0 && st.set.len() == 0) {
+        st.add_fast_distinct(vals[0].col(c), c.n)
         return
     }
     if st.pairs.len() > 0 {
@@ -1109,6 +1124,10 @@ pub fn Agg.merge(mut st: Agg, o: Agg, js: [u32], m: [u32], rows: [u32], whole: b
     if st.keeps_rows() {
         let n = if whole { o.kept() } else { rows.len }
         if n == 0 { return }
+        if st.fast_distinct() || o.fast_distinct() {
+            st.merge_fast_distinct(o)
+            return
+        }
         if st.pairs.len() > 0 {
             let last: u64 = 0
             Pairs.expect(mut st.pairs[0], st.pairs[0].xs.len().max_with(n))
@@ -1496,6 +1515,11 @@ fn Agg.finish_rows(mut st: Agg, n: u64, env: Env) -> Col fails { Err } {
         if st.known.len() > 0 {
             fill_i(mut st.known, n, 0)
             return Col { ty, n, i: std.mem.take(mut st.known) }
+        }
+        if st.fast_distinct() {
+            let cs: Vec<i64> = Vec.filled(n, 0)
+            if n > 0 { cs[0] = st.kept().to_i64() }
+            return Col { ty, n, i: cs }
         }
         let cs: Vec<i64> = Vec.filled(n, 0)
         for r in 0..st.kept() { cs[st.kept_by(r).to_u64()] += 1 }

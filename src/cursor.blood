@@ -56,6 +56,9 @@ fn Agg.bytes(a: Agg) -> u64 {
     for b in a.bufs { n += b.cap() + 24 }
     for s in a.set { n += s.bytes() }
     for p in a.pairs { n += p.xs.cap() * 8 + (p.gs.cap() + p.slots.cap()) * 4 }
+    for b in a.bits { n += b.bytes() }
+    for s in a.flat { n += s.bytes() }
+    for t in a.texts { n += t.bytes() }
     for s in a.piles { n += s.bytes() }
     for q in a.queue {
         n += q.xs.cap() * 8 + q.gs.cap() * 4

@@ -1,5 +1,11 @@
 # Release notes
 
+## 0.3.3 · Developer preview
+
+- Window top-k filtering (`row_number() <= k` and `rank() <= k` over `PARTITION BY ... ORDER BY ...`) now periodically drops gathered rows beaten by later batches, keeping memory bounded (~100 MB at 1 billion rows under a 512 MB limit instead of running out of memory on time-ordered data).
+- Ungrouped `count(DISTINCT)` adds per-worker dense bitsets for narrow signed integer/date/timestamp/decimal ranges, flat open-addressed 64-bit sets for sparse numbers and floats, and inline short-string (0–7 byte) + tagged long-string sets for text, with automatic spill to shared piles at high cardinality and reduced re-thinning on unique streams.
+- Database files and the Python package work as in 0.3.2.
+
 ## 0.3.2 · Developer preview
 
 - Monodons is built with Blood 0.0.28, and its source also compiles with 0.0.26. The source of 0.3.1 does not compile with 0.0.28.
