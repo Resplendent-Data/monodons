@@ -9,13 +9,13 @@ import pyarrow as pa
 def run(folder):
     with monodons.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
         # Bind data values. Use a fixed SQL identifier for the registered table.
-        sales = pa.table({"shop": ["north", "south", "north"], "amount": [12, 8, 17]})
+        sales = pa.table({"shop": ["San Juan", "Ponce", "San Juan"], "amount": [12, 8, 17]})
         db.register("sales", sales)
         totals = db.execute(
             "SELECT shop, sum(amount) FROM sales WHERE amount > ? GROUP BY shop ORDER BY shop",
             [10],
         ).fetchall()
-        assert totals == [("north", 29)]
+        assert totals == [("San Juan", 29)]
 
         # File names are values too. Bind them as text.
         output = str(folder / "sales.parquet")

@@ -81,7 +81,7 @@ db.run(<span class="str">"</span><span class="sql">SELECT</span> count(*) <span 
     std.sys.Stdio.write_out(<span class="str">"${col.i[col.at(0)]}\n"</span>)?
 }
 db.close()?</span></code></pre>
-          <div class="output"><a href="#query">Sample file</a> <code class="python-only">[('Bay', 60), ('Pier', 40)]</code><code class="blood-only">3</code></div>
+          <div class="output"><a href="#query">Sample file</a> <code class="python-only">[('Ponce', 40), ('San Juan', 60)]</code><code class="blood-only">3</code></div>
         </div>
       </section>
       <section id="results">
@@ -180,7 +180,7 @@ blood build monodons_demo.main -o build/demo
 <span class="kw">from</span> tempfile <span class="kw">import</span> TemporaryDirectory
 </span>
 sales = pa.table({
-    <span class="str">"shop"</span>: [<span class="str">"Bay"</span>, <span class="str">"Pier"</span>, <span class="str">"Bay"</span>],
+    <span class="str">"shop"</span>: [<span class="str">"San Juan"</span>, <span class="str">"Ponce"</span>, <span class="str">"San Juan"</span>],
     <span class="str">"amount"</span>: [25, 40, 35],
 })
 <span class="kw">with</span> <span class="parquet-only">TemporaryDirectory() <span class="kw">as</span> tmp, </span>monodons.connect() <span class="kw">as</span> db:
@@ -191,7 +191,7 @@ sales = pa.table({
         <span class="sql">FROM</span> <span class="arrow-only">sales</span><span class="parquet-only">read_parquet(?)</span>
         <span class="sql">GROUP BY</span> shop <span class="sql">ORDER BY</span> shop
     <span class="str">"""</span><span class="parquet-only">, [path]</span>).fetchall())</code></pre>
-            <div class="output"><span>Prints</span> <code>[('Bay', 60), ('Pier', 40)]</code></div>
+            <div class="output"><span>Prints</span> <code>[('Ponce', 40), ('San Juan', 60)]</code></div>
           </div>
         </div>
       </section>

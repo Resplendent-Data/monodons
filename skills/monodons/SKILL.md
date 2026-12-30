@@ -32,11 +32,11 @@ import monodons
 import pyarrow as pa
 
 with monodons.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
-    db.register("sales", pa.table({"shop": ["Bay", "Pier", "Bay"], "amount": [20, 40, 40]}))
+    db.register("sales", pa.table({"shop": ["San Juan", "Ponce", "San Juan"], "amount": [20, 40, 40]}))
     db.execute("COPY sales TO 'sales.parquet' (FORMAT parquet)")
 
     query = "SELECT shop, sum(amount) FROM read_parquet(?) WHERE amount > ? GROUP BY shop ORDER BY shop"
-    print(db.execute(query, ["sales.parquet", 10]).fetchall())  # [('Bay', 60), ('Pier', 40)]
+    print(db.execute(query, ["sales.parquet", 10]).fetchall())  # [('Ponce', 40), ('San Juan', 60)]
 
     table = db.execute("SELECT * FROM 'sales.parquet' ORDER BY amount").to_arrow_table()
     print(table.num_rows)  # 3
