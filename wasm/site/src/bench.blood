@@ -74,9 +74,9 @@ fn draw_lane(s: Model, mut v: ui.View<Msg>, key: str, lane: Lane, most: f64, w: 
     let tall: f32 = if compact { 20.0 } else { 30.0 }
     let read_w = digits_w(5u64, tall)
     let unit_w: f32 = if compact { 30.0 } else { 34.0 }
-    let bar_h: f32 = if compact { 18.0 } else { 30.0 }
+    let bar_h: f32 = if compact { 14.0 } else { 30.0 }
 
-    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 9.0 }, |mut v| {
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 7.0 }, |mut v| {
         let shown = v.spring("part", part, sweep(s.slide.which != 0))
         // The digits roll with the lamps and stop exactly on the recorded value.
         let near = shown - part
@@ -113,21 +113,28 @@ pub fn draw_bench(s: Model, mut v: ui.View<Msg>, w: f32) {
     let pad: f32 = if compact { 14.0 } else { 24.0 }
     let iw = w - pad * 2.0
     let dp: f32 = if compact { 16.0 } else { 28.0 }
+    let dv: f32 = if compact { 14.0 } else { 28.0 }
     let dw = iw - dp * 2.0
     let sql_size: f32 = if compact { 12.0 } else { 13.0 }
     let sql_pitch: f32 = if compact { 18.0 } else { 21.0 }
 
-    // The glass keeps room for the longest query, so that the keys never move.
+    // On a phone the query goes under the keys: all four results and every key and slider have to
+    // be in sight at once, below the header of a small one with its browser's bars out.
+    // Its glass keeps room for the longest query, so that nothing ever moves.
     let sql_lines: u64 = 1
     for i in 0..rep.cases.len() { sql_lines = max_u64(sql_lines, code_lines(rep.cases[i].sql, dw, sql_size).len()) }
-    let head_h: f32 = if compact { 46.0 } else { 24.0 }
-    let lane_h: f32 = if compact { 47.0 } else { 30.0 }
-    let lane_gap: f32 = if compact { 18.0 } else { 18.0 }
-    let glass_h = dp * 2.0 + head_h + 26.0 + lane_h * LANES.to_f32() + lane_gap * (LANES - 1).to_f32() + 28.0 + sql_lines.to_f32() * sql_pitch
+    let sql_h = sql_lines.to_f32() * sql_pitch
+    let head_h: f32 = if compact { 42.0 } else { 24.0 }
+    let head_gap: f32 = if compact { 14.0 } else { 26.0 }
+    let lane_h: f32 = if compact { 41.0 } else { 30.0 }
+    let lane_gap: f32 = if compact { 13.0 } else { 18.0 }
+    let glass_h = dv * 2.0 + head_h + head_gap + lane_h * LANES.to_f32() + lane_gap * (LANES - 1).to_f32() + if compact { 0.0 } else { 28.0 + sql_h }
 
-    let key_h: f32 = if compact { 52.0 } else { 60.0 }
-    let deck_h: f32 = if wide { key_h } else if compact { key_h * 2.0 + GAP + 20.0 + 56.0 * 2.0 + 14.0 } else { key_h + 20.0 + 56.0 }
-    let h = pad + glass_h + 22.0 + deck_h + pad + BODY_LIP
+    let key_h: f32 = if compact { 46.0 } else { 60.0 }
+    let deck_h: f32 = if wide { key_h } else if compact { key_h * 2.0 + GAP + 14.0 + 56.0 * 2.0 + 10.0 } else { key_h + 20.0 + 56.0 }
+    let gap: f32 = if compact { 16.0 } else { 22.0 }
+    let below = if compact { gap + dv * 2.0 + sql_h } else { 0.0 }
+    let h = pad + glass_h + gap + deck_h + below + pad + BODY_LIP
 
     let lanes = lanes_of(s, rep)
     let most: f64 = 0.0
@@ -135,10 +142,10 @@ pub fn draw_bench(s: Model, mut v: ui.View<Msg>, w: f32) {
 
     v.stack("bench", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
         paint_body(mut v, w, h)
-        v.col("in", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 22.0, pad: ui.Insets.all(pad) }, |mut v| {
+        v.col("in", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap, pad: ui.Insets.all(pad) }, |mut v| {
             v.stack("glass", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: glass_h } }, |mut v| {
                 paint_glass(mut v, iw, glass_h)
-                v.col("shown", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: glass_h }, pad: ui.Insets.all(dp) }, |mut v| {
+                v.col("shown", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: glass_h }, pad: ui.Insets { left: dp, top: dv, right: dp, bottom: dv, specified: true } }, |mut v| {
                     let title = if s.bench_tab < rep.cases.len() { "${rep.cases[s.bench_tab].name}, ${size_rows_str(s.bench_size)} rows" } else { "Loading" }
                     if compact {
                         v.col("head", ui.Box { w: .Fixed { pt: dw }, h: .Fixed { pt: head_h } }, |mut v| {
@@ -151,19 +158,30 @@ pub fn draw_bench(s: Model, mut v: ui.View<Msg>, w: f32) {
                             label(mut v, "o", origin(rep.runs, compact), 14.0, F_REG, c_muted())
                         })
                     }
-                    v.rect("g1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 26.0 } })
+                    v.rect("g1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: head_gap } })
                     v.col("lanes", ui.Box { w: .Fixed { pt: dw }, h: .Hug, gap: lane_gap }, |mut v| {
                         for i in 0..lanes.len() {
                             draw_lane(s, mut v, "e$i", lanes[i], most, dw, compact)
                         }
                     })
-                    v.rect("g2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 28.0 } })
-                    if s.bench_tab < rep.cases.len() {
+                    if !compact && s.bench_tab < rep.cases.len() {
+                        v.rect("g2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 28.0 } })
                         draw_code(mut v, "sql", rep.cases[s.bench_tab].sql, .Sql, dw, sql_size, sql_pitch, 0.8)
                     }
                 })
             })
             draw_deck(s, mut v, iw, key_h, wide, compact)
+            if compact {
+                let slip_h = dv * 2.0 + sql_h
+                v.stack("slip", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: slip_h } }, |mut v| {
+                    paint_glass(mut v, iw, slip_h)
+                    v.col("asked", ui.Box { w: .Fixed { pt: iw }, h: .Fixed { pt: slip_h }, pad: ui.Insets { left: dp, top: dv, right: dp, bottom: dv, specified: true } }, |mut v| {
+                        if s.bench_tab < rep.cases.len() {
+                            draw_code(mut v, "sql", rep.cases[s.bench_tab].sql, .Sql, dw, sql_size, sql_pitch, 0.8)
+                        }
+                    })
+                })
+            }
         })
     })
 }
@@ -199,10 +217,10 @@ fn draw_deck(s: Model, mut v: ui.View<Msg>, iw: f32, key_h: f32, wide: bool, com
         })
         return
     }
-    v.col("deck", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 20.0 }, |mut v| {
+    v.col("deck", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: if compact { 14.0 } else { 20.0 } }, |mut v| {
         draw_query_keys(s, mut v, iw, key_h, if compact { 3u64 } else { CASES })
         if compact {
-            v.col("sw", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 14.0 }, |mut v| { draw_switches(s, mut v, iw / 3.0, iw / 3.0) })
+            v.col("sw", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 10.0 }, |mut v| { draw_switches(s, mut v, iw / 3.0, iw / 3.0) })
         } else {
             let cell = (iw - 24.0) / 6.0
             v.row("sw", ui.Box { w: .Fixed { pt: iw }, h: .Hug, gap: 24.0 }, |mut v| { draw_switches(s, mut v, cell, cell) })
