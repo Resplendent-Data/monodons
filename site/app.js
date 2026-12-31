@@ -1,5 +1,5 @@
 // Starts the page (`site.wasm`), the SQL worker (`monodons.wasm`), and what only a browser can do.
-import { start } from './host.js'
+import { flick, start } from './host.js'
 import { EV } from './abi.js'
 
 const PORTAL_LOGO = 1
@@ -149,6 +149,7 @@ async function boot() {
   let uiRef = null
   let sendRef = null
   let scrollByRef = null
+  let coastRef = null
   const sectionY = {}
   let reqId = 0
   let pendingEngineReady = null
@@ -216,16 +217,27 @@ async function boot() {
   // The page scrolls by itself, not the browser: give it back what the editor has no use for.
   const takes = dy => dy < 0 ? sqlBox.scrollTop > 0 : sqlBox.scrollTop + sqlBox.clientHeight < sqlBox.scrollHeight - 1
   sqlBox.addEventListener('wheel', ev => { if (!ev.ctrlKey && takes(ev.deltaY)) ev.stopPropagation() })
-  let touchY = null
-  const clearSqlTouch = () => { touchY = null }
-  sqlBox.addEventListener('touchstart', ev => { touchY = ev.touches.length === 1 ? ev.touches[0].clientY : null }, { passive: true })
+  let touchY = null, touchMoves = false
+  const thumb = flick()
+  const clearSqlTouch = () => { touchY = null; touchMoves = false }
+  sqlBox.addEventListener('touchstart', ev => {
+    clearSqlTouch()
+    if (ev.touches.length !== 1) return
+    touchY = ev.touches[0].clientY
+    thumb.start(touchY, ev.timeStamp)
+  }, { passive: true })
   sqlBox.addEventListener('touchmove', ev => {
     if (touchY === null) return
     const y = ev.touches[0].clientY, dy = touchY - y
     touchY = y
-    if (!takes(dy)) scrollByRef?.(-dy)
+    thumb.move(y, ev.timeStamp)
+    touchMoves = !takes(dy)
+    if (touchMoves) scrollByRef?.(-dy)
   }, { passive: true })
-  sqlBox.addEventListener('touchend', clearSqlTouch, { passive: true })
+  sqlBox.addEventListener('touchend', ev => {
+    if (touchMoves && !ev.touches.length) coastRef?.(thumb.speed(ev.timeStamp))
+    clearSqlTouch()
+  }, { passive: true })
   sqlBox.addEventListener('touchcancel', clearSqlTouch, { passive: true })
 
   fileInput.addEventListener('change', async () => {
@@ -297,6 +309,7 @@ async function boot() {
   let holding = false, finger = null
   const clearFinger = () => { finger = null }
   window.addEventListener('touchstart', ev => {
+    cancelAnimationFrame(gliding)
     finger = ev.touches.length === 1 ? { x: ev.touches[0].clientX, y: ev.touches[0].clientY, slides: null } : null
   }, { capture: true, passive: true })
   window.addEventListener('touchend', clearFinger, { capture: true, passive: true })
@@ -333,10 +346,11 @@ async function boot() {
   await start({
     wasmUrl: 'site.wasm',
     captureScroll: true,
-    onReady({ ui, send, scrollBy }) {
+    onReady({ ui, send, scrollBy, coast }) {
       uiRef = ui
       sendRef = send
       scrollByRef = scrollBy
+      coastRef = coast
       if (bootEl) bootEl.hidden = true
       drainActions(ui)
       // The first example may have come before there was anything to colour it with.

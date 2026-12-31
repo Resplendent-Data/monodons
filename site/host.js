@@ -903,6 +903,27 @@ export function semantics(
   return sync
 }
 
+// How fast a finger was going when it left, in points a millisecond: over its last moments only,
+// and not at all if it rested first.
+export function flick() {
+  let seen = []
+  return {
+    start(y, t) { seen = [[t, y]] },
+    move(y, t) {
+      seen.push([t, y])
+      while (seen.length > 2 && t - seen[0][0] > 80) seen.shift()
+    },
+    speed(t) {
+      const [t0, y0] = seen[0] ?? [0, 0], [t1, y1] = seen.at(-1) ?? [0, 0]
+      seen = []
+      return t1 > t0 && t - t1 < 60 ? Math.max(-8, Math.min(8, (y1 - y0) / (t1 - t0))) : 0
+    },
+  }
+}
+
+// What is left of the speed after a millisecond, as on an iPhone.
+const COAST = 0.998
+
 export async function start(opts = {}) {
   const surface = el('surface'), access = el('access'), back = el('back'), labelsEl = el('labels')
   const missing = [
@@ -1130,15 +1151,50 @@ export async function start(opts = {}) {
   // Reuses the same timestamp for the preceding `EV.move` and `EV.scroll` so `route_event_tick`
   // never injects a `Tick` between them; an unconsumed scroll leaves `FrameBuffers` untouched.
   // Skip painting the synthetic pre-scroll `EV.move` so each wheel/touch step paints only once.
-  function dispatchScroll(movePt, sx, sy) {
+  // A finger that scrolls points at nothing: with `bare` the frame is drawn after the pointer has left
+  // again, or links would light up on their way past it.
+  function dispatchScroll(movePt, sx, sy, bare = false) {
     const now = movePt ? performance.now() : lastStepNow
     if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now, false)) return false
     if (tornDown || ui.dead) return false
     const before = !captureScroll && lastFrame ? frameDigest(lastFrame) : null
-    const after = send(ev.scroll, 0, sx, sy, now)
+    const after = send(ev.scroll, 0, sx, sy, now, !bare)
     if (!after) return false
-    return captureScroll || (before !== null && frameDigest(after) !== before)
+    const took = captureScroll || (before !== null && frameDigest(after) !== before)
+    if (bare) send(ev.move, 0, -16, -16, now)
+    return took
   }
+
+  // The page scrolls itself, so the way it goes on after a flick is not the browser's either.
+  // `caught` is the touch that stopped it, which must not press what it happens to land on.
+  let coasting = 0, caught = false
+  function stopCoast() {
+    if (!coasting) return false
+    cancelAnimationFrame(coasting)
+    coasting = 0
+    return true
+  }
+  function coast(speed) {
+    stopCoast()
+    if (!(Math.abs(speed) > 0.05)) return
+    let last = performance.now(), rest = 0
+    const tick = () => {
+      if (tornDown || ui.dead) { coasting = 0; return }
+      // Asked for first, so that this frame's `send` calls off the one an animation asked for.
+      coasting = requestAnimationFrame(tick)
+      const now = performance.now(), keep = COAST ** Math.min(now - last, 100)
+      const way = rest + 16 * speed * (1 - keep) / -Math.log(COAST), sy = Math.trunc(way)
+      last = now
+      rest = way - sy
+      speed *= keep
+      const before = lastFrame ? frameDigest(lastFrame) : ''
+      if (sy !== 0 && dispatchScroll([Math.round(width * 8), Math.round(height * 8)], 0, sy, true)
+          && lastFrame && frameDigest(lastFrame) === before) speed = 0
+      if (Math.abs(speed) < 0.012) stopCoast()
+    }
+    coasting = requestAnimationFrame(tick)
+  }
+  cleanups.push(() => { cancelAnimationFrame(coasting); coasting = 0 })
 
   function resize() {
     if (tornDown || ui.dead) return
@@ -1235,8 +1291,9 @@ export async function start(opts = {}) {
     }
     // Clear post-blur and pending-Tab state on any pointerdown (including outside #surface)
     // without forwarding external clicks to Blood.
-    listen(window, 'pointerdown', () => {
+    listen(window, 'pointerdown', e => {
       if (tornDown) return
+      if (e.isPrimary) caught = stopCoast() && e.pointerType === 'touch'
       blurredSinceInput = false
       sync?.noteTab(false)
     }, { capture: true })
@@ -1248,7 +1305,7 @@ export async function start(opts = {}) {
       access.classList.add('pointer-focus')
       accessOverlay.classList.add('pointer-focus')
       if (pointer !== null || e.button !== 0 || !e.isPrimary) return
-      if (e.target?.closest?.('#portals')) return
+      if (caught || e.target?.closest?.('#portals')) return
       if (isInputElement(e.target)) {
         if (point(ev.down, e)) send(ev.cancel)
         return
@@ -1281,9 +1338,15 @@ export async function start(opts = {}) {
         sync?.focusEl(surface, true)
       }
     })
+    // Nor may it put the cursor into the editor, or follow a link.
+    listen(window, 'touchend', e => {
+      if (caught && e.cancelable) e.preventDefault()
+      caught = false
+    }, { capture: true, passive: false })
     let touchY = null, touchStartY = null, touchScrolling = false
+    const finger = flick()
     listen(surface, 'pointermove', e => {
-      if (touchScrolling && e.pointerType === 'touch') return
+      if ((touchScrolling || caught) && e.pointerType === 'touch') return
       if (e.target?.closest?.('#portals') || isInputElement(e.target)) return
       if (e.isPrimary && (pointer === null || e.pointerId === pointer)) point(ev.move, e)
     })
@@ -1295,10 +1358,12 @@ export async function start(opts = {}) {
       }
       touchY = touchStartY = e.touches[0].clientY
       touchScrolling = false
+      finger.start(touchY, e.timeStamp)
     }, { passive: true })
     listen(surface, 'touchmove', e => {
       if (touchY === null || e.touches.length !== 1 || e.target?.closest?.('#portals')) return
       const curY = e.touches[0].clientY
+      finger.move(curY, e.timeStamp)
       if (!touchScrolling && touchStartY !== null && Math.abs(curY - touchStartY) > 6) {
         touchScrolling = true
         if (pointer !== null) {
@@ -1309,12 +1374,16 @@ export async function start(opts = {}) {
       const dy = curY - touchY
       touchY = curY
       const sy = clampI32(dy * 16)
-      if (sy !== 0 && dispatchScroll([Math.round(width * 8), Math.round(height * 8)], 0, sy) && e.cancelable) {
+      if (sy !== 0 && dispatchScroll([Math.round(width * 8), Math.round(height * 8)], 0, sy, true) && e.cancelable) {
         e.preventDefault()
       }
     }, { passive: false })
     const endTouch = () => { touchY = touchStartY = null; touchScrolling = false }
-    listen(surface, 'touchend', endTouch, { passive: true })
+    listen(surface, 'touchend', e => {
+      const on = touchScrolling && e.touches.length === 0
+      endTouch()
+      if (on) coast(finger.speed(e.timeStamp))
+    }, { passive: true })
     listen(surface, 'touchcancel', endTouch, { passive: true })
     listen(surface, 'pointerup', onPointerUp)
     listen(surface, 'pointerleave', () => { if (pointer === null) send(ev.move, 0, -16, -16) })
@@ -1322,6 +1391,7 @@ export async function start(opts = {}) {
     listen(surface, 'pointercancel', onPointerCancel)
     listen(surface, 'wheel', e => {
       if (tornDown || ui.dead || e.defaultPrevented || e.ctrlKey || e.metaKey) return
+      stopCoast()
       if (!Number.isFinite(e.deltaX) || !Number.isFinite(e.deltaY)) return
       const mult = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? (height || 600) : 1
       // EV_SCROLL uses content-motion sign (+a content right, +b content down); DOM wheel is viewport-offset.
@@ -1430,11 +1500,11 @@ export async function start(opts = {}) {
     teardown.announce = announcer.announce
     teardown.ui = ui
     teardown.send = send
-    teardown.scrollBy = (dyPt) => dispatchScroll([Math.round(width * 8), Math.round(height * 8)], 0, clampI32(dyPt * 16))
+    teardown.scrollBy = (dyPt) => dispatchScroll([Math.round(width * 8), Math.round(height * 8)], 0, clampI32(dyPt * 16), true)
     if (!showShapes) applyShapesVis()
     if (!showLabels) applyLabelsVis()
     resize()
-    opts.onReady?.({ ui, send, surface, kind, scrollBy: teardown.scrollBy })
+    opts.onReady?.({ ui, send, surface, kind, scrollBy: teardown.scrollBy, coast })
     return teardown
   } catch (err) {
     teardown()
