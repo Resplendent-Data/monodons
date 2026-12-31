@@ -244,6 +244,7 @@ fn draw_doc(s: Model, mut v: ui.View<Msg>, w: f32) {
                 entry(mut v, "e2", "Limits", "Two threads each, though pandas uses one for most of its work. Monodons and DuckDB get 512 MB. Polars, which streams, and pandas have no such setting; any process is stopped at 32 GB or two minutes.", w)
                 entry(mut v, "e3", "Memory and CPU", "Peak memory of the whole process, Python included, and CPU time over all its threads.", w)
                 entry(mut v, "e4", "Answers", "Checked in order against answers worked out apart from all four. After one failed run an engine shows what went wrong instead of a number.", w)
+                entry(mut v, "e7", "Ways to ask", "Latest uses arg_max in Monodons and DuckDB, max_by in Polars and idxmax in pandas, the fastest we found that work whatever the order of the file. The other queries are written the plain way for all four.", w)
                 entry(mut v, "e6", "Not covered", "Remote files, heavy text, and queries that spill to disk. The tables hold integers only.", w)
             },
             7u64 => {

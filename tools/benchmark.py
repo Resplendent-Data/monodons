@@ -25,7 +25,7 @@ SQL = {
     "Distinct buyers": "SELECT count(DISTINCT buyer) AS buyers FROM sales",
     "Top 50": "SELECT id, amount FROM sales ORDER BY amount DESC, id LIMIT 50",
     "Join and group": "SELECT zone, sum(amount) AS total FROM sales JOIN shops USING (shop) GROUP BY zone ORDER BY zone",
-    "Latest per shop": "SELECT shop, id, amount FROM sales QUALIFY row_number() OVER (PARTITION BY shop ORDER BY id DESC) = 1 ORDER BY shop",
+    "Latest per shop": "SELECT shop, max(id) AS id, arg_max(amount, id) AS amount FROM sales GROUP BY shop ORDER BY shop",
 }
 
 
