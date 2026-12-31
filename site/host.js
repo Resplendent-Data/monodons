@@ -1058,7 +1058,7 @@ export async function start(opts = {}) {
     fail(err)
   }
 
-  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
+  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now(), render = true) {
     const syncFocusKeyMode = syncKeyModeOnFocus
     syncKeyModeOnFocus = false
     if (tornDown || ui.dead) return null
@@ -1093,13 +1093,16 @@ export async function start(opts = {}) {
       }
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
-      paint(frame)
-      sync(frame, type === ev.down)
-      opts.onFrame?.(frame, ui, send)
+      if (render) {
+        paint(frame)
+        sync(frame, type === ev.down)
+        opts.onFrame?.(frame, ui, send)
+      }
     } catch (err) {
       failRuntime(err, serial === 0)
       return null
     }
+    if (!render) return frame
     if (tornDown || ui.dead) return null
     if (sendSeq !== mySeq) return lastFrame
     const state = frame.wakeup.kind === 'now' ? 'moving' : frame.wakeup.kind === 'at' ? 'waiting' : 'at rest'
@@ -1126,9 +1129,10 @@ export async function start(opts = {}) {
 
   // Reuses the same timestamp for the preceding `EV.move` and `EV.scroll` so `route_event_tick`
   // never injects a `Tick` between them; an unconsumed scroll leaves `FrameBuffers` untouched.
+  // Skip painting the synthetic pre-scroll `EV.move` so each wheel/touch step paints only once.
   function dispatchScroll(movePt, sx, sy) {
     const now = movePt ? performance.now() : lastStepNow
-    if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now)) return false
+    if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now, false)) return false
     if (tornDown || ui.dead) return false
     const before = !captureScroll && lastFrame ? frameDigest(lastFrame) : null
     const after = send(ev.scroll, 0, sx, sy, now)
@@ -1277,18 +1281,31 @@ export async function start(opts = {}) {
         sync?.focusEl(surface, true)
       }
     })
+    let touchY = null, touchStartY = null, touchScrolling = false
     listen(surface, 'pointermove', e => {
+      if (touchScrolling && e.pointerType === 'touch') return
       if (e.target?.closest?.('#portals') || isInputElement(e.target)) return
       if (e.isPrimary && (pointer === null || e.pointerId === pointer)) point(ev.move, e)
     })
-    let touchY = null
     listen(surface, 'touchstart', e => {
-      if (e.target?.closest?.('#portals') || e.touches.length !== 1) return
-      touchY = e.touches[0].clientY
+      if (e.target?.closest?.('#portals') || e.touches.length !== 1) {
+        touchY = touchStartY = null
+        touchScrolling = false
+        return
+      }
+      touchY = touchStartY = e.touches[0].clientY
+      touchScrolling = false
     }, { passive: true })
     listen(surface, 'touchmove', e => {
       if (touchY === null || e.touches.length !== 1 || e.target?.closest?.('#portals')) return
       const curY = e.touches[0].clientY
+      if (!touchScrolling && touchStartY !== null && Math.abs(curY - touchStartY) > 6) {
+        touchScrolling = true
+        if (pointer !== null) {
+          releasePointer()
+          send(ev.cancel)
+        }
+      }
       const dy = curY - touchY
       touchY = curY
       const sy = clampI32(dy * 16)
@@ -1296,7 +1313,9 @@ export async function start(opts = {}) {
         e.preventDefault()
       }
     }, { passive: false })
-    listen(surface, 'touchend', () => { touchY = null }, { passive: true })
+    const endTouch = () => { touchY = touchStartY = null; touchScrolling = false }
+    listen(surface, 'touchend', endTouch, { passive: true })
+    listen(surface, 'touchcancel', endTouch, { passive: true })
     listen(surface, 'pointerup', onPointerUp)
     listen(surface, 'pointerleave', () => { if (pointer === null) send(ev.move, 0, -16, -16) })
     listen(surface, 'lostpointercapture', onPointerCancel)
@@ -1385,6 +1404,9 @@ export async function start(opts = {}) {
     observer = new ResizeObserver(resize)
     observer.observe(surface)
     listen(window, 'resize', resize)
+    if (typeof visualViewport !== 'undefined' && visualViewport) {
+      listen(visualViewport, 'resize', resize)
+    }
     listen(window, 'pagehide', e => {
       if (e.persisted) return
       teardown()

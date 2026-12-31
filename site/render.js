@@ -993,11 +993,15 @@ export async function renderer(back, fail, overlay = null) {
         // canvas (drawImage) before that band's text runs, then the WebGPU canvas is cleared so it
         // does not double-show behind #labels. This leaves surface.children and the 2-context limit
         // unchanged; WebGPU<->2D compositing occurs in sRGB matching the 2D text canvas.
-        const compositeBands = (canvas, view, inkCtx, layer, runsInfo, runBuckets) => {
+        // Re-acquire the current texture before each submit because WebKit expires a WebGPU
+        // canvas's current texture once drawImage() reads from it.
+        const compositeBands = (gpuCtx, canvas, inkCtx, layer, runsInfo, runBuckets) => {
           const top = Math.max(layer.qMax, layer.sMax, runsInfo.maxBand)
           let pendingLo = -1
           let pendingHi = -1
           const submitRange = (lo, hi) => {
+            const view = acquireTarget(gpuCtx, canvas)
+            if (!view) return
             passApi.submitLayers(view, [{ ...layer, loBand: lo, hiBand: hi }])
             if ((canvas.width ?? 1) > 0 && (canvas.height ?? 1) > 0) {
               inkCtx.save()
@@ -1034,11 +1038,12 @@ export async function renderer(back, fail, overlay = null) {
           }
           flush()
         }
-        const compositeLayer = (canvas, view, inkCtx, layer, runsInfo, runBuckets) => {
+        const compositeLayer = (gpuCtx, canvas, inkCtx, layer, runsInfo, runBuckets) => {
           inkCtx.setTransform(scale, 0, 0, scale, 0, 0)
           inkCtx.clearRect(0, 0, w, h)
-          compositeBands(canvas, view, inkCtx, layer, runsInfo, runBuckets)
-          passApi.submitLayers(view, [])
+          compositeBands(gpuCtx, canvas, inkCtx, layer, runsInfo, runBuckets)
+          const clearView = acquireTarget(gpuCtx, canvas)
+          if (clearView) passApi.submitLayers(clearView, [])
         }
         const baseRuns = baseInk ? scanRuns(frame.runs, false) : null
         const baseInterleave = needsInterleave(baseShapes, baseBandMax, baseRuns)
@@ -1065,18 +1070,17 @@ export async function renderer(back, fail, overlay = null) {
             if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'base', true)
             if (overlayInk) labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
           } else {
-            const baseView = acquireTarget(gpu, back)
             if (doBase) {
               const baseRunBuckets = bucketRunsByBand(frame.runs, false, baseRuns)
-              compositeLayer(back, baseView, baseInk, baseLayer, baseRuns, baseRunBuckets)
+              compositeLayer(gpu, back, baseInk, baseLayer, baseRuns, baseRunBuckets)
             } else {
+              const baseView = acquireTarget(gpu, back)
               passApi.submitLayers(baseView, [baseLayer])
               if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'base', true)
             }
             if (doOv) {
-              const ovView = acquireTarget(overlayGpu, overlay)
               const ovRunBuckets = bucketRunsByBand(frame.runs, true, ovRuns)
-              compositeLayer(overlay, ovView, overlayInk, ovLayer, ovRuns, ovRunBuckets)
+              compositeLayer(overlayGpu, overlay, overlayInk, ovLayer, ovRuns, ovRunBuckets)
               overlayDirty = false
             } else {
               const hasOv = ovShapes > 0
@@ -1090,7 +1094,6 @@ export async function renderer(back, fail, overlay = null) {
           }
           return baseInterleave || ovInterleave
         }
-        const baseView = acquireTarget(gpu, back)
         const ovRuns = baseInk ? scanRuns(frame.runs, true) : null
         const ovInterleave = needsInterleave(ovShapes, ovBandMax, ovRuns)
         const crossLayer = crossesLayer(baseRuns, ovShapes)
@@ -1099,10 +1102,12 @@ export async function renderer(back, fail, overlay = null) {
           const ovRunBuckets = bucketRunsByBand(frame.runs, true, ovRuns)
           baseInk.setTransform(scale, 0, 0, scale, 0, 0)
           baseInk.clearRect(0, 0, w, h)
-          compositeBands(back, baseView, baseInk, baseLayer, baseRuns, baseRunBuckets)
-          compositeBands(back, baseView, baseInk, ovLayer, ovRuns, ovRunBuckets)
-          passApi.submitLayers(baseView, [])
+          compositeBands(gpu, back, baseInk, baseLayer, baseRuns, baseRunBuckets)
+          compositeBands(gpu, back, baseInk, ovLayer, ovRuns, ovRunBuckets)
+          const clearView = acquireTarget(gpu, back)
+          if (clearView) passApi.submitLayers(clearView, [])
         } else {
+          const baseView = acquireTarget(gpu, back)
           passApi.submitLayers(baseView, [baseLayer, ovLayer])
           if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'all', true)
         }

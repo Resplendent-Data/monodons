@@ -217,6 +217,7 @@ async function boot() {
   const takes = dy => dy < 0 ? sqlBox.scrollTop > 0 : sqlBox.scrollTop + sqlBox.clientHeight < sqlBox.scrollHeight - 1
   sqlBox.addEventListener('wheel', ev => { if (!ev.ctrlKey && takes(ev.deltaY)) ev.stopPropagation() })
   let touchY = null
+  const clearSqlTouch = () => { touchY = null }
   sqlBox.addEventListener('touchstart', ev => { touchY = ev.touches.length === 1 ? ev.touches[0].clientY : null }, { passive: true })
   sqlBox.addEventListener('touchmove', ev => {
     if (touchY === null) return
@@ -224,6 +225,8 @@ async function boot() {
     touchY = y
     if (!takes(dy)) scrollByRef?.(-dy)
   }, { passive: true })
+  sqlBox.addEventListener('touchend', clearSqlTouch, { passive: true })
+  sqlBox.addEventListener('touchcancel', clearSqlTouch, { passive: true })
 
   fileInput.addEventListener('change', async () => {
     const file = fileInput.files?.[0]
@@ -292,9 +295,12 @@ async function boot() {
   const pageEl = document.getElementById('surface')
   // A finger on a slider slides it or scrolls the page, whichever way it goes first.
   let holding = false, finger = null
+  const clearFinger = () => { finger = null }
   window.addEventListener('touchstart', ev => {
     finger = ev.touches.length === 1 ? { x: ev.touches[0].clientX, y: ev.touches[0].clientY, slides: null } : null
   }, { capture: true, passive: true })
+  window.addEventListener('touchend', clearFinger, { capture: true, passive: true })
+  window.addEventListener('touchcancel', clearFinger, { capture: true, passive: true })
   window.addEventListener('touchmove', ev => {
     if (!finger || !holding) return
     const dx = Math.abs(ev.touches[0].clientX - finger.x), dy = Math.abs(ev.touches[0].clientY - finger.y)
