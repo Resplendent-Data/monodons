@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.3.4 · Developer preview
+
+- Writing Parquet takes less than half the time with Zstandard and about a quarter with Snappy, the default. Numbers and texts are packed by code that knows where each value begins. The files are standard: DuckDB, Polars and PyArrow read them as before. Snappy files are about 3% larger than in 0.3.3, Zstandard files 9% smaller.
+- Writing CSV takes about a third less time: digits are written eight at a time, and the file is written while its next rows are made.
+- Reading plain CSV is up to nine times as fast and takes tens of MB at most in our tests, instead of hundreds. Values are found 64 bytes at a time, and only the columns that a query asks for are read. Small files start sooner as well. Gzipped CSV is read in a third of the time, but is still unpacked in memory as a whole: allow about twice its unpacked size.
+- Plain CSV files over 4 GB can be read. Errors in files with Windows line endings name the right line. Where a file has several bad values, another one may be reported first than in 0.3.3.
+- `median` and quantiles over all rows look only at values near the middle. Sums, filters and `ORDER BY ... LIMIT` over floats read the column where it lies.
+- `count(DISTINCT)` of short texts and of nearly unique values, `INTERSECT` and `EXCEPT` of many rows, sorting by short texts, `gcd`, `lcm`, `jaccard`, `bit_and`, `bit_or`, `bit_xor` and `bit_count` take less time.
+- Database files and the Python package work as in 0.3.3.
+
 ## 0.3.3 · Developer preview
 
 - Window top-k filtering (`row_number() <= k` and `rank() <= k` over `PARTITION BY ... ORDER BY ...`) now periodically drops gathered rows beaten by later batches, keeping memory bounded (~100 MB at 1 billion rows under a 512 MB limit instead of running out of memory on time-ordered data).

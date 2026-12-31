@@ -17,6 +17,8 @@ pub struct Groups {
     combos: Vec<Combos> = []
     many: bool = false
     sure: Sure = Sure {}
+    /// Whether whole numbers go by their hashes alone though no aggregate counts rows.
+    hashed: bool = false
     n: u64 = 0
     aggs: Vec<Agg> = []
     /// Where each group was first seen, unless nobody asks. None is past `last`.

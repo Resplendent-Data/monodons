@@ -15,7 +15,7 @@ struct Sure {
 }
 const ROW: u64 = 0x100000000
 /// Whether the groups of a table are found that way. Without anything to count, slots of half the size are better.
-fn Groups.may_be_sure(g: Groups) -> bool { g.keys.len() == 1 && g.keys[0].ty.phys() == .I && (g.sure.on || g.asks_rows()) }
+fn Groups.may_be_sure(g: Groups) -> bool { g.keys.len() == 1 && g.keys[0].ty.phys() == .I && (g.sure.on || g.hashed || g.asks_rows()) }
 
 /// Where a hash looks first among `cap` pairs of words.
 @inline

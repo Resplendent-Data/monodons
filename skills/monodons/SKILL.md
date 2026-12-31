@@ -7,23 +7,23 @@ description: Install, use and embed Monodons, an analytical SQL engine that runs
 
 Monodons runs analytical SQL inside your process. There is no server. Its SQL and Python API follow DuckDB 2.0.1 and cover a part of it, so write DuckDB SQL and check the [differences](#what-differs-from-duckdb) first.
 
-This skill describes version 0.3.3, a developer preview. Use it with SQL and data you trust, and back up its database files before an upgrade.
+This skill describes version 0.3.4, a developer preview. Use it with SQL and data you trust, and back up its database files before an upgrade.
 
 ## Install for Python
 
 ```sh
-python -m pip install monodons
-python -c "import monodons; print(monodons.__version__)"
+uv add monodons
+uv run python -c "import monodons; print(monodons.__version__)"
 ```
 
-The second command prints `0.3.3`. The minor version may change the API, so pin `monodons==0.3.3` in a requirements file.
+The second command prints `0.3.4`. The minor version may change the API, so pin it with `uv add monodons==0.3.4`. Without a uv project, use `uv pip install monodons` in the virtual environment you are in.
 
 You need Python 3.12 or newer on one of these machines:
 
 - macOS 15 or newer on Apple silicon
 - Linux with glibc 2.36 or newer, such as Debian 12 or Ubuntu 24.04, on arm64 or on x86-64 with AVX2
 
-On other systems pip answers `No matching distribution found`. It does not check for AVX2. Ubuntu 22.04, Alpine, Windows and Intel Macs are not supported, also not from source: say so instead of trying.
+On other systems uv says that there is no wheel for the platform. It does not check for AVX2. Ubuntu 22.04, Alpine, Windows and Intel Macs are not supported, also not from source: say so instead of trying.
 
 ## Query from Python
 
@@ -112,7 +112,7 @@ You need a C toolchain and Blood 0.0.28. Python is not needed. Ask before you ru
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
-git clone --depth 1 --branch v0.3.3 https://github.com/Resplendent-Data/monodons
+git clone --depth 1 --branch v0.3.4 https://github.com/Resplendent-Data/monodons
 ```
 
 `workspace.blood`:

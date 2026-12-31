@@ -296,6 +296,7 @@ fn csv_rows_out(mut q: Cursor, names: Vec<str>, cols: Vec<CsvCol>, path: str, fd
     let rows: u64 = 0
     let last: u64 = 0
     let over = false
+    let ready: Vec<Vec<u8>> = []
     while !over {
         env.hear(mut last)?
         // As many chunks at once as there are threads.
@@ -311,41 +312,175 @@ fn csv_rows_out(mut q: Cursor, names: Vec<str>, cols: Vec<CsvCol>, path: str, fd
             } else { over = true }
         }
         if wait.len() == 0 { break }
-        if out.len() > 0 { put(path, fd, packed_as(o.how, move out))? }
+        if out.len() > 0 { ready.push(packed_as(o.how, move out)) }
         out = []
-        for b in par_map(wait, { w => at_work(); try rows_text(w.0, w.1, cols, keys, o, env) }) { match b {
-            .Ok(x) => put(path, fd, x)?,
-            .Err(e) => fail e.clone(),
-        } }
+        // What the last round made goes to the file while the next rows become text.
+        let next = std.sync.Atomic.new(0u64)
+        let made = par_map(identity(q.r.threads.max_with(1).min_with(wait.len() + (if ready.len() > 0 { 1 } else { 0 }))), { _ =>
+            at_work()
+            let mine: Vec<(u64, Result<Vec<u8>, Err>)> = []
+            loop {
+                let k = next.fetch_add(1, .Relaxed)
+                if k > wait.len() { break }
+                mine.push((k, if k == 0 { try put_texts(path, fd, ready) } else { try rows_text(wait[k - 1].0, wait[k - 1].1, cols, keys, o, env) }))
+            }
+            mine
+        })
+        let slots: Vec<Vec<u8>> = Vec.filled(wait.len() + 1, [])
+        let bad: Option<(u64, Err)> = .None
+        for l in move made { for (k, x) in move l { match move x {
+            .Ok(b) => { slots[k] = b }
+            .Err(e) => { if bad is .Some((j, _)) && j < k {} else { bad = .Some((k, e)) } }
+        } } }
+        // Of several faults the first, whatever thread found it.
+        if bad is .Some((_, e)) { fail e.clone() }
+        ready = []
+        for b in move slots { if b.len() > 0 { ready.push(move b) } }
     }
+    for b in ready { put(path, fd, b)? }
     if o.suffix != "" { out.push_str(o.suffix) } else if some { out.push_str(o.line) }
     if out.len() > 0 || o.how != "" { put(path, fd, packed_as(o.how, move out))? }
     rows
 }
+/// Writes texts one after the other.
+fn put_texts(path: str, fd: std.os.Fd, all: Vec<Vec<u8>>) -> Vec<u8> needs { std.sys.Fs } fails { Err } {
+    for b in all { put(path, fd, b)? }
+    []
+}
 fn packed_as(how: str, move b: Vec<u8>) -> Vec<u8> {
     match how {
         "gzip" => std.compress.gzip.compress(b),
-        "zstd" => std.compress.zstd.compress(b),
+        "zstd" => {
+            let z = parquet.ZstdOut.new()
+            let out: Vec<u8> = []
+            parquet.zstd_pack(b, 0, 0, mut z, mut out)
+            out
+        }
         _ => b,
     }
 }
+/// The ways a column gets into a line: as whole numbers with a sign or without, as DOUBLEs, days or timestamps, or as text, which everything else is made first.
+@derive(Copy, Eq)
+enum CsvWay { Signed, Bare, Double, Day, Stamp, Text }
 /// The rows of a chunk with what stands between lines, and before the first one, too, if `more`; packed as the file is.
 fn csv_lines(c: Chunk, more: bool, cols: Vec<CsvCol>, o: Csv, env: Env) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(c.n * c.cols.len() * 8)
-    let one: Vec<u8> = []
+    let ways: Vec<CsvWay> = []
+    let made: Vec<Col> = []
+    // Texts that hold nothing that asks for quotes.
+    let clean: Vec<bool> = []
+    let line: [u8] = o.line
+    let by: [u8] = o.by
+    let none: [u8] = o.none
+    // What a row takes beside its texts, and how much all rows may take.
+    let room = line.len + 64
+    let guess = room
+    for k in 0..c.cols.len() {
+        let x = c.cols[k]
+        let way: CsvWay = if !cols[k].sure { .Text } else if x.ty.k == .Int { if x.ty.s == 0 { .Bare } else { .Signed } } else if x.ty.k == .Float && x.ty.p != 32 { .Double } else if x.ty.k == .Date { .Day } else if x.ty.k == .Ts { .Stamp } else { .Text }
+        let t = Col { ty: t_str() }
+        if way == .Text && x.ty.k != .Str && x.ty.k != .Json {
+            t.off.push(0)
+            for i in 0..c.n {
+                let ok = x.is_ok(i)
+                if ok { push_val(mut t.b, x, i, env) }
+                t.off.push(place(t.b.len()))
+                t.mark(ok)
+            }
+        }
+        let own = t.n > 0
+        let from: view Col = if own { t } else { x }
+        clean.push(way == .Text && !cols[k].force && (cols[k].sure || from.plain_for(o)))
+        room += by.len + none.len + 48
+        guess += by.len + (if way == .Text { from.b.len() / c.n.max_with(1) + 2 } else { 10 })
+        ways.push(way)
+        made.push(move t)
+    }
+    let out: Vec<u8> = []
+    out.resize_u8(room + guess * c.n, 0)
+    let p: u64 = 0
     for i in 0..c.n {
-        if i > 0 || more { out.push_str(o.line) }
-        for k in 0..c.cols.len() {
-            if k > 0 { out.push_str(o.by) }
-            let x = c.cols[k]
-            if !x.is_ok(i) { out.push_str(o.none) } else if cols[k].sure { push_val(mut out, x, i, env) } else if x.ty.k == .Str || x.ty.k == .Json { push_field(mut out, x.str_at(i), cols[k].force, o) } else {
-                one.clear()
-                push_val(mut one, x, i, env)
-                push_field(mut out, one, cols[k].force, o)
+        let need = room
+        for k in 0..ways.len() { if ways[k] == .Text { need += 2 * (if made[k].n > 0 { made[k].str_at(i).len } else { c.cols[k].str_at(i).len }) } }
+        if p + need > out.len() { out.resize_u8(out.len() + out.len() / 2 + need, 0) }
+        let to: [u8] = out.slice_mut(0, out.len())
+        if i > 0 || more { p = copy_at(mut to, p, line) }
+        for k in 0..ways.len() {
+            if k > 0 { p = copy_at(mut to, p, by) }
+            let x: view Col = if made[k].n > 0 { made[k] } else { c.cols[k] }
+            if !x.is_ok(i) {
+                p = copy_at(mut to, p, none)
+                continue
+            }
+            match ways[k] {
+                .Signed => {
+                    let v = x.i[x.at(i)]
+                    if v < 0 {
+                        to[p] = '-'
+                        p += 1
+                    }
+                    p = num_at(mut to, p, v.unsigned_abs())
+                }
+                .Bare => { p = num_at(mut to, p, x.i[x.at(i)].to_u64()) }
+                .Double => {
+                    let v = x.f[x.at(i)]
+                    let end = if v > 0.0 { float_at(mut to, p, v) } else { 0 }
+                    p = if end != 0 { end } else { other_at(mut to, p, x, i, env) }
+                }
+                .Day => {
+                    let end = day_at(mut to, p, x.i[x.at(i)])
+                    p = if end != 0 { end } else { other_at(mut to, p, x, i, env) }
+                }
+                .Stamp => {
+                    let v = x.i[x.at(i)]
+                    let d = div_floor(v, DAY_US)
+                    let end = day_at(mut to, p, d)
+                    p = if end != 0 {
+                        to[end] = ' '
+                        clock_at(mut to, end + 1, (v - d * DAY_US).to_u64())
+                    } else { other_at(mut to, p, x, i, env) }
+                }
+                .Text => {
+                    let s = x.str_at(i)
+                    p = if cols[k].sure || clean[k] && !(s.len == none.len && std.bytes.eq(s, none)) { copy_at(mut to, p, s) } else { quoted_at(mut to, p, s, cols[k].force, o) }
+                }
             }
         }
     }
+    out.truncate(p)
     packed_as(o.how, move out)
+}
+/// A value that is written seldom, by the way of a text of its own.
+@inline(never)
+fn other_at(mut to: [u8], at: u64, x: Col, i: u64, env: Env) -> u64 {
+    let one: Vec<u8> = []
+    push_val(mut one, x, i, env)
+    copy_at(mut to, at, one)
+}
+@inline(always)
+fn copy_at(mut to: [u8], at: u64, s: [u8]) -> u64 {
+    if s.len == 1 { to[at] = s[0] } else { copy_text(s, 0, s.len, mut to, at) }
+    at + s.len
+}
+/// Whether no text of a column has a byte that asks for quotes, which is quickly told for all of them together.
+fn Col.plain_for(c: Col, o: Csv) -> bool {
+    if o.quote == 0 { return true }
+    if c.off.len() == 0 { return false }
+    // A few rows of a long column are looked at one by one.
+    let (a, z): (u64, u64) = if c.dict || c.konst { (0, c.b.len()) } else { (c.off[0].to_u64(), c.off[c.n].to_u64()) }
+    if z - a > c.n * 64 + 4096 && (c.dict || c.konst) { return false }
+    let b: [u8] = c.b
+    let by = std.simd.u8x32.splat(if o.by == "" { 0 } else { o.by.byte(0) })
+    let quote = std.simd.u8x32.splat(o.quote)
+    let note = std.simd.u8x32.splat(if o.note == 0 { o.quote } else { o.note })
+    let nl = std.simd.u8x32.splat('\n')
+    let cr = std.simd.u8x32.splat('\r')
+    let i = a
+    while i + 32 <= z {
+        let v = std.simd.u8x32.load(b, i)
+        if ((v == by) | (v == quote) | (v == note) | (v == nl) | (v == cr)).any() { return false }
+        i += 32
+    }
+    !wants_quotes(b[i..z], o)
 }
 fn rows_text(c: Chunk, more: bool, cols: Vec<CsvCol>, keys: Vec<str>, o: Csv, env: Env) -> Vec<u8> needs { Store } fails { Err } { if o.json { json_lines(c, more, keys, o, env)? } else { csv_lines(c, more, cols, o, env) } }
 /// The same as JSON objects.
@@ -367,20 +502,35 @@ fn json_lines(c: Chunk, more: bool, keys: Vec<str>, o: Csv, env: Env) -> Vec<u8>
 /// Whether text needs quotes to be read back as it is.
 fn needs_quotes(s: [u8], o: Csv) -> bool {
     let none: [u8] = o.none
-    if std.slice.eq(s, none) { return true }
+    std.slice.eq(s, none) || wants_quotes(s, o)
+}
+/// Whether text has a byte that has to stand in quotes.
+fn wants_quotes(s: [u8], o: Csv) -> bool {
     let by: u8 = if o.by == "" { 0 } else { o.by.byte(0) }
     for b in s { if b == by || b == o.quote || b == '\n' || b == '\r' || b == o.note && b != 0 { return true } }
     false
 }
 fn push_field(mut out: Vec<u8>, s: [u8], force: bool, o: Csv) {
-    if o.quote == 0 || !force && !needs_quotes(s, o) {
-        out.push_bytes(s)
-        return
-    }
-    out.push(o.quote)
+    let had = out.len()
+    out.resize_u8(had + 2 * s.len + 2, 0)
+    let to: [u8] = out.slice_mut(had, had + 2 * s.len + 2)
+    let end = quoted_at(mut to, 0, s, force, o)
+    out.truncate(had + end)
+}
+/// Writes a text at `at`, in quotes if it needs them, and says where it ends. Twice its length and two bytes have to be free.
+fn quoted_at(mut to: [u8], at: u64, s: [u8], force: bool, o: Csv) -> u64 {
+    if o.quote == 0 || !force && !needs_quotes(s, o) { return copy_at(mut to, at, s) }
+    let p = at
+    to[p] = o.quote
+    p += 1
     for b in s {
-        if o.esc != 0 && (b == o.quote || b == o.esc) { out.push(o.esc) }
-        out.push(b)
+        if o.esc != 0 && (b == o.quote || b == o.esc) {
+            to[p] = o.esc
+            p += 1
+        }
+        to[p] = b
+        p += 1
     }
-    out.push(o.quote)
+    to[p] = o.quote
+    p + 1
 }

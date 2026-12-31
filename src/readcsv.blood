@@ -289,7 +289,6 @@ fn CsvAsk.packed_as(a: CsvAsk, path: str, kind: str, end: str) -> bool {
     a.packed == kind || (a.packed == "auto" || a.packed == "auto_detect" || a.packed == "infer") && low(path.split("?")[0]).ends_with(end)
 }
 fn CsvAsk.packing(a: CsvAsk, path: str) -> str { if a.packed_as(path, "gzip", ".gz") { "gzip" } else if a.packed_as(path, "zstd", ".zst") { "zstd" } else { "" } }
-fn csv_bytes(path: str, a: CsvAsk) -> Vec<u8> needs { Store } fails { Err } { unpacked(path, a.packing(path))? }
 fn unpacked(path: str, how: str) -> Vec<u8> needs { Store } fails { Err } {
     let size = Store.tail(path, 1)?.size
     let all: Vec<u8> = []
@@ -344,19 +343,14 @@ fn tried(move e: Expr) -> Expr {
     e
 }
 
-/// How many bytes of a file to read at once.
-const CSV_PIECE: u64 = 1000000
-
-/// The rows of one file, whose bytes are `s`.
-fn csv_part(path: str, move s: Vec<u8>, f: Sniffed, a: CsvAsk, flag: u64) -> Plan fails { Err } {
+/// The rows of one file.
+fn csv_part(path: str, h: CsvHead, f: Sniffed, a: CsvAsk) -> Plan fails { Err } {
     let first = f.skip + (if f.head { 1 } else { 0 })
-    // About how many lines there are, and where each piece ends and how many lines come before it.
+    // About how many lines there are, how long the file is, and how much of it to read at once.
     let cuts = Col.new(t_list(t_big()))
-    cuts.kids[0].push_i(lines_in(s).to_i64())
-    for (to, line) in csv_cuts(s, f.o, first, if a.buffer > 0 { a.buffer } else { CSV_PIECE }, flag)? {
-        cuts.kids[0].push_i(to.to_i64())
-        cuts.kids[0].push_i(line.to_i64())
-    }
+    // What the end of a file looks like to DuckDB hangs on where its buffers end, but there are not to be too many pieces.
+    let each = if a.buffer > 0 { a.buffer.max_with(h.size / 65536).max_with(1).min_with(CSV_PIECE) } else { CSV_PIECE }
+    for x in [lines_in(h.s, h.size).to_i64(), h.size.to_i64(), each.to_i64()] { cuts.kids[0].push_i(x) }
     cuts.end_list()
     let width = f.names.len()
     let row = t_k(.Struct)
@@ -427,56 +421,108 @@ fn csv_uses(e: Expr, mut used: Vec<bool>) -> bool {
     for k in e.kids { if !csv_uses(k, mut used) { return false } }
     true
 }
-/// The text of a packed file.
-fn csv_unpacked(e: Expr) -> Vec<u8> needs { Store } fails { Err } { if e.kids[0].lit[0].is_ok(0) { unpacked(e.kids[3].lit[0].text(0), e.kids[0].lit[0].text(0))? } else { [] } }
-fn csv_pieces(e: Expr) -> u64 { (e.kids[4].lit[0].kids[0].n - 1) / 2 }
-/// The rows of piece `k`, as text: `csv_rows(how it is packed, settings, null texts, path, pieces, how to read other types)`. `text` is a packed file's.
-fn csv_piece(e: Expr, text: Vec<u8>, k: u64) -> Chunk needs { Store } fails { Err } {
-    let cuts = e.kids[4].lit[0].kids[0]
-    let to = cuts.i[1 + k * 2].to_u64()
-    let from = if k == 0 { 0 } else { cuts.i[k * 2 - 1].to_u64() }
-    let packed = e.kids[0].lit[0].is_ok(0)
-    if packed && to > text.len() { fail Err { kind: "IO", msg: "the file changed while it was being read" } }
-    let own: Vec<u8> = if packed || to == from { [] } else { Store.read(e.kids[3].lit[0].text(0), from, to - from)? }
-    let r = Col.new(e.ty)
-    // `Vec.slice` would copy the text.
-    if packed { csv_rows_in(text[from..to], e.kids[1].lit[0].kids[0], e.kids[2].lit[0].kids[0], cuts.i[2 + k * 2], k == 0, mut r)? } else { csv_rows_in(own, e.kids[1].lit[0].kids[0], e.kids[2].lit[0].kids[0], cuts.i[2 + k * 2], k == 0, mut r)? }
-    let row = std.mem.replace(mut r.kids[0], Col.new(t_null()))
-    Chunk { n: row.n, cols: [move row] }
+/// The start of a file, or all of it, which is enough to find out what it is like. `size` is how long the whole is.
+struct CsvHead {
+    s: Vec<u8>
+    size: u64
+    /// How the file is packed. Then `size` is only about right until all is there.
+    how: str = ""
+    part: bool = false
 }
-fn csv_rows_in(s: [u8], set: Col, none: Col, line: i64, start: bool, mut r: Col) fails { Err } {
-    let v = set.i
-    let n = v[10].to_u64()
-    let by: Vec<u8> = []
-    for i in 0..n { by.push(v[11 + i].to_u8()) }
-    let o = Style { by: std.text.from_utf8_lossy(by), quote: v[0].to_u8(), esc: v[1].to_u8(), note: v[2].to_u8(), ends: v[3].to_u8(), strict: v[4] != 0 }
-    let rule = CsvRule { none: [], quoted_none: v[6] != 0, pad: v[7] != 0, ignore: v[8] % 2 == 1, split: v[8] > 1, longest: v[9].to_u64() }
-    for i in 0..none.n { rule.none.push(none.text(i)) }
-    let width = r.kids[0].kids.len()
-    for i in 0..width {
-        rule.full.push(v[11 + n + i] % 2 == 1)
-        rule.bare.push(v[11 + n + i] % 4 >= 2)
-        rule.idle.push(v[11 + n + i] >= 4)
+/// How much of a file to look at first.
+const CSV_HEAD: u64 = 65536
+fn CsvHead.of(path: str, a: CsvAsk) -> CsvHead needs { Store } fails { Err } {
+    let how = a.packing(path)
+    if how != "" {
+        let h = CsvHead { s: [], size: 0, how: how.clone() }
+        h.unpack(path, CSV_HEAD)?
+        return h
     }
-    let w = CsvWalk.taking(s, o, rule, width, if start { v[5].to_u64() } else { 0 }, o.ends == ENDS_RN, false, start)?
-    w.line = if start { v[5].to_u64() } else { line.to_u64() }
-    loop {
-        w.take(s)?
-        for k in 0..width { Col.append(mut r.kids[0].kids[k], w.out[k]) }
-        for _ in 0..w.n { Col.end_struct(mut r.kids[0]) }
-        if w.done { break }
-    }
-    r.end_list()
+    // Most files are small, and here after one read.
+    let t = Store.tail(path, if Store.far(path) { 1 } else { CSV_HEAD.min_with(16384) })?
+    if t.bytes.len() == t.size { return CsvHead { s: move t.bytes, size: t.size } }
+    CsvHead { s: Store.read(path, 0, t.size.min_with(CSV_HEAD))?, size: t.size, part: CSV_HEAD < t.size }
 }
+/// Unpacks a file until there are `want` bytes, or all.
+fn CsvHead.unpack(mut h: CsvHead, path: str, want: u64) needs { Store } fails { Err } {
+    h.s = []
+    let size = Store.tail(path, 1)?.size
+    let gz = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 1u64 << 32 })
+    let zst = std.compress.zstd.Decoder.new()
+    let zip = h.how == "gzip"
+    let took: u64 = 0
+    let bad = false
+    while took < size && h.s.len() < want && !bad {
+        let raw = Store.read(path, took, (size - took).min_with((want / 4).max_with(CSV_HEAD)))?
+        let at: u64 = 0
+        while at < raw.len() && h.s.len() < want && !bad {
+            let some = raw[at..raw.len()]
+            if zip { match (try gz.push_bounded(some, 1u64 << 18, mut h.s)) {
+                .Ok(x) => at += x.0,
+                .Err(_) => bad = true,
+            } } else { match (try zst.push_bounded(some, 1u64 << 18, mut h.s)) {
+                .Ok(x) => at += x.0,
+                .Err(_) => bad = true,
+            } }
+        }
+        took += at
+    }
+    heard()?
+    h.part = took < size
+    // The other way has to say what is wrong, and unpacks what does not fit in here.
+    if !bad && !h.part {
+        if zip { if (try gz.finish(mut h.s)) is .Err(_) { bad = true } } else if (try zst.finish_reuse(mut h.s)) is .Err(_) { bad = true }
+    }
+    if bad {
+        h.s = unpacked(path, h.how)?
+        h.part = false
+    }
+    h.size = if h.part { h.s.len() + ((size - took).to_f64() * h.s.len().to_f64() / took.max_with(1).to_f64()).to_u64() + 1 } else { h.s.len() }
+}
+/// Reads on, about as far as `lines` lines go, and in any case some more.
+fn CsvHead.more(mut h: CsvHead, path: str, lines: u64) needs { Store } fails { Err } {
+    let some = h.s.len()
+    let each = some.to_f64() / (lines_in(h.s, some)).max(1.0)
+    let want = (each * lines.to_f64() * 1.25).min(1.0e15).to_u64()
+    let to = want.max_with(some * 4)
+    if h.how != "" { return h.unpack(path, to)? }
+    to = to.min_with(h.size)
+    h.part = to < h.size
+    // Only one of both is there at a time as far as that goes: it can be much for long lines.
+    let all: Vec<u8> = Vec.filled(to, 0)
+    let _ = std.slice.copy_bytes(mut all[0..some], h.s)
+    h.s = []
+    let file = Store.open(path)?
+    let got = try Store.read_into(path, file, some, mut all[some..to])
+    Store.close(file)
+    got?
+    h.s = move all
+}
+/// The kind of the error for lines that go on where only the start of a file is at hand.
+const CSV_CUT: str = "CUT"
 
-/// What `read_csv` is told and finds out about one file.
+/// What `read_csv` is told and finds out about one file: by itself, or as one of several of which the first is like `first.0` and all have the
+/// columns `first.1`. It reads on as long as what is there is not enough to tell.
+fn CsvHead.look(mut h: CsvHead, a: CsvAsk, first: Option<(Sniffed, Vec<Field>)>, path: str) -> Sniffed needs { Store } fails { Err } {
+    let b = a.clone()
+    loop {
+        b.size = if h.part && h.how != "" { 1u64 << 60 } else { h.size }
+        b.o.part = h.part
+        let got = if first is .Some(x) { try csv_again(h.s, b, x.0, x.1, path) } else { try csv_look(h.s, b, path) }
+        match move got {
+            .Ok(f) => return f,
+            .Err(e) => { if e.kind != CSV_CUT || !b.o.part { fail move e } }
+        }
+        h.more(path, (a.skip ?? 0).min_with(1u64 << 40) + 2048 * (a.sample.min_with(1u64 << 40) + 1))?
+    }
+}
 fn csv_look(s: [u8], a: CsvAsk, path: str) -> Sniffed needs { Store } fails { Err } {
     let f = Sniffed { o: a.o.clone() }
     if a.auto || a.files.by_name {
         f = sniff_csv(s, a, path, Env.of_files())?
     } else {
         if !a.set { fail bind_err("read_csv requires columns to be specified through the 'columns' option. Use read_csv_auto or set read_csv(..., AUTO_DETECT=TRUE) to automatically guess columns.") }
-        if !a.has_ends { f.o.ends = find_ends(s) }
+        if !a.has_ends { f.o.ends = find_ends(s, a.o.part)? }
         f.skip = a.skip ?? 0
         f.head = a.header ?? false
         f.names = a.names.clone()
@@ -505,12 +551,12 @@ fn bind_read_csv(mut cx: Cx, c: Expr) -> Plan needs { Store } fails { Err } {
     let found: Vec<Sniffed> = []
     let sizes: Vec<u64> = []
     // What is there to read the only file, too.
-    let kept: Vec<Vec<u8>> = []
+    let kept: Vec<CsvHead> = []
     for i in 0..(if guessed { some } else { 1 }) {
-        let s = csv_bytes(parts[i].path, a)?
-        found.push(csv_look(s, a, parts[i].path)?)
-        sizes.push(s.len())
-        if parts.len() == 1 { kept.push(move s) }
+        let h = CsvHead.of(parts[i].path, a)?
+        found.push(h.look(a, .None, parts[i].path)?)
+        sizes.push(h.size)
+        if parts.len() == 1 { kept.push(move h) }
     }
     let all: Vec<Field> = []
     if a.files.by_name {
@@ -540,15 +586,15 @@ fn bind_read_csv(mut cx: Cx, c: Expr) -> Plan needs { Store } fails { Err } {
     let plans: Vec<Plan> = []
     for i in 0..parts.len() {
         let path = parts[i].path
-        let s = if kept.try_pop() is .Some(x) { move x } else { csv_bytes(path, a)? }
-        let f = if a.files.by_name { found[i].clone() } else if !guessed || parts.len() == 1 { found[0].clone() } else { csv_again(s, a, found[0], raw, path)? }
+        let h = if kept.try_pop() is .Some(x) { move x } else { CsvHead.of(path, a)? }
+        let f = if a.files.by_name { found[i].clone() } else if !guessed || parts.len() == 1 { found[0].clone() } else { h.look(a, .Some((found[0].clone(), raw.clone())), path)? }
         f.o.check(a)?
         // Text becomes what all files together have at once.
         for k in 0..f.names.len() {
             if all.find_index({ x => eq_ci(x.name, f.names[k]) }) is .Some(j) { f.types[k] = all[j].ty.clone() } else if f.types[k].k == .Null || f.huge.contains(k) { f.types[k] = t_str() }
         }
         let own = f.names.len()
-        plans.push(file_columns(csv_part(path, move s, f, a, cx.flag)?, own, parts, i, a.files, all, said)?)
+        plans.push(file_columns(csv_part(path, h, f, a)?, own, parts, i, a.files, all, said)?)
     }
     let p = union_of(move plans)
     // This is where casts can be handed down to.
@@ -623,6 +669,7 @@ fn Sniffed.suits(f: Sniffed, all: Vec<Field>) -> Option<str> {
 /// One of several files: written like the first if that gives the columns `all`, or else as it looks itself.
 fn csv_again(s: [u8], a: CsvAsk, first: Sniffed, all: Vec<Field>, path: str) -> Sniffed needs { Store } fails { Err } {
     let like = first.clone()
+    like.o.part = a.o.part
     if s.len == 0 {
         like.names = []
         like.types = []
@@ -634,7 +681,7 @@ fn csv_again(s: [u8], a: CsvAsk, first: Sniffed, all: Vec<Field>, path: str) -> 
         return like
     }
     if a.set { return like }
-    let quick = csv_glance(s, a, first, path, Env.of_files())?
+    let quick = csv_glance(s, a, like, path, Env.of_files())?
     like.names = quick.names.clone()
     like.types = quick.types.clone()
     like.huge = quick.huge.clone()
@@ -688,7 +735,8 @@ fn bind_sniff_csv(mut cx: Cx, c: Expr) -> Plan needs { Store } fails { Err } {
     if one.ty.k != .Str && one.ty.k != .Null { fail no_match(c.name, [one]) }
     let paths = files_at(given_paths(mut cx, c.name, c.kids[0])?[0], ".csv")?
     if paths.len() > 1 { fail unsupported("sniff_csv does not operate on more than one file yet") }
-    let f = csv_look(csv_bytes(paths[0], a)?, a, paths[0])?
+    let h = CsvHead.of(paths[0], a)?
+    let f = h.look(a, .None, paths[0])?
     if match_all && a.set {
         let off = false
         if f.head && f.found.len() == a.names.len() { for i in 0..a.names.len() { if !eq_ci(a.names[i], f.found[i].0) { off = true } } }

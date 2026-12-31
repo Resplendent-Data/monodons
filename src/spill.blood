@@ -994,6 +994,9 @@ fn Run.set_pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Task
     // What comparing them takes: another copy of both, and a table of the different rows.
     let more = (a.bytes() + b.bytes()) * 2 + (a.n + b.n) * 32
     if sa.len() == 0 && sb.len() == 0 && !r.tight(more) {
+        // One thread gains only where the table of all rows is too large for the caches. For INTERSECT that is the right side's.
+        let large: view Table = if a.n > b.n && p.setop != .Intersect { a } else { b }
+        if a.n + b.n >= SIDES_FROM && large.n >= SIDES_FROM / 2 && many_differ(large, r.g.env)? { return r.tab(r.compare(a, b, p.setop, p.all)?) }
         let other = Counted.new(types)
         for c in b.chunks { other.add(c, r.g.env)? }
         return r.tab(table_of(types, other.pick(a.whole(), p.setop, p.all, r.g.env)?))

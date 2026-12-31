@@ -397,6 +397,13 @@ uint64_t monodons_arrow_slice_rows(uint64_t id, uint64_t g, uint64_t k) { (void)
 int64_t monodons_arrow_within(uint64_t h, int64_t lo, int64_t hi, uint32_t not_, const uint32_t *pick, size_t npick, uint32_t *to, size_t nto) {
     (void)h; (void)lo; (void)hi; (void)not_; (void)pick; (void)npick; (void)to; (void)nto; return -1;
 }
+int64_t monodons_arrow_belt(uint64_t h, int64_t flip, int64_t lo, int64_t hi, uint64_t *to, size_t room, int64_t *tell, size_t three) {
+    (void)h; (void)flip; (void)lo; (void)hi; (void)to; (void)room; (void)tell; (void)three; return -1;
+}
+uint32_t monodons_arrow_add_reals(uint64_t h, uint32_t loose, int64_t *to, size_t two) { (void)h; (void)loose; (void)to; (void)two; return 0; }
+int64_t monodons_arrow_within_real(uint64_t h, int64_t lo, int64_t hi, uint32_t not_, const uint32_t *pick, size_t npick, uint32_t *to, size_t nto) {
+    (void)h; (void)lo; (void)hi; (void)not_; (void)pick; (void)npick; (void)to; (void)nto; return -1;
+}
 int64_t monodons_arrow_same_texts(uint64_t h, const uint8_t *x, size_t nx, uint32_t not_, const uint32_t *pick, size_t npick, uint32_t *to, size_t nto) {
     (void)h; (void)x; (void)nx; (void)not_; (void)pick; (void)npick; (void)to; (void)nto; return -1;
 }

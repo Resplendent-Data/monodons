@@ -1,14 +1,14 @@
 {
   "name": "monodons",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "repository": "https://github.com/Resplendent-Data/monodons",
   "website": "https://monodons.com",
   "skill": "npx skills add Resplendent-Data/monodons",
-  "pip": "python -m pip install monodons",
+  "install_python": "uv add monodons",
   "wheels": {
-    "macos-arm64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.3/monodons-0.3.3-py3-none-macosx_15_0_arm64.whl",
-    "linux-arm64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.3/monodons-0.3.3-py3-none-manylinux_2_36_aarch64.whl",
-    "linux-x86_64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.3/monodons-0.3.3-py3-none-manylinux_2_36_x86_64.whl"
+    "macos-arm64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.4/monodons-0.3.4-py3-none-macosx_15_0_arm64.whl",
+    "linux-arm64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.4/monodons-0.3.4-py3-none-manylinux_2_36_aarch64.whl",
+    "linux-x86_64": "https://github.com/Resplendent-Data/monodons/releases/download/v0.3.4/monodons-0.3.4-py3-none-manylinux_2_36_x86_64.whl"
   },
   "stage": "developer-preview",
   "license": "Apache-2.0",
@@ -20,10 +20,10 @@
   "working_directory": "repository root",
   "install_blood": ["curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28", "export PATH=\"$HOME/.blood/bin:$PATH\""],
   "checkout": ["git clone https://github.com/Resplendent-Data/monodons", "cd monodons"],
-  "install": ["blood pkg fetch", "python3 -m venv .venv", ".venv/bin/python -m pip install ."],
+  "install": ["blood pkg fetch", "uv venv --python 3.12", "uv pip install ."],
   "verify": [".venv/bin/python -I tests/preview.py", ".venv/bin/python -I examples/python/recipes.py"],
   "native": ["blood pkg fetch", "mkdir -p build", "blood build monodons_demo.main -o build/demo", "./build/demo"],
-  "differential": [".venv/bin/python -m pip install duckdb==2.0.1 polars==2.2.0 pyarrow==27.0.0 pytz", ".venv/bin/python tools/preview.py --full"],
+  "differential": ["uv pip install duckdb==2.0.1 polars==2.2.0 pyarrow==27.0.0 pytz", ".venv/bin/python tools/preview.py --full"],
   "guides": {
     "skill": "skills/monodons/SKILL.md",
     "python": "docs/python.md",

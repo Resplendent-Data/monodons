@@ -778,7 +778,7 @@ pub fn Star.step(s: Star, mut frames: Vec<Frame>, mut base: Chunk, mut raw: Opti
                 return .Some(c)
             } }
             if std.mem.replace(mut raw, .None) is .Some(u) { for i in 0..u.at.len() { if u.at[i] != 0 && base.cols[i].n == 0 {
-                base.cols[i] = if u.rows is .Some(rows) { Store.part(u.path, u.at[i], s.types[s.at + i], u.from, u.n, true, rows, false)? } else { Store.part(u.path, u.at[i], s.types[s.at + i], u.from, u.n, false, [], false)? }
+                base.cols[i] = u.read(i, s.types[s.at + i])?
             } } }
             let cols: Vec<Col> = Vec.with_capacity(s.types.len())
             for k in 0..s.types.len() {

@@ -1,0 +1,104 @@
+namespace monodons
+
+// Numbers as text, written straight to where they go: eight digits at a time instead of one after the other.
+
+/// The eight digits of a number below 100,000,000 as eight bytes from 0 to 9, the first one lowest.
+@inline(always)
+@overflow(wrap)
+fn eight_out(x: u64) -> u64 {
+    // Two halves of four digits, then four of two, then eight of one; each time a multiplication and a shift divide all of them.
+    let top = x / 10000
+    let v = top | ((x - top * 10000) << 32)
+    let q = ((v * 10486) >> 20) & 0x0000007F0000007F
+    let w = q | ((v - q * 100) << 16)
+    let t = ((w * 103) >> 10) & 0x000F000F000F000F
+    t | ((w - t * 10) << 8)
+}
+/// Writes a whole number at `at`, where 24 bytes have to be free, and says where it ends. What lies behind its end is not cleared.
+@overflow(wrap)
+fn num_at(mut to: [u8], at: u64, x: u64) -> u64 {
+    if x >= 100000000 {
+        let high = x / 100000000
+        let p = num_at(mut to, at, high)
+        std.bytes.store_u64_le_slice(mut to, p, eight_out(x - high * 100000000) | 0x3030303030303030)
+        return p + 8
+    }
+    let d = eight_out(x)
+    let skip = if x == 0 { 7 } else { d.trailing_zeros() >> 3 }
+    std.bytes.store_u64_le_slice(mut to, at, (d | 0x3030303030303030) >> (skip * 8))
+    at + 8 - skip
+}
+const WHOLE_TENS: [u64; 9] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000]
+
+/// Writes a number that is not negative as the shortest text that is read back as the same one, if that is easy to tell: whole ones, and those with up
+/// to eight digits after the point. Says where it ends, or 0 for any other. 32 bytes have to be free.
+@overflow(wrap)
+fn float_at(mut to: [u8], at: u64, a: f64) -> u64 {
+    if a < 1e15 && a == a.trunc() {
+        let p = num_at(mut to, at, a.to_u64())
+        to[p] = '.'
+        to[p + 1] = '0'
+        return p + 2
+    }
+    if !(a >= 0.0001 && a < 1e11) { return 0 }
+    // No two numbers of up to 15 digits are the same DOUBLE. So one that gives it is the only one, and with the zeros at its end gone the shortest.
+    // A division of two whole numbers this small is as exact as reading the text would be.
+    let k: u64 = 4
+    let y = (a * 10000.0 + 0.5).to_u64()
+    if y.to_f64() / 10000.0 != a {
+        if a >= 1e7 { return 0 }
+        k = 8
+        y = (a * 100000000.0 + 0.5).to_u64()
+        if y.to_f64() / 100000000.0 != a { return 0 }
+    }
+    while y % 10 == 0 {
+        y = y / 10
+        k -= 1
+    }
+    let whole = y / WHOLE_TENS[k]
+    let p = num_at(mut to, at, whole)
+    to[p] = '.'
+    std.bytes.store_u64_le_slice(mut to, p + 1, eight_out((y - whole * WHOLE_TENS[k]) * WHOLE_TENS[8 - k]) | 0x3030303030303030)
+    p + 1 + k
+}
+fn push_num(mut out: Vec<u8>, x: u64) {
+    let b: [u8; 24] = [0; 24]
+    let end = num_at(mut b, 0, x)
+    out.push_bytes(b[0..end])
+}
+/// Writes `YYYY-MM-DD` at `at`, where 16 bytes have to be free, and says where it ends, or 0 for a year that does not have four digits.
+@inline(always)
+@overflow(wrap)
+fn day_at(mut to: [u8], at: u64, days: i64) -> u64 {
+    // The first day of the year 1 and the last one of 9999.
+    if days < -719162 || days > 2932896 { return 0 }
+    let c = civil(days)
+    let d = eight_out((c.y * 10000 + c.m * 100 + c.d).to_u64()) | 0x3030303030303030
+    std.bytes.store_u32_le_slice(mut to, at, (d & 0xFFFFFFFF).to_u32())
+    to[at + 4] = '-'
+    std.bytes.store_u16_le_slice(mut to, at + 5, ((d >> 32) & 0xFFFF).to_u16())
+    to[at + 7] = '-'
+    std.bytes.store_u16_le_slice(mut to, at + 8, (d >> 48).to_u16())
+    at + 10
+}
+/// Writes `HH:MM:SS` and what lies below a second without the zeros at its end; 24 bytes have to be free. There are fewer than 100 hours.
+@inline(always)
+@overflow(wrap)
+fn clock_at(mut to: [u8], at: u64, us: u64) -> u64 {
+    let s = us / 1000000
+    let f = us - s * 1000000
+    let m = s / 60
+    let h = m / 60
+    let d = eight_out(h * 10000 + (m - h * 60) * 100 + (s - m * 60)) | 0x3030303030303030
+    std.bytes.store_u16_le_slice(mut to, at, ((d >> 16) & 0xFFFF).to_u16())
+    to[at + 2] = ':'
+    std.bytes.store_u16_le_slice(mut to, at + 3, ((d >> 32) & 0xFFFF).to_u16())
+    to[at + 5] = ':'
+    std.bytes.store_u16_le_slice(mut to, at + 6, (d >> 48).to_u16())
+    if f == 0 { return at + 8 }
+    let x = eight_out(f * 100)
+    to[at + 8] = '.'
+    std.bytes.store_u64_le_slice(mut to, at + 9, x | 0x3030303030303030)
+    // The last digit that is not 0 is in the highest byte that is not.
+    at + 9 + (71 - x.leading_zeros()) / 8
+}

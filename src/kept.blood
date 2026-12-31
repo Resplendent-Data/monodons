@@ -30,11 +30,24 @@ fn Seqs.add(mut p: Seqs, seqs: [i64], seq0: u64, n: u64) {
 fn Seqs.join(mut p: Seqs, o: Seqs, rows: [u32], whole: bool) {
     let n = if whole { o.low.len() } else { rows.len }
     p.low.reserve(n)
-    let z: u64 = 0
-    for i in 0..n {
-        let j = if whole { i.to_u32() } else { rows[i] }
-        while z + 1 < o.from.len() && o.from[z + 1] <= j { z += 1 }
-        p.push((o.top[z].to_u64() << 32) | o.low[j.to_u64()].to_u64())
+    let i: u64 = 0
+    // Within a piece only the first can begin a new one.
+    for z in 0..o.from.len() {
+        if i == n { break }
+        let end = if z + 1 < o.from.len() { o.from[z + 1] } else { o.low.len().to_u32() }
+        if whole {
+            p.push((o.top[z].to_u64() << 32) | o.low[i].to_u64())
+            push_all(o.low[i + 1..end.to_u64()], mut p.low)
+            i = end.to_u64()
+            continue
+        }
+        if rows[i] >= end { continue }
+        p.push((o.top[z].to_u64() << 32) | o.low[rows[i].to_u64()].to_u64())
+        i += 1
+        while i < n && rows[i] < end {
+            p.low.push(o.low[rows[i].to_u64()])
+            i += 1
+        }
     }
 }
 /// The pieces sorted by where they begin: from which row to which. There are few, as a morsel's rows come from one thread.

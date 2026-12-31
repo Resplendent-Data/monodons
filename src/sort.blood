@@ -165,11 +165,12 @@ fn Best.shrink(mut b: Best, sorts: Vec<Sort>, k: u64, sorted: bool) {
 /// `all` has that as a number which is the smaller the better, and learns from this worker's.
 fn Best.bar(b: Best, k: u64, s: Sort, col: u64, all: std.sync.Atomic<u64>) -> Option<Here> {
     let text = s.e.ty.k == .Str
+    let real = s.e.ty.k == .Float
     let turn: u64 = if s.desc { std.u64.MAX } else { 0 }
     let sign: u64 = 1 << 63
     if b.full && b.keys[0].is_ok(k - 1) {
         let c = b.keys[0]
-        let own = (if text { first_word(c.text(k - 1)) } else { c.i[c.at(k - 1)].to_u64() ^ sign }) ^ turn
+        let own = (if text { first_word(c.text(k - 1)) } else { (if real { real_key(c.f[c.at(k - 1)]) } else { c.i[c.at(k - 1)] }).to_u64() ^ sign }) ^ turn
         loop {
             let now = all.load(.Relaxed)
             if own >= now || all.compare_exchange(now, own, .Relaxed, .Relaxed).1 { break }
@@ -184,12 +185,12 @@ fn Best.bar(b: Best, k: u64, s: Sort, col: u64, all: std.sync.Atomic<u64>) -> Op
         return .Some(Here { col, text: .Some(move w), len: [8], bar: true, not: s.desc })
     }
     let v = (x ^ sign).to_i64()
-    .Some(Here { col, lo: if s.desc { v } else { std.i64.MIN }, hi: if s.desc { std.i64.MAX } else { v } })
+    .Some(Here { col, lo: if s.desc { v } else { std.i64.MIN }, hi: if s.desc { std.i64.MAX } else { v }, real })
 }
 /// The column of a table in memory that the first key of an order is, unless rows without one come first.
 fn Run.bar_column(r: Run, ps: Vec<Pipe>, s: Sort) -> Option<u64> {
     let ty = s.e.ty
-    if ps.len() != 1 || s.nulls_first || s.e.k != .Ref || !(ty.k == .Str || ty.phys() == .I && !(ty.k == .Int && ty.s == 0 && ty.p == 64)) { return .None }
+    if ps.len() != 1 || s.nulls_first || s.e.k != .Ref || !(ty.k == .Str || ty.k == .Float || ty.phys() == .I && !(ty.k == .Int && ty.s == 0 && ty.p == 64)) { return .None }
     let at = s.e.idx
     for i in 0..ps[0].ops.len() { match r.ops[ps[0].ops[ps[0].ops.len() - 1 - i]] {
         .Project(es) => {
@@ -248,6 +249,13 @@ fn first_rivals(c: Col, worst: Col, at: u64, s: Sort, from: u64, to: u64) -> Vec
         let w = worst.i[worst.at(at)]
         let v: [i64] = c.i
         if s.desc { for i in from..to { if v[i] >= w { out.push(i.to_u32()) } } } else { for i in from..to { if v[i] <= w { out.push(i.to_u32()) } } }
+        return out
+    }
+    if p == .F && c.ok.len() == 0 && worst.is_ok(at) && !worst.f[worst.at(at)].is_nan() {
+        // NaN is the greatest.
+        let w = worst.f[worst.at(at)]
+        let v: [f64] = c.f
+        if s.desc { for i in from..to { if !(v[i] < w) { out.push(i.to_u32()) } } } else { for i in from..to { if v[i] <= w { out.push(i.to_u32()) } } }
         return out
     }
     if p == .S && worst.is_ok(at) {

@@ -725,22 +725,6 @@ pub fn pad(mut out: Vec<u8>, v: i64, width: u64) {
     out.push_i64(v)
 }
 
-/// Two digits, and four.
-@inline(always) @overflow(wrap)
-fn put2(mut b: [u8; 32], at: u64, v: i64) {
-    b[at] = (48 + v / 10).to_u8()
-    b[at + 1] = (48 + v % 10).to_u8()
-}
-/// `YYYY-MM-DD` for a year of four digits.
-@inline(always) @overflow(wrap)
-fn put_date(mut b: [u8; 32], c: Ymd) {
-    put2(mut b, 0, c.y / 100)
-    put2(mut b, 2, c.y % 100)
-    b[4] = '-'
-    put2(mut b, 5, c.m)
-    b[7] = '-'
-    put2(mut b, 8, c.d)
-}
 pub fn push_date(mut out: Vec<u8>, days: i64) {
     if days >= 2147483647 {
         out.push_str("infinity")
@@ -750,13 +734,12 @@ pub fn push_date(mut out: Vec<u8>, days: i64) {
         out.push_str("-infinity")
         return
     }
-    let c = civil(days)
-    if c.y >= 1 && c.y <= 9999 {
-        let b: [u8; 32] = [0; 32]
-        put_date(mut b, c)
+    let b: [u8; 16] = [0; 16]
+    if day_at(mut b, 0, days) != 0 {
         out.push_bytes(b[0..10])
         return
     }
+    let c = civil(days)
     pad(mut out, if c.y > 0 { c.y } else { 1 - c.y }, 4)
     out.push_byte('-')
     pad(mut out, c.m, 2)
@@ -765,15 +748,10 @@ pub fn push_date(mut out: Vec<u8>, days: i64) {
     if c.y <= 0 { out.push_str(" (BC)") }
 }
 pub fn push_time(mut out: Vec<u8>, us: i64) {
-    if us >= 0 && us < 360000000000 && us % SEC_US == 0 {
-        let s = us / SEC_US
-        let b: [u8; 32] = [0; 32]
-        put2(mut b, 0, s / 3600)
-        b[2] = ':'
-        put2(mut b, 3, s / 60 % 60)
-        b[5] = ':'
-        put2(mut b, 6, s % 60)
-        out.push_bytes(b[0..8])
+    if us >= 0 && us < 360000000000 {
+        let b: [u8; 24] = [0; 24]
+        let end = clock_at(mut b, 0, us.to_u64())
+        out.push_bytes(b[0..end])
         return
     }
     pad(mut out, us / HOUR_US, 2)

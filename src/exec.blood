@@ -14,8 +14,10 @@ enum Src {
     Count { from: i64, step: i64, n: u64, each: u64 }
     /// The stored rows of a join, by the number of its operator, that have no match, once all morsels before are through.
     Rest(u64)
-    /// The pieces of a CSV or JSON file, or the whole of any other.
+    /// The pieces of a JSON file, or the whole of any other.
     Csv { e: Expr, text: Vec<u8> }
+    /// The pieces of a CSV file, by its number in `Run.feeds`.
+    Lines(u64)
 }
 /// Few, since what a query makes of each number can be large.
 const COUNTED: u64 = 8192
@@ -105,6 +107,8 @@ pub struct Run {
     prof: Prof
     /// What was asked for of distant files.
     scans: Vec<FarScan> = []
+    /// CSV files being read.
+    feeds: Vec<CsvFeed> = []
 }
 
 fn empty_table(types: Vec<Type>) -> Table { Table { types: types.clone(), chunks: [], n: 0 } }
@@ -287,7 +291,11 @@ fn Run.pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } 
                 out.push(Pipe { src: Src.Count { from: s.0, step: s.1, n: s.2, each: COUNTED }, ops: [], morsels: (s.2 + COUNTED - 1) / COUNTED, pid: p.pid })
                 return out
             }
-            if reads_csv(p) { return [Pipe { src: Src.Csv { e: p.exprs[0].clone(), text: csv_unpacked(p.exprs[0])? }, ops: [], morsels: csv_pieces(p.exprs[0]), pid: p.pid }] }
+            if reads_csv(p) {
+                r.feeds.push(CsvFeed.of(p.exprs[0], r.feeds.len() + 1, r.g.env.flag)?)
+                let k = r.feeds.len() - 1
+                return [Pipe { src: Src.Lines(k), ops: [], morsels: r.feeds[k].pieces(), pid: p.pid }]
+            }
             if reads_json(p) {
                 let (e, text) = json_ready(p.exprs[0])?
                 let morsels = json_pieces(e)
@@ -737,6 +745,8 @@ struct Walk {
     whose: u64 = 0
     views: bool = false
     books: Books = Books {}
+    /// The piece of a CSV file it reads.
+    csv: CsvRoom = CsvRoom {}
 }
 /// The share of its rows that a step is through with.
 fn Item.done(it: Item) -> f64 {
@@ -782,6 +792,7 @@ fn Run.pull_on(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Opti
                 }
                 let was = q.row
                 let c = q.scan(path, r.g.metas[meta], cols, filters, outs, r.g.env, mut w.sc)?
+                let gives = q.gives.clone()
                 let raw: Option<Unread> = if q.raw.len() > 0 && c.n > 0 { .Some(Unread { path: path.clone(), at: q.raw.clone(), from: was, n: q.row - was, rows: std.mem.replace(mut q.here, .None) }) } else { .None }
                 if q.waits {
                     q.waits = false
@@ -800,6 +811,7 @@ fn Run.pull_on(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Opti
                     rest.asks = q.asks.clone()
                     rest.raw = q.raw.clone()
                     rest.looked = q.looked.clone()
+                    rest.gives = q.gives.clone()
                     rest.row = q.end
                     if q.far {
                         rest.make_far()
@@ -817,6 +829,15 @@ fn Run.pull_on(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Opti
                     w.sc.trim()
                 }
                 r.note(ps[w.pipe].pid, c.n, t0)
+                if c.n > 0 && gives.len() > 0 { if std.mem.replace(mut raw, .None) is .Some(u) {
+                    // Rows a condition left go out from where they lie, unless they are so few that others join them.
+                    if c.n >= FEW_ROWS { if u.hand_out(c.n, gives, w.whose, w.views) is .Some(x) {
+                        w.sends(.None, x.n)
+                        w.stack.push(Item { op: ps[w.pipe].ops.len(), c: x })
+                        continue
+                    } }
+                    for z in 0..u.at.len() { if u.at[z] != 0 && c.cols[z].n == 0 { c.cols[z] = u.read(z, r.g.metas[meta].fields[cols[z]].ty)? } }
+                } }
                 if c.n > 0 {
                     w.sends(first_step(ps[w.pipe].ops), c.n)
                     w.stack.push(Item { op: 0, c, raw })
@@ -881,10 +902,19 @@ fn Run.pull_on(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Opti
                         q.wanted = .Some(move own)
                     }
                     q.asks = move asks
-                    if w.whose > 0 && t0 == 0 && q.wanted is .None && r.g.metas[meta].inside && ps[i].ops.len() > 0 {
-                        let (raw, looked) = r.unread(ps[i].ops, path, r.g.metas[meta], groups[m], cols, filters, q.asks, outs)
-                        q.raw = move raw
-                        q.looked = move looked
+                    if w.whose > 0 && t0 == 0 && q.wanted is .None && r.g.metas[meta].inside {
+                        if ps[i].ops.len() > 0 && r.ops[ps[i].ops[0]] is .Star(_) {
+                            let (raw, looked) = r.unread(ps[i].ops, path, r.g.metas[meta], groups[m], cols, filters, q.asks, outs)
+                            q.raw = move raw
+                            q.looked = move looked
+                        } else if q.asks.len() > 0 {
+                            q.gives = r.plain_slots(ps[i].ops, path, r.g.metas[meta], groups[m], cols, outs)
+                            if q.gives.len() > 0 {
+                                q.raw = Vec.filled(outs, 0)
+                                q.looked = Vec.filled(outs, false)
+                                for x in q.gives { q.raw[x] = r.g.metas[meta].mem[cols[x]].at[groups[m]] }
+                            }
+                        }
                     }
                     q.words = ps[i].keys > 0
                     let (row, end, brief, more) = ps[i].span(m, q.rows)
@@ -930,7 +960,8 @@ fn Run.pull_on(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Opti
                 }
                 .Count { from, step, n, each } => count_out(from, step, n, each, m),
                 .Rest(id) => if r.ops[id] is .Probe(j) { j.unmatched_in(m)? } else { Chunk { n: 0, cols: [] } },
-                .Csv { e, text } => if e.name == "file_rows" { whole_file(e)? } else if e.name == "json_file_rows" { json_piece(e, text, m, r.g.env)? } else { csv_piece(e, text, m)? },
+                .Csv { e, text } => if e.name == "file_rows" { whole_file(e)? } else { json_piece(e, text, m, r.g.env)? },
+                .Lines(id) => r.feeds[id].piece(m, mut w.csv, r.g.env)?,
             }
             r.note(ps[i].pid, c.n, t0)
             w.did += 1.0
@@ -1317,7 +1348,7 @@ fn Run.lengths(r: Run, mut ps: Vec<Pipe>, p: Plan) -> Option<Plan> {
 /// The rest of `scan`: the other columns, for the rows `sel` of those in `c`, which are the rows `base` of this part.
 fn GroupRead.finish(mut r: GroupRead, path: str, fm: FileMeta, cols: Vec<u64>, outs: u64, size: u64, move base: Option<Vec<u32>>, move sel: Option<Vec<u32>>, move c: Chunk, move have: Vec<bool>, mut sc: Scratch) -> Chunk needs { Store } fails { Err } {
     let later: Vec<u64> = []
-    for i in 0..outs { if !have[i] { if r.raw.len() == 0 || r.raw[i] == 0 || r.looked[i] { later.push(i) } } else if sel is .Some(s) { c.cols[i] = c.cols[i].take(s) } }
+    for i in 0..outs { if !have[i] { if r.raw.len() == 0 || r.raw[i] == 0 || r.looked[i] { later.push(i) } } else if r.gives.len() > 0 && r.raw[i] != 0 { c.cols[i] = Col.new(t_null()) } else if sel is .Some(s) { c.cols[i] = c.cols[i].take(s) } }
     if later.len() > 0 || r.raw.len() > 0 {
         let rows: Option<Vec<u32>> = if sel is .Some(s) { .Some(rows_among(base, s)) } else { base }
         if r.raw.len() > 0 { r.here = rows.clone() }
@@ -1373,19 +1404,22 @@ fn settled_here(e: Expr) -> Option<Here> {
         return .Some(t)
     }
     if c.ty.k == .Str { return if not || e.name == "=" { .Some(Here { col, text: .Some(c.str_at(0).to_vec()), not }) } else { .None } }
-    if !signed(c) { return .None }
-    let x = c.i[c.at(0)]
+    let real = c.ty.k == .Float
+    if !real && !signed(c) || real && c.f[c.at(0)].is_nan() { return .None }
+    let x = if real { real_key(c.f[c.at(0)]) } else { c.i[c.at(0)] }
     let least = std.i64.MIN
     let most = std.i64.MAX
     // Nothing is below the least number or above the greatest: from 1 to 0 there is nothing.
-    .Some(match e.name {
+    let t = match e.name {
         "=" | "<>" => Here { col, lo: x, hi: x, not },
         "<" => if x == least { Here { col, lo: 1, hi: 0 } } else { Here { col, lo: least, hi: x - 1 } },
         "<=" => Here { col, lo: least, hi: x },
         ">" => if x == most { Here { col, lo: 1, hi: 0 } } else { Here { col, lo: x + 1, hi: most } },
         ">=" => Here { col, lo: x, hi: most },
         _ => return .None,
-    })
+    }
+    t.real = real
+    .Some(t)
 }
 /// The condition that the column `x` has one of the values in `cs`, of which there are no more than 64.
 fn is_one_of(x: Expr, cs: Vec<Col>) -> Option<Here> {
@@ -1578,6 +1612,17 @@ fn Run.unread(r: Run, ops: Vec<u64>, path: str, fm: FileMeta, g: u64, cols: Vec<
     } }
     if some { (out, read) } else { ([], []) }
 }
+/// Which columns of a scan are the finished rows, when nothing comes after it but a choice of columns and all of them can go out from where they are.
+fn Run.plain_slots(r: Run, ops: Vec<u64>, path: str, fm: FileMeta, g: u64, cols: Vec<u64>, outs: u64) -> Vec<u64> needs { Store } {
+    let types: Vec<Type> = []
+    for i in 0..outs { types.push(fm.fields[cols[i]].ty.clone()) }
+    let slots = r.last_slots(types, ops, 0)
+    let rows = fm.group_rows(g).max_with(1)
+    for x in slots {
+        if fm.is_place(cols[x]) || fm.is_made(cols[x]) || fm.mem[cols[x]].len[g] / rows > 100 || !Store.passes(path, fm.mem[cols[x]].at[g]) { return [] }
+    }
+    slots
+}
 fn apply(op: Op, move c: Chunk, env: Env) -> Chunk needs { Store } fails { Err } {
     match op {
         .Star(_) => c,
@@ -1705,7 +1750,7 @@ fn Run.crew(r: Run, ps: Vec<Pipe>, n: u64, more: u64) -> Vec<u64> {
 /// A condition of a scan of a stored table that looks for one or a few whole numbers where they lie.
 fn few_test(fm: FileMeta, cols: Vec<u64>, filters: Vec<Expr>) -> Option<Here> {
     if !fm.inside { return .None }
-    for e in filters { if settled_here(e) is .Some(t) { if !t.not && t.text is .None && !fm.is_made(cols[t.col]) { return .Some(t) } } }
+    for e in filters { if settled_here(e) is .Some(t) { if !t.not && !t.real && t.text is .None && !fm.is_made(cols[t.col]) { return .Some(t) } } }
     .None
 }
 /// The conditions of a scan of a stored table that look for one text or a few.

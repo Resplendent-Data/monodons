@@ -191,6 +191,28 @@ fn Agg.whole(mut st: Agg, x: Col, n: u64) -> bool {
             st.slot[0] = 1
             true
         }
+        .BitOr | .BitAnd | .BitXor => {
+            if x.ty.phys() != .I { return false }
+            if some { if count_ok(x.ok[0..n]) == 0 { return true } }
+            let xs = x.i[0..n]
+            let v: i64 = if st.cnt[0] > 0 { st.i[0] } else if st.k == .BitAnd { -1 } else { 0 }
+            // What is not there changes nothing.
+            if some {
+                let ok = x.ok[0..n]
+                match st.k {
+                    .BitOr => { for i in 0..n { v = v | (if ok[i] != 0 { xs[i] } else { 0 }) } }
+                    .BitAnd => { for i in 0..n { v = v & (if ok[i] != 0 { xs[i] } else { -1 }) } }
+                    _ => { for i in 0..n { v = v ^ (if ok[i] != 0 { xs[i] } else { 0 }) } }
+                }
+            } else { match st.k {
+                .BitOr => { for w in xs { v = v | w } }
+                .BitAnd => { for w in xs { v = v & w } }
+                _ => { for w in xs { v = v ^ w } }
+            } }
+            st.i[0] = v
+            st.cnt[0] = 1
+            true
+        }
         _ => false,
     }
 }
@@ -227,12 +249,13 @@ fn most_at(x: Col, n: u64, ok: [u8], max: bool) -> u64 {
 }
 
 /// What an aggregate over all rows needs of a column of whole numbers: 1 its sum, 2 its least and greatest value, 0 only how
-/// many there are. None if it has to see the values.
+/// many there are; and 4 the sum of a column of floats and how many there are. None if it has to see the values.
 fn Agg.asks(st: Agg) -> Option<u32> {
     if st.distinct || st.a.x.len() > 0 { return .None }
     if st.k == .CountStar { return .Some(0) }
     if st.a.kids.len() != 1 || st.a.kids[0].k != .Ref { return .None }
     let t = st.a.kids[0].ty
+    if t.k == .Float { return match st.k { .Count | .SumF | .AvgF => .Some(4), _ => .None } }
     if t.phys() != .I || (t.k != .Dec && t.k != .Date && t.k != .Time && t.k != .Ts && t.k != .TsTz && (t.k != .Int || (t.s == 0 && t.p == 64))) { return .None }
     match st.k { .Count => .Some(0), .Sum | .Avg => .Some(1), .Min | .Max => .Some(2), .AvgT => .Some(3), _ => .None }
 }
@@ -241,6 +264,10 @@ fn Agg.take_sums(mut st: Agg, n: u64, x: [i64]) {
     match st.k {
         .CountStar => { st.cnt[0] += n.to_i64() }
         .Count => { st.cnt[0] += x[0] }
+        .SumF | .AvgF => {
+            st.f[0] = f64.from_bits(x[1].to_u64())
+            st.cnt[0] += x[0]
+        }
         .Min | .Max => {
             if x[0] == 0 { return }
             let v = if st.k == .Max { x[4] } else { x[3] }
@@ -261,15 +288,22 @@ fn Agg.take_sums(mut st: Agg, n: u64, x: [i64]) {
 }
 
 /// Which columns of a scan aggregates over all rows need, what of each, and which of them each aggregate takes.
-struct Sums { cols: Vec<u64> = [], what: Vec<u32> = [], of: Vec<u64> = [] }
-/// The columns the aggregates can take without reading any, if the pipe hands all rows of a table in memory on as they are.
-fn Run.sums_of(r: Run, p: Pipe, aggs: Vec<Expr>) -> Option<Sums> {
+/// Of quantiles, which keep the values in a belt, `belts` has the columns, and `of` nothing worth to know.
+struct Sums { cols: Vec<u64> = [], what: Vec<u32> = [], of: Vec<u64> = [], belts: Vec<Option<u64>> = [] }
+/// The columns the aggregates can take without reading any, if the pipe hands all rows of a table in memory on as they are. Those with
+/// `belts` are quantiles.
+fn Run.sums_of(r: Run, p: Pipe, aggs: Vec<Expr>, belts: Vec<Option<Belt>>) -> Option<Sums> {
     let .Scan { path: _, meta, groups: _, cols, filters, outs: _ } = p.src else { return .None }
     let fm = r.g.metas[meta]
     if !fm.inside || filters.len() > 0 || p.cut != 1 { return .None }
     let out = Sums {}
-    for a in aggs {
-        let .Some(what) = Agg.new(a).asks() else { return .None }
+    for k in 0..aggs.len() {
+        let a = aggs[k]
+        let belt = k < belts.len() && belts[k] is .Some(_)
+        if belt && (a.kids[0].k != .Ref || a.x.len() > 0) { return .None }
+        let asks: Option<u32> = if belt { .Some(0) } else { Agg.new(a).asks() }
+        let .Some(what) = asks else { return .None }
+        out.belts.push(.None)
         if a.kids.len() == 0 {
             out.of.push(0)
             continue
@@ -283,6 +317,11 @@ fn Run.sums_of(r: Run, p: Pipe, aggs: Vec<Expr>) -> Option<Sums> {
         }
         let c = cols[i]
         if fm.is_made(c) || !fm.fields[c].ty.same(a.kids[0].ty) { return .None }
+        if belt {
+            out.belts[k] = .Some(c)
+            out.of.push(0)
+            continue
+        }
         let at = out.cols.len()
         for k in 0..out.cols.len() { if out.cols[k] == c { at = k } }
         if at == out.cols.len() {
@@ -295,16 +334,39 @@ fn Run.sums_of(r: Run, p: Pipe, aggs: Vec<Expr>) -> Option<Sums> {
     for q in p.ops { if !(r.ops[q] is .Project(_)) { return .None } }
     .Some(out)
 }
-/// Adds all rows of a morsel to the only group without reading them. Says whether it could.
-fn Run.add_sums(r: Run, p: Pipe, m: u64, s: Sums, mut g: Groups, k: u64, mut w: Walk) -> bool needs { Store } {
+/// Adds all rows of a morsel to the only group without reading them. Says whether it could. With `loose` others have some of the
+/// morsels, by chance, so that the last digits of a sum of floats are not settled anyway.
+fn Run.add_sums(r: Run, p: Pipe, m: u64, s: Sums, mut g: Groups, k: u64, loose: bool, mut w: Walk) -> bool needs { Store } {
     let .Scan { path, meta, groups, cols: _, filters: _, outs: _ } = p.src else { return false }
     let t0 = r.now()
     let fm = r.g.metas[meta]
     let n = fm.group_rows(groups[m])
     let got: Vec<i64> = Vec.filled(s.cols.len() * 5 + 5, 0)
-    for k in 0..s.cols.len() { if !Store.sums(path, fm.mem[s.cols[k]].at[groups[m]], n, s.what[k], mut got.slice_mut(5 * k, 5 * k + 5)) { return false } }
+    // Floats go on from the sum there is.
+    for k in 0..s.of.len() { if (g.aggs[k].k == .SumF || g.aggs[k].k == .AvgF) && g.aggs[k].f.len() > 0 { got[5 * s.of[k] + 1] = g.aggs[k].f[0].to_bits().to_i64() } }
+    for k in 0..s.cols.len() {
+        let at = fm.mem[s.cols[k]].at[groups[m]]
+        let to = got.slice_mut(5 * k, 5 * k + 5)
+        if !(if s.what[k] == 4 { Store.sums_real(path, at, n, loose, mut to) } else { Store.sums(path, at, n, s.what[k], mut to) }) { return false }
+    }
+    let found: Vec<(Vec<u64>, Belt)> = []
+    for k in 0..s.of.len() { if s.belts[k] is .Some(c) { if g.aggs[k].piles[0].belt is .Some(b) {
+        let kept: Vec<u64> = []
+        let tell: [i64; 3] = [0; 3]
+        if !Store.belt(path, fm.mem[c].at[groups[m]], n, fm.fields[c].ty, b, mut kept, mut tell) { return false }
+        found.push((kept, Belt { lo: b.lo, hi: b.hi, n: b.n + tell[0].to_u64(), below: b.below + tell[1].to_u64() }))
+    } } }
+    let z: u64 = 0
     for k in 0..s.of.len() {
         Agg.grow(mut g.aggs[k], 1)
+        if s.belts[k] is .Some(_) {
+            Piles.put_words(mut g.aggs[k].piles[0], found[z].0)
+            g.aggs[k].piles[0].belt = .Some(found[z].1)
+            // Which quantile it is comes with the rows otherwise.
+            if g.aggs[k].rows[1].n == 0 { g.aggs[k].rows[1] = g.aggs[k].a.kids[1].lit[0].clone() }
+            z += 1
+            continue
+        }
         Agg.take_sums(mut g.aggs[k], n, got[5 * s.of[k]..5 * s.of[k] + 5])
     }
     r.note(p.pid, n, t0)

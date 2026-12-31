@@ -17,6 +17,8 @@ struct Piles {
     last: Vec<u32> = []
     full: Vec<u32> = []
     all: u64 = 0
+    /// Which values of the only group are kept, when not all are, see `middle.blood`.
+    belt: Option<Belt> = .None
 }
 const PAGE_BITS: u64 = 16
 const PAGE_WORDS: u64 = 65536
@@ -65,6 +67,14 @@ fn Piles.more(mut p: Piles, g: u64, n: u64) -> u64 {
 }
 /// Adds a column's values, none of them NULL, to the groups `g`.
 fn Piles.add(mut p: Piles, x: Col, n: u64, g: [u32]) {
+    if g.len == 0 {
+        if !x.konst { p.put(x, n) } else {
+            let y = Col.new(x.ty)
+            if x.ty.phys() == .F { y.f = Vec.filled(n, x.f[0]) } else { y.i = Vec.filled(n, x.i[0]) }
+            p.put(y, n)
+        }
+        return
+    }
     p.all += n
     let (is_f, flat) = (x.ty.phys() == .F, !x.konst)
     for i in 0..n {
@@ -86,6 +96,9 @@ fn Piles.block(p: Piles, g: u64, b: u32) -> ([u64], u32) from { p } {
 fn copy_words(mut to: [u64], xs: [u64]) { for i in 0..to.len.min_with(xs.len) { to[i] = xs[i] } }
 /// Adds what group `j` of `o` has to group `g`.
 fn Piles.join(mut p: Piles, o: Piles, j: u64, g: u64) {
+    if p.belt is .Some(a) { if o.belt is .Some(b) {
+        p.belt = .Some(Belt { lo: a.lo, hi: a.hi, n: a.n + b.n, below: a.below + b.below })
+    } }
     let left = o.count(j)
     p.all += left
     let b = o.head[j]
@@ -201,59 +214,60 @@ fn piles_up(a: Expr) -> bool {
     if a.name == "mad" { return !a.distinct && a.kids.len() == 1 && (a.kids[0].ty.phys() == .I || a.kids[0].ty.phys() == .F) }
     (a.name == "quantile_cont" || a.name == "quantile_disc" || a.name == "approx_quantile") && !a.distinct && a.kids.len() == 2 && a.kids[1].k == .Const && (a.kids[0].ty.phys() == .I || a.kids[0].ty.phys() == .F)
 }
-/// One quantile of the values `ws`.
-fn push_pile_quantile(mut r: Col, ty: Type, mut ws: Vec<u64>, q: f64, name: str) fails { Err } {
-    let n = ws.len()
+/// One quantile of the values `ws`, or with a belt of all those that went by, of which `ws` has the ones around it.
+fn push_pile_quantile(mut r: Col, ty: Type, mut ws: Vec<u64>, q: f64, name: str, belt: Option<Belt>) fails { Err } {
+    let (n, below) = if belt is .Some(b) { (b.n, b.below) } else { (ws.len(), 0u64) }
     if name == "approx_quantile" {
         let (at, w, rest) = near_at(n, q)
-        let (a, b) = two_at(mut ws, at)
+        let (a, b) = two_at(mut ws, at - below)
         push_near(mut r, unpiled(ty, a, b), 0, 1, w, rest)
         return
     }
     let cont = name == "quantile_cont"
     if !cont {
-        let (a, _) = two_at(mut ws, quantile_at(n, q, false))
+        let (a, _) = two_at(mut ws, quantile_at(n, q, false) - below)
         r.push_from(unpiled(ty, a, a), 0)
         return
     }
     if ty.phys() == .F {
-        r.push_f(pile_float(ty, mut ws, q))
+        r.push_f(pile_float(ty, mut ws, q, n, below))
         return
     }
-    let (a, b, w) = pile_between(mut ws, q)
+    let (a, b, w) = pile_between(mut ws, q, n, below)
     let up = q >= 0.0
     if w == 0.0 { push_between(mut r, unpiled(ty, a, a), 0, 1, 0.0)? } else if up { push_between(mut r, unpiled(ty, a, b), 0, 1, w)? } else { push_between(mut r, unpiled(ty, b, a), 0, 1, w)? }
 }
-/// The two words around a quantile, and how far from the nearer one it is.
-fn pile_between(mut ws: Vec<u64>, q: f64) -> (u64, u64, f64) {
-    let n = ws.len()
+/// The two words around a quantile of `n` values, of which `ws` has those that come after `below` others, and how far from the nearer
+/// one it is.
+fn pile_between(mut ws: Vec<u64>, q: f64, n: u64, below: u64) -> (u64, u64, f64) {
     let pos = (n - 1).to_f64() * q.abs()
     // Below zero it counts from the top, and the farther value is the smaller one.
     let least = if q >= 0.0 { pos.floor().to_u64() } else { n - 1 - pos.ceil().to_u64() }
-    let (a, b) = two_at(mut ws, least)
+    let (a, b) = two_at(mut ws, least - below)
     (a, b, pos - pos.floor())
 }
 /// The same of floats, as the number it is.
-fn pile_float(ty: Type, mut ws: Vec<u64>, q: f64) -> f64 {
-    let (a, b, w) = pile_between(mut ws, q)
+fn pile_float(ty: Type, mut ws: Vec<u64>, q: f64, n: u64, below: u64) -> f64 {
+    let (a, b, w) = pile_between(mut ws, q, n, below)
     let (u, v) = (float_of_word(a), float_of_word(b))
     if w == 0.0 { u } else if q >= 0.0 { weigh(u, v, w, ty) } else { weigh(v, u, w, ty) }
 }
 /// How far the values `ws` are from the middle one, of which it is the middle one again.
 @overflow(wrap)
 fn push_pile_mad(mut r: Col, ty: Type, mut ws: Vec<u64>) fails { Err } {
+    let n = ws.len()
     if ty.phys() == .F {
-        let mid = pile_float(ty, mut ws, 0.5)
+        let mid = pile_float(ty, mut ws, 0.5, n, 0)
         // Of a FLOAT, how far it is from the middle is one too.
         for w in mut ws {
             let d = (float_of_word(w) - mid).abs()
             w = word_of_bits(f_bits(if ty.p == 32 { d.to_f32().to_f64() } else { d }))
         }
-        r.push_f(pile_float(ty, mut ws, 0.5))
+        r.push_f(pile_float(ty, mut ws, 0.5, n, 0))
         return
     }
     let mid = Col.new(ty)
-    push_pile_quantile(mut mid, ty, mut ws, 0.5, "quantile_cont")?
+    push_pile_quantile(mut mid, ty, mut ws, 0.5, "quantile_cont", .None)?
     let m = mid.i[0].to_u64() ^ flip_of(ty)
     let all: u64 = 0
     for w in mut ws {
@@ -264,15 +278,16 @@ fn push_pile_mad(mut r: Col, ty: Type, mut ws: Vec<u64>) fails { Err } {
     let far = if ty.k == .Dec { ty.clone() } else { t_big() }
     if far.k != .Dec && all >> 63 != 0 { fail far_iv("timestamp subtraction") }
     let got = Col.new(far)
-    push_pile_quantile(mut got, far, mut ws, 0.5, "quantile_cont")?
+    push_pile_quantile(mut got, far, mut ws, 0.5, "quantile_cont", .None)?
     if r.ty.k == .Interval { r.push_iv(split_days(got.i[0])) } else { r.push_from(got, 0) }
 }
 fn Agg.finish_piles(st: Agg, n: u64) -> Col fails { Err } {
     let r = Col.new(st.a.ty)
     let ty = st.a.kids[0].ty
     let ws: Vec<u64> = []
+    let belt = st.piles[0].belt
     for g in 0..n {
-        if st.piles[0].count(g) == 0 {
+        if (if belt is .Some(b) { b.n } else { st.piles[0].count(g) }) == 0 {
             r.push_null()
             continue
         }
@@ -284,9 +299,9 @@ fn Agg.finish_piles(st: Agg, n: u64) -> Col fails { Err } {
         let q = st.rows[1]
         if q.ty.k == .List {
             let e = elems(q, 0)
-            for j in e.start..e.end { push_pile_quantile(mut r.kids[0], ty, mut ws, q.kids[0].f[j], st.a.name)? }
+            for j in e.start..e.end { push_pile_quantile(mut r.kids[0], ty, mut ws, q.kids[0].f[j], st.a.name, belt)? }
             r.end_list()
-        } else { push_pile_quantile(mut r, ty, mut ws, q.f[q.at(0)], st.a.name)? }
+        } else { push_pile_quantile(mut r, ty, mut ws, q.f[q.at(0)], st.a.name, belt)? }
     }
     r
 }

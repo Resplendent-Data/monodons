@@ -1,95 +1,299 @@
 namespace parquet
 
 const PACK_TABLE: u64 = 16384
+/// From so many bytes of numbers on it is worth asking which way to pack them.
+const PACK_TRY: u64 = 4096
 
 /// Packs bytes as a raw block of Snappy or LZ4. Both say the same in different words: so many bytes as they are, then so many
-/// that were there before, at most 65,535 bytes back.
-pub fn pack_block(src: [u8], snappy: bool, mut table: Vec<u32>, mut out: Vec<u8>) {
+/// that were there before, at most 65,535 bytes back. From `lead` on there are values of `width` bytes each, or texts with their
+/// lengths before them if that is 1, or anything if it is 0.
+@overflow(wrap)
+pub fn pack_block(src: [u8], lead: u64, width: u64, snappy: bool, mut table: Vec<u32>, mut out: Vec<u8>) {
     let n = src.len
+    // No bytes grow by more than this, in either.
+    let had = out.len()
+    let room = n + n / 6 + 64
+    out.resize_u8(had + room, 0)
+    let to: [u8] = out.slice_mut(had, had + room)
+    let p: u64 = 0
     if snappy {
         let x = n
         while x > 127 {
-            out.push((x & 127).to_u8() | 128)
+            to[p] = (x & 127).to_u8() | 128
+            p += 1
             x = x >> 7
         }
-        out.push(x.to_u8())
+        to[p] = x.to_u8()
+        p += 1
     }
-    // Where four bytes with this hash were last, plus one.
-    if table.len() != PACK_TABLE { table = Vec.filled(PACK_TABLE, 0) } else { for x in mut table { x = 0 } }
+    // Most of what repeats in values is what one has in common with an earlier one at the same place, which is found several times
+    // as fast. A part of them tells whether that is about all there is.
+    let vals = false
+    let first: u64 = 0
+    if width > 0 && n >= lead + PACK_TRY {
+        let some = z_min(n - lead, 16384)
+        // Where texts begin is known only from the first one on.
+        let a = lead + (if width == 1 { 0 } else { (n - lead - some) / 2 / width * width })
+        let part = src[a..a + some]
+        if width == 8 { first = best_byte(part[0..PACK_TRY], snappy, mut table, mut to, p) }
+        let x = vals_block(part, 0, width, first, snappy, mut table, mut to, p) - p
+        // What hardly gets smaller is skipped faster the other way. In so small a part fewer values find one like them than in all of
+        // them, so it may look a little worse here.
+        vals = x * 64 < some * 63 && x * 5 <= (far_block(part, snappy, mut table, mut to, p) - p) * 6
+    }
+    p = if vals { vals_block(src, lead, width, first, snappy, mut table, mut to, p) } else { far_block(src, snappy, mut table, mut to, p) }
+    out.truncate(had + p)
+}
+fn vals_block(src: [u8], lead: u64, width: u64, first: u64, snappy: bool, mut table: Vec<u32>, mut to: [u8], at: u64) -> u64 {
+    match width {
+        1 => texts_block(src, lead, snappy, mut table, mut to, at),
+        8 => eights_block(src, lead + first, snappy, mut table, mut to, at),
+        _ => near_block(src, lead, width, snappy, mut to, at),
+    }
+}
+/// The byte of numbers of eight from which on they are alike the longest, with what follows of the next one: the lowest one of whole numbers,
+/// but one in the middle of those that end with many zeros or with the digits of a fraction.
+fn best_byte(s: [u8], snappy: bool, mut table: Vec<u32>, mut to: [u8], at: u64) -> u64 {
+    let best: u64 = 0
+    let least = std.u64.MAX
+    for k in 0..8 {
+        let size = eights_block(s, k, snappy, mut table, mut to, at) - at
+        // The first ones are cheaper to begin with, but only by a few bytes.
+        if size + 8 < least {
+            least = size
+            best = k
+        }
+    }
+    best
+}
+/// Looks for numbers of eight bytes, the first one at `first`, that are like an earlier one in all bytes but the lowest or the lowest two, or
+/// else like the one before them in the upper half.
+@overflow(wrap)
+fn eights_block(src: [u8], first: u64, snappy: bool, mut table: Vec<u32>, mut to: [u8], at: u64) -> u64 {
+    let n = src.len
+    let p = at
+    let from: u64 = 0
+    let i = first
+    no_places(mut table)
+    let seen: [u32] = table.slice_mut(0, PACK_TABLE)
+    // An LZ4 block ends with bytes as they are.
+    let end = if snappy { n } else { n.saturating_sub(12) }
+    while i + 8 <= end {
+        let v = std.bytes.load_u64_le(src, i)
+        let h = ((v >> 8) * 0x9E3779B185EBCA87) >> 51
+        let was = seen[h].to_u64()
+        seen[h] = (i + 1).to_u32()
+        let g = (((v >> 16) * 0x9E3779B185EBCA87) >> 51) + 8192
+        let was2 = seen[g].to_u64()
+        seen[g] = (i + 1).to_u32()
+        let back = i + 1 - was
+        let d = if was != 0 && back <= 65535 { v ^ std.bytes.load_u64_le(src, was - 1) } else { std.u64.MAX }
+        if d >> 8 == 0 {
+            let a = i + (if d == 0 { 0 } else { 1 })
+            p = one_piece(src, from, a, back, i + 8 - a, snappy, mut to, p)
+            from = i + 8
+        } else {
+            let back = i + 1 - was2
+            if was2 != 0 && back <= 65535 && (v ^ std.bytes.load_u64_le(src, was2 - 1)) >> 16 == 0 {
+                p = one_piece(src, from, i + 2, back, 6, snappy, mut to, p)
+                from = i + 8
+            } else if i >= first + 8 {
+                let same = (v ^ std.bytes.load_u64_le(src, i - 8)).leading_zeros() >> 3
+                if same >= 4 {
+                    p = one_piece(src, from, i + 8 - same, 8, same, snappy, mut to, p)
+                    from = i + 8
+                }
+            }
+        }
+        i += 8
+    }
+    if snappy { snappy_plain(src, from, n, mut to, p) } else { lz4_piece(src, from, n, 0, 4, mut to, p) }
+}
+/// Looks for texts that begin like an earlier one, with their lengths: with the same twelve bytes, or eight, or the same first byte.
+@overflow(wrap)
+fn texts_block(src: [u8], lead: u64, snappy: bool, mut table: Vec<u32>, mut to: [u8], at: u64) -> u64 {
+    let n = src.len
+    let p = at
+    let from: u64 = 0
+    let i = lead
+    let firsts: [u32; 256] = [0; 256]
+    no_places(mut table)
+    let seen: [u32] = table.slice_mut(0, PACK_TABLE)
+    let end = if snappy { n } else { n.saturating_sub(12) }
+    while i + 12 <= end {
+        let v = std.bytes.load_u64_le(src, i)
+        let next = i + 4 + (v & 0xFFFFFFFF)
+        // A repeat may have gone on into the texts that follow.
+        if i >= from {
+            let h = (v * 0x9E3779B185EBCA87) >> 51
+            let was = seen[h].to_u64()
+            seen[h] = (i + 1).to_u32()
+            let w = std.bytes.load_u32_le(src, i + 8).to_u64()
+            let g = (((v ^ (w << 24)) * 0x9E3779B185EBCA87) >> 51) + 8192
+            let was2 = seen[g].to_u64()
+            seen[g] = (i + 1).to_u32()
+            let c = (v >> 32) & 255
+            let was3 = firsts[c].to_u64()
+            firsts[c] = (i + 1).to_u32()
+            let start = if was2 != 0 && i + 1 - was2 <= 65535 && std.bytes.load_u64_le(src, was2 - 1) == v { was2 } else if was != 0 && i + 1 - was <= 65535 && std.bytes.load_u64_le(src, was - 1) == v { was } else { was3 }
+            if start != 0 && i + 1 - start <= 65535 {
+                let len = z_alike(src, start - 1, i, end)
+                if len >= 5 {
+                    // The end of the text before may be the same as well.
+                    let more: u64 = 0
+                    while i - more > from && start - 1 > more && src[i - more - 1] == src[start - 2 - more] { more += 1 }
+                    p = one_piece(src, from, i - more, i + 1 - start, len + more, snappy, mut to, p)
+                    from = i + len
+                }
+            }
+        }
+        i = next
+    }
+    if snappy { snappy_plain(src, from, n, mut to, p) } else { lz4_piece(src, from, n, 0, 4, mut to, p) }
+}
+/// Forgets where bytes with a hash were last.
+fn no_places(mut table: Vec<u32>) { if table.len() != PACK_TABLE { table = Vec.filled(PACK_TABLE, 0) } else { for x in mut table { x = 0 } } }
+/// Looks for repeats only `width` bytes back, from `lead` on.
+@overflow(wrap)
+fn near_block(src: [u8], lead: u64, width: u64, snappy: bool, mut to: [u8], at: u64) -> u64 {
+    let n = src.len
+    let p = at
+    let from: u64 = 0
+    let i = lead + width
+    // Where the bytes began that are the same as those before them, up to the ones looked at.
+    let same = i
+    // An LZ4 block ends with bytes as they are.
+    let end = if snappy { n } else { n.saturating_sub(12) }
+    while i + 8 <= end {
+        let x = std.bytes.load_u64_le(src, i) ^ std.bytes.load_u64_le(src, i - width)
+        if x != 0 {
+            let len = i + (x.trailing_zeros() >> 3) - same
+            if len >= 4 {
+                p = one_piece(src, from, same, width, len, snappy, mut to, p)
+                from = same + len
+            }
+            same = i + 8 - (x.leading_zeros() >> 3)
+        }
+        i += 8
+    }
+    if i > same + 3 && i <= end {
+        p = one_piece(src, from, same, width, i - same, snappy, mut to, p)
+        from = i
+    }
+    if snappy { snappy_plain(src, from, n, mut to, p) } else { lz4_piece(src, from, n, 0, 4, mut to, p) }
+}
+@inline(always)
+fn one_piece(s: [u8], a: u64, z: u64, back: u64, len: u64, snappy: bool, mut to: [u8], at: u64) -> u64 {
+    if !snappy { return lz4_piece(s, a, z, back, len, mut to, at) }
+    let p = snappy_plain(s, a, z, mut to, at)
+    snappy_again(back, len, mut to, p)
+}
+/// Looks for repeats anywhere.
+@overflow(wrap)
+fn far_block(src: [u8], snappy: bool, mut table: Vec<u32>, mut to: [u8], at: u64) -> u64 {
+    let n = src.len
+    let p = at
+    // Where five bytes with this hash were last, plus one. Four would be enough to say it shorter, but only just, and in texts of
+    // few different letters they are found so often that most of the time goes there.
+    no_places(mut table)
+    let seen: [u32] = table.slice_mut(0, PACK_TABLE)
     // The last bytes of an LZ4 block have to be there as they are, and no repeat may begin shortly before them.
-    let last = n.saturating_sub(if snappy { 4 } else { 12 })
+    let last = n.saturating_sub(if snappy { 8 } else { 12 })
     let stop = if snappy { n } else { n.saturating_sub(5) }
     let from: u64 = 0
     let i: u64 = 0
-    let misses: u64 = 0
     while i < last {
-        let v = std.bytes.load_u32_le(src, i)
-        let h = ((v.to_u64() * 2654435761) & 0xFFFFFFFF) >> 18
-        let was = table[h].to_u64()
-        table[h] = (i + 1).to_u32()
-        if was == 0 || i + 1 - was > 65535 || std.bytes.load_u32_le(src, was - 1) != v {
+        let v = std.bytes.load_u64_le(src, i)
+        let h = ((v << 24) * 0x9E3779B185EBCA87) >> 50
+        let was = seen[h].to_u64()
+        seen[h] = (i + 1).to_u32()
+        if was == 0 || i + 1 - was > 65535 || (std.bytes.load_u64_le(src, was - 1) ^ v) << 24 != 0 {
             // Where nothing repeats for long, fewer places are looked at.
-            misses += 1
-            i += 1 + (misses >> 6)
+            i += 1 + ((i - from) >> 5)
             continue
         }
         let back = i + 1 - was
-        let len: u64 = 4
-        while i + len + 8 <= stop && std.bytes.load_u64_le(src, i + len - back) == std.bytes.load_u64_le(src, i + len) { len += 8 }
-        while i + len < stop && src[i + len - back] == src[i + len] { len += 1 }
-        if snappy {
-            snappy_plain(src[from..i], mut out)
-            snappy_again(back, len, mut out)
-        } else { lz4_piece(src[from..i], back, len, mut out) }
+        let len = 5 + z_alike(src, was + 4, i + 5, stop)
+        p = one_piece(src, from, i, back, len, snappy, mut to, p)
         i += len
         from = i
-        misses = 0
+        if i < last {
+            // What the repeat ends with may go on elsewhere.
+            seen[((std.bytes.load_u64_le(src, i - 2) << 24) * 0x9E3779B185EBCA87) >> 50] = (i - 1).to_u32()
+        }
     }
-    if snappy { snappy_plain(src[from..n], mut out) } else { lz4_piece(src[from..n], 0, 4, mut out) }
+    if snappy { snappy_plain(src, from, n, mut to, p) } else { lz4_piece(src, from, n, 0, 4, mut to, p) }
 }
-fn snappy_plain(s: [u8], mut out: Vec<u8>) {
-    if s.len == 0 { return }
-    let n = s.len - 1
-    if n < 60 { out.push((n << 2).to_u8()) } else {
+/// Copies up to 16 bytes at once where both sides have that many.
+@inline(always)
+@overflow(wrap)
+fn few_out(s: [u8], a: u64, z: u64, mut to: [u8], p: u64) { if z - a <= 16 && a + 16 <= s.len && p + 16 <= to.len { std.simd.u8x16.store(std.simd.u8x16.load(s, a), mut to, p) } else { z_copy(s, a, z, mut to, p) } }
+@inline(always)
+@overflow(wrap)
+fn snappy_plain(s: [u8], a: u64, z: u64, mut to: [u8], at: u64) -> u64 {
+    if a == z { return at }
+    let p = at
+    let n = z - a - 1
+    if n < 60 {
+        to[p] = (n << 2).to_u8()
+        p += 1
+    } else {
         let wide: u64 = if n < 256 { 1 } else if n < 65536 { 2 } else if n < 16777216 { 3 } else { 4 }
-        out.push(((59 + wide) << 2).to_u8())
-        for k in 0..wide { out.push(((n >> (k * 8)) & 255).to_u8()) }
+        to[p] = ((59 + wide) << 2).to_u8()
+        for k in 0..wide { to[p + 1 + k] = ((n >> (k * 8)) & 255).to_u8() }
+        p += 1 + wide
     }
-    out.push_bytes(s)
+    few_out(s, a, z, mut to, p)
+    p + (z - a)
 }
-fn snappy_again(back: u64, len: u64, mut out: Vec<u8>) {
+@inline(always)
+@overflow(wrap)
+fn snappy_again(back: u64, len: u64, mut to: [u8], at: u64) -> u64 {
+    let p = at
     let left = len
     while left > 0 {
         // What is left after 64 bytes should not be too short for a short copy.
         let k = if left >= 68 { 64 } else if left > 64 { 60 } else { left }
         if k >= 4 && k < 12 && back < 2048 {
-            out.push((1 | (k - 4) << 2 | (back >> 8) << 5).to_u8())
-            out.push((back & 255).to_u8())
+            to[p] = (1 | (k - 4) << 2 | (back >> 8) << 5).to_u8()
+            to[p + 1] = (back & 255).to_u8()
+            p += 2
         } else {
-            out.push((2 | (k - 1) << 2).to_u8())
-            out.push((back & 255).to_u8())
-            out.push((back >> 8).to_u8())
+            to[p] = (2 | (k - 1) << 2).to_u8()
+            to[p + 1] = (back & 255).to_u8()
+            to[p + 2] = (back >> 8).to_u8()
+            p += 3
         }
         left -= k
     }
+    p
 }
 /// Bytes as they are and a repeat of at least four after them, or none where `back` is 0.
-fn lz4_piece(s: [u8], back: u64, len: u64, mut out: Vec<u8>) {
+@inline(always)
+@overflow(wrap)
+fn lz4_piece(s: [u8], a: u64, z: u64, back: u64, len: u64, mut to: [u8], at: u64) -> u64 {
     let more = len - 4
-    out.push((s.len.min_with(15) << 4 | (if back == 0 { 0 } else { more.min_with(15) })).to_u8())
-    lz4_more(s.len, mut out)
-    out.push_bytes(s)
-    if back == 0 { return }
-    out.push((back & 255).to_u8())
-    out.push((back >> 8).to_u8())
-    lz4_more(more, mut out)
+    let n = z - a
+    to[at] = (z_min(n, 15) << 4 | (if back == 0 { 0 } else { z_min(more, 15) })).to_u8()
+    let p = lz4_more(n, mut to, at + 1)
+    few_out(s, a, z, mut to, p)
+    p += n
+    if back == 0 { return p }
+    to[p] = (back & 255).to_u8()
+    to[p + 1] = (back >> 8).to_u8()
+    lz4_more(more, mut to, p + 2)
 }
-fn lz4_more(n: u64, mut out: Vec<u8>) {
-    if n < 15 { return }
+@inline(always)
+@overflow(wrap)
+fn lz4_more(n: u64, mut to: [u8], at: u64) -> u64 {
+    if n < 15 { return at }
+    let p = at
     let x = n - 15
     while x >= 255 {
-        out.push(255)
+        to[p] = 255
+        p += 1
         x -= 255
     }
-    out.push(x.to_u8())
+    to[p] = x.to_u8()
+    p + 1
 }

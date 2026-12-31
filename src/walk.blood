@@ -2,8 +2,9 @@ namespace monodons
 
 // Taking CSV files apart byte by byte, with the states DuckDB's reader has: a file it cuts one way is cut the same way here.
 
-/// How a CSV file is written. A byte of 0 stands for none.
-struct Style { by: str = ",", quote: u8 = '"', esc: u8 = '"', note: u8 = 0, ends: u8 = 0, strict: bool = true }
+/// How a CSV file is written. A byte of 0 stands for none. `part`: only its start is at hand, and who gets to the end of that has to have more.
+struct Style { by: str = ",", quote: u8 = '"', esc: u8 = '"', note: u8 = 0, ends: u8 = 0, strict: bool = true, part: bool = false }
+fn goes_past() -> Err { Err { kind: CSV_CUT, msg: "a line of a CSV file goes on" } }
 /// What ends a line.
 const ENDS_N: u8 = 1
 const ENDS_R: u8 = 2
@@ -165,13 +166,16 @@ struct CsvCell { kind: u8, from: u64, to: u64 }
 struct CsvWalk {
     job: u8
     o: Style
-    steps: Vec<u8>
+    /// Made when it is first needed.
+    steps: Vec<u8> = []
     at: u64 = 0
     was: u8 = UNSET
     now: u8 = UNSET
     /// Whether everything was read, and whether nothing more is to come.
     over: bool = false
     done: bool = false
+    /// Whether other lines follow what is at hand.
+    follows: bool = false
     line: u64 = 0
     saw_quote: bool = false
     saw_escape: bool = false
@@ -223,8 +227,8 @@ struct CsvWalk {
     look: u64 = 0
 }
 
-fn CsvWalk.new(job: u8, o: Style, rule: CsvRule) -> CsvWalk { CsvWalk { job, steps: o.steps(), o: o.clone(), rule: rule.clone() } }
-fn CsvWalk.finished(w: CsvWalk, s: [u8]) -> bool { w.over || w.at + 1 == s.len }
+fn CsvWalk.new(job: u8, o: Style, rule: CsvRule) -> CsvWalk { CsvWalk { job, o: o.clone(), rule: rule.clone() } }
+fn CsvWalk.finished(w: CsvWalk, s: [u8]) -> bool { w.over || w.at + 1 == s.len && !w.follows }
 fn CsvWalk.fault(mut w: CsvWalk, kind: u8, col: u64) {
     w.bad = true
     if !w.rule.ignore { w.faults.push((kind, col)) }
@@ -232,7 +236,13 @@ fn CsvWalk.fault(mut w: CsvWalk, kind: u8, col: u64) {
 
 /// Goes on up to the end of the file, a broken line, or the last line wanted at once.
 fn CsvWalk.run(mut w: CsvWalk, s: [u8]) fails { Err } {
+    w.go(s)?
+    // The last bytes can mean something else when others follow.
+    if w.o.part && w.at + 2 >= s.len { fail goes_past() }
+}
+fn CsvWalk.go(mut w: CsvWalk, s: [u8]) fails { Err } {
     let escapes = w.o.esc != 0
+    if w.steps.len() == 0 { w.steps = w.o.steps() }
     while w.at < s.len {
         if w.at >= w.look {
             if w.rule.flag != 0 && flag_up(w.rule.flag, false) { fail why_stop(w.rule.flag, 0) }
@@ -251,7 +261,8 @@ fn CsvWalk.run(mut w: CsvWalk, s: [u8]) fails { Err } {
         } else if w.now == AT_END || w.now == AT_CR {
             let stop = false
             if w.was == AT_END || w.was == UNSET { stop = w.empty_line() } else if w.was != AT_CR { stop = if w.note { w.end_note(s, w.at)? } else { w.end_row(s, w.at)? } }
-            w.line += 1
+            // `\r\n` ends one line, not two.
+            if w.was != AT_CR || w.now != AT_END { w.line += 1 }
             if stop {
                 w.at += 1
                 return
@@ -572,6 +583,7 @@ fn CsvWalk.take(mut w: CsvWalk, s: [u8]) fails { Err } {
 /// Counts the values of the next lines.
 fn CsvWalk.count(mut w: CsvWalk, s: [u8]) fails { Err } {
     w.n = 0
+    w.from = w.at
     if w.done { return }
     if !w.over { w.run(s)? }
     while !w.finished(s) && w.n < w.most && !w.failed {
@@ -599,37 +611,6 @@ fn past_lines(s: [u8], o: Style, rows: u64, crlf: bool) -> (u64, bool) fails { E
     if !w.finished(s) && w.n < w.most { w.over = true }
     if crlf && w.now == AT_CR { w.at += 1 }
     (w.at, w.n < rows)
-}
-/// Where to cut a file after its first `rows` lines so that each piece holds whole lines of about `size` bytes: how far a piece goes, and
-/// how many lines come before it.
-fn csv_cuts(s: [u8], o: Style, rows: u64, size: u64, flag: u64) -> Vec<(u64, u64)> fails { Err } {
-    let out: Vec<(u64, u64)> = [(0, 0)]
-    if s.len > size {
-        let (at, done) = past_lines(s, o, rows, o.ends == ENDS_RN)?
-        if !done && at < s.len {
-            let w = CsvWalk.new(SKIPS, o, CsvRule {})
-            w.at = at
-            w.line = rows
-            w.most = 1u64 << 62
-            w.rule.flag = flag
-            let from: u64 = 0
-            while w.at < s.len {
-                if flag_up(flag, false) { fail why_stop(flag, 0) }
-                w.cut = from + size
-                w.run(s)?
-                if w.now != AT_END && w.now != AT_CR { break }
-                if w.now == AT_CR && w.at < s.len && s[w.at] == '\n' { w.at += 1 }
-                w.now = AT_END
-                from = w.at
-                let k = out.len() - 1
-                out[k].0 = w.at
-                out.push((w.at, w.line))
-            }
-        }
-    }
-    let k = out.len() - 1
-    if k > 0 && out[k].0 == s.len { let _ = out.try_pop() } else { out[k].0 = s.len }
-    out
 }
 /// A walk that takes the values of `width` columns after `rows` lines.
 fn CsvWalk.taking(s: [u8], o: Style, rule: CsvRule, width: u64, rows: u64, crlf: bool, sniffs: bool, start: bool) -> CsvWalk fails { Err } {

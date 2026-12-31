@@ -1,0 +1,1299 @@
+namespace monodons
+
+// Reading the rows of a CSV file, a piece at a time by whichever worker is free. A piece has the lines that begin in its bytes. Mostly these are
+// written plainly: every quote stands around a whole value, and every line has all values. Then one look at 64 bytes at a time finds where values
+// end, and those that somebody asks for go straight from there to columns of their type. Any other piece is walked through byte by byte (`CsvWalk`),
+// which also knows what is wrong with a line. Both give the same rows.
+//
+// Where the first line of a piece begins depends on whether the piece begins in quotes, and so on all that comes before. Each worker notes for the
+// others whether the quotes of its piece leave that as it was. What one needs and nobody has noted yet it finds out by itself, so no worker ever waits.
+
+/// How many bytes of a file to read at once, and how many more in case the last line goes on for a bit.
+const CSV_PIECE: u64 = 1000000
+const CSV_MORE: u64 = 4096
+/// What must be there behind the text at hand, so that 64 bytes can be looked at wherever it ends.
+const CSV_PAD: u64 = 96
+
+/// The bytes that mean something in a file. A quote or escape that is not used is 0. `twice`: a quote in a value is written as two.
+@derive(Copy)
+struct CsvSigns { by: u8, quote: u8, esc: u8, crlf: bool, twice: bool }
+
+/// A CSV file that is being read.
+struct CsvFeed {
+    /// Tells it from the others in a query, from 1 on.
+    no: u64
+    path: str
+    /// All of it, if it is packed.
+    packed: bool
+    text: Vec<u8>
+    size: u64
+    each: u64
+    /// Lines before the first row.
+    first: u64
+    width: u64
+    o: Style
+    rule: CsvRule
+    signs: CsvSigns
+    /// Whether it may be looked at 64 bytes at a time at all.
+    plain: bool
+    /// Whether an empty value is the only thing that is NULL.
+    empty_only: bool
+    /// Conditions, and the values they and whoever reads the file ask for, of which as many as `turns` has go out, which are read in that order. Without `direct` it is all values as text, in a struct.
+    direct: bool
+    tests: Vec<Expr>
+    gives: Vec<Expr>
+    turns: Vec<u64>
+    /// By piece, for one that begins outside of quotes and for one that begins inside: whether that is known (1), whether it ends the other way (2),
+    /// whether it is not written plainly (4), and in the bits above where its last line begins, or 0.
+    seen: Vec<std.sync.Atomic<u64>>
+    /// Where each piece begins: outside of quotes (1), inside (2), both with where the line begins that is there, or with a line at a place that is known (3).
+    known: Vec<std.sync.Atomic<u64>>
+}
+const CSV_OUT: u64 = 1
+const CSV_IN: u64 = 2
+const CSV_AT: u64 = 3
+
+/// Where values and lines end in the text at hand.
+struct CsvMarks {
+    /// Places where a value ends, from the second one on: the first is for what comes before.
+    ends: Vec<u32> = []
+    n: u64 = 1
+    lines: u64 = 0
+    inside: bool = false
+    /// Whether there are quotes, quotes for a quote in them, or ends of lines in them.
+    quotes: bool = false
+    twice: bool = false
+    spread: bool = false
+    /// Whether something is not written plainly.
+    bad: bool = false
+    /// Whether some byte is no ASCII.
+    high: bool = false
+    /// What the last byte was: a closing quote, the end of a value, `\r`.
+    shut: bool = false
+    cut: bool = true
+    cr: bool = false
+}
+/// What a worker keeps from one piece to the next.
+struct CsvRoom {
+    text: Vec<u8> = []
+    /// Which file it is of.
+    no: u64 = 0
+    /// Where in the file the text begins, and how much there is of it.
+    base: u64 = 0
+    len: u64 = 0
+    m: CsvMarks = CsvMarks {}
+}
+/// Rows found that way: those whose first value ends at `ends[at]`.
+@derive(Copy)
+struct CsvTab { at: u64, rows: u64, width: u64, crlf: bool, quotes: bool, twice: bool, high: bool }
+enum CsvLines {
+    Marked(CsvTab)
+    Walked(Chunk)
+}
+
+// ---------------------------------------------------------------- what to give
+
+/// Which value of a line `e` is, if it is the text of one as the file has it.
+fn csv_field(e: Expr) -> Option<u64> { if e.k == .Func && e.name == "field" && e.kids[0].k == .Ref && e.kids[0].idx == 0 && e.kids[0].ty.k == .Struct { .Some(e.idx) } else { .None } }
+/// Whether `e` is a value the reader makes of a line's text by itself.
+fn csv_gives(e: Expr) -> bool {
+    if csv_field(e) is .Some(_) { return true }
+    if e.kids.len() != 1 || csv_field(e.kids[0]) is .None { return false }
+    if e.k == .Func { return match e.name { "csv_text" | "try_csv_text" | "csv_date" | "try_csv_date" => true, _ => false } }
+    if !is_cast(e) { return false }
+    match e.ty.k { .Bool | .Int | .Huge | .UHuge | .Float | .Dec | .Date | .Time | .TsTz => true, .Ts => e.ty.same(t_k(.Ts)), _ => false }
+}
+/// Whether all rows get as far as the `i`th part of an expression.
+fn all_reach(e: Expr, i: u64) -> bool {
+    if e.k == .Case { return i == 0 }
+    if e.k != .Func { return e.k == .Cast || e.k == .TryCast || e.k == .Named }
+    if e.x.len() > 0 { return false }
+    match e.name {
+        "and" | "or" | "coalesce" => i == 0,
+        "try" | "list_transform" | "list_filter" | "list_reduce" | "list_agg" => false,
+        _ => true,
+    }
+}
+/// Puts what the reader gives in place of what `e` makes of a line's text. What can fail stays where not every row gets,
+/// unless it is read of all rows anyway: `top` says that nobody reads what is in `all` later than this.
+fn csv_take(mut e: Expr, sure: bool, top: bool, mut all: Vec<Expr>) {
+    if csv_gives(e) {
+        let k = all.find_index({ x => same_expr(x, e) }) ?? all.len()
+        let safe = e.k == .TryCast || e.k == .Func && (e.name == "field" || e.name.starts_with("try_"))
+        if top && k < all.len() || sure || safe {
+            if k == all.len() { all.push(e.clone()) }
+            let alias = e.alias.clone()
+            e = e_ref(k, e.ty)
+            e.alias = move alias
+            return
+        }
+    }
+    for i in 0..e.kids.len() {
+        let on = sure && all_reach(e, i)
+        csv_take(mut e.kids[i], on, top, mut all)
+    }
+    for x in mut e.x {
+        for k in mut x.filter { csv_take(mut k, false, top, mut all) }
+        for k in mut x.part { csv_take(mut k, false, top, mut all) }
+        for s in mut x.order { csv_take(mut s.e, false, top, mut all) }
+        for s in mut x.worder { csv_take(mut s.e, false, top, mut all) }
+    }
+}
+/// The same for several, one after the other. Where one of them still makes something of a text that may be none, those after it come later, so
+/// that of several things that are wrong the same is told.
+fn csv_takes(mut es: Vec<Expr>, mut sure: bool, mut all: Vec<Expr>) {
+    for e in mut es {
+        csv_take(mut e, sure, true, mut all)
+        if sure && can_fail(e) {
+            let need: Vec<bool> = Vec.filled(all.len(), false)
+            mark_ref(e, mut need)
+            for i in 0..need.len() { if need[i] && csv_field(all[i]) is .Some(_) { sure = false } }
+        }
+    }
+}
+/// Whether an expression reads a line only by its values.
+fn csv_apart(e: Expr) -> bool {
+    if csv_field(e) is .Some(_) { return true }
+    if e.k == .Ref && e.idx == 0 && e.ty.k == .Struct { return false }
+    if e.kids.find_index({ k => !csv_apart(k) }) is .Some(_) { return false }
+    for x in e.x {
+        if x.lo_e.len() > 0 || x.hi_e.len() > 0 { return false }
+        for es in [x.filter.clone(), x.part.clone()] { if es.find_index({ k => !csv_apart(k) }) is .Some(_) { return false } }
+        for ss in [x.order.clone(), x.worder.clone()] { if ss.find_index({ s => !csv_apart(s.e) }) is .Some(_) { return false } }
+    }
+    true
+}
+/// Whether below a step there are only conditions, orders and limits down to a file, and all of them read lines by their values.
+fn over_csv(p: Plan) -> bool {
+    if reads_csv(p) { return p.exprs[0].kids.len() == 6 }
+    if p.k != .Filter && p.k != .Sort && p.k != .Limit { return false }
+    p.exprs.find_index({ e => !csv_apart(e) }) is .None && p.sorts.find_index({ s => !csv_apart(s.e) }) is .None && over_csv(p.kids[0])
+}
+/// Takes out a projection right above a file that only names its values. What each was.
+fn skip_names(mut p: Plan) -> Vec<Expr> {
+    if p.k == .Project && p.exprs.len() > 0 && reads_csv(p.kids[0]) && p.exprs.find_index({ e => csv_field(e) is .None }) is .None {
+        let es = p.exprs.clone()
+        p = kid(mut p)
+        return es
+    }
+    if p.k != .Filter && p.k != .Sort && p.k != .Limit { return [] }
+    let es = skip_names(mut p.kids[0])
+    if es.len() > 0 {
+        for e in mut p.exprs { inline_refs(mut e, es) }
+        for s in mut p.sorts { inline_refs(mut s.e, es) }
+        p.fields = p.kids[0].fields.clone()
+    }
+    es
+}
+/// Whether all rows that the reader gives get through the steps from `p` down. With `fuse` the conditions right above it are its own.
+fn all_through(p: Plan, fuse: bool) -> bool { p.k == .Unnest || (if p.k == .Filter { fuse && just_filters(p) } else { p.k == .Sort && p.top == 0 && all_through(p.kids[0], fuse) }) }
+/// Lets the files below a projection or an aggregate give the values it asks for, each once and in its type, and only of rows that meet the conditions
+/// in between. It is the last thing done to a plan before it runs: nothing that changes plans knows of it. Without `fuse` conditions stay where they are.
+fn csv_direct(mut p: Plan, fuse: bool) {
+    if (p.k == .Project || p.k == .Agg) && p.kids.len() == 1 {
+        let es = skip_names(mut p.kids[0])
+        if es.len() > 0 {
+            for e in mut p.exprs { inline_refs(mut e, es) }
+            for e in mut p.aggs { inline_refs(mut e, es) }
+            for e in mut p.cond { inline_refs(mut e, es) }
+        }
+        if over_csv(p.kids[0]) && [p.exprs.clone(), p.aggs.clone(), p.cond.clone()].find_index({ x => x.find_index({ e => !csv_apart(e) }) is .Some(_) }) is .None {
+            let all: Vec<Expr> = []
+            let sure = all_through(p.kids[0], fuse)
+            csv_takes(mut p.exprs, mut sure, mut all)
+            csv_takes(mut p.aggs, mut sure, mut all)
+            csv_takes(mut p.cond, mut sure, mut all)
+            csv_below(mut p.kids[0], move all, [], [], fuse)
+            return
+        }
+    }
+    for k in mut p.kids { csv_direct(mut k, fuse) }
+}
+fn just_filters(p: Plan) -> bool { p.k == .Unnest || p.k == .Filter && just_filters(p.kids[0]) }
+/// Goes down to the file with the values asked for so far. Conditions right above it go into it. `turns` are the values in the order in which they
+/// are to be read: what lower steps want comes first.
+fn csv_below(mut p: Plan, move all: Vec<Expr>, move turns: Vec<i64>, move tests: Vec<Expr>, fuse: bool) {
+    let had = turns.len()
+    let mine: Vec<i64> = []
+    for i in had..all.len() { mine.push(i.to_i64()) }
+    for i in turns { mine.push(i) }
+    if p.k == .Unnest {
+        let outs = all.len()
+        for e in mut tests { csv_take(mut e, true, false, mut all) }
+        p.fields = []
+        for i in 0..outs { p.fields.push(anon(all[i].ty)) }
+        let t = call("csv_tests", move tests, t_bool())
+        t.lit.push(Col.new(t_big()))
+        for i in mine { t.lit[0].push_i(i) }
+        p.exprs[0].kids.push(move t)
+        for e in move all { p.exprs[0].kids.push(move e) }
+        return
+    }
+    if fuse && just_filters(p) {
+        // The lowest is tested first.
+        let more = std.mem.take(mut p.exprs)
+        for e in move tests { more.push(move e) }
+        tests = move more
+    } else {
+        let sure = all_through(p.kids[0], fuse)
+        for s in mut p.sorts { csv_take(mut s.e, sure, false, mut all) }
+        // Each is asked only about the rows that the ones before it left.
+        for i in 0..p.exprs.len() { csv_take(mut p.exprs[i], sure && i == 0, false, mut all) }
+    }
+    csv_below(mut p.kids[0], move all, move mine, move tests, fuse)
+    p.fields = p.kids[0].fields.clone()
+}
+
+// ---------------------------------------------------------------- the file
+
+/// The file that `csv_rows(how it is packed, settings, null texts, path, size, how to read other types, conditions, values)` reads: see `csv_part`.
+fn CsvFeed.of(e: Expr, no: u64, flag: u64) -> CsvFeed needs { Store } fails { Err } {
+    let v = e.kids[1].lit[0].kids[0].i
+    let none = e.kids[2].lit[0].kids[0]
+    let cuts = e.kids[4].lit[0].kids[0].i
+    let path = e.kids[3].lit[0].text(0)
+    let packed = e.kids[0].lit[0].is_ok(0)
+    let text: Vec<u8> = if packed { unpacked(path, e.kids[0].lit[0].text(0))? } else { [] }
+    let n = v[10].to_u64()
+    let by: Vec<u8> = []
+    for i in 0..n { by.push(v[11 + i].to_u8()) }
+    let o = Style { by: std.text.from_utf8_lossy(by), quote: v[0].to_u8(), esc: v[1].to_u8(), note: v[2].to_u8(), ends: v[3].to_u8(), strict: v[4] != 0 }
+    let rule = CsvRule { none: [], quoted_none: v[6] != 0, pad: v[7] != 0, ignore: v[8] % 2 == 1, split: v[8] > 1, longest: v[9].to_u64(), flag }
+    for i in 0..none.n { rule.none.push(none.text(i)) }
+    let width = v.len() - 11 - n
+    for i in 0..width {
+        rule.full.push(v[11 + n + i] % 2 == 1)
+        rule.bare.push(v[11 + n + i] % 4 >= 2)
+        rule.idle.push(v[11 + n + i] >= 4)
+    }
+    let odd = o.note != 0 || o.odd(rule)
+    let signs = o.signs()
+    let direct = e.kids.len() > 6
+    let gives: Vec<Expr> = []
+    for i in 7..e.kids.len().max_with(7) { gives.push(e.kids[i].clone()) }
+    let turns: Vec<u64> = []
+    if direct { for i in 0..e.kids[6].lit[0].n { turns.push(e.kids[6].lit[0].i[i].to_u64()) } }
+    let size = if packed { text.len() } else { cuts[1].to_u64() }
+    let each = cuts[2].to_u64().max_with(1)
+    let pieces = (size + each - 1) / each
+    CsvFeed {
+        no, path, packed, text, size, each, first: v[5].to_u64(), width, signs, plain: !odd, empty_only: rule.none.len() == 1 && rule.none[0] == "",
+        direct, turns, tests: if direct { e.kids[6].kids.clone() } else { [] }, gives, seen: std.Vec.zeroed_atomic_u64(pieces * 2), known: std.Vec.zeroed_atomic_u64(pieces + 1), o, rule,
+    }
+}
+/// Whether a file has other signs than most, or an escape among the texts for NULL: then it is walked through.
+fn Style.odd(o: Style, rule: CsvRule) -> bool {
+    let by: [u8] = o.by
+    if by.len != 1 || by[0] == '\n' || by[0] == '\r' || by[0] == 0 || o.ends != ENDS_N && o.ends != ENDS_RN || o.quote == by[0] || o.esc == by[0] { return true }
+    for b in [o.quote, o.esc] { if b == ' ' || b == '\n' || b == '\r' { return true } }
+    for x in rule.none { if o.esc != 0 && x.len() == 2 && x.byte(0) == o.esc { return true } }
+    false
+}
+fn Style.signs(o: Style) -> CsvSigns {
+    let by: [u8] = o.by
+    CsvSigns { by: if by.len > 0 { by[0] } else { 0 }, quote: o.quote, esc: if o.esc == o.quote { 0 } else { o.esc }, crlf: o.ends == ENDS_RN, twice: o.esc == o.quote }
+}
+fn CsvFeed.pieces(f: CsvFeed) -> u64 { f.known.len() - 1 }
+
+/// Sees to it that at least the file from `from` to `to` is at hand. What is there from the same place on stays.
+fn CsvRoom.load(mut r: CsvRoom, f: CsvFeed, from: u64, to: u64) needs { Store } fails { Err } {
+    if from != r.base || f.no != r.no { r.len = 0 }
+    r.no = f.no
+    r.base = from
+    let size = to - from
+    if size <= r.len { return }
+    if size >= (1u64 << 32) - 1024 { fail unsupported("lines of 4 GB in CSV files") }
+    if r.text.len() < size + CSV_PAD {
+        let more: Vec<u8> = []
+        // What nobody wants any more goes before there is something new.
+        if r.len == 0 { r.text = [] }
+        more = Vec.filled(size + CSV_PAD, 0)
+        if r.len > 0 { let _ = std.slice.copy_bytes(mut more[0..r.len], r.text[0..r.len]) }
+        r.text = move more
+    }
+    let at = from + r.len
+    if f.packed { let _ = std.slice.copy_bytes(mut r.text[r.len..size], f.text[at..to]) } else {
+        let file = Store.open(f.path)?
+        let got = try Store.read_into(f.path, file, at, mut r.text[r.len..size])
+        Store.close(file)
+        got?
+    }
+    r.len = size
+    if f.rule.flag != 0 && flag_up(f.rule.flag, false) { fail why_stop(f.rule.flag, 0) }
+}
+
+// ---------------------------------------------------------------- 64 bytes at a time
+
+/// Begins to look at a text, in quotes or not. `before` is the byte before it, or a line ends there.
+fn CsvMarks.begin(mut m: CsvMarks, inside: bool, before: u8, k: CsvSigns) {
+    m.n = 1
+    m.lines = 0
+    m.inside = inside
+    m.quotes = false
+    m.twice = false
+    m.spread = false
+    m.bad = false
+    m.high = false
+    m.shut = !inside && before == k.quote && before != 0
+    m.cut = !inside && (before == k.by || before == '\n')
+    m.cr = !inside && before == '\r'
+}
+/// Notes where values end in `s[from..to]`. There have to be `CSV_PAD` more bytes.
+@inline(never) @overflow(wrap)
+fn CsvMarks.scan(mut m: CsvMarks, s: [u8], from: u64, to: u64, k: CsvSigns) {
+    let by = std.simd.u8x64.splat(k.by)
+    let quote = std.simd.u8x64.splat(k.quote)
+    let esc = std.simd.u8x64.splat(k.esc)
+    let nl = std.simd.u8x64.splat('\n')
+    let cr = std.simd.u8x64.splat('\r')
+    let top = std.simd.u8x64.splat(128)
+    let all = std.simd.u8x64.splat(0)
+    let (at, n, lines) = (from, m.n, m.lines)
+    while at < to {
+        if m.ends.len() < n + 8192 {
+            let more: Vec<u32> = Vec.filled((m.ends.len() * 2).max_with(16384), 0)
+            for i in 0..n.min_with(m.ends.len()) { more[i] = m.ends[i] }
+            m.ends = move more
+        }
+        let room = m.ends.len()
+        let stop = (at + 4096).min_with(to)
+        while at < stop {
+            let x = std.simd.u8x64.load(s, at)
+            let last = to - at <= 64
+            // What lies behind the end does not count.
+            let some: u64 = if to - at >= 64 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << (to - at)) - 1 }
+            let is_nl = x == nl
+            let is_by = x == by
+            let odd = (x == quote) | (x == esc)
+            if to - at >= 64 { all = all | x } else { for b in s[at..to] { if b >= 128 { m.high = true } } }
+            let sep: u64 = 0
+            if !m.inside && !m.shut && !odd.any() {
+                let e = is_nl.bitmask() & some
+                let r = (x == cr).bitmask() & some
+                let z = if last { to - at - 1 } else { 63 }
+                sep = (is_by.bitmask() & some) | e
+                lines += e.popcount()
+                // Each `\r` is right before a `\n`, or there is none.
+                if (if k.crlf { ((r << 1) | (if m.cr { 1 } else { 0 })) & some != e } else { r != 0 }) { m.bad = true }
+                m.cut = sep >> z != 0
+                m.cr = r >> z != 0
+            } else {
+                let (q, r) = (if k.quote == 0 { 0 } else { (x == quote).bitmask() & some }, (x == cr).bitmask() & some)
+                let (d, e) = (is_by.bitmask() & some, is_nl.bitmask() & some)
+                // Whether each byte, or what comes after each quote, is in quotes.
+                let i = q ^ (q << 1)
+                i = i ^ (i << 2)
+                i = i ^ (i << 4)
+                i = i ^ (i << 8)
+                i = i ^ (i << 16)
+                i = i ^ (i << 32)
+                if m.inside { i = ~i }
+                let (opens, shuts) = (q & i, q & ~i)
+                let (ends, rs) = (e & ~i, r & ~i)
+                sep = (d & ~i) | ends
+                lines += ends.popcount()
+                let was_shut = (shuts << 1) | (if m.shut { 1 } else { 0 })
+                let was_cut = (sep << 1) | (if m.cut { 1 } else { 0 })
+                let was_cr = (rs << 1) | (if m.cr { 1 } else { 0 })
+                let pairs = was_shut & q
+                // A quote opens where a value begins or after one that closed, and closes where a value ends.
+                let bad = (opens & ~(was_cut | was_shut)) | (was_shut & some & ~(d | e | q | (if k.crlf { r } else { 0 })))
+                bad = bad | (if k.crlf { (was_cr & some & ~e) | (ends & ~was_cr) } else { rs })
+                if !k.twice { bad = bad | pairs }
+                if k.esc != 0 { bad = bad | ((x == esc).bitmask() & some) }
+                if bad != 0 { m.bad = true }
+                if q != 0 { m.quotes = true }
+                if pairs != 0 { m.twice = true }
+                if (e | r) & i != 0 { m.spread = true }
+                let z = if last { to - at - 1 } else { 63 }
+                m.inside = (i >> z) & 1 != 0
+                m.shut = (shuts >> z) & 1 != 0
+                m.cut = (sep >> z) & 1 != 0
+                m.cr = (rs >> z) & 1 != 0
+            }
+            let to_ends = m.ends.slice_mut(0, room)
+            // Eight at a time, whether there are so many or not: how often a loop goes round nobody can foretell, and that costs more.
+            let more = n
+            n += sep.popcount()
+            while sep != 0 {
+                for i in 0..8u64 {
+                    to_ends[more + i] = (at + sep.trailing_zeros()).to_u32()
+                    sep = sep & std.u64.wrapping_sub(sep, 1)
+                }
+                more += 8
+            }
+            at = if last { to } else { at + 64 }
+        }
+    }
+    if ((all & top) == top).any() { m.high = true }
+    m.n = n
+    m.lines = lines
+}
+/// Where the last line begins that begins in the text, or 0.
+fn CsvMarks.last_line(m: CsvMarks, s: [u8]) -> u64 {
+    let i = m.n - 1
+    while i > 0 {
+        if s[m.ends[i].to_u64()] == '\n' { return m.ends[i].to_u64() + 1 }
+        i -= 1
+    }
+    0
+}
+
+// ---------------------------------------------------------------- where pieces begin
+
+/// Where the file's first row begins.
+fn CsvFeed.start(f: CsvFeed) -> u64 needs { Store } fails { Err } {
+    let r = CsvRoom {}
+    let size = (if f.first == 0 { 3 } else { f.each.max_with(65536).min_with(CSV_PIECE) }).min_with(f.size)
+    loop {
+        r.load(f, 0, size)?
+        let s = r.text[0..size]
+        if f.first == 0 { return if s.len == 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF { 3 } else { 0 } }
+        let (at, done) = past_lines(s, f.o, f.first, f.o.ends == ENDS_RN)?
+        if size < f.size && (done || at + 2 >= size) {
+            size = (size * 4).min_with(f.size)
+            continue
+        }
+        // Fails if the lines to skip end somewhere else.
+        if done { let _ = CsvWalk.taking(s, f.o, f.rule, f.width, f.first, f.o.ends == ENDS_RN, false, true)? }
+        return if done { f.size } else { at }
+    }
+}
+/// How piece `k` begins.
+fn CsvFeed.bound(f: CsvFeed, k: u64) -> u64 needs { Store } fails { Err } {
+    let b = k
+    while b > 0 && f.known[b].load(.Relaxed) == 0 { b -= 1 }
+    let x = f.known[b].load(.Relaxed)
+    if x == 0 {
+        x = (f.start()? << 2) | CSV_AT
+        f.known[0].store(x, .Relaxed)
+    }
+    while b < k {
+        x = f.next_bound(b, x)?
+        b += 1
+        f.known[b].store(x, .Relaxed)
+    }
+    x
+}
+/// How the piece after `b` begins, which itself begins like `x`.
+fn CsvFeed.next_bound(f: CsvFeed, b: u64, x: u64) -> u64 needs { Store } fails { Err } {
+    let lo = b * f.each
+    let hi = (lo + f.each).min_with(f.size)
+    let row = x >> 2
+    if x & 3 == CSV_AT && row >= hi { return x }
+    if f.plain {
+        let r = CsvRoom {}
+        if x & 3 != CSV_AT || row == lo && b > 0 {
+            let inside = x & 3 == CSV_IN
+            let i = b * 2 + (if inside { 1 } else { 0 })
+            let seen = f.seen[i].load(.Relaxed)
+            if seen == 0 {
+                r.load(f, lo - 1, hi)?
+                CsvMarks.begin(mut r.m, inside, r.text[0], f.signs)
+                CsvMarks.scan(mut r.m, r.text, 1, hi - r.base, f.signs)
+                seen = f.note(r, i)
+            }
+            if seen & 4 == 0 { return csv_after(seen, inside, row) }
+        } else {
+            r.load(f, row, hi)?
+            CsvMarks.begin(mut r.m, false, '\n', f.signs)
+            CsvMarks.scan(mut r.m, r.text, 0, hi - row, f.signs)
+            if !r.m.bad { return csv_after(r.noted(false), false, row) }
+        }
+    }
+    // What comes after a broken line does not count.
+    let (to, broken) = f.walk_on(row, hi, 0, mut CsvRoom {})?
+    ((if broken { f.size } else { to }) << 2) | CSV_AT
+}
+/// What there is to say for the next piece about one that begins in quotes or not: see `CsvFeed.seen`.
+fn CsvRoom.noted(r: CsvRoom, inside: bool) -> u64 {
+    let last = r.m.last_line(r.text)
+    1 | (if r.m.inside != inside { 2 } else { 0 }) | (if r.m.bad { 4 } else { 0 }) | (if last > 0 { (r.base + last) << 3 } else { 0 })
+}
+fn CsvFeed.note(f: CsvFeed, r: CsvRoom, i: u64) -> u64 {
+    let x = r.noted(i % 2 == 1)
+    f.seen[i].store(x, .Relaxed)
+    x
+}
+fn csv_after(seen: u64, inside: bool, row: u64) -> u64 {
+    let last = seen >> 3
+    ((if last > 0 { last } else { row }) << 2) | (if (seen & 2 != 0) != inside { CSV_IN } else { CSV_OUT })
+}
+/// Goes from the line that begins at `from` byte by byte to the first one that begins at `to` or later. Where that is, and whether a broken line
+/// before it is the last thing that counts, which then ends there. The text at hand begins `back` bytes before.
+fn CsvFeed.walk_on(f: CsvFeed, from: u64, to: u64, back: u64, mut r: CsvRoom) -> (u64, bool) needs { Store } fails { Err } {
+    if from >= to { return (from, false) }
+    let size = (to - from + CSV_MORE).min_with(f.size - from)
+    let w = CsvWalk.new(SKIPS, f.o, CsvRule { flag: f.rule.flag })
+    w.most = 1u64 << 62
+    let want = to - from
+    w.cut = if f.o.ends == ENDS_RN { want.max_with(2) - 2 } else { want - 1 }
+    // Behind a line `\r` can mean something else than at the start of a file.
+    if from > f.known[0].load(.Relaxed) >> 2 { w.now = AT_END }
+    let broken = false
+    let half = false
+    loop {
+        r.load(f, from - back, from + size)?
+        let s = r.text[back..back + size]
+        let whole = from + size == f.size
+        while w.at < s.len {
+            if !half { w.run(s)? }
+            half = false
+            if w.now == BROKEN {
+                // Up to the end of that line it says what is wrong.
+                broken = true
+                w.cut = 0
+                continue
+            }
+            if w.now != AT_END && w.now != AT_CR { continue }
+            // What ends in `\r` may have `\n` behind it.
+            if w.now == AT_CR && w.at == s.len && !whole {
+                half = true
+                break
+            }
+            if w.now == AT_CR && w.at < s.len {
+                // Without one it is no place to cut, if it is right at all.
+                if s[w.at] != '\n' { continue }
+                w.at += 1
+            }
+            if broken || w.at >= want { return (from + w.at, broken) }
+            w.now = AT_END
+        }
+        if whole { return (f.size, broken) }
+        size = (size * 2).min_with(f.size - from)
+    }
+}
+/// How many lines there are before the one that begins at `to`.
+fn CsvFeed.lines_before(f: CsvFeed, to: u64) -> u64 needs { Store } fails { Err } {
+    let r = CsvRoom {}
+    let n = f.first
+    let at = f.known[0].load(.Relaxed) >> 2
+    let size = CSV_PIECE
+    while at < to {
+        let some = size.min_with(to - at)
+        r.load(f, at, at + some)?
+        let w = CsvWalk.new(SKIPS, f.o, CsvRule {})
+        w.most = 1u64 << 62
+        if at + some < to { w.cut = some / 2 }
+        w.run(r.text[0..some])?
+        if w.now == AT_CR && w.at < some && r.text[w.at] == '\n' { w.at += 1 }
+        if at + some < to && w.at + 1 >= some {
+            size *= 2
+            continue
+        }
+        n += w.line
+        at += w.at.max_with(1)
+    }
+    n
+}
+
+// ---------------------------------------------------------------- a piece
+
+/// The rows of piece `k`.
+fn CsvFeed.piece(f: CsvFeed, k: u64, mut r: CsvRoom, env: Env) -> Chunk needs { Store } fails { Err } {
+    let lines = f.lines_of(k, mut r)?
+    let n: u64 = 0
+    match lines {
+        .Marked(t) => n = t.rows,
+        .Walked(c) => n = c.n,
+    }
+    if n == 0 { return Chunk { n: 0, cols: [] } }
+    if !f.direct { return match move lines { .Marked(t) => f.all_texts(r, t), .Walked(c) => c } }
+    // Values are only read of rows that have met the conditions so far, though not one by one: `base` are those that `made` has, `sel` those left of them.
+    let made: Vec<Col> = []
+    let have: Vec<bool> = Vec.filled(f.gives.len(), false)
+    for _ in 0..f.gives.len() { made.push(Col.new(t_null())) }
+    let base: Option<Vec<u32>> = .None
+    let sel: Option<Vec<u32>> = .None
+    for i in 0..f.tests.len() + 1 {
+        let last = i == f.tests.len()
+        if last || (if sel is .Some(s) { s.len() * 2 < n } else { false }) { csv_keep(mut made, have, mut base, mut sel, mut n, if last { f.turns.len() } else { made.len() }) }
+        if n == 0 { return Chunk { n: 0, cols: [] } }
+        let need: Vec<u64> = []
+        if !last { refs_in(f.tests[i], mut need) }
+        let some: [u64] = if last { f.turns } else { need }
+        for q in some {
+            if have[q] { continue }
+            match (try f.make(r, lines, f.gives[q], base, n, env)) {
+                .Ok(c) => { made[q] = move c }
+                .Err(e) => {
+                    // It may be the fault of a row that is not left.
+                    if sel is .None { fail e.clone() }
+                    csv_keep(mut made, have, mut base, mut sel, mut n, made.len())
+                    if n == 0 { return Chunk { n: 0, cols: [] } }
+                    made[q] = f.make(r, lines, f.gives[q], base, n, env)?
+                }
+            }
+            have[q] = true
+        }
+        if last { break }
+        let c = Chunk { n, cols: std.mem.take(mut made) }
+        let next = try select_one(f.tests[i], c, move sel, env)
+        made = std.mem.take(mut c.cols)
+        sel = next?
+        if sel is .Some(s) { if s.len() == 0 { return Chunk { n: 0, cols: [] } } }
+    }
+    made.truncate(f.turns.len())
+    Chunk { n, cols: made }
+}
+/// The columns an expression reads, as they come in it.
+fn refs_in(e: Expr, mut out: Vec<u64>) {
+    if e.k == .Ref { out.push(e.idx) }
+    for k in e.kids { refs_in(k, mut out) }
+    for x in e.x {
+        for k in x.filter { refs_in(k, mut out) }
+        for k in x.part { refs_in(k, mut out) }
+        for s in x.order { refs_in(s.e, mut out) }
+        for s in x.worder { refs_in(s.e, mut out) }
+    }
+}
+/// Lets go of the rows that are not left. Only the first `outs` columns are still wanted.
+fn csv_keep(mut made: Vec<Col>, have: Vec<bool>, mut base: Option<Vec<u32>>, mut sel: Option<Vec<u32>>, mut n: u64, outs: u64) {
+    let .Some(s) = std.mem.replace(mut sel, .None) else { return }
+    for i in 0..made.len() { if have[i] && i < outs { made[i] = made[i].take(s) } }
+    n = s.len()
+    base = .Some(rows_among(base, s))
+}
+/// The lines that begin in piece `k`.
+fn CsvFeed.lines_of(f: CsvFeed, k: u64, mut r: CsvRoom) -> CsvLines needs { Store } fails { Err } {
+    let none = CsvLines.Marked(CsvTab { at: 1, rows: 0, width: f.width, crlf: false, quotes: false, twice: false, high: false })
+    let lo = k * f.each
+    let hi = (lo + f.each).min_with(f.size)
+    if !f.plain {
+        let x = f.bound(k)? >> 2
+        if f.each != CSV_PIECE && x + 1 == f.size && x > f.known[0].load(.Relaxed) >> 2 && f.o.ends == ENDS_R {
+            // With a `buffer_size` of which one begins with the last byte, DuckDB does not mind that it is the `\n` of a line that has ended in `\r`.
+            r.load(f, x, f.size)?
+            if r.text[0] == '\n' { return none }
+        }
+        return if x >= hi { none } else { CsvLines.Walked(f.walked(x, hi, mut r)?) }
+    }
+    if k > 0 {
+        r.load(f, lo - 1, (hi + CSV_MORE).min_with(f.size))?
+        CsvMarks.begin(mut r.m, false, r.text[0], f.signs)
+        CsvMarks.scan(mut r.m, r.text, 1, hi - r.base, f.signs)
+        if f.seen[k * 2].load(.Relaxed) == 0 { let _ = f.note(r, k * 2) }
+    }
+    let x = f.bound(k)?
+    let row = x >> 2
+    // Where its first line begins, if that is known.
+    let from = if x & 3 == CSV_AT || row == lo { row } else { NO_END }
+    if from != NO_END && from >= hi { return none }
+    if k == 0 || from != NO_END && from != lo {
+        r.load(f, from, (hi + CSV_MORE).min_with(f.size))?
+        CsvMarks.begin(mut r.m, false, '\n', f.signs)
+        CsvMarks.scan(mut r.m, r.text, 0, hi - r.base, f.signs)
+        if !r.m.bad { f.known[k + 1].store(csv_after(r.noted(false), false, row), .Relaxed) }
+    } else {
+        if x & 3 == CSV_IN {
+            CsvMarks.begin(mut r.m, true, r.text[0], f.signs)
+            CsvMarks.scan(mut r.m, r.text, 1, hi - r.base, f.signs)
+            if f.seen[k * 2 + 1].load(.Relaxed) == 0 { let _ = f.note(r, k * 2 + 1) }
+        }
+        if !r.m.bad { f.known[k + 1].store(csv_after(f.seen[k * 2 + (if x & 3 == CSV_IN { 1 } else { 0 })].load(.Relaxed), x & 3 == CSV_IN, row), .Relaxed) }
+    }
+    if r.m.bad {
+        if from == NO_END {
+            let (to, broken) = f.walk_on(row, lo, 0, mut r)?
+            if broken { return none }
+            from = to
+        }
+        return if from >= hi { none } else { CsvLines.Walked(f.walked(from, hi, mut r)?) }
+    }
+    let at: u64 = 1
+    if from == NO_END {
+        while at < r.m.n && r.text[r.m.ends[at].to_u64()] != '\n' { at += 1 }
+        if at >= r.m.n { return none }
+        from = r.base + r.m.ends[at].to_u64() + 1
+        if from >= hi { return none }
+        at += 1
+        r.m.lines -= 1
+    } else { r.m.ends[0] = std.u32.wrapping_sub((from - r.base).to_u32(), 1) }
+    if !f.whole_lines(hi, mut r)? || !f.even(mut r, at) { return CsvLines.Walked(f.walked(from, hi, mut r)?) }
+    .Marked(CsvTab { at, rows: r.m.lines, width: f.width, crlf: f.signs.crlf, quotes: r.m.quotes, twice: r.m.twice, high: r.m.high })
+}
+/// Goes on to the end of the last line that begins before `hi`. Whether all is written plainly up to there.
+fn CsvFeed.whole_lines(f: CsvFeed, hi: u64, mut r: CsvRoom) -> bool needs { Store } fails { Err } {
+    if !r.m.inside && r.text[hi - 1 - r.base] == '\n' { return true }
+    let at = hi - r.base
+    loop {
+        if r.base + at == f.size {
+            // The last line needs no end.
+            if r.m.inside || r.m.cr { return false }
+            if f.signs.crlf {
+                r.text[at] = '\r'
+                at += 1
+            }
+            r.text[at] = '\n'
+            // It is not the file's, for whoever loads more.
+            r.len = 0
+            r.m.ends[r.m.n] = at.to_u32()
+            r.m.n += 1
+            r.m.lines += 1
+            return !r.m.bad
+        }
+        if at == r.len { r.load(f, r.base, (r.base + r.len + (r.len / 2).max_with(CSV_MORE)).min_with(f.size))? }
+        let to = (at + 1024).min_with(r.len)
+        let n = r.m.n
+        let lines = r.m.lines
+        CsvMarks.scan(mut r.m, r.text, at, to, f.signs)
+        if r.m.bad { return false }
+        if r.m.lines > lines {
+            while r.text[r.m.ends[n].to_u64()] != '\n' { n += 1 }
+            r.m.n = n + 1
+            r.m.lines = lines + 1
+            return true
+        }
+        at = to
+    }
+}
+/// Whether every line from the one whose first value ends at `ends[at]` on has all values, and nothing else is the matter with one.
+fn CsvFeed.even(f: CsvFeed, mut r: CsvRoom, at: u64) -> bool {
+    let two: u64 = if f.signs.crlf { 2 } else { 1 }
+    // Empty lines are none, unless there is but one column. Most stand at the end.
+    if f.width > 1 { while r.m.n > at && (r.m.n - 1 == at || r.text[r.m.ends[r.m.n - 2].to_u64()] == '\n') && std.u32.wrapping_sub(r.m.ends[r.m.n - 1], r.m.ends[r.m.n - 2]) == two {
+        r.m.n -= 1
+        r.m.lines -= 1
+    } }
+    let rows = r.m.lines
+    if r.m.n - at != rows * f.width { return false }
+    if f.rule.pad && r.m.spread || r.m.twice && !f.o.strict { return false }
+    if f.width == 1 && !is_none("", f.rule.none) { return false }
+    let ends = r.m.ends[at - 1..r.m.n]
+    let long = r.len.max_with(r.m.ends[r.m.n - 1].to_u64()) + 2 > f.rule.longest
+    let i: u64 = 0
+    for _ in 0..rows {
+        let was = i
+        i += f.width
+        if r.text[ends[i].to_u64()] != '\n' { return false }
+        if long && std.u32.wrapping_sub(ends[i], ends[was]).to_u64() + 2 > f.rule.longest { return false }
+    }
+    if r.m.twice { for c in 0..f.width { if f.rule.bare[c] && !f.rule.idle[c] {
+        // A number with an escape in it is none.
+        for q in 0..rows {
+            let i = at + q * f.width + c
+            let (from, to) = ((std.u32.wrapping_add(r.m.ends[i - 1], 1)).to_u64(), r.m.ends[i].to_u64())
+            if r.text[from] == f.o.quote && std.bytes.count_byte(r.text[from..to], f.o.quote) > 2 { return false }
+        }
+    } } }
+    true
+}
+/// The lines from the one at `from` up to those that begin before `hi`, as text and byte by byte.
+fn CsvFeed.walked(f: CsvFeed, from: u64, hi: u64, mut r: CsvRoom) -> Chunk needs { Store } fails { Err } {
+    // How long a line is counts from the end of the one before, if there is one.
+    let back: u64 = if from == f.known[0].load(.Relaxed) >> 2 { 0 } else if f.signs.crlf { 2 } else { 1 }
+    let k = (hi + f.each - 1) / f.each
+    let x = f.known[k].load(.Relaxed)
+    // Where somebody has found the next piece to begin, or for them.
+    let (to, broken) = if x & 3 == CSV_AT && x >> 2 < f.size { (x >> 2, false) } else { f.walk_on(from, hi, back, mut r)? }
+    f.known[k].store(((if broken { f.size } else { to }) << 2) | CSV_AT, .Relaxed)
+    r.load(f, from - back, to)?
+    let row = match (try f.walk(r.text[0..to + back - from], 0, back, to)) {
+        .Ok(c) => c,
+        // Only then does somebody want to know which line it is.
+        .Err(_) => f.walk(r.text[0..to + back - from], f.lines_before(from)?, back, to)?,
+    }
+    if broken && to < f.size { fail Err { kind: "INTERNAL", msg: "a broken line of a CSV file went unnoticed" } }
+    Chunk { n: row.n, cols: [move row] }
+}
+/// The rows of `s`, which is the file up to `to`, as a struct of texts. The first `back` bytes end a line, and `line` is how many come before.
+fn CsvFeed.walk(f: CsvFeed, s: [u8], line: u64, back: u64, to: u64) -> Col fails { Err } {
+    let ty = t_k(.Struct)
+    for i in 0..f.width {
+        ty.names.push("c$i")
+        ty.kids.push(t_str())
+    }
+    let r = Col.new(ty)
+    let w = CsvWalk.taking(s, f.o, f.rule, f.width, 0, false, false, false)?
+    w.line = line
+    w.follows = to < f.size
+    w.at = back
+    w.last = back
+    if back > 0 { w.now = AT_END }
+    loop {
+        w.take(s)?
+        for k in 0..f.width { Col.append(mut r.kids[k], w.out[k]) }
+        r.n += w.n
+        if w.done { break }
+    }
+    r
+}
+
+// ---------------------------------------------------------------- the lines to go by
+
+/// Goes on in a walk over the first lines of a file as `CsvWalk.count` and `take` do, by the same marks as the reader.
+struct CsvQuick {
+    m: CsvMarks = CsvMarks {}
+    /// The text the marks are of begins there in the file, or it is in `own`, with room behind its end.
+    base: u64 = 0
+    own: Vec<u8> = []
+    /// How many bytes a line has.
+    each: u64 = 32
+    /// Whether the last line has no end, and whether nothing comes after it.
+    open: bool = false
+    over: bool = false
+    /// Whether only an empty text is NULL.
+    empty_only: bool = false
+}
+/// Marks the next lines, as many as `w` goes at once, if they are written plainly. The first value of the first one ends at `ends[1]`.
+fn CsvQuick.mark(mut q: CsvQuick, w: CsvWalk, s: [u8]) -> bool {
+    let o = w.o
+    if w.over || w.done || w.follows || w.at >= s.len || o.odd(w.rule) { return false }
+    let at = w.at
+    if w.now == AT_CR && o.ends == ENDS_RN && s[at] == '\n' { at += 1 } else if w.now != UNSET && w.now != AT_END { return false }
+    let left = s.len - at
+    if left == 0 { return false }
+    q.base = at
+    q.own.clear()
+    q.open = false
+    q.over = false
+    let signs = o.signs()
+    CsvMarks.begin(mut q.m, false, '\n', signs)
+    let got: u64 = 0
+    loop {
+        let to = (got + ((w.most - q.m.lines) * q.each + 1024) / 64 * 64).min_with(left)
+        if to >= 1u64 << 31 { return false }
+        if q.own.len() == 0 && to + CSV_PAD > left {
+            q.own.reserve_u8(left + CSV_PAD)
+            q.own.push_bytes(s[at..s.len])
+            q.own.resize_u8(left + CSV_PAD, 0)
+        }
+        if q.own.len() > 0 { CsvMarks.scan(mut q.m, q.own, got, to, signs) } else { CsvMarks.scan(mut q.m, s[at..s.len], got, to, signs) }
+        got = to
+        if q.m.bad { return false }
+        if q.m.lines > 0 { q.each = got / q.m.lines + 1 }
+        if q.m.lines >= w.most { break }
+        if got < left { continue }
+        if o.part || q.m.inside || q.m.cr { return false }
+        q.over = true
+        if q.own[left - 1] != '\n' {
+            // The last line needs no end.
+            if o.ends == ENDS_RN || q.own[left - 1] == signs.by { return false }
+            q.open = true
+            q.own[left] = '\n'
+            q.m.ends[q.m.n] = left.to_u32()
+            q.m.n += 1
+            q.m.lines += 1
+        }
+        break
+    }
+    if q.m.twice && !o.strict { return false }
+    q.m.ends[0] = 0xFFFFFFFF
+    // A comment is no line like others.
+    o.note == 0 || std.bytes.find_byte_opt(s[at..at + got], o.note) is .None
+}
+fn CsvQuick.text(q: CsvQuick, s: [u8]) -> [u8] { if q.own.len() > 0 { q.own } else { s[q.base..s.len] } }
+/// Sets `w` behind the line that ends at `ends[i]`, `lines` further on.
+fn CsvQuick.done(q: CsvQuick, mut w: CsvWalk, s: [u8], i: u64, lines: u64) {
+    let cr: u64 = if w.o.ends == ENDS_RN { 1 } else { 0 }
+    let end = q.base + q.m.ends[i].to_u64()
+    w.at = if q.open { s.len } else { end + 1 }
+    w.was = IN_TEXT
+    w.now = if q.open { IN_TEXT } else { AT_END }
+    w.over = q.over
+    w.last = w.at
+    w.from = w.to
+    w.to = end - cr
+    w.line += lines
+    if q.m.quotes {
+        w.saw_quote = true
+        w.unquoted = true
+        if q.m.twice { w.saw_escape = true }
+    }
+}
+/// Counts the values of the next lines. Whether that could be done.
+@overflow(wrap)
+fn CsvQuick.count(mut q: CsvQuick, mut w: CsvWalk, s: [u8]) -> bool {
+    if !q.mark(w, s) { return false }
+    let t = q.text(s)
+    let end: u32 = if w.o.ends == ENDS_RN { 1 } else { 0 }
+    let ends: [u32] = q.m.ends
+    // Lines without anything do not count, so that there may be too few.
+    let from: u32 = 0
+    let bare = false
+    let to: u64 = 0
+    let some: u64 = 0
+    for i in 1..q.m.n { if t[ends[i].to_u64()] == '\n' {
+        if ends[i] - from + 2 > w.rule.longest.min_with(1u64 << 30).to_u32() { return false }
+        if ends[i] == from + end { bare = true }
+        from = ends[i] + 1
+        some += 1
+        if some == w.most { to = from.to_u64() }
+    } }
+    // Behind them there has to be so much that nobody takes it for the end.
+    if !q.over && (bare || w.o.part && q.base + to + 2 >= s.len) { return false }
+    w.from = w.at
+    w.n = 0
+    from = 0
+    let cols: u64 = 0
+    let lines: u64 = 0
+    let last: u64 = 0
+    for i in 1..q.m.n {
+        cols += 1
+        if t[ends[i].to_u64()] != '\n' { continue }
+        lines += 1
+        last = i
+        if ends[i] == from + end { w.hollow += 1 } else {
+            w.cols = cols - 1
+            w.was = if cols > 1 && ends[i - 1] + 1 + end == ends[i] { AT_COMMA } else { IN_TEXT }
+            w.now = AT_END
+            w.count_row(0)
+        }
+        cols = 0
+        from = ends[i] + 1
+        if w.n >= w.most { break }
+    }
+    let begun = w.from
+    q.done(mut w, s, last, lines)
+    w.from = begun
+    true
+}
+/// Marks the values of the next lines, if they all have as many as `w` wants, for `CsvQuick.text` and `cell`.
+@overflow(wrap)
+fn CsvQuick.take(mut q: CsvQuick, mut w: CsvWalk, s: [u8]) -> Option<CsvTab> {
+    if w.cur != 0 || w.rule.full.len() > 0 || !q.mark(w, s) { return .None }
+    let width = w.width
+    let end: u32 = if w.o.ends == ENDS_RN { 1 } else { 0 }
+    let t = q.text(s)
+    let n = q.m.n
+    let rows = q.m.lines
+    let ends: [u32] = q.m.ends
+    if !q.over {
+        // There may be values of lines after them.
+        rows = w.most
+        n = rows * width + 1
+        if n > q.m.n { return .None }
+    }
+    // Empty lines at the end are none.
+    let bare: u64 = 0
+    if width > 1 && q.over { while n > 2 && t[ends[n - 2].to_u64()] == '\n' && ends[n - 1] - ends[n - 2] == end + 1 {
+        n -= 1
+        rows -= 1
+        bare += 1
+    } }
+    if width == 0 || rows == 0 || n - 1 != rows * width || width == 1 && !is_none("", w.rule.none) || w.rule.pad && q.m.spread { return .None }
+    let from: u32 = 0
+    for k in 1..=rows {
+        let to = ends[k * width]
+        if t[to.to_u64()] != '\n' || to - from + 2 > w.rule.longest.min_with(1u64 << 30).to_u32() { return .None }
+        from = to + 1
+    }
+    if q.m.high && !std.bytes.is_valid_utf8(t[0..ends[n - 1].to_u64()]) { return .None }
+    if w.o.part && q.base + from.to_u64() + 2 >= s.len { return .None }
+    w.n = rows
+    w.to = if rows > 1 { q.base + ends[(rows - 1) * width].to_u64() - end.to_u64() } else { w.to }
+    q.done(mut w, s, if q.over { q.m.n - 1 } else { n - 1 }, if q.over { rows + bare } else { rows })
+    if q.over { w.done = true }
+    q.empty_only = w.rule.none.len() == 1 && w.rule.none[0] == ""
+    .Some(CsvTab { at: 1, rows, width, crlf: end == 1, quotes: q.m.quotes, twice: q.m.twice, high: q.m.high })
+}
+/// Where a value stands in the text, as `csv_cell` has it, and whether it is there at all.
+@inline(always)
+fn CsvQuick.cell(q: CsvQuick, w: CsvWalk, t: CsvTab, s: [u8], row: u64, c: u64) -> (u64, u64, bool) {
+    let (from, to, quoted) = csv_cell(s, q.m.ends, t.at + row * t.width + c, if t.crlf && c + 1 == t.width { 1 } else { 0 }, if t.quotes { w.o.quote } else { 0 })
+    (from, to, quoted && !w.rule.quoted_none || (if q.empty_only { from != to } else { !is_none(s[from..to], w.rule.none) }))
+}
+/// The same as a text of its own.
+fn CsvQuick.get(q: CsvQuick, w: CsvWalk, t: CsvTab, s: [u8], row: u64, c: u64) -> Option<str> {
+    let (from, to, ok) = q.cell(w, t, s, row, c)
+    if !ok { .None } else if t.twice { .Some(untwice(s[from..to], w.o.quote)) } else { .Some(std.text.from_utf8_lossy(s[from..to])) }
+}
+/// A value in which two quotes stand for one.
+fn untwice(s: [u8], quote: u8) -> str {
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len {
+        b.push(s[i])
+        i += if s[i] == quote { 2 } else { 1 }
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+// ---------------------------------------------------------------- values
+
+/// One of the values asked for, of the rows `pick` or of all `n`.
+fn CsvFeed.make(f: CsvFeed, r: CsvRoom, lines: CsvLines, e: Expr, pick: Option<Vec<u32>>, n: u64, env: Env) -> Col needs { Store } fails { Err } {
+    let t = match lines {
+        .Marked(t) => t,
+        .Walked(c) => return if pick is .Some(p) { eval_col(e, c.take(p), env)? } else { eval_col(e, c, env)? },
+    }
+    let none: Vec<u32> = []
+    let rows: [u32] = if pick is .Some(p) { p } else { none }
+    let from: view Expr = if e.k == .Func && e.name == "field" { e } else { e.kids[0] }
+    let i = csv_field(from) ?? 0
+    if e.k == .Func && e.name != "csv_date" && e.name != "try_csv_date" {
+        let c = f.texts(r, t, i, rows, n)
+        if e.name == "field" || !t.high { return c }
+        return if texts_sound(c) { c } else { eval_col(csv_of_text(e), Chunk { n, cols: [move c] }, env)? }
+    }
+    f.values(r, t, i, rows, n, e, env)?
+}
+/// `e` with a column of text in place of a line's value.
+fn csv_of_text(e: Expr) -> Expr {
+    let x = e.clone()
+    x.kids[0] = e_ref(0, t_str())
+    x
+}
+/// All values as text, in a struct, but NULL for those nobody asks for.
+fn CsvFeed.all_texts(f: CsvFeed, r: CsvRoom, t: CsvTab) -> Chunk {
+    let ty = t_k(.Struct)
+    for i in 0..f.width {
+        ty.names.push("c$i")
+        ty.kids.push(t_str())
+    }
+    let c = Col { ty, n: t.rows }
+    for i in 0..f.width { c.kids.push(if f.rule.idle[i] { Col { ty: t_str(), n: t.rows, ok: Vec.filled(t.rows, 0), off: Vec.filled(t.rows + 1, 0) } } else { f.texts(r, t, i, [], t.rows) }) }
+    Chunk { n: t.rows, cols: [move c] }
+}
+/// Where the value stands that ends at `ends[i]`, without quotes, and whether it had some. `last` is how much of its end belongs to the line's.
+@inline(always) @overflow(wrap)
+fn csv_cell(s: [u8], ends: [u32], i: u64, last: u32, quote: u8) -> (u64, u64, bool) {
+    let (from, to) = (ends[i - 1] + 1, ends[i] - last)
+    if quote != 0 && from < to && s[from.to_u64()] == quote { (from.to_u64() + 1, to.to_u64() - 1, true) } else { (from.to_u64(), to.to_u64(), false) }
+}
+/// Whether a value is NULL. Where the query says that a column has none, it is an empty text then: see `full`.
+@inline(always)
+fn CsvFeed.is_null(f: CsvFeed, s: [u8], from: u64, to: u64, quoted: bool) -> bool {
+    if f.empty_only { return from == to && (!quoted || f.rule.quoted_none) }
+    (!quoted || f.rule.quoted_none) && is_none(s[from..to], f.rule.none)
+}
+/// Values as text, of the rows `pick`, or of all if that is empty.
+@inline(never) @overflow(wrap)
+fn CsvFeed.texts(f: CsvFeed, r: CsvRoom, t: CsvTab, c: u64, pick: [u32], n: u64) -> Col {
+    let s: [u8] = r.text
+    let ends: [u32] = r.m.ends
+    let some = pick.len > 0
+    let last: u32 = if t.crlf && c + 1 == t.width { 1 } else { 0 }
+    let quote: u8 = if t.quotes { f.o.quote } else { 0 }
+    let full = f.rule.full[c]
+    let off: Vec<u32> = Vec.filled(n + 1, 0)
+    let ok: Vec<u8> = []
+    let size: u64 = 0
+    {
+        let to_off = off.slice_mut(0, n + 1)
+        let i = t.at + c
+        for k in 0..n {
+            if some { i = t.at + pick[k].to_u64() * t.width + c }
+            let (from, to, quoted) = csv_cell(s, ends, i, last, quote)
+            i += t.width
+            if f.is_null(s, from, to, quoted) {
+                if !full {
+                    if ok.len() == 0 { ok = Vec.filled(n, 1) }
+                    ok[k] = 0
+                }
+            } else { size += to - from - (if quoted && t.twice { std.bytes.count_byte(s[from..to], quote) / 2 } else { 0 }) }
+            to_off[k + 1] = size.to_u32()
+        }
+    }
+    let b: Vec<u8> = Vec.filled(size + 32, 0)
+    let quotes = std.simd.u8x16.splat(quote)
+    {
+        let to_b = b.slice_mut(0, size + 32)
+        let i = t.at + c
+        for k in 0..n {
+            if some { i = t.at + pick[k].to_u64() * t.width + c }
+            let (from, to, quoted) = csv_cell(s, ends, i, last, quote)
+            i += t.width
+            let (at, len) = (off[k].to_u64(), (off[k + 1] - off[k]).to_u64())
+            if len == to - from { copy_text(s, from, len, mut to_b, at) } else if len > 0 {
+                // Of two quotes one counts.
+                let q = from
+                while q < to {
+                    let x = std.simd.u8x16.load(s, q)
+                    x.store(mut to_b, at)
+                    let hit = (x == quotes).bitmask().to_u64()
+                    if hit == 0 {
+                        q += 16
+                        at += 16
+                    } else {
+                        q += hit.trailing_zeros() + 2
+                        at += hit.trailing_zeros() + 1
+                    }
+                }
+            }
+        }
+    }
+    b.truncate(size)
+    Col { ty: t_str(), n, ok, off, b }
+}
+/// Values of any other type.
+@inline(never) @overflow(wrap)
+fn CsvFeed.values(f: CsvFeed, r: CsvRoom, t: CsvTab, c: u64, pick: [u32], n: u64, e: Expr, env: Env) -> Col needs { Store } fails { Err } {
+    let s: [u8] = r.text
+    let ends: [u32] = r.m.ends
+    let some = pick.len > 0
+    let last: u32 = if t.crlf && c + 1 == t.width { 1 } else { 0 }
+    let quote: u8 = if t.quotes { f.o.quote } else { 0 }
+    let full = f.rule.full[c]
+    let ty = e.ty.clone()
+    let out = Col { ty: ty.clone(), n }
+    // Most values are written plainly and read here, the others one by one like any text.
+    let small = ty.k == .Int && (ty.p < 64 || ty.s == 1)
+    let most: i64 = if !small || ty.p == 64 { 9223372036854775807 } else { (1i64 << (ty.p - ty.s).to_i64()) - 1 }
+    let least: i64 = if !small || ty.p == 64 { NOT_SHORT + 1 } else if ty.s == 1 { 0 - most - 1 } else { 0 }
+    let real = ty.k == .Float && ty.p == 64
+    let when = ty.k == .Ts && is_cast(e)
+    let day = ty.k == .Date
+    let soft = e.k == .TryCast || e.name == "try_csv_date"
+    let kind = ty.phys()
+    let one = Col.new(ty)
+    match kind {
+        .F => { out.f = Vec.filled(n, 0.0) }
+        .B => { out.b = Vec.filled(n, 0) }
+        .H => {
+            out.i = Vec.filled(n, 0)
+            out.hi = Vec.filled(n, 0)
+        }
+        _ => { out.i = Vec.filled(n, 0) }
+    }
+    let i = t.at + c
+    for k in 0..n {
+        if some { i = t.at + pick[k].to_u64() * t.width + c }
+        let (from, to, quoted) = csv_cell(s, ends, i, last, quote)
+        i += t.width
+        if f.is_null(s, from, to, quoted) {
+            if !full {
+                if out.ok.len() == 0 { out.ok = Vec.filled(n, 1) }
+                out.ok[k] = 0
+                continue
+            }
+            to = from
+        }
+        if small {
+            let v = plain_int(s[from..to])
+            if v >= least && v <= most {
+                out.i[k] = v
+                continue
+            }
+        } else if real {
+            let v = plain_double(s[from..to])
+            if v == v {
+                out.f[k] = v
+                continue
+            }
+        } else if when || day {
+            let v = if when { plain_stamp(s[from..to]) } else { plain_day(s[from..to]) }
+            if v != NOT_SHORT {
+                out.i[k] = v
+                continue
+            }
+        }
+        one.cut(0)
+        let good = false
+        let none = false
+        if day && !is_cast(e) { if csv_day(s[from..to]) is .Some(d) {
+            one.push_i(d)
+            good = true
+        } else { none = soft } } else { match (try read_text(mut one, s[from..to], env)) {
+            .Ok(x) => {
+                good = x
+                none = soft
+            }
+            .Err(_) => {}
+        } }
+        if !good {
+            // The cast itself has the words for what is wrong, or for what has to be read first.
+            if !none {
+                one = eval_col(csv_of_text(e), Chunk { n: 1, cols: [text_col(s[from..to])] }, env)?
+                good = one.is_ok(0)
+            }
+        }
+        if !good {
+            if out.ok.len() == 0 { out.ok = Vec.filled(n, 1) }
+            out.ok[k] = 0
+            continue
+        }
+        match kind {
+            .F => { out.f[k] = one.f[0] }
+            .B => { out.b[k] = one.b[0] }
+            .H => {
+                out.i[k] = one.i[0]
+                out.hi[k] = one.hi[0]
+            }
+            _ => { out.i[k] = one.i[0] }
+        }
+    }
+    out
+}
+fn text_col(s: [u8]) -> Col {
+    let c = Col.new(t_str())
+    c.push_s(s)
+    c
+}
+/// Eight digits as a number, the first of them in the lowest byte, or something larger if they are none.
+@inline(always) @overflow(wrap)
+fn eight_digits(x: u64) -> u64 {
+    let d = x ^ 0x3030303030303030
+    if ((d + 0x7676767676767676) | d) & 0x8080808080808080 != 0 { return NO_END }
+    let v = d * 10 + (d >> 8)
+    ((v & 0x000000FF000000FF) * 0x000F424000000064 + ((v >> 16) & 0x000000FF000000FF) * 0x0000271000000001) >> 32
+}
+/// A whole number of up to 19 digits, perhaps with a minus sign, or `NOT_SHORT` for whatever else there is.
+@inline(always) @overflow(wrap)
+fn plain_int(s: [u8]) -> i64 {
+    let at: u64 = if s.len > 0 && s[0] == '-' { 1 } else { 0 }
+    let n = s.len - at
+    if s.len <= at || n > 19 { return NOT_SHORT }
+    let v: u64 = 0
+    while n >= 8 {
+        let x = eight_digits(std.bytes.load_u64_le(s, at))
+        if x == NO_END { return NOT_SHORT }
+        v = v * 100000000 + x
+        at += 8
+        n -= 8
+    }
+    for i in at..s.len {
+        let d = s[i] - 48
+        if d > 9 { return NOT_SHORT }
+        v = v * 10 + d.to_u64()
+    }
+    if v > 9223372036854775806 { return NOT_SHORT }
+    if s[0] == '-' { 0 - v.to_i64() } else { v.to_i64() }
+}
+/// Powers of ten that a DOUBLE has exactly.
+const TENS: [f64; 23] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+/// A number of digits with a point among them, or NaN for whatever else there is. Where the digits are a whole number that a DOUBLE has exactly, so
+/// is the power of ten, and one division rounds as it should.
+@inline(always) @overflow(wrap)
+fn plain_double(s: [u8]) -> f64 {
+    let none = 0.0 / 0.0
+    let from: u64 = if s.len > 0 && s[0] == '-' { 1 } else { 0 }
+    if s.len <= from || s.len > from + 19 { return none }
+    let v: u64 = 0
+    let after: u64 = 0
+    for i in from..s.len {
+        let d = s[i] - 48
+        if d <= 9 { v = v * 10 + d.to_u64() } else if s[i] == '.' && after == 0 && i > from { after = i + 1 } else { return none }
+    }
+    if v > 9007199254740992 || after == s.len { return none }
+    let x = v.to_f64()
+    if after > 0 { x = x / TENS[s.len - after] }
+    if from == 1 { -x } else { x }
+}
+/// `2024-01-31` as a day, or `NOT_SHORT`.
+@inline(always) @overflow(wrap)
+fn plain_day(s: [u8]) -> i64 {
+    if s.len != 10 || s[4] != '-' || s[7] != '-' { return NOT_SHORT }
+    let (y, m, d) = (two(s, 0) * 100 + two(s, 2), two(s, 5), two(s, 8))
+    if y < 10000 && valid_date(y, m, d) { days_of(y, m, d) } else { NOT_SHORT }
+}
+/// `2024-01-31 12:34:56`, perhaps with up to six digits after a point, in microseconds, or `NOT_SHORT`.
+@inline(always) @overflow(wrap)
+fn plain_stamp(s: [u8]) -> i64 {
+    if s.len < 19 || s.len > 26 || s[4] != '-' || s[7] != '-' || s[10] != ' ' && s[10] != 'T' || s[13] != ':' || s[16] != ':' { return NOT_SHORT }
+    let (y, m, d) = (two(s, 0) * 100 + two(s, 2), two(s, 5), two(s, 8))
+    let (h, mi, sec) = (two(s, 11), two(s, 14), two(s, 17))
+    if y >= 10000 || !valid_date(y, m, d) || h > 23 || mi > 59 || sec > 59 { return NOT_SHORT }
+    let us = ((h * 60 + mi) * 60 + sec) * SEC_US
+    if s.len > 19 {
+        if s[19] != '.' || s.len == 20 { return NOT_SHORT }
+        let scale: i64 = 100000
+        for i in 20..s.len {
+            let x = s[i] - 48
+            if x > 9 { return NOT_SHORT }
+            us += x.to_i64() * scale
+            scale = scale / 10
+        }
+    }
+    days_of(y, m, d) * DAY_US + us
+}

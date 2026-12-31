@@ -23,12 +23,18 @@ The report records wall and process CPU nanoseconds, whole-process peak resident
 
 ## Where other engines win
 
-In the included reports of Monodons 0.3.3, Monodons leads all six Parquet queries in wall time, processor time and peak memory at 10 million, 100 million and 1 billion rows.
+In the included reports of Monodons 0.3.4, Monodons leads all six Parquet queries in wall time, processor time and peak memory at 10 million, 100 million and 1 billion rows.
 
-Six integer queries cannot show every weakness. In wider private comparisons with Polars and DuckDB, Monodons was not first in these cases:
+Six integer queries cannot show every weakness. We also race the three engines privately on the queries of TPC-H, ClickBench and db-benchmark, each on a small and a big input, from Parquet and from Arrow memory. These are not official results of those benchmarks. Of 320 races at two threads, Monodons 0.3.4 is fastest in 286, within 2% of the fastest in 7 and behind Polars in 27. It is behind DuckDB in none.
 
-- Grouping by text in Arrow memory: Polars can be 10–40% faster.
-- Short scans of Arrow memory that take about a millisecond: Polars often starts sooner and uses less extra memory.
+Where other engines win:
+
+- ClickBench: Polars is up to 23% faster at some counts by text or by user, and at an average and a lookup in Parquet, where it used more than the two threads it was given. It is also 24% faster on one TPC-H query.
+- Short scans of Arrow memory: nine of the 27 take Monodons less than a millisecond. Polars can take half that time.
+- Peak memory: DuckDB or Polars needs less in 68 of the 320 races, by more than 10 MB in two.
+- Whole tables: Polars returns an Arrow table it was given without copying it, where Monodons takes 54 ms for 10 million rows. Sorting all columns of such a table by a random number takes Monodons 6% longer than Polars, and keeping the half of a column that passes a filter 41% longer.
+- CSV: Polars counts the lines of a file of 313 MB in 16 ms, Monodons in 25 ms, with 334 MB against 13 MB of memory. Monodons unpacks a gzipped file in memory as a whole: the same rows take it about 650 MB, Polars 256 MB and DuckDB 110 MB.
+- Single operations at a million rows: DuckDB is faster at `INTERSECT` with a small right side (1.6 ms against 7.6 ms), at `approx_count_distinct` by group, where Monodons counts exactly, at `unnest`, and at `pow`, `ln`, `log2`, `log10` and `sign`, which take Monodons 1.6 to 1.9 times the processor cycles.
 - Rows clustered in one Parquet row group: Monodons unpacks its columns one after another, so more threads help Polars more.
 - Many threads on small inputs: DuckDB sometimes needs less memory.
 

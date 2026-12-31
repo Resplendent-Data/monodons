@@ -218,6 +218,11 @@ pub fn Cursor.open(move g: Program, threads: u64, lim: Limits) -> Cursor needs {
     // Only a report of what ran looks at it again.
     let plan = if pids > 0 { g.plan.clone() } else { std.mem.replace(mut g.plan, Plan { k: .Single }) }
     let began = if pids > 0 { Store.clock() } else { 0 }
+    csv_direct(mut plan, pids == 0)
+    if pids == 0 {
+        for p in mut g.shared { csv_direct(mut p, true) }
+        for p in mut g.subs { csv_direct(mut p, true) }
+    }
     let types = plan.types()
     let r = Run { g, done, threads: threads.max_with(1), lim: lim.clone(), used: std.sync.Atomic.new(0u64), busy: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), others: std.sync.Atomic.new(0u64), prof: Prof.new(pids, began) }
     if lim.memory > 0 && lim.memory < 4294967296 {

@@ -222,6 +222,8 @@ fn Agg.put_bins(mut st: Agg, x: Col) -> bool {
     false
 }
 fn Agg.keeps_rows(st: Agg) -> bool { st.distinct || st.k == .Rows }
+/// Whether the values it keeps only go one after another at the end.
+fn Agg.only_lists(st: Agg) -> bool { !st.distinct && agg_sorts(st.a) == 0 && (st.a.name == "list" || st.a.name == "string_agg") }
 /// Whether the state of an aggregate has every row's values.
 fn keeps_all(a: Expr) -> bool { Agg.new(a).keeps_rows() }
 
@@ -1027,7 +1029,7 @@ fn Agg.keep_all(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32], seq0: u64, seqs
             return
         } }
         for k in 0..vals.len() { st.put(k, vals[k].col(c)) }
-        if g.len == 0 { for _ in 0..c.n { st.gid.push(0) } } else { for x in g { st.gid.push(x) } }
+        if g.len == 0 { push_same(0, c.n, mut st.gid) } else { push_all(g, mut st.gid) }
         if st.timed { Seqs.add(mut st.places, seqs, seq0, c.n) }
         st.count_constants()
         return
@@ -1150,7 +1152,13 @@ pub fn Agg.merge(mut st: Agg, o: Agg, js: [u32], m: [u32], rows: [u32], whole: b
         }
         let c = Chunk { n, cols: [] }
         let args = if st.set.len() > 0 { st.set_args() } else { [] }
+        // All rows are added from where they are.
+        let there = whole && st.set.len() == 0
         for k in 0..o.rows.len() {
+            if there && st.a.kids[k].k != .Const {
+                c.cols.push(Col.new(t_null()))
+                continue
+            }
             // Values that are kept once are in the table.
             if (try args.index_of(k)).ok() is .Some(z) { c.cols.push(if whole { o.set[0].keys[z + 1].clone() } else { o.set[0].keys[z + 1].take(rows) }) } else { c.cols.push(if whole || st.a.kids[k].k == .Const { o.rows[k].clone() } else { o.rows[k].take(rows) }) }
         }
@@ -1185,13 +1193,20 @@ pub fn Agg.merge(mut st: Agg, o: Agg, js: [u32], m: [u32], rows: [u32], whole: b
             }
             return
         }
-        for k in 0..c.cols.len() { if st.a.kids[k].k != .Const && !st.rows[k].takes(c.cols[k]) {
-            st.heavy = true
-            return
-        } }
+        for k in 0..c.cols.len() {
+            let x: view Col = if there { o.rows[k] } else { c.cols[k] }
+            if st.a.kids[k].k != .Const && !st.rows[k].takes(x) {
+                st.heavy = true
+                return
+            }
+        }
         // Whoever finishes the groups asks again.
         if env.flag != 0 && flag_up(env.flag, false) { return }
         for k in 0..c.cols.len() {
+            if there && st.a.kids[k].k != .Const {
+                st.put(k, o.rows[k])
+                continue
+            }
             // The first values are taken over instead of being copied once more.
             if st.a.kids[k].k != .Const && st.rows[k].n == 0 && !c.cols[k].konst && !c.cols[k].dict { st.rows[k] = std.mem.replace(mut c.cols[k], Col.new(t_null())) } else { st.put(k, c.cols[k]) }
         }
@@ -1536,6 +1551,23 @@ fn Agg.finish_rows(mut st: Agg, n: u64, env: Env) -> Col fails { Err } {
     let sorts = if st.timed { agg_sorts(st.a) } else { 0 }
     let seq = std.mem.take(mut st.seq)
     env.check(0)?
+    if name == "list" && n == 1 && sorts == 0 && !st.distinct && !st.rows[0].konst && st.rows[0].n == m {
+        // One group is the column as it is, but for the order of its pieces.
+        let ps: Option<Vec<(u32, u32)>> = if st.places.from.len() < 2 { .Some([(0, m.to_u32())]) } else { st.places.pieces() }
+        if ps is .Some(ps) {
+            let r = Col.new(ty)
+            let next: u32 = 0
+            let there = true
+            for (a, b) in ps {
+                there = there && a == next
+                next = b
+            }
+            if there { r.kids[0] = std.mem.replace(mut st.rows[0], Col { ty: t_null() }) } else { for (a, b) in ps { Col.append(mut r.kids[0], st.rows[0].slice(a.to_u64(), b.to_u64())) } }
+            r.off.push(place(m))
+            r.mark(m > 0)
+            return r
+        }
+    }
     let rows = rows_of_groups(st.gid, start, st.places)
     if sorts > 0 { sort_within(mut rows, start, st.rows[own..own + sorts], st.a.x[0].order, env)? }
     if sorts > 0 && by_count(st.a) {

@@ -796,6 +796,8 @@ pub struct GroupRead {
     looked: Vec<bool> = []
     /// Of which rows that is what the last scan gave.
     here: Option<Vec<u32>> = .None
+    /// The columns that are the finished rows, if they are all handed on that way.
+    gives: Vec<u64> = []
     /// Whether the file is far away; by column asked for, what of it was asked for and not given back; whether that is so for all columns.
     far: bool = false
     owed: Vec<Vec<Stretch>> = []
@@ -812,6 +814,29 @@ fn GroupRead.make_far(mut r: GroupRead) {
 /// Columns of a chunk that can be handed on as they are, most of them not read: where they are, or 0, the first row, and which
 /// after that when not all `n` are meant.
 struct Unread { path: str, at: Vec<u64>, from: u64, n: u64, rows: Option<Vec<u32>> }
+/// Column `z` read after all.
+fn Unread.read(u: Unread, z: u64, ty: Type) -> Col needs { Store } fails { Err } {
+    if u.rows is .Some(rows) { Store.part(u.path, u.at[z], ty, u.from, u.n, true, rows, false)? } else { Store.part(u.path, u.at[z], ty, u.from, u.n, false, [], false)? }
+}
+/// The `n` rows straight into an Arrow array for session `whose`, `slots` being its columns. Nothing when that would be too large for one.
+fn Unread.hand_out(u: Unread, n: u64, slots: Vec<u64>, whose: u64, views: bool) -> Option<Chunk> needs { Store } {
+    let at = Store.early(whose)
+    Store.out_root(at, n, slots.len(), if views { 1 } else { 0 })
+    if n * slots.len() >= 32768 { Store.out_room(at, n * slots.len() * 24 + 65536) }
+    let size: u64 = 0
+    for k in slots {
+        let most = OUT_MOST * 2 - size
+        let got = if u.rows is .Some(rows) { Store.out_pass(at, u.path, u.at[k], u.from, false, most, rows) } else { Store.out_pass(at, u.path, u.at[k], u.from, true, n, []) }
+        // Where all rows stay but cannot be lent, they are copied.
+        if got == NOT_SO { got = Store.out_pass(at, u.path, u.at[k], u.from, false, most, range_u(0, n)) }
+        if got < 0 || got.to_u64() > most {
+            Store.out_drop(at)
+            return .None
+        }
+        size += got.to_u64()
+    }
+    .Some(Chunk { n, cols: [], out: at, size })
+}
 /// Rows to read at a time: few enough that what they make stays in the processor's cache.
 const PART: u64 = 16384
 const PART_BYTES: u64 = 262144

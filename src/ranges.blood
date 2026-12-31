@@ -30,7 +30,8 @@ struct Cuts {
 enum Ties { Part, Keep, Group }
 /// How to turn a key into words: the same way for all chunks.
 /// `twice` that numbers are so small that a word has room for twice as much, which leaves nulls their own word.
-struct Wording { desc: bool, nulls_first: bool, nullable: bool, exact: bool, twice: bool = false, skip: Vec<u8> }
+/// `whole` that all texts are so short past what they begin with that a word has room for them and, in its last byte, their length.
+struct Wording { desc: bool, nulls_first: bool, nullable: bool, exact: bool, twice: bool = false, whole: bool = false, skip: Vec<u8> }
 
 /// Words that sort the way the column does. Different words are in the right order; equal ones may still differ.
 /// `map` has the place of each word of the column's dictionary.
@@ -78,7 +79,7 @@ fn Wording.words(h: Wording, c: Col, ix: [u32], all: bool, map: [u32]) -> Vec<u6
             .S => {
                 let t = c.str_at(i)
                 let n = h.skip.len()
-                if n == 0 { first_word(t) } else if t.len >= n && std.slice.eq(t[0..n], h.skip) { first_word(t[n..t.len]) } else if std.bytes.cmp(t, h.skip) == .Less { 0 } else { 0xFFFFFFFFFFFFFFFF }
+                if h.whole { first_word(t[n..t.len]) | (t.len - n) << 1 } else if n == 0 { first_word(t) } else if t.len >= n && std.slice.eq(t[0..n], h.skip) { first_word(t[n..t.len]) } else if std.bytes.cmp(t, h.skip) == .Less { 0 } else { 0xFFFFFFFFFFFFFFFF }
             }
             _ => 0,
         } }
@@ -100,10 +101,41 @@ fn front_word(b: [u8], a: u64, z: u64) -> u64 {
 @inline
 fn Wording.text_word(h: Wording, b: [u8], a: u64, z: u64, begin: u64) -> u64 {
     let n = a + h.skip.len()
-    let v: u64 = if n == a || z >= n && front_word(b, a, n) == begin && (n <= a + 8 || std.slice.eq(b[a..n], h.skip)) { front_word(b, n, z) }
+    let v: u64 = if h.whole { front_word(b, n, z) | (z - n) << 1 } else if n == a || z >= n && front_word(b, a, n) == begin && (n <= a + 8 || std.slice.eq(b[a..n], h.skip)) { front_word(b, n, z) }
         else if std.bytes.cmp(b[a..z], h.skip) == .Less { 0 } else { 0xFFFFFFFFFFFFFFFF }
     if h.desc { v = ~v }
     if !h.nullable { v } else if h.nulls_first { (v >> 1) | 0x8000000000000000 } else { v >> 1 }
+}
+/// Whether a word has room for the text from `a` to `z` and its length.
+@inline
+fn Wording.fits(h: Wording, b: [u8], a: u64, z: u64, begin: u64) -> bool {
+    let n = a + h.skip.len()
+    z >= n && z <= n + 7 && (n == a || front_word(b, a, n) == begin && (n <= a + 8 || std.slice.eq(b[a..n], h.skip)))
+}
+/// The same for all texts of a column.
+fn Wording.fits_all(h: Wording, c: Col) -> bool {
+    if c.ty.phys() != .S || c.kids.len() > 0 { return false }
+    let begin = first_word(h.skip)
+    if c.konst {
+        if c.n == 0 || !c.is_ok(0) { return true }
+        let t = c.str_at(0)
+        return h.fits(t, 0, t.len, begin)
+    }
+    let (off, b): ([u32], [u8]) = (c.off, c.b)
+    if c.dict {
+        for k in 0..off.len.max_with(1) - 1 { if !h.fits(b, off[k].to_u64(), off[k + 1].to_u64(), begin) { return false } }
+        return true
+    }
+    for i in 0..c.n { if !h.fits(b, off[i].to_u64(), off[i + 1].to_u64(), begin) && c.is_ok(i) { return false } }
+    true
+}
+/// `wording_of` a sort key. Short texts whose words say all there is need not be compared, and leave the word of the next key a say.
+fn Run.key_words(r: Run, cs: Vec<Chunk>, z: u64, s: Sort, coded: bool, some: Col) -> Wording needs { std.tasks.Tasks } {
+    let h = wording_of(cs, z, s, coded, some)
+    if h.exact || !h.fits_all(some) { return h }
+    h.whole = par_map(lanes(r.threads, cs.len()), { ks => at_work(); ks.all({ k => h.fits_all(cs[k].cols[z]) }) }).all({ x => x })
+    h.exact = h.whole
+    h
 }
 /// How a key turns into words, going by some of its values. `coded` says that all chunks share its dictionary.
 fn wording_of(cs: Vec<Chunk>, z: u64, s: Sort, coded: bool, some: Col) -> Wording {
@@ -576,7 +608,7 @@ fn Run.deal(r: Run, move cs: Vec<Chunk>, types0: Vec<Type>, sorts: Vec<Sort>, cu
     let each = (RANGE_BYTES / (bytes / n.max_with(1)).max_with(1)).max_with(4096).min_with(RANGE_ROWS)
     // The number of threads has no say in it, so that sums of floats come out the same.
     let parts = (n / each).max_with((n / 8192).min_with(16)).max_with(1).min_with(MOST_RANGES)
-    let cuts = cuts_of(cs, types, at[0..cut].to_vec(), sorts[0..cut].to_vec(), maps, n, parts, ties, np)
+    let cuts = r.cuts_of(cs, types, at[0..cut].to_vec(), sorts[0..cut].to_vec(), maps, n, parts, ties, np)
     let m = cuts.words.len() + 1
     // Now a few chunks at a time, since rows are best dealt out many at once. Each worker gets some.
     let most = (n / (r.threads * 4)).max_with(BAND_ROWS * 2).min_with(MORSEL)
@@ -652,7 +684,7 @@ fn eval_all(es: Vec<Expr>, c: Chunk, env: Env) -> Vec<Col> needs { Store } fails
 }
 
 /// Cuts that part the rows into about `parts` ranges of the same size, as far as some of the rows can tell.
-fn cuts_of(cs: Vec<Chunk>, types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>, maps: Vec<Vec<Vec<u32>>>, n: u64, parts: u64, ties: Ties, np: u64) -> Cuts {
+fn Run.cuts_of(r: Run, cs: Vec<Chunk>, types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>, maps: Vec<Vec<Vec<u32>>>, n: u64, parts: u64, ties: Ties, np: u64) -> Cuts needs { std.tasks.Tasks } {
     let some: Vec<Col> = []
     for a in at { some.push(Col.new(types[a])) }
     let where: Vec<(u32, u32)> = []
@@ -674,7 +706,7 @@ fn cuts_of(cs: Vec<Chunk>, types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>, map
         sels.push(move sel)
     }
     let coded = maps[at[0]].len() > 0
-    let how = wording_of(cs, at[0], sorts[0], coded, some[0])
+    let how = r.key_words(cs, at[0], sorts[0], coded, some[0])
     let q = Cuts { keys: [], sorts: sorts.clone(), place: [], words: [], how: how.clone(), how2: move how }
     let words: Vec<u64> = []
     let none: Vec<u32> = []
@@ -752,7 +784,7 @@ fn cuts_of(cs: Vec<Chunk>, types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>, map
     for c in ks.c.cols { q.keys.push(c.take(sel).flat()) }
     if again && q.how.exact && at.len() > 1 {
         let coded = maps[at[1]].len() > 0
-        q.how2 = wording_of(cs, at[1], sorts[1], coded, ks.c.cols[1])
+        q.how2 = r.key_words(cs, at[1], sorts[1], coded, ks.c.cols[1])
         for j in sel {
             let (k, i) = where[j.to_u64()]
             let map: [u32] = if coded { maps[at[1]][k.to_u64()] } else { none }

@@ -222,7 +222,14 @@ static void clear_nulls(struct ArrowArray *a, size_t size) {
     uint8_t *v = (uint8_t *)(uintptr_t)a->buffers[1];
     size_t n = (size_t)a->length;
     if (!ok || !v || !a->null_count) return;
-#define CLEAR(T) { typedef T __attribute__((may_alias)) U; U *q = (U *)(void *)v; for (size_t k = i * 8; k < end; k++) q[k] &= (T)(0 - (T)(ok[i] >> (k & 7) & 1)); }
+    // Eight at a time where there are so many, which a processor then does at once.
+#define CLEAR(T) { \
+        typedef T __attribute__((may_alias)) U; \
+        U *q = (U *)(void *)v + i * 8; \
+        const T is = ok[i]; \
+        if (end - i * 8 == 8) for (int k = 0; k < 8; k++) q[k] &= (T)(is & (T)(1u << k) ? ~(T)0 : 0); \
+        else for (size_t k = 0; k < end - i * 8; k++) q[k] &= (T)(0 - (T)(is >> k & 1)); \
+    }
     for (size_t i = 0; i < (n + 7) / 8; i++) {
         size_t end = i * 8 + 8 < n ? i * 8 + 8 : n;
         if (ok[i] == 0xFF) continue;
@@ -232,6 +239,12 @@ static void clear_nulls(struct ArrowArray *a, size_t size) {
         case 2: CLEAR(uint16_t) break;
         case 4: CLEAR(uint32_t) break;
         case 8: CLEAR(uint64_t) break;
+        case 16: {
+            typedef uint64_t __attribute__((may_alias)) U;
+            U *q = (U *)(void *)v;
+            for (size_t k = i * 8; k < end; k++) { const uint64_t keep = 0 - (uint64_t)(ok[i] >> (k & 7) & 1); q[2 * k] &= keep; q[2 * k + 1] &= keep; }
+            break;
+        }
         default: for (size_t k = i * 8; k < end; k++) if (!(ok[i] >> (k & 7) & 1)) memset(v + k * size, 0, size);
         }
     }
@@ -1450,6 +1463,43 @@ int64_t monodons_arrow_within(uint64_t h, int64_t lo, int64_t hi, uint32_t not, 
     const void *q = n && (!room || n <= room) ? plain_ints(d, &w, &sign, &step) : NULL;
     if (!q) return -1;
     return monodons_within(q, w, sign, step, lo, hi, (int)not, d->a->null_count != 0 ? d->a->buffers[0] : NULL, d->at, m ? pick : NULL, n, room ? to : NULL);
+}
+// The same for floats, between numbers that stand for them as `within_real` in mem.c wants them.
+int64_t monodons_within_real(const void *q, int width, int64_t lo, int64_t hi, int not, const uint8_t *bits, int64_t bit, const uint32_t *pick, size_t n, uint32_t *to);
+static const void *plain_reals(const Node *d, int *w) {
+    const char f = *d->s->format;
+    if (d->s->dictionary || (f != 'f' && f != 'g')) return NULL;
+    *w = f == 'f' ? 4 : 8;
+    return (const uint8_t *)d->a->buffers[1] + (size_t)d->at * (size_t)*w;
+}
+void monodons_add_reals(const void *q, int width, const uint8_t *bits, int64_t bit, const uint8_t *bytes, int loose, int64_t *to, size_t n);
+// Adds up the floats of a view where they are, as `monodons_add_reals`. Returns 0 when they need to be read first.
+uint32_t monodons_arrow_add_reals(uint64_t h, uint32_t loose, int64_t *to, size_t two) {
+    Node *d = &reader(h)->nodes[0];
+    int w;
+    const void *q = d->n > 0 && two >= 2 ? plain_reals(d, &w) : NULL;
+    if (!q) return 0;
+    monodons_add_reals(q, w, d->a->null_count != 0 ? d->a->buffers[0] : NULL, d->at, NULL, (int)loose, to, (size_t)d->n);
+    return 1;
+}
+int64_t monodons_arrow_within_real(uint64_t h, int64_t lo, int64_t hi, uint32_t not, const uint32_t *pick, size_t m, uint32_t *to, size_t room) {
+    Node *d = &reader(h)->nodes[0];
+    size_t n = m ? m : (size_t)d->n;
+    int w;
+    const void *q = n && (!room || n <= room) ? plain_reals(d, &w) : NULL;
+    if (!q) return -1;
+    return monodons_within_real(q, w, lo, hi, (int)not, d->a->null_count != 0 ? d->a->buffers[0] : NULL, d->at, m ? pick : NULL, n, room ? to : NULL);
+}
+int64_t monodons_belt(const void *q, int real, int width, int sign, size_t step, int64_t base, int64_t flip, const uint8_t *bits, int64_t bit, const uint8_t *bytes, int64_t lo, int64_t hi, size_t n, uint64_t *to, size_t room, int64_t *tell);
+// What a quantile looks for among the numbers of a view, as `monodons_belt`, or -1 when they need to be read first.
+int64_t monodons_arrow_belt(uint64_t h, int64_t flip, int64_t lo, int64_t hi, uint64_t *to, size_t room, int64_t *tell, size_t three) {
+    Node *d = &reader(h)->nodes[0];
+    size_t step = 1;
+    int w = 0, sign = 1, real = 1;
+    const void *q = d->n > 0 && room >= 16 && three >= 3 ? plain_reals(d, &w) : NULL;
+    if (!q && d->n > 0 && room >= 16 && three >= 3) { real = 0; q = plain_ints(d, &w, &sign, &step); }
+    if (!q) return -1;
+    return monodons_belt(q, real, w, sign, step, 0, flip, d->a->null_count != 0 ? d->a->buffers[0] : NULL, d->at, NULL, lo, hi, (size_t)d->n, to, room, tell);
 }
 // How wide the places of the texts of a view are, or 0 when they do not lie there as texts.
 static int plain_texts(const Node *d) {

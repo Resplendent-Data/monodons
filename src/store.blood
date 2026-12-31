@@ -28,6 +28,10 @@ pub shareable service Store {
     fn sifted(path: str, at: u64, n: u64, t: Here) -> u64;
     /// Adds up all `n` numbers of a column where they are, as `fold_col`.
     fn sums(path: str, at: u64, n: u64, what: u32, mut to: [i64]) -> bool;
+    /// Finds the values of a column that lie in a belt, see `belt_col`.
+    fn belt(path: str, at: u64, n: u64, ty: Type, b: Belt, mut kept: Vec<u64>, mut tell: [i64]) -> bool;
+    /// Adds the floats of a column to a sum, in any order if `loose`, see `add_reals`.
+    fn sums_real(path: str, at: u64, n: u64, loose: bool, mut to: [i64]) -> bool;
     /// Puts sets of columns in the temporary store `id` and returns where they are, for `fetch` to read back.
     fn keep(id: u64, move sets: Vec<Vec<Col>>) -> Vec<Away> fails { Err };
     fn fetch(id: u64, a: Away, types: Vec<Type>) -> Vec<Col> fails { Err };
@@ -444,6 +448,8 @@ pub layer Store.Open(ses: u64, move only: Vec<str>): Store needs { Web, Mem } {
     fn lens(path: str, at: u64, from: u64, n: u64, some: bool, pick: [u32]) -> Option<Col> { if mem_id(path) is .Some(id) { lens_here(id, at, from, n, some, pick) } else { .None } }
     fn hits(path: str, at: u64, from: u64, n: u64, t: Here, pick: [u32], mut to: [u32]) -> i64 { if mem_id(path) is .Some(id) { rows_here(id, at, from, n, t, pick, mut to) } else { -1 } }
     fn sifted(path: str, at: u64, n: u64, t: Here) -> u64 { if mem_id(path) is .Some(id) { rows_sifted(id, at, n, t) } else { n } }
+    fn belt(path: str, at: u64, n: u64, ty: Type, b: Belt, mut kept: Vec<u64>, mut tell: [i64]) -> bool { if mem_id(path) is .Some(id) { belt_col(id, at, n, ty, b, mut kept, mut tell) } else { false } }
+    fn sums_real(path: str, at: u64, n: u64, loose: bool, mut to: [i64]) -> bool { if mem_id(path) is .Some(id) { add_reals(id, at, n, loose, mut to) } else { false } }
     fn sums(path: str, at: u64, n: u64, what: u32, mut to: [i64]) -> bool { if mem_id(path) is .Some(id) { fold_col(id, at, n, what, mut to) } else { false } }
     fn keep(id: u64, move sets: Vec<Vec<Col>>) -> Vec<Away> fails { Err } { keep_cols(id, move sets)? }
     fn fetch(id: u64, a: Away, types: Vec<Type>) -> Vec<Col> fails { Err } { fetch_cols(id, a, types)? }

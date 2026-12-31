@@ -1,0 +1,384 @@
+namespace monodons
+
+// Quantiles of a whole column. To move all values around until the middle one is found is much more work than to look at each of them
+// once. So a few morsels from all over the rows say about where it lies, and of the others only the values near there are kept; those
+// below are counted. The answer is the same: when the counts say that it lies elsewhere after all, everything is read once more and kept.
+
+/// From how many morsels on that is done, and how many go first.
+const BELTS_FROM: u64 = 16
+const BELTS_FIRST: u64 = 8
+/// How many values of those say where to look, and how many it takes to say anything.
+const BELTS_SEEN: u64 = 65536
+const BELTS_LEAST: u64 = 1024
+
+/// The values that are kept, as words that sort the way they do: from `lo` to `hi`. How many there were, and how many of them were below.
+@derive(Copy) struct Belt { lo: u64, hi: u64, n: u64 = 0, below: u64 = 0 }
+
+/// The place that a quantile of `n` sorted values asks for; it may want the one after it, too.
+fn quantile_place(n: u64, q: f64, name: str) -> u64 { if name == "approx_quantile" { near_at(n, q).0 } else { quantile_at(n, q, name == "quantile_cont") } }
+
+/// Adds the first `n` values of a column to the only group: all of them, or those of the belt.
+@overflow(wrap)
+fn Piles.put(mut p: Piles, x: Col, n: u64) {
+    let is_f = x.ty.phys() == .F
+    let near: Vec<u64> = Vec.filled(PUT_STRIP, 0)
+    let from: u64 = 0
+    while from < n {
+        let end = (from + PUT_STRIP).min_with(n)
+        let k: u64 = 0
+        if p.belt is .Some(b) {
+            let below: u64 = 0
+            let to = near.slice_mut(0, end - from)
+            if is_f {
+                // NaN is above all others, and no word stands for it but the last.
+                let lo = if b.lo == 0 { 0.0 - std.f64.INFINITY } else { float_of_word(b.lo) }
+                let hi = if b.hi == std.u64.MAX { std.f64.INFINITY } else { float_of_word(b.hi) }
+                let nan = b.hi == std.u64.MAX
+                let xs = x.f[from..end]
+                for i in 0..xs.len {
+                    let v = xs[i]
+                    to[k] = v.to_bits()
+                    below += if v < lo { 1 } else { 0 }
+                    k += if v >= lo && v <= hi || nan && v != v { 1 } else { 0 }
+                }
+            } else {
+                let flip = flip_of(x.ty)
+                let xs = x.i[from..end]
+                let wide = b.hi - b.lo
+                for i in 0..xs.len {
+                    let v = xs[i].to_u64() ^ flip
+                    to[k] = xs[i].to_u64()
+                    below += if v < b.lo { 1 } else { 0 }
+                    k += if v - b.lo <= wide { 1 } else { 0 }
+                }
+            }
+            p.belt = .Some(Belt { lo: b.lo, hi: b.hi, n: b.n + (end - from), below: b.below + below })
+        } else if is_f {
+            for v in x.f[from..end] {
+                near[k] = v.to_bits()
+                k += 1
+            }
+        } else { for v in x.i[from..end] {
+            near[k] = v.to_u64()
+            k += 1
+        } }
+        p.put_words(near[0..k])
+        from = end
+    }
+}
+const PUT_STRIP: u64 = 1024
+/// Adds words, as they are kept, to the only group.
+fn Piles.put_words(mut p: Piles, ws: [u64]) {
+    p.all += ws.len
+    let at: u64 = 0
+    while at < ws.len {
+        let w = p.spot[0]
+        if w >> 32 == w & 0xFFFFFFFF { w = p.more(0, (p.count(0) + 3).max_with(ws.len - at).min_with(MOST_BLOCK)) }
+        let to = w & 0xFFFFFFFF
+        let n = ((w >> 32) - to).min_with(ws.len - at)
+        let from = to & (PAGE_WORDS - 1)
+        copy_words(mut p.pages[to >> PAGE_BITS][from..from + n], ws[at..at + n])
+        p.spot[0] = w + n
+        at += n
+    }
+}
+/// How many values the only group had, with those that were not kept.
+fn Piles.had(p: Piles) -> u64 { if p.belt is .Some(b) { b.n } else if p.head.len() == 0 { 0 } else { p.count(0) } }
+/// Keeps no more than the values of a belt.
+fn Piles.narrow(p: Piles, b: Belt, ty: Type) -> Piles {
+    let q = Piles { belt: .Some(b) }
+    q.grow(1)
+    if p.head.len() == 0 { return q }
+    let at = p.head[0]
+    while at != SKIP {
+        let (ws, next) = p.block(0, at)
+        let c = Col.new(ty)
+        if ty.phys() == .F { for w in ws { c.f.push(std.f64.from_bits(w)) } } else { for w in ws { c.i.push(w.to_i64()) } }
+        q.put(c, ws.len)
+        at = next
+    }
+    q
+}
+/// One of every `step` rows below `n`, not always the same one: what comes again after so many rows would look like all there is.
+@overflow(wrap)
+fn strewn(n: u64, step: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n / step + 1)
+    for i in 0..n / step { out.push((i * step + ((i + 1) * 0x9E3779B97F4A7C15 >> 33) % step).to_u32()) }
+    out
+}
+/// Where to look for a quantile, by what the first morsels have of it, each in its own piles. None where they are too few or too
+/// unlike each other to say, or say nearly nothing.
+fn belt_of(ps: Vec<Piles>, a: Expr) -> Option<Belt> {
+    let ty = a.kids[0].ty
+    let name = a.name
+    let q = a.kids[1].lit[0].f[0]
+    let all: u64 = 0
+    for p in ps { all += p.had() }
+    let step = all / BELTS_SEEN + 1
+    let some: Vec<u64> = Vec.with_capacity(all / step + 2 * ps.len())
+    let ends: Vec<u64> = []
+    let ws: Vec<u64> = []
+    for p in ps {
+        if p.had() > 0 {
+            p.get(0, ty, mut ws)
+            for i in strewn(ws.len(), step) { some.push(ws[i.to_u64()]) }
+        }
+        ends.push(some.len())
+    }
+    let n = some.len()
+    if n < BELTS_LEAST { return .None }
+    let mid = two_at(mut some.clone(), quantile_place(n, q, name)).0
+    // How far off that is shows in how differently the morsels lie around it.
+    let below: Vec<f64> = []
+    let sum: f64 = 0.0
+    let from: u64 = 0
+    for e in ends {
+        let k: u64 = 0
+        for w in some[from..e] { k += if w < mid { 1 } else { 0 } }
+        below.push(k.to_f64())
+        sum += k.to_f64()
+        from = e
+    }
+    let part = sum / n.to_f64()
+    let off: f64 = 0.0
+    from = 0
+    for i in 0..ends.len() {
+        let d = below[i] - part * (ends[i] - from).to_f64()
+        off += d * d
+        from = ends[i]
+    }
+    let m = ends.len().to_f64()
+    // Six times what is usual, and never less than chance alone would do to values that all come from one place.
+    let at = quantile_place(n, q, name).to_f64()
+    let share = at / n.to_f64()
+    let usual = (off * m / (m - 1.0).max(1.0)).max(share * (1.0 - share) * n.to_f64()).sqrt()
+    let far = usual * 6.0 + 16.0
+    if far > n.to_f64() * 0.2 { return .None }
+    let lo = if at - far <= 0.0 { 0 } else { two_at(mut some, (at - far).to_u64()).0 }
+    let hi = if at + far >= (n - 1).to_f64() { std.u64.MAX } else { two_at(mut some, (at + far).to_u64()).0 }
+    // Zeros of both signs are one number to whoever compares.
+    if ty.phys() == .F {
+        if lo == ZERO_WORD { lo -= 1 }
+        if hi == ZERO_WORD - 1 { hi += 1 }
+    }
+    if lo == std.u64.MAX { .None } else { .Some(Belt { lo, hi }) }
+}
+/// What stands for 0.0. The word before it stands for -0.0.
+const ZERO_WORD: u64 = 0x8000000000000000
+
+/// Whether a quantile can be found that way: one, at a place that is the same for all rows.
+fn has_belt(a: Expr) -> bool { piles_up(a) && a.name != "mad" && a.kids[1].lit[0].n == 1 && a.kids[1].lit[0].ty.k == .Float && a.kids[1].lit[0].is_ok(0) }
+/// Whether the order of the rows does not show in an aggregate.
+fn takes_any_order(a: Expr, alone: bool) -> bool {
+    if a.distinct { return false }
+    match Agg.new(a).k {
+        .CountStar | .Count | .CountIf | .Sum | .Avg => true,
+        // By chance some rows are added up by others when there are any.
+        .SumF | .AvgF => !alone,
+        _ => false,
+    }
+}
+/// Aggregates over all rows of which some are quantiles, or nothing when they cannot be made like that, or could have been but for where the
+/// values turned out to be.
+fn Run.middle(mut r: Run, ps: Vec<Pipe>, p: Plan, aggs: Vec<Expr>) -> Option<Vec<Pipe>> needs { Store, std.tasks.Tasks } fails { Err } {
+    let n = total(ps)
+    if n < BELTS_FROM || p.k != .Agg || p.exprs.len() > 0 || p.sets.len() > 0 || p.cond.len() > 0 || !aggs.any({ a => has_belt(a) }) || facts_in(aggs).volatile { return .None }
+    let .Some(rows) = r.source_rows(ps) else { return .None }
+    let crew = r.crew(ps, n, effort_aggs(aggs))
+    for a in aggs {
+        if !has_belt(a) && !takes_any_order(a, crew.len() < 2) || inner_exprs(a).any({ e => may_fail(e) }) { return .None }
+        if a.x.len() > 0 && a.x[0].filter.any({ e => may_fail(e) }) { return .None }
+    }
+    for q in ps {
+        if q.far is .Some(_) || q.pick is .Some(_) || q.soon > 0 { return .None }
+        if q.src is .Scan { path: _, meta: _, groups: _, cols: _, filters, outs: _ } { if filters.any({ e => may_fail(e) }) { return .None } }
+        for id in q.ops { match r.ops[id] {
+            .Project(es) | .Filter(es) => { if es.any({ e => may_fail(e) }) { return .None } }
+            _ => return .None,
+        } }
+    }
+    let first = (n / 10).max_with(BELTS_FIRST).min_with(64).min_with((n + 1) / 2)
+    // Those are kept as a whole at first.
+    if r.lim.memory > 0 && rows / n * first * 16 * aggs.len() > r.room() / 8 { return .None }
+    let held0 = r.used.load(.Relaxed)
+    let env = r.g.env
+    let feed_all = Feed.new(0)
+    let done: Vec<bool> = Vec.filled(n, false)
+    let ahead: Vec<u64> = []
+    for i in 0..first { ahead.push((2 * i + 1) * n / (2 * first)) }
+    r.prof.wide.store(crew.len(), .Relaxed)
+    let own: Vec<Latest> = []
+    // In memory a value here and there is looked up without the rest.
+    let belts = r.glimpse(ps, ahead, aggs)?
+    if belts.len() == 0 {
+        let none: Vec<Option<Belt>> = Vec.filled(aggs.len(), .None)
+        own = r.middle_part(ps, ahead, crew, aggs, none, feed_all, true)?
+        if own.len() < first {
+            r.used.store(held0, .Relaxed)
+            return .None
+        }
+        for k in ahead { done[k] = true }
+        for k in 0..aggs.len() {
+            let b: Option<Belt> = .None
+            if has_belt(aggs[k]) {
+                let ty = aggs[k].kids[0].ty
+                let those: Vec<Piles> = []
+                for x in mut own { those.push(std.mem.replace(mut x.g.aggs[k].piles[0], Piles {})) }
+                b = belt_of(those, aggs[k])
+                let less = if b is .Some(y) { par_map(those, { x => at_work(); x.narrow(y, ty) }) } else { those }
+                for i in 0..own.len() { own[i].g.aggs[k].piles[0] = std.mem.replace(mut less[i], Piles {}) }
+            }
+            belts.push(b)
+        }
+    }
+    let later: Vec<u64> = []
+    for k in 0..n { if !done[k] { later.push(k) } }
+    let rest = r.middle_part(ps, later, crew, aggs, belts, feed_all, false)?
+    let tight = rest.len() < crew.len()
+    // Some may have come too late to get any rows.
+    for x in move rest { own.push(move x) }
+    own.retain({ x => x.g.n > 0 })
+    if own.len() == 0 { own.push(Latest.of(Groups.new([], aggs), false)) }
+    // Whether the places that are asked for are among those of the values that were kept.
+    for k in 0..aggs.len() { if belts[k] is .Some(_) {
+        let (all, below, kept) = (0u64, 0u64, 0u64)
+        for x in own { if x.g.aggs[k].piles[0].belt is .Some(b) {
+            all += b.n
+            below += b.below
+            kept += x.g.aggs[k].piles[0].count(0)
+        } }
+        if all == 0 { continue }
+        let at = quantile_place(all, aggs[k].kids[1].lit[0].f[0], aggs[k].name)
+        if at < below || (at + 1).min_with(all - 1) >= below + kept { tight = true }
+    } }
+    if tight {
+        r.used.store(held0, .Relaxed)
+        return .None
+    }
+    r.all_read(feed_all, ps)?
+    let taken: u64 = 0
+    for x in mut own {
+        taken += x.g.taken
+        x.g.n = 1
+        x.g.settle_rows()
+    }
+    balanced("the grouping", feed_all.gave.load(.Relaxed), taken)?
+    r.read_out(ps)
+    let (made, seen) = r.settle_nest([], move own, false, p, aggs, [], taken)?
+    .Some(r.in_order(move made, move seen, p.types(), p.pid)?)
+}
+/// Where each quantile is to be looked for, by some values out of the morsels `ks` of columns in memory. Nothing unless all of them can be
+/// told, and nothing has to be read later either.
+fn Run.glimpse(r: Run, ps: Vec<Pipe>, ks: Vec<u64>, aggs: Vec<Expr>) -> Vec<Option<Belt>> needs { Store } fails { Err } {
+    let any: Vec<Option<Belt>> = []
+    for a in aggs { any.push(if has_belt(a) { .Some(Belt { lo: 0, hi: std.u64.MAX }) } else { .None }) }
+    let sums: Vec<Sums> = []
+    for q in ps {
+        let .Some(s) = r.sums_of(q, aggs, any) else { return [] }
+        sums.push(s)
+    }
+    let all: u64 = 0
+    for k in ks {
+        let (i, m) = locate(ps, k)
+        if ps[i].src is .Scan { path: _, meta, groups, cols: _, filters: _, outs: _ } { all += r.g.metas[meta].group_rows(groups[m]) }
+    }
+    let out: Vec<Option<Belt>> = []
+    for k in 0..aggs.len() {
+        if any[k] is .None {
+            out.push(.None)
+            continue
+        }
+        let those: Vec<Piles> = []
+        for q in ks {
+            let (i, m) = locate(ps, q)
+            let .Scan { path, meta, groups, cols: _, filters: _, outs: _ } = ps[i].src else { return [] }
+            let .Some(c) = sums[i].belts[k] else { return [] }
+            let fm = r.g.metas[meta]
+            let (at, ty, n) = (fm.mem[c].at[groups[m]], fm.fields[c].ty.clone(), fm.group_rows(groups[m]))
+            if Store.cut(path, at, ty) != .Apart { return [] }
+            let x = Store.part(path, at, ty, 0, n, true, strewn(n, all / BELTS_SEEN + 1), false)?
+            if x.has_nulls() {
+                let there: Vec<u32> = []
+                for j in 0..x.n { if x.is_ok(j) { there.push(j.to_u32()) } }
+                x = x.take(there)
+            }
+            let p = Piles {}
+            p.grow(1)
+            if x.n > 0 { p.add(x, x.n, []) }
+            those.push(move p)
+        }
+        let b = belt_of(those, aggs[k])
+        if b is .None { return [] }
+        out.push(b)
+    }
+    out
+}
+/// What the morsels `ks` have: each by itself, or all that a worker took together. Fewer than there are workers when there was no room.
+fn Run.middle_part(r: Run, ps: Vec<Pipe>, ks: Vec<u64>, crew: Vec<u64>, aggs: Vec<Expr>, belts: Vec<Option<Belt>>, sum: Feed, apart: bool) -> Vec<Latest> needs { Store, std.tasks.Tasks } fails { Err } {
+    let at = std.sync.Atomic.new(0u64)
+    let full = std.sync.Atomic.new(0u64)
+    let env = r.g.env
+    // Numbers in memory need not be read to be counted.
+    let sums: Vec<Option<Sums>> = []
+    if belts.any({ b => b is .Some(_) }) { for q in ps { sums.push(r.sums_of(q, aggs, belts)) } }
+    let got = par_map(crew, { _ =>
+        at_work()
+        let out: Vec<Latest> = []
+        let w = Walk.new()
+        let held: u64 = 0
+        let bad = try { loop {
+            let i = at.fetch_add(1, .Relaxed)
+            if out.len() == 0 || apart && i < ks.len() {
+                let b = Latest.of(Groups.new([], aggs), false)
+                Groups.heed(mut b.g, env.flag)
+                for k in 0..aggs.len() { if belts[k] is .Some(y) { b.g.aggs[k].piles[0].belt = .Some(y) } }
+                out.push(move b)
+            }
+            if i >= ks.len() || full.load(.Relaxed) > 0 { break }
+            let z = out.len() - 1
+            let next = Feed.new(ks[i])
+            let (at_p, m) = locate(ps, ks[i])
+            let whole = false
+            if sums.len() > 0 { if sums[at_p] is .Some(s) {
+                r.check()?
+                if !w.books.on { w.begins(next, r.ops.len()) }
+                whole = r.add_sums(ps[at_p], m, s, mut out[z].g, ks[i], crew.len() > 1, mut w)
+                if whole {
+                    out[z].g.n = 1
+                    r.walk_ends(mut w, next)?
+                }
+            } }
+            while !whole {
+                let .Some(c) = r.pull(ps, next, ks[i] + 1, mut w)? else { break }
+                out[z].g.n = 1
+                feed(mut out[z].g, aggs, c, [], w.seq, [], env)?
+            }
+            sum.add(next)
+            let size: u64 = 0
+            for x in out { size += x.bytes() }
+            if r.tight(size - held.min_with(size)) {
+                full.store(1, .Relaxed)
+                break
+            }
+            held = r.grown(held, size)?
+        } }
+        r.let_go(mut w)
+        (out, bad)
+    })
+    let all: Vec<Latest> = []
+    for (out, bad) in move got {
+        if bad is .Err(e) { fail e.clone() }
+        for x in move out { all.push(move x) }
+    }
+    if full.load(.Relaxed) > 0 { all.clear() }
+    all
+}
+/// Adds what those did who took the morsels of another feed.
+fn Feed.add(f: Feed, o: Feed) {
+    let _ = f.began.fetch_add(o.began.load(.Relaxed), .Relaxed)
+    let _ = f.ended.fetch_add(o.ended.load(.Relaxed), .Relaxed)
+    let _ = f.morsels.fetch_add(o.morsels.load(.Relaxed), .Relaxed)
+    let _ = f.places.fetch_add(o.places.load(.Relaxed), .Relaxed)
+    let _ = f.took.fetch_add(o.took.load(.Relaxed), .Relaxed)
+    let _ = f.gave.fetch_add(o.gave.load(.Relaxed), .Relaxed)
+}

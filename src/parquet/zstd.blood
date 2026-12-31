@@ -1,0 +1,1054 @@
+namespace parquet
+
+// Packing pages into Zstandard (RFC 8878). What is in a page is known here: numbers of so many bytes, or texts with their lengths
+// before them. So most repeats are found by comparing a value with the one before it, and only where that does not pay is
+// everything looked up that was there before, as a packer for any bytes has to do.
+
+/// Bytes in a block, the format's most.
+const Z_BLOCK: u64 = 131072
+/// How far back a repeat may lie, and what a reader has to keep of a page longer than this.
+const Z_BACK_LOG: u64 = 22
+const Z_HASH: u64 = 15
+/// Bytes that are tried in each way before a page is packed in the best of them.
+const Z_TRY: u64 = 24576
+/// A block takes no more than this: what would grow is stored as it is.
+const Z_ROOM: u64 = 400000
+
+/// How repeats are looked for in a page.
+@derive(Copy, Eq)
+enum ZWay {
+    /// Not at all: only common bytes get short codes.
+    Bytes,
+    /// Values of so many bytes: some of those bytes, always the same ones, are mostly what they were in the value before.
+    Fixed,
+    /// Texts after their lengths: a length and how the text begins are often those of the one before.
+    Texts,
+    /// Anywhere before, by the hash of a few bytes.
+    Any,
+    /// The same, but only where a value begins.
+    Whole,
+}
+
+/// The code of a table of finite state entropy: which state follows, and how many bits go out.
+struct ZCode {
+    log: u64 = 0
+    /// Every symbol is this one, which takes no bits.
+    only: bool = false
+    next: Vec<u32> = []
+    bits: Vec<u32> = []
+    from: Vec<i32> = []
+}
+
+/// What packing reuses from page to page.
+pub struct ZstdOut {
+    seen: Vec<u32>
+    lits: Vec<u8>
+    /// Repeats: how many bytes come as they are before each, how long it is, and the number for how far back.
+    seqs: Vec<u64>
+    codes: Vec<u8>
+    buf: Vec<u8>
+    trial: Vec<u8>
+    sizes: Vec<u32>
+    huff: Vec<u32>
+    ll: ZCode
+    of: ZCode
+    ml: ZCode
+    /// How the last page of this column was packed, and what became of 1024 of its bytes.
+    way: Option<(ZPage, u64)>
+    known: Vec<u8>
+}
+
+/// Says that pages of another column follow.
+pub fn ZstdOut.fresh(mut z: ZstdOut) {
+    z.way = .None
+    z.known.clear()
+}
+pub fn ZstdOut.new() -> ZstdOut {
+    ZstdOut {
+        seen: Vec.filled(1u64 << Z_HASH, 0), lits: Vec.filled(Z_BLOCK + 64, 0), seqs: Vec.filled(Z_BLOCK / 3 + 8, 0), codes: Vec.filled(Z_BLOCK + 32, 0),
+        buf: Vec.filled(Z_ROOM, 0), trial: [], sizes: Vec.filled(1024, 0), huff: Vec.filled(256, 0),
+        ll: z_table(Z_LL_NORM, 6), of: z_table(Z_OF_NORM, 5), ml: z_table(Z_ML_NORM, 6), way: .None, known: [],
+    }
+}
+
+const Z_LL_NORM: [i16; 36] = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+const Z_ML_NORM: [i16; 53] = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+const Z_OF_NORM: [i16; 29] = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+const Z_LL_BITS: [u8; 36] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const Z_ML_BITS: [u8; 53] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const Z_LL_CODE: [u8; 64] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24]
+const Z_ML_CODE: [u8; 128] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 32, 33, 33, 34, 34, 35, 35, 36, 36, 36, 36, 37, 37, 37, 37, 38, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39, 39, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42, 42]
+
+@inline(always)
+fn z_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+@inline(always)
+fn z_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+/// The place of the highest bit.
+@inline(always)
+fn z_top(x: u64) -> u64 { 63 - x.leading_zeros() }
+
+/// Builds the table for symbols that take `norm` of its cells; -1 is one cell at the end.
+@overflow(wrap)
+fn z_table(norm: [i16], log: u64) -> ZCode {
+    let size = 1u64 << log
+    let n = norm.len
+    let c = ZCode { log, next: Vec.filled(size, 0), bits: Vec.filled(n, 0), from: Vec.filled(n, 0) }
+    let at: Vec<u64> = Vec.filled(n + 1, 0)
+    let sym: Vec<u8> = Vec.filled(size, 0)
+    let high = size - 1
+    for s in 0..n {
+        if norm[s] == -1 {
+            at[s + 1] = at[s] + 1
+            sym[high] = s.to_u8()
+            high -= 1
+        } else { at[s + 1] = at[s] + norm[s].to_u64() }
+    }
+    let step = (size >> 1) + (size >> 3) + 3
+    let p: u64 = 0
+    for s in 0..n { if norm[s] > 0 { for _ in 0..norm[s].to_u64() {
+        sym[p] = s.to_u8()
+        p = (p + step) & (size - 1)
+        while p > high { p = (p + step) & (size - 1) }
+    } } }
+    for u in 0..size {
+        let s = sym[u].to_u64()
+        c.next[at[s]] = (size + u).to_u32()
+        at[s] += 1
+    }
+    let total: i32 = 0
+    for s in 0..n {
+        let k = norm[s]
+        if k == 0 { continue }
+        if k == 1 || k == -1 {
+            c.bits[s] = ((log << 16) - size).to_u32()
+            c.from[s] = total - 1
+            total += 1
+        } else {
+            let most = log - z_top(k.to_u64() - 1)
+            c.bits[s] = ((most << 16) - (k.to_u64() << most)).to_u32()
+            c.from[s] = total - k.to_i32()
+            total += k.to_i32()
+        }
+    }
+    c
+}
+
+/// Bits on their way out, lowest first.
+@derive(Copy)
+struct ZBits { acc: u64 = 0, have: u64 = 0, at: u64 = 0 }
+
+@inline(always)
+@overflow(wrap)
+fn ZBits.add(mut b: ZBits, x: u64, n: u64) {
+    b.acc = b.acc | (x << b.have)
+    b.have += n
+}
+@inline(always)
+@overflow(wrap)
+fn ZBits.flush(mut b: ZBits, mut to: [u8]) {
+    std.bytes.store_u64_le_slice(mut to, b.at, b.acc)
+    b.at += b.have >> 3
+    b.acc = b.acc >> (b.have & 56)
+    b.have = b.have & 7
+}
+/// Ends the bits with a one, which is where a reader begins.
+@inline(always)
+@overflow(wrap)
+fn ZBits.close(mut b: ZBits, mut to: [u8]) -> u64 {
+    b.add(1, 1)
+    std.bytes.store_u64_le_slice(mut to, b.at, b.acc)
+    b.at + ((b.have + 7) >> 3)
+}
+
+/// The state that begins with symbol `s`.
+@inline(always)
+@overflow(wrap)
+fn ZCode.first(c: ZCode, s: u64) -> u64 {
+    if c.only { return 0 }
+    let d = c.bits[s].to_u64()
+    let n = (d + 32768) >> 16
+    let v = (n << 16) - d
+    c.next[((v >> n).to_i64() + c.from[s].to_i64()).to_u64()].to_u64()
+}
+@inline(always)
+@overflow(wrap)
+fn ZCode.put(c: ZCode, mut b: ZBits, mut state: u64, s: u64) {
+    if c.only { return }
+    // The difference is kept in 32 bits and may lie below zero.
+    let n = ((state.to_u32() + c.bits[s]) >> 16).to_u64()
+    b.add(state & ((1u64 << n) - 1), n)
+    state = c.next[((state >> n).to_i64() + c.from[s].to_i64()).to_u64()].to_u64()
+}
+@inline(always)
+fn ZCode.end(c: ZCode, mut b: ZBits, state: u64) { if !c.only { b.add(state & ((1u64 << c.log) - 1), c.log) } }
+
+/// Shares `1 << log` cells among symbols by how often they come.
+@overflow(wrap)
+fn z_norm(counts: [u32], n: u64, total: u64, log: u64) -> Vec<i16> {
+    let size = 1u64 << log
+    let out: Vec<i16> = Vec.filled(n, 0)
+    let sum: u64 = 0
+    for s in 0..n {
+        let c = counts[s].to_u64()
+        if c == 0 { continue }
+        let k = z_max((c * size + (total >> 1)) / total, 1)
+        out[s] = k.to_i16()
+        sum += k
+    }
+    while sum != size {
+        let best: u64 = 0
+        for s in 1..n { if out[s] > out[best] { best = s } }
+        if sum < size {
+            out[best] += (size - sum).to_i16()
+            sum = size
+        } else {
+            // Never all of what the most common one has.
+            let cut = z_min(sum - size, z_max(out[best].to_u64() / 4, 1))
+            out[best] -= cut.to_i16()
+            sum -= cut
+        }
+    }
+    out
+}
+
+/// Writes how the cells are shared out, for a reader to build the same table; returns where it ends.
+@overflow(wrap)
+fn z_put_norm(norm: [i16], log: u64, mut to: [u8], at: u64) -> u64 {
+    let b = ZBits { at }
+    b.add(log - 5, 4)
+    let left: i64 = (1i64 << log.to_i64()) + 1
+    let edge: i64 = 1i64 << log.to_i64()
+    let wide = log + 1
+    let s: u64 = 0
+    let zero = false
+    while left > 1 {
+        if zero {
+            let from = s
+            while norm[s] == 0 { s += 1 }
+            while s >= from + 3 {
+                from += 3
+                b.add(3, 2)
+                if b.have > 40 { b.flush(mut to) }
+            }
+            b.add(s - from, 2)
+        }
+        let c: i64 = norm[s].to_i64()
+        s += 1
+        let most = 2 * edge - 1 - left
+        left -= if c < 0 { 0 - c } else { c }
+        c += 1
+        if c >= edge { c += most }
+        b.add(c.to_u64(), wide - (if c < most { 1 } else { 0 }))
+        zero = c == 1
+        while left < edge {
+            wide -= 1
+            edge = edge >> 1
+        }
+        b.flush(mut to)
+    }
+    std.bytes.store_u64_le_slice(mut to, b.at, b.acc)
+    b.at + ((b.have + 7) >> 3)
+}
+
+/// About how many bits `counts` take with a perfect code, in 256ths.
+@overflow(wrap)
+fn z_entropy(counts: [u32], n: u64, total: u64) -> u64 {
+    let sum: u64 = 0
+    let all = z_log(total)
+    for s in 0..n { if counts[s] != 0 { sum += counts[s].to_u64() * (all - z_log(counts[s].to_u64())) } }
+    sum
+}
+/// The logarithm to base 2, in 256ths.
+@inline(always)
+@overflow(wrap)
+fn z_log(x: u64) -> u64 {
+    let k = z_top(x)
+    // Between two powers a parabola is near enough.
+    let f = if k >= 8 { (x >> (k - 8)) & 255 } else { (x << (8 - k)) & 255 }
+    k * 256 + f + ((f * (256 - f) * 88) >> 16)
+}
+
+// ---------------------------------------------------------------- literals
+
+/// How often each byte comes.
+@overflow(wrap)
+fn z_count(s: [u8], mut all: [u32]) {
+    for x in mut all { x = 0 }
+    let n = s.len
+    let i: u64 = 0
+    // Four tables, so that the same byte twice in a row does not wait for itself.
+    while i + 8 <= n {
+        let v = std.bytes.load_u64_le(s, i)
+        all[v & 255] += 1
+        all[256 + ((v >> 8) & 255)] += 1
+        all[512 + ((v >> 16) & 255)] += 1
+        all[768 + ((v >> 24) & 255)] += 1
+        all[(v >> 32) & 255] += 1
+        all[256 + ((v >> 40) & 255)] += 1
+        all[512 + ((v >> 48) & 255)] += 1
+        all[768 + (v >> 56)] += 1
+        i += 8
+    }
+    while i < n {
+        all[s[i].to_u64()] += 1
+        i += 1
+    }
+    for k in 0..256 { all[k] = all[k] + all[256 + k] + all[512 + k] + all[768 + k] }
+}
+
+/// The same for `Z_SOME` bytes in eight places.
+@overflow(wrap)
+fn z_count_some(s: [u8], mut all: [u32]) {
+    let one = Z_SOME / 8
+    let gap = (s.len - one) / 7
+    let sum: [u32; 256] = [0; 256]
+    for q in 0..8 {
+        z_count(s[q * gap..q * gap + one], mut all)
+        for k in 0..256 { sum[k] += all[k] }
+    }
+    for k in 0..256 { all[k] = sum[k] }
+}
+
+/// Lengths of the codes for bytes that come so often, none over 11 bits. At least two bytes come.
+@overflow(wrap)
+fn z_lengths(counts: [u32], mut lens: [u8]) -> u64 {
+    // Rarest first; the order of equal ones is that of the bytes.
+    let xs: Vec<u64> = Vec.with_capacity(256)
+    for s in 0..256 {
+        lens[s] = 0
+        if counts[s] != 0 { xs.push((counts[s].to_u64() << 8) | s) }
+    }
+    xs.sort()
+    let n = xs.len()
+    // Two queues: bytes, and pairs that were made, both rising.
+    let weight: Vec<u64> = Vec.filled(2 * n, 0)
+    let up: Vec<u32> = Vec.filled(2 * n, 0)
+    for i in 0..n { weight[i] = xs[i] >> 8 }
+    let a: u64 = 0
+    let b = n
+    for k in n..2 * n - 1 {
+        let sum: u64 = 0
+        for _ in 0..2 {
+            // Both may stand at the same place, once all bytes have been taken.
+            let byte = a < n && (b >= k || weight[a] <= weight[b])
+            let one = if byte { a } else { b }
+            if byte { a += 1 } else { b += 1 }
+            sum += weight[one]
+            up[one] = k.to_u32()
+        }
+        weight[k] = sum
+    }
+    // From the top down: one deeper than what holds it. `weight` is the depth from here on.
+    weight[2 * n - 2] = 0
+    let of: [u64; 12] = [0; 12]
+    for q in 1..2 * n - 1 {
+        let i = 2 * n - 2 - q
+        weight[i] = weight[up[i].to_u64()] + 1
+        if i < n { of[z_min(weight[i], 11)] += 1 }
+    }
+    // Where codes were cut to 11 bits there are too many; make room by making others longer.
+    let sum: u64 = 0
+    for l in 1..12 { sum += of[l] << (11 - l) }
+    while sum > 2048 {
+        of[11] -= 1
+        let l: u64 = 10
+        while of[l] == 0 { l -= 1 }
+        of[l] -= 1
+        of[l + 1] += 2
+        sum -= 1
+    }
+    let i: u64 = 0
+    let most: u64 = 0
+    for q in 0..11 {
+        let l = 11 - q
+        for _ in 0..of[l] {
+            lens[xs[i] & 255] = l.to_u8()
+            if l > most { most = l }
+            i += 1
+        }
+    }
+    most
+}
+
+/// The codes for `lens`: length in the low byte, the code above it, and the highest bit for a byte that has none.
+@overflow(wrap)
+fn z_codes(lens: [u8], most: u64, mut codes: [u32]) {
+    let of: [u64; 13] = [0; 13]
+    for l in lens { of[l.to_u64()] += 1 }
+    let at: [u64; 13] = [0; 13]
+    let min: u64 = 0
+    for q in 0..most {
+        let l = most - q
+        at[l] = min
+        min = (min + of[l]) >> 1
+    }
+    for s in 0..256 {
+        let l = lens[s].to_u64()
+        codes[s] = if l == 0 { 0x80000000 } else { ((at[l] << 8) | l).to_u32() }
+        if l != 0 { at[l] += 1 }
+    }
+}
+
+/// Writes the lengths for a reader, and says where they end, or 0 where the format has no way to write them.
+@overflow(wrap)
+fn z_put_lengths(lens: [u8], most: u64, mut to: [u8], at: u64) -> u64 {
+    let last: u64 = 255
+    while lens[last] == 0 { last -= 1 }
+    // The last one's follows from the others.
+    let w: [u8; 256] = [0; 256]
+    let counts: [u32; 16] = [0; 16]
+    let kinds: u64 = 0
+    for s in 0..last {
+        let x = if lens[s] == 0 { 0 } else { most + 1 - lens[s].to_u64() }
+        w[s] = x.to_u8()
+        if counts[x] == 0 { kinds += 1 }
+        counts[x] += 1
+    }
+    if last > 2 && kinds > 1 {
+        let top: u64 = 12
+        while counts[top] == 0 { top -= 1 }
+        let log = z_min(z_max(z_min(z_max((z_top(last - 1)).saturating_sub(2), z_top(top) + 2), z_top(last) + 1), 5), 6)
+        let norm = z_norm(counts, top + 1, last, log)
+        let c = z_table(norm, log)
+        let p = z_put_norm(norm, log, mut to, at + 1)
+        let b = ZBits { at: p }
+        // Two states take turns, the first with the even places.
+        let one: u64 = 0
+        let two: u64 = 0
+        let i = last
+        while i > 0 {
+            i -= 1
+            let x = w[i].to_u64()
+            if i & 1 == 0 { if i + 2 >= last { one = c.first(x) } else { c.put(mut b, mut one, x) } } else if i + 2 >= last { two = c.first(x) } else { c.put(mut b, mut two, x) }
+            b.flush(mut to)
+        }
+        c.end(mut b, two)
+        c.end(mut b, one)
+        b.flush(mut to)
+        let end = b.close(mut to)
+        let size = end - at - 1
+        if size > 1 && size < 128 && (last > 128 || size < (last + 1) / 2) {
+            to[at] = size.to_u8()
+            return end
+        }
+    }
+    if last > 128 { return 0 }
+    to[at] = (127 + last).to_u8()
+    let i: u64 = 0
+    let p = at + 1
+    while i < last {
+        to[p] = (w[i] << 4) | w[i + 1]
+        p += 1
+        i += 2
+    }
+    p
+}
+
+/// One stream of codes, last byte first. Says where it ends, or 0 where a byte has no code.
+@overflow(wrap)
+fn z_stream(s: [u8], codes: [u32], short: bool, mut to: [u8], at: u64) -> u64 {
+    let i = s.len
+    let all: u32 = 0
+    let acc: u64 = 0
+    let have: u64 = 0
+    let p = at
+    while i & 7 != 0 {
+        i -= 1
+        all = all | codes[s[i].to_u64()]
+        let c = codes[s[i].to_u64()].to_u64()
+        acc = acc | ((c >> 8) << have)
+        have += c & 255
+        std.bytes.store_u64_le_slice(mut to, p, acc)
+        p += have >> 3
+        acc = acc >> (have & 56)
+        have = have & 7
+    }
+    while i > 0 {
+        i -= 8
+        let v = std.bytes.load_u64_le(s, i)
+        let a = codes[v >> 56].to_u64()
+        let b = codes[(v >> 48) & 255].to_u64()
+        let c = codes[(v >> 40) & 255].to_u64()
+        let d = codes[(v >> 32) & 255].to_u64()
+        let ab = (a >> 8) | ((b >> 8) << (a & 255))
+        let abn = (a & 255) + (b & 255)
+        let cd = (c >> 8) | ((d >> 8) << (c & 255))
+        let x = ab | (cd << abn)
+        let xn = abn + (c & 255) + (d & 255)
+        let e = codes[(v >> 24) & 255].to_u64()
+        let f = codes[(v >> 16) & 255].to_u64()
+        let g = codes[(v >> 8) & 255].to_u64()
+        let h = codes[v & 255].to_u64()
+        all = all | (a | b | c | d | e | f | g | h).to_u32()
+        let ef = (e >> 8) | ((f >> 8) << (e & 255))
+        let efn = (e & 255) + (f & 255)
+        let gh = (g >> 8) | ((h >> 8) << (g & 255))
+        let y = ef | (gh << efn)
+        let yn = efn + (g & 255) + (h & 255)
+        acc = acc | (x << have)
+        have += xn
+        // Eight codes of up to 7 bits fit behind 7 that wait.
+        if !short {
+            std.bytes.store_u64_le_slice(mut to, p, acc)
+            p += have >> 3
+            acc = acc >> (have & 56)
+            have = have & 7
+        }
+        acc = acc | (y << have)
+        have += yn
+        std.bytes.store_u64_le_slice(mut to, p, acc)
+        p += have >> 3
+        // All 64 may be used.
+        acc = if have >= 64 { 0 } else { acc >> (have & 56) }
+        have = have & 7
+    }
+    if all >> 31 != 0 { return 0 }
+    acc = acc | (1u64 << have)
+    std.bytes.store_u64_le_slice(mut to, p, acc)
+    p + ((have + 8) >> 3)
+}
+
+/// Bytes of a block that are looked at to tell how often each comes, where a block before it has been counted whole.
+const Z_SOME: u64 = 16384
+
+/// Writes the bytes that are not repeats and says where they end. `known` has a 1 for each byte that came before in this column,
+/// and one more for whether a sample ever missed one; it is empty when nothing is known.
+@overflow(wrap)
+fn z_put_lits(s: [u8], mut known: Vec<u8>, mut counts: [u32], mut codes: [u32], mut to: [u8], at: u64) -> u64 {
+    let n = s.len
+    if n < 64 { return z_put_raw(s, n, 0, mut to, at) }
+    if known.len() > 0 && n >= Z_SOME * 3 {
+        // Counting takes as long as packing, and a part tells nearly the same. A byte that comes only elsewhere shows when it has no code.
+        z_count_some(s, mut counts)
+        // Once that has happened, all bytes of the column get one, which makes the others a little longer.
+        if known[256] != 0 { for k in 0..256 { if counts[k] == 0 && known[k] != 0 { counts[k] = 1 } } }
+        let p = z_put_coded(s, counts, Z_SOME, mut codes, mut to, at)
+        if p != 0 { return p }
+        known[256] = 1
+    }
+    z_count(s, mut counts)
+    if known.len() == 0 { known.resize_u8(257, 0) }
+    for k in 0..256 { if counts[k] != 0 { known[k] = 1 } }
+    let p = z_put_coded(s, counts, n, mut codes, mut to, at)
+    if p != 0 { p } else { z_put_raw(s, n, 0, mut to, at) }
+}
+/// The same with the counts for `some` of the bytes; 0 where a byte turns up that has none.
+@overflow(wrap)
+fn z_put_coded(s: [u8], counts: [u32], some: u64, mut codes: [u32], mut to: [u8], at: u64) -> u64 {
+    let n = s.len
+    let most: u64 = 0
+    let kinds: u64 = 0
+    for k in 0..256 {
+        most = z_max(most, counts[k].to_u64())
+        kinds += if counts[k] != 0 { 1 } else { 0 }
+    }
+    if kinds == 1 { return if some == n { z_put_raw(s[0..1], n, 1, mut to, at) } else { 0 } }
+    // What lies about evenly does not get shorter.
+    if most <= (some >> 7) + 4 { return z_put_raw(s, n, 0, mut to, at) }
+    let lens: [u8; 256] = [0; 256]
+    let log = z_lengths(counts, mut lens)
+    let bits: u64 = 0
+    for k in 0..256 { bits += counts[k].to_u64() * lens[k].to_u64() }
+    if (bits >> 3) + 16 + (some >> 6) >= some { return z_put_raw(s, n, 0, mut to, at) }
+    z_codes(lens, log, mut codes)
+    let head: u64 = if n < 1024 { 3 } else if n < 16384 { 4 } else { 5 }
+    let p = z_put_lengths(lens, log, mut to, at + head)
+    if p == 0 { return z_put_raw(s, n, 0, mut to, at) }
+    let from = p
+    let four = n >= 256
+    if four {
+        let part = (n + 3) / 4
+        p += 6
+        for k in 0..4 {
+            let e = z_stream(s[k * part..(if k == 3 { n } else { (k + 1) * part })], codes, log <= 7, mut to, p)
+            if e == 0 { return 0 }
+            if k < 3 { std.bytes.store_u16_le_slice(mut to, from + k * 2, (e - p).to_u16()) }
+            p = e
+        }
+    } else {
+        p = z_stream(s, codes, log <= 7, mut to, p)
+        if p == 0 { return 0 }
+    }
+    let size = p - at - head
+    if size + (n >> 7) >= n { return z_put_raw(s, n, 0, mut to, at) }
+    let h: u64 = 2 | (if head == 3 { if four { 4 } else { 0 } } else if head == 4 { 8 } else { 12 }) | (n << 4) | (size << (4 + (if head == 3 { 10 } else if head == 4 { 14 } else { 18 })))
+    for k in 0..head { to[at + k] = ((h >> (k * 8)) & 255).to_u8() }
+    p
+}
+/// `n` bytes as they are, or one that stands for all of them where `kind` is 1.
+@overflow(wrap)
+fn z_put_raw(s: [u8], n: u64, kind: u64, mut to: [u8], at: u64) -> u64 {
+    let p = at
+    if n < 32 {
+        to[p] = (kind | (n << 3)).to_u8()
+        p += 1
+    } else if n < 4096 {
+        std.bytes.store_u16_le_slice(mut to, p, (kind | 4 | (n << 4)).to_u16())
+        p += 2
+    } else {
+        std.bytes.store_u32_le_slice(mut to, p, (kind | 12 | (n << 4)).to_u32())
+        p += 3
+    }
+    z_copy(s, 0, s.len, mut to, p)
+    p + s.len
+}
+
+// ---------------------------------------------------------------- repeats
+
+/// Repeats as they are kept until a block is written: 18 bits for the bytes before, 18 for the length and the rest for the
+/// distance, which is 1 to 3 for one of the last three, or three more than the bytes it goes back.
+@inline(always)
+fn z_seq(ll: u64, ml: u64, of: u64) -> u64 { ll | (ml << 18) | (of << 36) }
+
+/// The code for `norm`-less symbols of a block: one for all, the format's own, or a table made for them. `kind` is what
+/// the format calls it.
+@overflow(wrap)
+fn z_choose(counts: [u32], n: u64, total: u64, own: [i16], own_log: u64, most_log: u64, mut to: [u8], mut at: u64, mut c: ZCode) -> u64 {
+    let last = n - 1
+    while counts[last] == 0 { last -= 1 }
+    if counts[last].to_u64() == total && total > 2 {
+        to[at] = last.to_u8()
+        at += 1
+        c.only = true
+        return 1
+    }
+    // In 256ths of a bit: what the format's table takes, and what a perfect one would, with its description.
+    let std_bits: u64 = 0
+    for s in 0..last + 1 { if counts[s] != 0 {
+        if s >= own.len { std_bits = std.u64.MAX >> 1 } else { std_bits += counts[s].to_u64() * (own_log * 256 - z_log(if own[s] < 1 { 1 } else { own[s].to_u64() })) }
+    } }
+    if total < 32 || std_bits < z_entropy(counts, last + 1, total) + (last + 8) * 4 * 256 { if last < own.len {
+        c = z_table(own, own_log)
+        return 0
+    } }
+    let log = z_max(z_min(z_max((z_top(total - 1)).saturating_sub(2), z_top(z_max(last, 1)) + 2), most_log), 5)
+    let norm = z_norm(counts, last + 1, total, log)
+    at = z_put_norm(norm, log, mut to, at)
+    c = z_table(norm, log)
+    2
+}
+
+@overflow(wrap)
+fn z_put_count(n: u64, mut to: [u8], at: u64) -> u64 {
+    if n < 128 {
+        to[at] = n.to_u8()
+        return at + 1
+    }
+    if n < 0x7F00 {
+        to[at] = ((n >> 8) + 128).to_u8()
+        to[at + 1] = (n & 255).to_u8()
+        return at + 2
+    }
+    to[at] = 255
+    std.bytes.store_u16_le_slice(mut to, at + 1, (n - 0x7F00).to_u16())
+    at + 3
+}
+
+/// Writes repeats that are all alike: as long, after as many bytes and as far back as the last. They take no bits at all.
+@overflow(wrap)
+fn z_put_alike(n: u64, ll: u64, ml: u64, mut to: [u8], at: u64) -> u64 {
+    let p = z_put_count(n, mut to, at)
+    to[p] = (1 << 6) | (1 << 4) | (1 << 2)
+    to[p + 1] = ll.to_u8()
+    to[p + 2] = 0
+    to[p + 3] = (ml - 3).to_u8()
+    to[p + 4] = 1
+    p + 5
+}
+
+@overflow(wrap)
+fn z_put_seqs(seqs: [u64], mut codes: [u8], mut a: ZCode, mut b: ZCode, mut c: ZCode, mut to: [u8], at: u64) -> u64 {
+    let n = seqs.len
+    let p = z_put_count(n, mut to, at)
+    if n == 0 { return p }
+    let lls: [u32; 64] = [0; 64]
+    let mls: [u32; 64] = [0; 64]
+    let ofs: [u32; 64] = [0; 64]
+    let i: u64 = 0
+    for q in seqs {
+        let l = q & 0x3FFFF
+        let m = ((q >> 18) & 0x3FFFF) - 3
+        let lc = if l < 64 { Z_LL_CODE[l].to_u64() } else { z_top(l) + 19 }
+        let mc = if m < 128 { Z_ML_CODE[m].to_u64() } else { z_top(m) + 36 }
+        let oc = z_top(q >> 36)
+        lls[lc & 63] += 1
+        mls[mc & 63] += 1
+        ofs[oc & 63] += 1
+        std.bytes.store_u32_le_slice(mut codes, i, (lc | (mc << 8) | (oc << 16)).to_u32())
+        i += 3
+    }
+    let how = p
+    p += 1
+    let kind = z_choose(lls, 36, n, Z_LL_NORM, 6, 9, mut to, mut p, mut a) << 6
+    kind = kind | (z_choose(ofs, 32, n, Z_OF_NORM, 5, 8, mut to, mut p, mut b) << 4)
+    kind = kind | (z_choose(mls, 53, n, Z_ML_NORM, 6, 9, mut to, mut p, mut c) << 2)
+    to[how] = kind.to_u8()
+    let w = ZBits { at: p }
+    let k = n - 1
+    let x = std.bytes.load_u32_le(codes, k * 3).to_u64()
+    let q = seqs[k]
+    let sm = c.first((x >> 8) & 255)
+    let so = b.first((x >> 16) & 255)
+    let sl = a.first(x & 255)
+    loop {
+        let lb = Z_LL_BITS[x & 255].to_u64()
+        let mb = Z_ML_BITS[(x >> 8) & 255].to_u64()
+        let ob = (x >> 16) & 255
+        // The three states take 26 bits, and 7 may wait: mostly all of it goes out at once.
+        if lb + mb + ob > 24 { w.flush(mut to) }
+        w.add(q & ((1u64 << lb) - 1), lb)
+        w.add((((q >> 18) & 0x3FFFF) - 3) & ((1u64 << mb) - 1), mb)
+        w.add((q >> 36) & ((1u64 << ob) - 1), ob)
+        w.flush(mut to)
+        if k == 0 { break }
+        k -= 1
+        x = std.bytes.load_u32_le(codes, k * 3).to_u64()
+        q = seqs[k]
+        b.put(mut w, mut so, (x >> 16) & 255)
+        c.put(mut w, mut sm, (x >> 8) & 255)
+        a.put(mut w, mut sl, x & 255)
+    }
+    w.flush(mut to)
+    c.end(mut w, sm)
+    b.end(mut w, so)
+    a.end(mut w, sl)
+    w.flush(mut to)
+    w.close(mut to)
+}
+
+/// The last three distances, as a reader keeps them.
+@derive(Copy)
+struct ZLast { a: u64 = 1, b: u64 = 4, c: u64 = 8 }
+/// The number for a distance after `ll` bytes that come as they are, and the three distances after it.
+@inline(always)
+@overflow(wrap)
+fn ZLast.name(mut l: ZLast, back: u64, ll: u64) -> u64 {
+    if back == l.a && ll != 0 { return 1 }
+    if back == l.b {
+        l.b = l.a
+        l.a = back
+        return if ll != 0 { 2 } else { 1 }
+    }
+    let old = back == l.c
+    l.c = l.b
+    l.b = l.a
+    l.a = back
+    if old { if ll != 0 { 3 } else { 2 } } else { back + 3 }
+}
+
+/// Bytes from `a` on that are the same as those from `b` on, which lies after it and before `end`.
+@inline(always)
+@overflow(wrap)
+fn z_alike(s: [u8], a: u64, b: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    while b + n + 8 <= end {
+        let x = std.bytes.load_u64_le(s, a + n) ^ std.bytes.load_u64_le(s, b + n)
+        if x != 0 { return n + (x.trailing_zeros() >> 3) }
+        n += 8
+    }
+    while b + n < end && s[a + n] == s[b + n] { n += 1 }
+    n
+}
+
+/// Copies bytes; the last ones by themselves, as neither side may have more.
+@inline(never)
+@overflow(wrap)
+fn z_copy(s: [u8], from: u64, to: u64, mut out: [u8], at: u64) {
+    let i = from
+    let p = at
+    while i + 32 <= to {
+        std.simd.u8x32.store(std.simd.u8x32.load(s, i), mut out, p)
+        i += 32
+        p += 32
+    }
+    while i + 8 <= to {
+        std.bytes.store_u64_le_slice(mut out, p, std.bytes.load_u64_le(s, i))
+        i += 8
+        p += 8
+    }
+    while i < to {
+        out[p] = s[i]
+        i += 1
+        p += 1
+    }
+}
+/// Bytes that go out as they are; up to 16 at once where that many are there.
+@inline(always)
+@overflow(wrap)
+fn z_keep(s: [u8], from: u64, to: u64, mut lits: [u8], mut nl: u64) {
+    if to - from <= 16 && from + 16 <= s.len { std.simd.u8x16.store(std.simd.u8x16.load(s, from), mut lits, nl) } else { z_copy(s, from, to, mut lits, nl) }
+    nl += to - from
+}
+
+/// Repeats of anything before, by the hash of a few bytes. `stride` is how far apart places are that are looked at: at every one six
+/// bytes have to agree, and where only values begin five do, which may be all that two numbers share.
+@overflow(wrap)
+fn z_find(s: [u8], from: u64, end: u64, stride: u64, mut seen: [u32], mut last: ZLast, mut lits: [u8], mut nl: u64, mut seqs: [u64]) -> u64 {
+    let done = from
+    let ns: u64 = 0
+    let i = from
+    let far = 1u64 << Z_BACK_LOG
+    let least: u64 = if stride == 1 { 6 } else { 5 }
+    let cut = 64 - least * 8
+    while i + 12 <= end {
+        let v = std.bytes.load_u64_le(s, i)
+        let h = ((v << cut) * 0x9E3779B185EBCA87) >> (64 - Z_HASH)
+        let was = seen[h].to_u64()
+        seen[h] = (i + 1).to_u32()
+        let at = i
+        // Right after a repeat the last distance has just ended, but the one before it may go on.
+        let back = if i == done { last.b } else { last.a }
+        let len: u64 = 0
+        if i >= back && std.bytes.load_u32_le(s, i - back) == (v & 0xFFFFFFFF).to_u32() {
+            len = 4 + z_alike(s, i + 4 - back, i + 4, end)
+        } else if was != 0 && i + 1 - was < far && ((std.bytes.load_u64_le(s, was - 1) ^ v) << cut) == 0 {
+            back = i + 1 - was
+            len = least + z_alike(s, was - 1 + least, i + least, end)
+            while at > done && at > back && s[at - 1] == s[at - 1 - back] {
+                at -= 1
+                len += 1
+            }
+            // Far back costs more than a few bytes do.
+            if len < 6 && back > 2048 || len < 7 && back > 65536 { len = 0 }
+        }
+        if len == 0 {
+            i += stride * (1 + ((i - done) >> 7))
+            continue
+        }
+        z_keep(s, done, at, mut lits, mut nl)
+        seqs[ns] = z_seq(at - done, len, last.name(back, at - done))
+        ns += 1
+        let stop = at + len
+        if stop + 8 <= end {
+            // Places inside are found again too.
+            let v2 = std.bytes.load_u64_le(s, i + 2)
+            seen[((v2 << cut) * 0x9E3779B185EBCA87) >> (64 - Z_HASH)] = (i + 3).to_u32()
+        }
+        done = stop
+        i = if stride == 1 { stop } else { z_max(at, i) + (stop - i + stride - 1) / stride * stride }
+    }
+    z_keep(s, done, end, mut lits, mut nl)
+    ns
+}
+
+/// Texts after their lengths, from `i` on, where one begins: what repeats of the one before. Returns the repeats and sets `i` to where the next text begins, which may be after `end`.
+@overflow(wrap)
+fn z_texts(s: [u8], from: u64, end: u64, mut i: u64, mut was: u64, mut last: ZLast, mut lits: [u8], mut nl: u64, mut seqs: [u64]) -> u64 {
+    let done = from
+    let ns: u64 = 0
+    let p = i
+    let q = was
+    while p + 16 <= end {
+        let v = std.bytes.load_u64_le(s, p)
+        let size = 4 + (v & 0xFFFFFFFF)
+        if q != std.u64.MAX && p >= done && p - q < 1u64 << Z_BACK_LOG {
+            let x = v ^ std.bytes.load_u64_le(s, q)
+            let at = p
+            let len: u64 = 0
+            if x & 0xFFFFFFFF == 0 {
+                len = if x != 0 { x.trailing_zeros() >> 3 } else { 8 + z_alike(s, q + 8, p + 8, end) }
+            } else if x & 0xFFFFFF00 == 0 {
+                // Another length, but after its first byte all is as it was.
+                x = x >> 8
+                at = p + 1
+                len = if x != 0 { x.trailing_zeros() >> 3 } else { 7 + z_alike(s, q + 8, p + 8, end) }
+            }
+            if len >= 3 {
+                z_keep(s, done, at, mut lits, mut nl)
+                seqs[ns] = z_seq(at - done, len, last.name(p - q, at - done))
+                ns += 1
+                done = at + len
+            }
+        }
+        q = p
+        p += size
+    }
+    if done < end { z_keep(s, done, end, mut lits, mut nl) }
+    i = p
+    was = q
+    ns
+}
+
+/// Which bytes of a value of `w` bytes are mostly those of the value before: the first that is not and the one after the
+/// last that is not, and how many of `n` values are so; none where fewer than three bytes stay.
+@overflow(wrap)
+fn z_still(s: [u8], from: u64, n: u64, w: u64) -> (u64, u64, u64) {
+    let of: Vec<u32> = Vec.filled(1u64 << w, 0)
+    for k in 1..n {
+        let p = from + k * w
+        let x = if w == 8 { std.bytes.load_u64_le(s, p) ^ std.bytes.load_u64_le(s, p - 8) } else { (std.bytes.load_u32_le(s, p) ^ std.bytes.load_u32_le(s, p - 4)).to_u64() }
+        let m: u64 = 0
+        for b in 0..w { if (x >> (b * 8)) & 255 != 0 { m = m | (1u64 << b) } }
+        of[m] += 1
+    }
+    let best: (u64, u64, u64) = (0, w, 0)
+    let gain: u64 = 0
+    for a in 0..w { for z in a + 1..w + 1 {
+        if w - (z - a) < 3 { continue }
+        let inside = ((1u64 << z) - 1) & (std.u64.MAX << a)
+        let hits: u64 = 0
+        for m in 0..of.len() { if m & (inside ^ std.u64.MAX) == 0 { hits += of[m].to_u64() } }
+        if hits * (w - (z - a)) > gain {
+            gain = hits * (w - (z - a))
+            best = (a, z, hits)
+        }
+    } }
+    best
+}
+
+/// Values of `w` bytes of which those from `a` to `z` change: what does not is a repeat of the value before. A repeat runs over the end of a
+/// value into the next. Returns the repeats; `odd` says whether any differs from the others.
+@overflow(wrap)
+fn z_fixed(s: [u8], from: u64, end: u64, lead: u64, w: u64, a: u64, z: u64, mut last: ZLast, mut lits: [u8], mut nl: u64, mut seqs: [u64], mut odd: bool) -> u64 {
+    let len = w - (z - a)
+    let gap = z - a
+    let mask = if len >= 8 { std.u64.MAX } else { (1u64 << (len * 8)) - 1 }
+    let ns: u64 = 0
+    let done = from
+    // Where the first repeat may begin.
+    let p = lead + z
+    if p < from { p += (from - p + w - 1) / w * w }
+    if p < lead + w { p += w }
+    let first = true
+    while p + len <= end && p + 8 <= s.len {
+        let v = std.bytes.load_u64_le(s, p)
+        if (v ^ std.bytes.load_u64_le(s, p - w)) & mask == 0 {
+            let ll = p - done
+            if ll == gap && gap <= 8 { std.bytes.store_u64_le_slice(mut lits, nl, std.bytes.load_u64_le(s, done)) } else {
+                z_keep(s, done, p, mut lits, mut nl)
+                nl -= ll
+                odd = true
+            }
+            nl += ll
+            seqs[ns] = z_seq(ll, len, if first { last.name(w, ll) } else { 1 })
+            first = false
+            ns += 1
+            done = p + len
+        }
+        p += w
+    }
+    z_keep(s, done, end, mut lits, mut nl)
+    ns
+}
+
+// ---------------------------------------------------------------- pages
+
+/// What `z_blocks` needs to know of a page.
+@derive(Copy)
+struct ZPage { way: ZWay, lead: u64, width: u64, a: u64 = 0, z: u64 = 0 }
+
+/// Writes the blocks of a page from `from` to `to` and says whether the page ends with them. Returns the bytes they took.
+@overflow(wrap)
+fn z_blocks(s: [u8], from: u64, to: u64, page: ZPage, ends: bool, mut z: ZstdOut, mut out: Vec<u8>) -> u64 {
+    let was = out.len()
+    let last = ZLast {}
+    let text = page.lead
+    let before = std.u64.MAX
+    if page.way == .Any || page.way == .Whole { for x in mut z.seen { x = 0 } }
+    let at = from
+    loop {
+        let end = z_min(at + Z_BLOCK, to)
+        let start = at
+        // The first distance is not among the three a reader begins with, so it goes into a block of its own, for all others to be alike.
+        let alone = page.way == .Fixed && at == from && end - at > 4096
+        if alone { end = z_max(page.lead, from) + page.width * 4 }
+        let kept = last
+        let nl: u64 = 0
+        let odd = false
+        let lits: [u8] = z.lits.slice_mut(0, z.lits.len())
+        let seqs: [u64] = z.seqs.slice_mut(0, z.seqs.len())
+        let ns: u64 = match page.way {
+            .Bytes => 0,
+            .Fixed => z_fixed(s, at, end, page.lead, page.width, page.a, page.z, mut last, mut lits, mut nl, mut seqs, mut odd),
+            .Texts => z_texts(s, at, end, mut text, mut before, mut last, mut lits, mut nl, mut seqs),
+            .Any => z_find(s, at, end, 1, mut z.seen, mut last, mut lits, mut nl, mut seqs),
+            .Whole => z_find(s, at, end, page.width, mut z.seen, mut last, mut lits, mut nl, mut seqs),
+        }
+        let buf: [u8] = z.buf.slice_mut(0, z.buf.len())
+        let done = end == to && ends
+        let p = z_put_lits(if page.way == .Bytes { s[at..end] } else { z.lits[0..nl] }, mut z.known, mut z.sizes, mut z.huff, mut buf, 3)
+        if ns > 2 && page.way == .Fixed && !odd && seqs[0] >> 36 == 1 { p = z_put_alike(ns, seqs[0] & 0x3FFFF, (seqs[0] >> 18) & 0x3FFFF, mut buf, p) } else {
+            p = z_put_seqs(seqs[0..ns], mut z.codes, mut z.ll, mut z.of, mut z.ml, mut buf, p)
+        }
+        let size = p - 3
+        let kind: u64 = 2
+        if size + ((end - at) >> 9) >= end - at && !alone {
+            // As it is; a reader's distances stay what they were.
+            last = kept
+            kind = 0
+            size = end - at
+        }
+        let h = (if done { 1 } else { 0 }) | (kind << 1) | (size << 3)
+        for k in 0..3 { buf[k] = ((h >> (k * 8)) & 255).to_u8() }
+        if kind == 0 {
+            out.push_bytes(buf[0..3])
+            out.push_bytes(s[at..end])
+        } else { out.push_bytes(buf[0..p]) }
+        at = end
+        if at >= to || at == start { break }
+    }
+    out.len() - was
+}
+
+/// Packs a page. Its values begin at `lead` and take `width` bytes each, or are texts after their lengths where `width` is 1;
+/// 0 is for anything else.
+@overflow(wrap)
+pub fn zstd_pack(s: [u8], lead: u64, width: u64, mut z: ZstdOut, mut out: Vec<u8>) {
+    let n = s.len
+    out.push_u32_le(0xFD2FB528)
+    if n > 1u64 << Z_BACK_LOG {
+        // The size in eight bytes, and how much a reader keeps.
+        out.push(0xC0)
+        out.push(((Z_BACK_LOG - 10) << 3).to_u8())
+        out.push_u64_le(n)
+    } else if n < 256 {
+        out.push(0x20)
+        out.push(n.to_u8())
+    } else if n < 65792 {
+        out.push(0x60)
+        out.push(((n - 256) & 255).to_u8())
+        out.push(((n - 256) >> 8).to_u8())
+    } else {
+        out.push(0xA0)
+        out.push_u32_le(n.to_u32())
+    }
+    if z.way is .Some((old, ratio)) && n > lead + 256 {
+        // Pages of one column are mostly alike. Where this one is not, it is packed again.
+        let was = out.len()
+        let page = ZPage { way: old.way, lead, width: old.width, a: old.a, z: old.z }
+        let size = z_blocks(s, 0, n, page, true, mut z, mut out)
+        if size * 1024 / n <= ratio + ratio / 16 + 8 { return }
+        out.truncate(was)
+    }
+    let page = ZPage { way: .Any, lead, width }
+    let some = z_min(lead + Z_TRY, n)
+    if n > lead + 256 {
+        let trial = std.mem.take(mut z.trial)
+        let ways: Vec<ZPage> = [page, ZPage { way: .Bytes, lead, width }]
+        if width == 1 { ways.push(ZPage { way: .Texts, lead, width }) }
+        if width == 8 || width == 16 { ways.push(ZPage { way: .Whole, lead, width }) }
+        if width == 4 || width == 8 {
+            let m = (some - lead) / width
+            let (a, e, hits) = z_still(s, lead, m, width)
+            if hits * 4 > m { ways.push(ZPage { way: .Fixed, lead, width, a, z: e }) }
+        }
+        let least = std.u64.MAX
+        for w in ways {
+            trial.clear()
+            let size = z_blocks(s, 0, some, w, true, mut z, mut trial)
+            // Looking everything up takes longest, and has to be worth it.
+            size += match w.way {
+                .Any => size >> 5,
+                .Whole => size >> 6,
+                _ => 0,
+            }
+            if size < least {
+                least = size
+                page = w
+            }
+        }
+        z.trial = move trial
+    }
+    let size = z_blocks(s, 0, n, page, true, mut z, mut out)
+    if n > lead + 256 { z.way = .Some((page, size * 1024 / n)) }
+}

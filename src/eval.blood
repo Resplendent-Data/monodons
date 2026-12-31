@@ -50,6 +50,14 @@ fn lone(move r: Col) -> Col {
 
 /// Whether an expression is a constant or a plain column.
 fn trivial(e: Expr) -> bool { e.k == .Const || e.k == .Ref || e.k == .Var }
+/// Whether an expression takes less than finding out for which rows it is wanted: a few sums and products of plain numbers.
+fn slight(e: Expr) -> bool {
+    if trivial(e) { return true }
+    if e.k != .Func || e.kids.len() != 2 || e.x.len() > 0 || e.name != "+" && e.name != "-" && e.name != "*" { return false }
+    let p = e.ty.phys()
+    if p != .F && p != .I { return false }
+    e.kids.all({ k => k.ty.phys() == p && (trivial(k) || k.kids.len() == 2 && k.kids.all({ x => trivial(x) }) && slight(k)) })
+}
 
 /// `base` is how many of the chunk's columns come before lambda variables.
 pub fn ev(e: Expr, c: Chunk, env: Env, base: u64) -> Val fails { Err } {
@@ -165,6 +173,15 @@ fn rows_subset(c: Chunk, sel: [u32], e: Expr, base: u64) -> Chunk {
     Chunk { n: sel.len, cols }
 }
 
+/// Which rows made the choice `me`. There is room for one more than there are, so that nothing hangs on whether a row is one.
+@overflow(wrap)
+fn who_took(pick: [u32], me: u32, mut to: [u32]) {
+    let k: u64 = 0
+    for i in 0..pick.len {
+        to[k] = i.to_u32()
+        k += if pick[i] == me { 1 } else { 0 }
+    }
+}
 fn eval_case(e: Expr, c: Chunk, env: Env, base: u64) -> Col fails { Err } {
     let n = c.n
     let m = e.kids.len() / 2
@@ -221,7 +238,7 @@ fn eval_case(e: Expr, c: Chunk, env: Env, base: u64) -> Col fails { Err } {
             continue
         }
         let failed = env.careful
-        if trivial(v) || counts[k] * 2 >= n && !env.careful {
+        if trivial(v) || (counts[k] * 2 >= n || counts[k] * 32 >= n && slight(v)) && !env.careful {
             match (try ev(v, c, env, base)) {
                 .Ok(x) => {
                     parts.push(x.clone())
@@ -231,8 +248,9 @@ fn eval_case(e: Expr, c: Chunk, env: Env, base: u64) -> Col fails { Err } {
                 .Err(_) => { failed = true }
             }
         }
-        let sel: Vec<u32> = Vec.with_capacity(counts[k])
-        for i in 0..n { if pick[i] == k.to_u32() { sel.push(i.to_u32()) } }
+        let sel: Vec<u32> = Vec.filled(counts[k] + 1, 0)
+        who_took(pick, k.to_u32(), mut sel.slice_mut(0, counts[k] + 1))
+        sel.truncate(counts[k])
         let sub = rows_subset(c, sel, v, base)
         parts.push(own(move ev(v, sub, if failed { env.wary() } else { env.clone() }, base)?.take_col(sub)))
         compact.push(true)
@@ -274,7 +292,10 @@ fn eval_logic(e: Expr, c: Chunk, env: Env, base: u64, stop: u8) -> Val fails { E
 /// The values that are there, and `v` for the others.
 @inline(always)
 fn or_this<T: Copy>(mut to: [T], ok: [u8], v: T) {
-    for i in 0..ok.len { to[i] = if ok[i] != 0 { to[i] } else { v } }
+    for i in 0..ok.len {
+        let was = to[i]
+        to[i] = if ok[i] != 0 { was } else { v }
+    }
 }
 /// The same for texts.
 @overflow(wrap)

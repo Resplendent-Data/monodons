@@ -941,10 +941,34 @@ static inline uint64_t there_from(const There *t, size_t from, size_t n) {
     memcpy(w, t->bytes + from, n);
     return bits_of(w);
 }
+// How many of eight bits are set, and which, a byte for each from the lowest on.
+#define IN_4(b) (((b) & 1) + ((b) >> 1 & 1) + ((b) >> 2 & 1) + ((b) >> 3 & 1))
+#define IN_8(b) (IN_4(b) + IN_4((b) >> 4))
+#define BIT_AT(b, i) ((uint64_t)((b) >> (i) & 1 ? (i) : 0) << 8 * (IN_8((b) & ((1 << (i)) - 1)) & 7))
+#define PLACES(b) (BIT_AT(b, 1) | BIT_AT(b, 2) | BIT_AT(b, 3) | BIT_AT(b, 4) | BIT_AT(b, 5) | BIT_AT(b, 6) | BIT_AT(b, 7))
+#define OF_4(f, b) f(b), f((b) + 1), f((b) + 2), f((b) + 3)
+#define OF_16(f, b) OF_4(f, b), OF_4(f, (b) + 4), OF_4(f, (b) + 8), OF_4(f, (b) + 12)
+#define OF_64(f, b) OF_16(f, b), OF_16(f, (b) + 16), OF_16(f, (b) + 32), OF_16(f, (b) + 48)
+static const uint8_t SET_IN[256] = {OF_64(IN_8, 0), OF_64(IN_8, 64), OF_64(IN_8, 128), OF_64(IN_8, 192)};
+static const uint64_t SET_OF[256] = {OF_64(PLACES, 0), OF_64(PLACES, 64), OF_64(PLACES, 128), OF_64(PLACES, 192)};
 // Adds the rows whose bits are set in `m`, which starts with row `from`, to the `k` in `to`, or only counts them where there is no `to`.
 static inline size_t add_rows(uint64_t m, size_t from, uint32_t *to, size_t k) {
-    if (!to) return k + (size_t)__builtin_popcountll(m);
-    if (m == ~(uint64_t)0) { for (size_t i = 0; i < 64; i++) to[k + i] = (uint32_t)(from + i); return k + 64; }
+    const int some = __builtin_popcountll(m);
+    if (!to) return k + (size_t)some;
+    if (some == 64) { for (size_t i = 0; i < 64; i++) to[k + i] = (uint32_t)(from + i); return k + 64; }
+    if (some > 10) {
+        // Nobody could guess which are set, so eight at a time are written whether they count or not. `to` has room for all rows up to
+        // the last one that is set; where few were left out so far that may be too little for the last eight.
+        const size_t room = from + 64 - (size_t)__builtin_clzll(m);
+        for (size_t j = 0; j < 64; j += 8) {
+            if (k + 8 > room) { m = m >> j << j; break; }
+            const size_t b = m >> j & 255;
+            const uint8_t *at = (const uint8_t *)&SET_OF[b];
+            for (size_t i = 0; i < 8; i++) to[k + i] = (uint32_t)(from + j) + at[i];
+            k += SET_IN[b];
+            if (j == 56) return k;
+        }
+    }
     for (; m; m &= m - 1) to[k++] = (uint32_t)(from + (size_t)__builtin_ctzll(m));
     return k;
 }
@@ -997,6 +1021,62 @@ static size_t within(const void *q, int width, int sign, size_t step, __int128 l
 int64_t monodons_within(const void *q, int width, int sign, size_t step, int64_t lo, int64_t hi, int not, const uint8_t *bits, int64_t bit, const uint32_t *pick, size_t n, uint32_t *to) {
     There t = {bits, bit, NULL};
     return (int64_t)within(q, width, sign, step, lo, hi, not, &t, pick, n, to);
+}
+// The same for floats of 4 or 8 bytes. `lo` and `hi` are floats as numbers that sort the way they do, see `real_key`: past those
+// of the infinities lies NaN, which is the greatest.
+static double real_of(int64_t k) {
+    const uint64_t b = k < 0 ? (uint64_t)k ^ INT64_MAX : (uint64_t)k;
+    double v;
+    memcpy(&v, &b, 8);
+    return v;
+}
+// Whether `IS` holds for each value `v` of the up to 64 from `from` on.
+#define HITS(IS) { \
+    if (m == 64) for (size_t i = 0; i < 64; i++) { const double v = p[from + i]; hit[i] = (uint8_t)(IS); } \
+    else for (size_t i = 0; i < m; i++) { const double v = p[from + i]; hit[i] = (uint8_t)(IS); } \
+}
+#define WITHIN_REAL(T) { \
+    const T *p = q; \
+    if (pick) { \
+        for (size_t i = 0; i < n; i++) { const size_t j = pick[i]; const double v = p[j]; if (to) to[k] = pick[i]; k += (size_t)((((v >= a) & (v <= d)) | (nan & (v != v))) != not) & (size_t)is_there(t, j); } \
+        return k; \
+    } \
+    for (size_t from = 0; from < n; from += 64) { \
+        const size_t m = n - from < 64 ? n - from : 64; \
+        /* One side is mostly open, and a NaN is above all numbers: then it is one comparison. */ \
+        if (nan && !none) HITS(!(v < a)) \
+        else if (!nan && !none && lo <= start) HITS(v <= d) \
+        else HITS(((v >= a) & (v <= d)) | (nan & (v != v))) \
+        uint64_t x = bits_of(hit); \
+        if (not) x = ~x; \
+        if (m < 64) x &= ((uint64_t)1 << m) - 1; \
+        if (x) k = add_rows(x & there_from(t, from, m), from, to, k); \
+    } \
+    return k; \
+}
+static size_t within_real(const void *q, int width, int64_t lo, int64_t hi, int not, const There *t, const uint32_t *pick, size_t n, uint32_t *to) {
+    const int64_t end = 0x7FF0000000000000, start = -end - 1;
+    const int nan = hi > end;
+    uint8_t hit[64] = {0};
+    size_t k = 0;
+    // -1 would be -0.0, which is 0.0.
+    if (hi == -1) hi = -2;
+    if (lo == -1) lo = 0;
+    const int none = lo > hi || lo > end || hi < start;
+    const double a = real_of(none ? end : lo < start ? start : lo), d = real_of(none ? start : nan ? end : hi);
+    if (width == 4) WITHIN_REAL(float) else WITHIN_REAL(double)
+}
+int64_t monodons_within_real(const void *q, int width, int64_t lo, int64_t hi, int not, const uint8_t *bits, int64_t bit, const uint32_t *pick, size_t n, uint32_t *to) {
+    There t = {bits, bit, NULL};
+    return (int64_t)within_real(q, width, lo, hi, not, &t, pick, n, to);
+}
+// For the first `n` floats of a stored column, as `monodons_mem_within`.
+int64_t monodons_mem_within_real(uint64_t id, uint64_t at, uint64_t ok, uint64_t n, int64_t lo, int64_t hi, uint32_t not, const uint32_t *pick, size_t m, uint32_t *to, size_t room) {
+    if (!n || (room && room < (m ? m : n)) || mem(id)->dir) return -1;
+    const void *q = find(id, at, n * 8);
+    There t = {NULL, 0, ok ? find(id, ok, n) : NULL};
+    if (!q || (ok && !t.bytes)) return -1;
+    return (int64_t)within_real(q, 8, lo, hi, (int)not, &t, m ? pick : NULL, m ? m : n, room ? to : NULL);
 }
 // The same for texts that are the `len` bytes `x`, or with `not` are others. Text `j` is what lies between two of the places
 // `at`, of 4 or 8 bytes each, in `text`; or `at` has views of 16 bytes and `more` the buffers they lead to.
@@ -1280,6 +1360,120 @@ uint32_t monodons_mem_fold(uint64_t id, uint64_t at, uint32_t w, int64_t base, u
     if (!q || (ok && !bytes)) return 0;
     monodons_fold(q, (int)w, 0, 1, base, NULL, 0, bytes, what, to, n);
     return 1;
+}
+// Adds the floats of 4 or 8 bytes that have a value to the one whose bits are `to[1]`, and how many those are to `to[0]`. That is row
+// after row, as another order can change the last digits. With `loose` the order is free, and sixteen sums take turns.
+#define LANES 16
+static double add_block(const double *v, size_t n, double *lane) {
+    size_t i = 0;
+    for (; i + LANES <= n; i += LANES) for (size_t j = 0; j < LANES; j++) lane[j] += v[i + j];
+    double rest = 0;
+    for (; i < n; i++) rest += v[i];
+    return rest;
+}
+void monodons_add_reals(const void *q, int width, const uint8_t *bits, int64_t bit, const uint8_t *bytes, int loose, int64_t *to, size_t n) {
+    double was, sum, lane[LANES] = {0}, own[1024];
+    int64_t count = 0;
+    memcpy(&was, &to[1], 8);
+    sum = was;
+    for (size_t from = 0; from < n; from += 1024) {
+        const size_t m = n - from < 1024 ? n - from : 1024;
+        const double *v = own;
+        if (width == 4) { const float *p = (const float *)q + from; for (size_t i = 0; i < m; i++) own[i] = p[i]; }
+        else if (bits || bytes) memcpy(own, (const double *)q + from, m * 8);
+        else v = (const double *)q + from;
+        if (bits || bytes) {
+            // What lies under a NULL can be anything.
+            for (size_t i = 0; i < m; i++) {
+                const size_t j = from + i, b = (size_t)bit + j;
+                const uint64_t is = bytes ? bytes[j] != 0 : bits[b >> 3] >> (b & 7) & 1;
+                uint64_t x;
+                memcpy(&x, &own[i], 8);
+                x &= 0 - is;
+                memcpy(&own[i], &x, 8);
+                count += (int64_t)is;
+            }
+        } else count += (int64_t)m;
+        if (loose) sum += add_block(v, m, lane); else for (size_t i = 0; i < m; i++) sum += v[i];
+    }
+    if (loose) {
+        for (size_t j = 0; j < LANES; j++) sum += lane[j];
+        // Sums that went past the largest float in some order may not have in the usual one.
+        if (!(sum - sum == 0)) { monodons_add_reals(q, width, bits, bit, bytes, 0, to, n); return; }
+    }
+    to[0] += count;
+    memcpy(&to[1], &sum, 8);
+}
+// For the first `n` floats of a stored column, with a byte each at `ok` unless that is 0. Returns 0 when they cannot be looked at where they are.
+uint32_t monodons_mem_add_reals(uint64_t id, uint64_t at, uint64_t ok, uint64_t n, uint32_t loose, int64_t *to, size_t two) {
+    if (!n || two < 2 || mem(id)->dir) return 0;
+    const void *q = find(id, at, n * 8);
+    const uint8_t *bytes = ok ? find(id, ok, n) : NULL;
+    if (!q || (ok && !bytes)) return 0;
+    monodons_add_reals(q, 8, NULL, 0, bytes, (int)loose, to, n);
+    return 1;
+}
+// What quantiles look for among numbers: how many there are goes to `tell[0]`, how many are below `lo` to `tell[1]`, and those up to `hi`
+// go to `to`, 8 bytes each. Begins with row `tell[2]` and says there how far it got, which is less than `n` rows when `to` is full.
+// `flip` has the uppermost bit where numbers have no sign, which `lo` and `hi` are then without. Floats have `lo` and `hi` as `within_real`.
+// So few are between them that rows are looked at sixteen at a time first; compilers make of eight at once what the processor has.
+typedef double Reals8 __attribute__((vector_size(64)));
+typedef int64_t Longs8 __attribute__((vector_size(64)));
+#define LONGS(T) static inline Longs8 longs_##T(const T *p, size_t step) { \
+    typedef T Few __attribute__((vector_size(8 * sizeof(T)))); \
+    Few x; \
+    if (step == 1) memcpy(&x, p, sizeof x); else x = (Few){p[0], p[step], p[2 * step], p[3 * step], p[4 * step], p[5 * step], p[6 * step], p[7 * step]}; \
+    return __builtin_convertvector(x, Longs8); \
+}
+LONGS(int8_t) LONGS(uint8_t) LONGS(int16_t) LONGS(uint16_t) LONGS(int32_t) LONGS(uint32_t) LONGS(int64_t)
+static inline Reals8 reals_double(const double *p) { Reals8 x; memcpy(&x, p, sizeof x); return x; }
+static inline Reals8 reals_float(const float *p) { typedef float Few __attribute__((vector_size(32))); Few x; memcpy(&x, p, sizeof x); return __builtin_convertvector(x, Reals8); }
+static inline uint64_t bits_in(double v) { uint64_t b; memcpy(&b, &v, 8); return b; }
+// `ONE` and `EIGHT` are what comes from row `j` on. Of either, `LOW` says whether it is below, and `IN` or `IN8` if it is between.
+#define BELT(T, V, V8, ONE, EIGHT, LOW, IN, IN8, WORD) { \
+    const T *p = q; \
+    Longs8 low = {0}; \
+    for (size_t m; i < n && room - k >= 16; i += m) { \
+        m = n - i < 16 ? n - i : 16; \
+        const uint64_t all = ((uint64_t)1 << m) - 1, is = t ? there_from(t, i, m) & all : all; \
+        there += __builtin_popcountll(is); \
+        if (is == 0xFFFF) { \
+            Longs8 some = {0}; \
+            for (size_t j = i; j < i + 16; j += 8) { const V8 v = EIGHT; const Longs8 l = LOW; low -= l; some |= IN8; } \
+            if (some[0] | some[1] | some[2] | some[3] | some[4] | some[5] | some[6] | some[7]) for (size_t j = i; j < i + 16; j++) { const V v = ONE; to[k] = WORD; k += (size_t)(IN); } \
+        } else for (size_t j = i; j < i + m; j++) if (is >> (j - i) & 1) { const V v = ONE; below += LOW; to[k] = WORD; k += (size_t)(IN); } \
+    } \
+    for (int j = 0; j < 8; j++) below += low[j]; \
+}
+#define BELT_STEP(T, STEP) BELT(T, int64_t, Longs8, ((int64_t)p[j * STEP] + base) ^ flip, (longs_##T(p + j * STEP, STEP) + base) ^ flip, v < lo, (v >= lo) & (v <= hi), ~l & (v <= hi), (uint64_t)(v ^ flip))
+#define BELT_INTS(T) { if (step == 1) BELT_STEP(T, 1) else BELT_STEP(T, 2) }
+#define BELT_REALS(T) { if (nan) BELT(T, double, Reals8, p[j], reals_##T(p + j), v < a, !(v < a), ~l, bits_in(v)) else BELT(T, double, Reals8, p[j], reals_##T(p + j), v < a, (v >= a) & (v <= d), ~l & (v <= d), bits_in(v)) }
+int64_t monodons_belt(const void *q, int real, int width, int sign, size_t step, int64_t base, int64_t flip, const uint8_t *bits, int64_t bit, const uint8_t *bytes, int64_t lo, int64_t hi, size_t n, uint64_t *to, size_t room, int64_t *tell) {
+    const There has = {bits, bit, bytes}, *t = bits || bytes ? &has : NULL;
+    size_t k = 0, i = (size_t)tell[2];
+    int64_t there = 0, below = 0;
+    if (real) {
+        // Up to the greatest word there is means up to NaN, which nothing is above.
+        const int64_t end = 0x7FF0000000000000, start = -end - 1;
+        const int nan = hi > end;
+        const double a = real_of(lo < start ? start : lo), d = real_of(nan ? end : hi);
+        if (width == 4) BELT_REALS(float) else BELT_REALS(double)
+    } else if (width == 1) { if (sign) BELT_INTS(int8_t) else BELT_INTS(uint8_t) }
+    else if (width == 2) { if (sign) BELT_INTS(int16_t) else BELT_INTS(uint16_t) }
+    else if (width == 4) { if (sign) BELT_INTS(int32_t) else BELT_INTS(uint32_t) }
+    else BELT_INTS(int64_t)
+    tell[0] += there;
+    tell[1] += below;
+    tell[2] = (int64_t)i;
+    return (int64_t)k;
+}
+// For the first `n` numbers of a stored column, with a byte each at `ok` unless that is 0. Returns -1 when they cannot be looked at where they are.
+int64_t monodons_mem_belt(uint64_t id, uint64_t at, uint64_t ok, uint64_t n, uint32_t real, uint32_t w, int64_t base, int64_t flip, int64_t lo, int64_t hi, uint64_t *to, size_t room, int64_t *tell, size_t three) {
+    if (!n || !w || room < 16 || three < 3 || mem(id)->dir) return -1;
+    const void *q = find(id, at, n * w);
+    const uint8_t *bytes = ok ? find(id, ok, n) : NULL;
+    if (!q || (ok && !bytes)) return -1;
+    return monodons_belt(q, (int)real, (int)w, 0, 1, base, flip, NULL, 0, bytes, lo, hi, n, to, room, tell);
 }
 // `within` for the first `n` numbers as `monodons_mem_get_i64` reads them, or the rows `pick`, with a byte each at `ok` unless
 // that is 0. With no room in `to` it only counts them. Returns -1 when they cannot be looked at where they are.

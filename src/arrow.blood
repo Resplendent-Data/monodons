@@ -290,7 +290,7 @@ fn lent_part(id: u64, at: u64, ty: Type, from: u64, n: u64, some: bool, pick: [u
                 return c
             }
             let p = ty.phys()
-            if some && b - a == n && few_of(pick, n) && (p == .I || p == .H || p == .F) && ty.k != .Null {
+            if some && b - a == n && pick.len > 0 && (p == .I || p == .H || p == .F) && ty.k != .Null {
                 let c = Col { ty: ty.clone(), n: pick.len }
                 if p == .F { c.f = Vec.filled(pick.len, 0.0) } else { c.i = Vec.filled(pick.len, 0) }
                 if p == .H { c.hi = Vec.filled(pick.len, 0) }

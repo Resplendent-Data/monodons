@@ -18,18 +18,32 @@ const SNAPPY: i64 = 1
 const GZIP: i64 = 2
 const ZSTD: i64 = 6
 const LZ4: i64 = 7
-/// What a packer reuses from page to page.
-struct Packer { zstd: std.compress.zstd.CompressScratch, gzip: Option<std.compress.deflate.CompressScratch> = .None, table: Vec<u32> = [] }
-fn Packer.new() -> Packer { Packer { zstd: std.compress.zstd.CompressScratch.new() } }
-fn Packer.pack(mut p: Packer, codec: i64, body: Vec<u8>, mut out: Vec<u8>) {
+/// What a thread reuses from page to page.
+struct Packer {
+    zstd: Option<parquet.ZstdOut> = .None
+    gzip: Option<std.compress.deflate.CompressScratch> = .None
+    table: Vec<u32> = []
+    body: Vec<u8> = []
+    packed: Vec<u8> = []
+    /// The next page is the first of a column.
+    fresh: bool = true
+}
+/// Packs a page. Its values begin at `lead` and take `width` bytes each, or are texts after their lengths where `width` is 1; 0 is for anything else.
+fn Packer.pack(mut p: Packer, codec: i64, body: Vec<u8>, lead: u64, width: u64, mut out: Vec<u8>) {
     match codec {
-        SNAPPY | LZ4 => parquet.pack_block(body, codec == SNAPPY, mut p.table, mut out),
+        SNAPPY | LZ4 => parquet.pack_block(body, lead, width, codec == SNAPPY, mut p.table, mut out),
         GZIP => {
             let sc = std.mem.replace(mut p.gzip, .None) ?? std.compress.deflate.CompressScratch.new()
             let _ = std.compress.gzip.compress_with_scratch_into(body, mut sc, mut out)
             p.gzip = .Some(sc)
         }
-        ZSTD => { let _ = std.compress.zstd.compress_with_scratch_into(body, mut p.zstd, mut out) }
+        ZSTD => {
+            let z = std.mem.replace(mut p.zstd, .None) ?? parquet.ZstdOut.new()
+            if p.fresh { z.fresh() }
+            p.fresh = false
+            parquet.zstd_pack(body, lead, width, mut z, mut out)
+            p.zstd = .Some(move z)
+        }
         _ => out.append_copy(body),
     }
 }
@@ -276,17 +290,58 @@ fn put_plain(mut out: Vec<u8>, c: Col, i0: u64, ty: Type) {
     }
 }
 
+/// How many bytes a value takes in PLAIN: 1 is for texts, which have their lengths before them, and 0 for bits.
+fn plain_width(ty: Type) -> u64 {
+    match (try pq_type(ty)) {
+        .Ok((1, _, _)) | .Ok((4, _, _)) => 4,
+        .Ok((2, _, _)) | .Ok((5, _, _)) => 8,
+        .Ok((6, _, _)) => 1,
+        .Ok((7, len, _)) => len,
+        _ => 0,
+    }
+}
 /// Many values the way PLAIN stores them.
 fn put_many(mut out: Vec<u8>, c: Col, rows: [u32], ty: Type) {
     let m = rows.len
     if ty.phys() == .S && ty.k != .Uuid {
         let n: u64 = m * 4
         for i in rows { n += c.str_at(i.to_u64()).len }
-        out.reserve(n)
+        let at = out.len()
+        // Short texts go in steps of 32 bytes. What the last of them brings along from its neighbours does not stay.
+        out.resize_u8(at + n + 32, 0)
+        let to: [u8] = out.slice_mut(at, at + n + 32)
+        let p: u64 = 0
+        let (off, codes): ([u32], [u32]) = (c.off, c.codes)
         for i in rows {
-            let t = c.str_at(i.to_u64())
-            out.push_u32_le(t.len.to_u32())
-            out.push_bytes(t)
+            let q = c.at(i.to_u64())
+            let k = if c.dict { codes[q].to_u64() } else { q }
+            let a = off[k].to_u64()
+            let len = off[k + 1].to_u64() - a
+            std.bytes.store_u32_le_slice(mut to, p, len.to_u32())
+            copy_text(c.b, a, len, mut to, p + 4)
+            p += 4 + len
+        }
+        out.truncate(at + n)
+        return
+    }
+    if ty.k == .Float && !c.konst {
+        let had = out.len()
+        let size: u64 = if ty.p == 32 { 4 } else { 8 }
+        out.resize_u8(had + m * size, 0)
+        let to: [u8] = out.slice_mut(had, had + m * size)
+        floats_out(c.f, rows, ty.p == 32, mut to)
+        return
+    }
+    if ty.k == .Dec && ty.p > 18 && !c.konst {
+        // Two's complement, highest byte first.
+        let had = out.len()
+        out.resize_u8(had + m * 16, 0)
+        let to: [u8] = out.slice_mut(had, had + m * 16)
+        let (lo, hi): ([i64], [i64]) = (c.i, c.hi)
+        for j in 0..m {
+            let i = rows[j].to_u64()
+            std.bytes.store_u64_le_slice(mut to, j * 16, hi[i].to_u64().swap_bytes())
+            std.bytes.store_u64_le_slice(mut to, j * 16 + 8, lo[i].to_u64().swap_bytes())
         }
         return
     }
@@ -303,13 +358,40 @@ fn put_many(mut out: Vec<u8>, c: Col, rows: [u32], ty: Type) {
         for i in rows { put_plain(mut out, c, i.to_u64(), ty) }
         return
     }
+    let had = out.len()
+    let size: u64 = if whole { 8 } else { 4 }
+    out.resize_u8(had + m * size, 0)
+    if m == 0 { return }
+    let to: [u8] = out.slice_mut(had, had + m * size)
+    let from = rows[0].to_u64()
     let v: [i64] = c.i
-    let some: Vec<u8> = Vec.filled(m * (if whole { 8 } else { 4 }), 0)
-    let to = some.slice_mut(0, some.len())
+    if rows[m - 1].to_u64() - from == m - 1 {
+        // No row is left out.
+        let v = v[from..from + m]
+        if whole { ints_out(v, mut to) } else { for j in 0..m { std.bytes.store_u32_le_slice(mut to, j * 4, (v[j] & 0xFFFFFFFF).to_u32()) } }
+        return
+    }
     if whole { for j in 0..m { std.bytes.store_u64_le_slice(mut to, j * 8, v[rows[j].to_u64()].to_u64()) } } else {
         for j in 0..m { std.bytes.store_u32_le_slice(mut to, j * 4, (v[rows[j].to_u64()] & 0xFFFFFFFF).to_u32()) }
     }
-    out.append_copy(some)
+}
+fn ints_out(v: [i64], mut to: [u8]) { for j in 0..v.len { std.bytes.store_u64_le_slice(mut to, j * 8, v[j].to_u64()) } }
+/// Floats of 64 bits, or of 32 where `half`.
+fn floats_out(v: [f64], rows: [u32], half: bool, mut to: [u8]) {
+    let m = rows.len
+    if m == 0 { return }
+    let j: u64 = 0
+    let from = rows[0].to_u64()
+    if !half && rows[m - 1].to_u64() - from == m - 1 { while j + 4 <= m {
+        std.simd.f64x4.store(std.simd.f64x4.load_slice(v, from + j), mut to, j * 8)
+        j += 4
+    } }
+    if half { for k in 0..m { std.bytes.store_u32_le_slice(mut to, k * 4, v[rows[k].to_u64()].to_f32().to_bits()) } } else {
+        while j < m {
+            std.bytes.store_u64_le_slice(mut to, j * 8, v[rows[j].to_u64()].to_bits())
+            j += 1
+        }
+    }
 }
 
 // ---------------------------------------------------------------- pages
@@ -351,17 +433,85 @@ fn put_packed(mut out: Vec<u8>, xs: [u32], bits: u64) {
     if xs.len == 0 { return }
     let groups = (xs.len + 7) / 8
     put_uvar(mut out, (groups << 1) | 1)
+    let had = out.len()
+    out.resize_u8(had + groups * bits + 8, 0)
+    let to: [u8] = out.slice_mut(had, had + groups * bits + 8)
+    let p: u64 = 0
     let acc: u64 = 0
     let have: u64 = 0
-    for i in 0..groups * 8 {
-        let x: u64 = if i < xs.len { xs[i].to_u64() } else { 0 }
-        acc = acc | (x << have)
+    // Fewer than 32 bits wait at any time. What is missing in the last group is 0.
+    for x in xs {
+        acc = acc | (x.to_u64() << have)
         have += bits
-        while have >= 8 {
-            out.push((acc & 255).to_u8())
-            acc = acc >> 8
-            have -= 8
+        if have >= 32 {
+            std.bytes.store_u32_le_slice(mut to, p, (acc & 0xFFFFFFFF).to_u32())
+            p += 4
+            acc = acc >> 32
+            have -= 32
         }
+    }
+    std.bytes.store_u64_le_slice(mut to, p, acc)
+    out.truncate(had + groups * bits)
+}
+/// Whether each of so many values is there, in runs and groups of one bit for each.
+fn put_marks(mut out: Vec<u8>, ok: [u8]) {
+    let n = ok.len
+    // The first group that waits to be written, and the one that is looked at.
+    let from: u64 = 0
+    let i: u64 = 0
+    let whole = n / 8
+    while i < whole {
+        let w = std.bytes.load_u64_le(ok, i * 8)
+        if w != 0 && w != 0x0101010101010101 {
+            i += 1
+            continue
+        }
+        let j = i + 1
+        while j < whole && std.bytes.load_u64_le(ok, j * 8) == w { j += 1 }
+        if j - i >= 8 {
+            mark_bits(mut out, ok[from * 8..i * 8])
+            put_uvar(mut out, (j - i) * 16)
+            out.push((w & 1).to_u8())
+            from = j
+        }
+        i = j
+    }
+    mark_bits(mut out, ok[from * 8..n])
+}
+fn mark_bits(mut out: Vec<u8>, ok: [u8]) {
+    if ok.len == 0 { return }
+    put_uvar(mut out, ((ok.len + 7) / 8 << 1) | 1)
+    put_bools(mut out, ok)
+}
+/// The numbers of the rows with a value.
+@overflow(wrap)
+fn there(ok: [u8]) -> Vec<u32> {
+    let n = ok.len
+    let live: Vec<u32> = Vec.filled(n + 1, 0)
+    let at: u64 = 0
+    // Every row is written down, and the next one over it if it has none.
+    for i in 0..n {
+        live[at] = i.to_u32()
+        at += if ok[i] != 0 { 1 } else { 0 }
+    }
+    live.truncate(at)
+    live
+}
+/// One bit for each byte.
+@overflow(wrap)
+fn put_bools(mut out: Vec<u8>, ok: [u8]) {
+    let i: u64 = 0
+    while i + 8 <= ok.len {
+        // Eight bytes become the eight bits of one: 1 for any that is not 0.
+        let w = std.bytes.load_u64_le(ok, i)
+        let x = ((((w & 0x7F7F7F7F7F7F7F7F) + 0x7F7F7F7F7F7F7F7F) | w) >> 7) & 0x0101010101010101
+        out.push(((x * 0x0102040810204080) >> 56).to_u8())
+        i += 8
+    }
+    if i < ok.len {
+        let x: u8 = 0
+        for k in i..ok.len { if ok[k] != 0 { x = x | (1u8 << (k - i).to_u8()) } }
+        out.push(x)
     }
 }
 
@@ -382,13 +532,15 @@ struct ColumnOut {
     bad: Option<Err> = .None
 }
 
-fn ColumnOut.page(mut o: ColumnOut, body: Vec<u8>, dict: bool, n: u64, coded: bool, mut sc: Packer) {
-    let packed: Vec<u8> = []
-    sc.pack(o.codec, body, mut packed)
+fn ColumnOut.page(mut o: ColumnOut, body: Vec<u8>, lead: u64, width: u64, dict: bool, n: u64, coded: bool, mut sc: Packer) {
+    let packed = std.mem.take(mut sc.packed)
+    packed.clear()
+    if o.codec != 0 { sc.pack(o.codec, body, lead, width, mut packed) }
+    let size = if o.codec == 0 { body.len() } else { packed.len() }
     let t = Thrift {}
     t.i32(1, if dict { 2 } else { 0 })
     t.i32(2, body.len().to_i64())
-    t.i32(3, packed.len().to_i64())
+    t.i32(3, size.to_i64())
     if dict {
         t.open(7)
         t.i32(1, n.to_i64())
@@ -405,7 +557,8 @@ fn ColumnOut.page(mut o: ColumnOut, body: Vec<u8>, dict: bool, n: u64, coded: bo
     t.b.push(0)
     o.bytes.append_copy(t.b)
     o.plain_size += t.b.len() + body.len()
-    o.bytes.append_copy(packed)
+    if o.codec == 0 { o.bytes.append_copy(body) } else { o.bytes.append_copy(packed) }
+    sc.packed = move packed
 }
 
 /// The most different values a dictionary holds.
@@ -419,7 +572,7 @@ const BOUND: u64 = 256
 struct Levels { at: Vec<u32> = [], defs: Vec<u8> = [], reps: Vec<u8> = [] }
 
 /// Splits a column into its leaves and encodes them. `def` and `rep` are the levels of what holds the column.
-fn encode_tree(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, must: bool, codec: i64, mut out: Vec<ColumnOut>) {
+fn encode_tree(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, must: bool, codec: i64, mut sc: Packer, mut out: Vec<ColumnOut>) {
     let d = def + (if must { 0 } else { 1 })
     let next = Levels {}
     let list = ty.phys() == .L
@@ -442,22 +595,22 @@ fn encode_tree(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, must: bool, cod
         }
     }
     match ty.k {
-        .Struct => { for k in 0..ty.kids.len() { encode_tree(c.kids[k], ty.kids[k], next, d, rep, false, codec, mut out) } }
-        .List => { encode_tree(c.kids[0], ty.kids[0], next, d + 1, rep + 1, false, codec, mut out) }
+        .Struct => { for k in 0..ty.kids.len() { encode_tree(c.kids[k], ty.kids[k], next, d, rep, false, codec, mut sc, mut out) } }
+        .List => { encode_tree(c.kids[0], ty.kids[0], next, d + 1, rep + 1, false, codec, mut sc, mut out) }
         .Map => {
             // The pairs are always there, so their struct has no level of its own.
-            for k in 0..2 { encode_tree(c.kids[0].kids[k], ty.kids[k], next, d + 1, rep + 1, k == 0, codec, mut out) }
+            for k in 0..2 { encode_tree(c.kids[0].kids[k], ty.kids[k], next, d + 1, rep + 1, k == 0, codec, mut sc, mut out) }
         }
-        _ => { out.push(encode_column(take_or_null(c, next.at, true), ty, next, d, rep, codec)) }
+        _ => { out.push(encode_column(take_or_null(c, next.at, true), ty, next, d, rep, codec, mut sc)) }
     }
 }
-fn encode_any(c: Col, ty: Type, codec: i64) -> Vec<ColumnOut> {
+fn encode_any(c: Col, ty: Type, codec: i64, mut sc: Packer) -> Vec<ColumnOut> {
     let out: Vec<ColumnOut> = []
     if ty.k == .Struct || ty.phys() == .L {
         let lv = Levels { at: Vec.with_capacity(c.n), defs: Vec.filled(c.n, 0), reps: Vec.filled(c.n, 0) }
         for i in 0..c.n { lv.at.push(i.to_u32()) }
-        encode_tree(c, ty, lv, 0, 0, false, codec, mut out)
-    } else { out.push(encode_column(c, ty, Levels {}, 1, 0, codec)) }
+        encode_tree(c, ty, lv, 0, 0, false, codec, mut sc, mut out)
+    } else { out.push(encode_column(c, ty, Levels {}, 1, 0, codec, mut sc)) }
     out
 }
 fn put_levels(mut body: Vec<u8>, xs: [u8], most: u64) {
@@ -472,21 +625,22 @@ fn put_levels(mut body: Vec<u8>, xs: [u8], most: u64) {
 }
 
 /// Encodes one leaf. `lv` holds levels only for a leaf inside another column, whose top levels are `def` and `rep`.
-fn encode_column(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, codec: i64) -> ColumnOut {
-    if ty.k == .Enum { return encode_column(labels_of(c), t_str(), lv, def, rep, codec) }
-    if ty.k == .Bit { return encode_column(bit_words(c), t_str(), lv, def, rep, codec) }
+fn encode_column(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, codec: i64, mut sc: Packer) -> ColumnOut {
+    if ty.k == .Enum { return encode_column(labels_of(c), t_str(), lv, def, rep, codec, mut sc) }
+    if ty.k == .Bit { return encode_column(bit_words(c), t_str(), lv, def, rep, codec, mut sc) }
     if ty.k == .TimeTz {
         // Times there are in UTC, whatever their zone was.
         let us = c.clone().as_type(t_k(.Time))
         for v in mut us.i { v = mod_floor(utc_of(v), DAY_US) }
-        return encode_column(us, us.ty, lv, def, rep, codec)
+        return encode_column(us, us.ty, lv, def, rep, codec, mut sc)
     }
     let inner = lv.defs.len() > 0
     let n = c.n
     let o = ColumnOut { rows: n, codec }
-    let sc = Packer.new()
+    sc.fresh = true
+    let wide = plain_width(ty)
     let live: Vec<u32> = []
-    if ty.k != .Null { for i in 0..n { if c.is_ok(i) { live.push(i.to_u32()) } } }
+    if ty.k != .Null { if c.ok.len() == 0 { push_run(0, n.to_u32(), mut live) } else if c.konst { for i in 0..n { if c.is_ok(i) { live.push(i.to_u32()) } } } else { live = there(c.ok[0..n]) } }
     o.nulls = n - live.len()
     if ty.k == .Interval { for i in live { if iv_unfit(c.iv(i.to_u64())) is .Some(e) {
         o.bad = .Some(e)
@@ -497,11 +651,9 @@ fn encode_column(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, codec: i64) -
     let text = ty.phys() == .S && ty.k != .Uuid
     if coded {
         let body: Vec<u8> = []
-        for i in firsts {
-            if text { body.push_u32_le(c.str_at(i.to_u64()).len.to_u32()) }
-            put_plain(mut body, c, i.to_u64(), ty)
-        }
-        o.page(body, true, firsts.len(), true, mut sc)
+        put_many(mut body, c, firsts, ty)
+        o.page(body, 0, wide, true, firsts.len(), true, mut sc)
+        sc.fresh = true
         o.dict = true
     }
     o.data_at = o.bytes.len()
@@ -518,9 +670,10 @@ fn encode_column(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, codec: i64) -
         let to = (at + per).min_with(n)
         // A page starts with a row, not in the middle of one.
         while inner && to < n && lv.reps[to] != 0 { to += 1 }
-        let body: Vec<u8> = []
+        let body = std.mem.take(mut sc.body)
+        body.clear()
         let from = k
-        while k < live.len() && live[k].to_u64() < to { k += 1 }
+        if live.len() == n { k = to } else { while k < live.len() && live[k].to_u64() < to { k += 1 } }
         if inner {
             if rep > 0 { put_levels(mut body, lv.reps[at..to], rep) }
             if def > 0 { put_levels(mut body, lv.defs[at..to], def) }
@@ -529,7 +682,7 @@ fn encode_column(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, codec: i64) -
             if k - from == to - at || k == from {
                 put_uvar(mut ok, (to - at) << 1)
                 ok.push(if k == from { 0 } else { 1 })
-            } else {
+            } else if !c.konst { put_marks(mut ok, c.ok[at..to]) } else {
                 let marks: Vec<u32> = Vec.with_capacity(to - at)
                 for i in at..to { marks.push(if c.is_ok(i) { 1 } else { 0 }) }
                 put_hybrid(mut ok, marks, 1)
@@ -537,9 +690,13 @@ fn encode_column(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, codec: i64) -
             body.push_u32_le(ok.len().to_u32())
             body.append_copy(ok)
         }
+        let lead = body.len()
         if coded {
             body.push(bits.to_u8())
             put_hybrid(mut body, codes[from..k], bits)
+        } else if ty.k == .Bool && !c.konst && k - from == to - at {
+            // Eight at a time, as with the marks.
+            put_bools(mut body, c.b[at..to])
         } else if ty.k == .Bool {
             let x: u8 = 0
             for q in from..k {
@@ -552,7 +709,8 @@ fn encode_column(c: Col, ty: Type, lv: Levels, def: u64, rep: u64, codec: i64) -
         } else {
             put_many(mut body, c, live[from..k], ty)
         }
-        o.page(body, false, to - at, coded, mut sc)
+        o.page(body, lead, if coded { 0 } else { wide }, false, to - at, coded, mut sc)
+        sc.body = move body
         if n == 0 { break }
         at = to
     }
@@ -625,28 +783,67 @@ fn extremes(mut o: ColumnOut, c: Col, ty: Type, rows: Vec<u32>) {
     match ty.k {
         .Null | .Huge | .UHuge | .Interval => return,
         .Int => { if ty.p == 64 && ty.s == 0 { return } }
-        .Float => { for i in rows {
-            let x = c.f[c.at(i.to_u64())]
-            if x != x { return }
-        } }
+        .Float => {
+            let odd: u64 = 0
+            for i in rows {
+                let x = c.f[c.at(i.to_u64())]
+                odd += if x != x { 1 } else { 0 }
+            }
+            if odd > 0 { return }
+        }
         _ => {}
     }
     let lo = rows[0].to_u64()
     let hi = lo
     if ty.phys() == .I && !c.konst {
+        let v: [i64] = c.i
+        let least = v[lo]
+        let most = least
         for r in rows {
-            let i = r.to_u64()
-            if c.i[i] < c.i[lo] { lo = i }
-            if c.i[i] > c.i[hi] { hi = i }
+            let x = v[r.to_u64()]
+            if x < least {
+                least = x
+                lo = r.to_u64()
+            }
+            if x > most {
+                most = x
+                hi = r.to_u64()
+            }
+        }
+    } else if ty.phys() == .F && !c.konst {
+        // None of them is NaN.
+        let v: [f64] = c.f
+        let least = v[lo]
+        let most = least
+        for r in rows {
+            let x = v[r.to_u64()]
+            if x < least {
+                least = x
+                lo = r.to_u64()
+            }
+            if x > most {
+                most = x
+                hi = r.to_u64()
+            }
         }
     } else if ty.phys() == .S {
         // Mostly the first eight bytes tell.
         let l1 = first_word(c.str_at(lo))
         let h1 = l1
+        let (b, off): ([u8], [u32]) = (c.b, c.off)
+        let plain = !c.dict && !c.konst
         for r in rows {
             let i = r.to_u64()
+            if plain {
+                let a = off[i].to_u64()
+                if off[i + 1].to_u64() >= a + 8 {
+                    let t1 = std.bytes.load_u64_be(b, a)
+                    if t1 > l1 && t1 < h1 { continue }
+                }
+            }
             let t = c.str_at(i)
             let t1 = first_word(t)
+            if t1 > l1 && t1 < h1 { continue }
             if t1 < l1 || t1 == l1 && std.bytes.cmp(t, c.str_at(lo)) == .Less {
                 lo = i
                 l1 = t1
@@ -654,6 +851,25 @@ fn extremes(mut o: ColumnOut, c: Col, ty: Type, rows: Vec<u32>) {
             if t1 > h1 || t1 == h1 && std.bytes.cmp(t, c.str_at(hi)) == .Greater {
                 hi = i
                 h1 = t1
+            }
+        }
+    } else if ty.k == .Dec && ty.phys() == .H && !c.konst {
+        let (low, high): ([i64], [i64]) = (c.i, c.hi)
+        // The upper halves tell, and where they are the same the lower ones, which have no sign.
+        let (l0, l1) = (low[lo].to_u64(), high[lo])
+        let (h0, h1) = (l0, l1)
+        for r in rows {
+            let i = r.to_u64()
+            let (x0, x1) = (low[i].to_u64(), high[i])
+            if x1 < l1 || x1 == l1 && x0 < l0 {
+                l0 = x0
+                l1 = x1
+                lo = i
+            }
+            if x1 > h1 || x1 == h1 && x0 > h0 {
+                h0 = x0
+                h1 = x1
+                hi = i
             }
         }
     } else { for r in rows {
@@ -777,6 +993,56 @@ fn put(path: str, fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { Err }
     try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail io_err(path, e) }
 }
 
+/// A column whose chunks all come as words and numbers for them, with all their words in one list, each of them once; none where that would not pay.
+fn merge_words(g: Vec<Chunk>, k: u64) -> Option<Col> {
+    let n: u64 = 0
+    let words: u64 = 0
+    for c in g {
+        let x = c.cols[k]
+        if !x.dict || x.konst || x.kids.len() > 0 { return .None }
+        n += c.n
+    }
+    let ty = g[0].cols[k].ty.clone()
+    let all = Col.new(ty)
+    // Where the words of each chunk begin; mostly they are those of the chunk before.
+    let begins: Vec<u64> = []
+    for q in 0..g.len() {
+        let x = g[q].cols[k]
+        if q > 0 {
+            let y = g[q - 1].cols[k]
+            if x.off.len() == y.off.len() && x.b.len() == y.b.len() && std.bytes.eq(x.b, y.b) && std.slice.eq(x.off, y.off) {
+                begins.push(begins[q - 1])
+                continue
+            }
+        }
+        begins.push(all.n)
+        for w in 0..x.off.len() - 1 { all.push_s(x.b[x.off[w].to_u64()..x.off[w + 1].to_u64()]) }
+        if all.n * 4 > n { return .None }
+    }
+    let g0 = Groups.new([ty.clone()], [])
+    let ids: Vec<u32> = []
+    let vals: Vec<Val> = []
+    vals.push(Val { at: 0 })
+    let m = all.n
+    g0.assign(vals, Chunk { n: m, cols: [all.clone()] }, 0, mut ids)
+    let first: Vec<u32> = []
+    for i in 0..m { if ids[i].to_u64() == first.len() { first.push(i.to_u32()) } }
+    let r = all.take(first)
+    if r.dict { return .None }
+    r.dict = true
+    r.n = n
+    r.codes = Vec.with_capacity(n)
+    let nulls = false
+    for c in g { if c.cols[k].ok.len() > 0 { nulls = true } }
+    for q in 0..g.len() {
+        let x = g[q].cols[k]
+        let by = begins[q]
+        if nulls { if x.ok.len() == 0 { for _ in 0..x.n { r.ok.push(1) } } else { r.ok.append_copy(x.ok) } }
+        for i in 0..x.n { r.codes.push(if x.ok.len() == 0 || x.ok[i] != 0 { ids[by + x.codes[i].to_u64()] } else { 0 }) }
+    }
+    .Some(r)
+}
+
 /// The columns of some row groups and how many rows each has, the largest encoded first.
 fn encode_groups(gs: Vec<Vec<Chunk>>, types: Vec<Type>, codec: i64, threads: u64) -> Vec<(u64, Vec<ColumnOut>)> needs { std.tasks.Tasks } {
     let w = types.len()
@@ -792,12 +1058,13 @@ fn encode_groups(gs: Vec<Vec<Chunk>>, types: Vec<Type>, codec: i64, threads: u64
     let got = par_map(identity(threads.min_with(order.len()).max_with(1)), { _ =>
         at_work()
         let made: Vec<(u64, Vec<ColumnOut>)> = []
+        let sc = Packer {}
         loop {
             let at = next.fetch_add(1, .Relaxed)
             if at >= order.len() { break }
             let g = gs[order[at] / w]
             let k = order[at] % w
-            made.push((order[at], if g.len() == 1 { encode_any(g[0].cols[k], types[k], codec) } else { encode_any(merge_col(g, types[k], k), types[k], codec) }))
+            made.push((order[at], if g.len() == 1 { encode_any(g[0].cols[k], types[k], codec, mut sc) } else { encode_any(merge_words(g, k) ?? merge_col(g, types[k], k), types[k], codec, mut sc) }))
         }
         made
     })

@@ -24,13 +24,15 @@ npx skills add Resplendent-Data/monodons
 
 ## Install for Python
 
-In a virtual environment with Python 3.12 or newer:
+In a [uv](https://docs.astral.sh/uv/) project with Python 3.12 or newer:
 
 ```sh
-python -m pip install monodons
+uv add monodons
 ```
 
-There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.3 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.3) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
+`uv pip install monodons` puts it into the virtual environment you are in.
+
+There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.4 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.4) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
 
 ## Python from source
 
@@ -41,14 +43,14 @@ curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-Clone the repository and run everything from its root, in a fresh virtual environment:
+Clone the repository and run everything from its root, in a fresh virtual environment made with uv:
 
 ```sh
 git clone https://github.com/Resplendent-Data/monodons
 cd monodons
 blood pkg fetch
-python3 -m venv .venv
-.venv/bin/python -m pip install .
+uv venv --python 3.12
+uv pip install .
 .venv/bin/python -I tests/preview.py
 .venv/bin/python tools/preview.py
 .venv/bin/python -I examples/python/recipes.py
@@ -75,7 +77,7 @@ To build and install your own on Apple silicon, after the source build above:
 
 ```sh
 .venv/bin/python tools/wheel.py build/libmonodons.dylib macos-arm64
-.venv/bin/python -m pip install build/wheels/monodons-*-macosx_15_0_arm64.whl
+uv pip install build/wheels/monodons-*-macosx_15_0_arm64.whl
 .venv/bin/python -I tests/preview.py
 ```
 
@@ -99,7 +101,7 @@ See the [example application](examples/blood/README.md). It uses a separate pack
 ## Differential tests
 
 ```sh
-.venv/bin/python -m pip install duckdb==2.0.1 polars==2.2.0 pyarrow==27.0.0 pytz
+uv pip install duckdb==2.0.1 polars==2.2.0 pyarrow==27.0.0 pytz
 .venv/bin/python tools/preview.py --full
 ```
 

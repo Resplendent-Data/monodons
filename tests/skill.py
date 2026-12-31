@@ -96,7 +96,7 @@ def files():
     assert main == (example / "src/main.blood").read_text().replace("monodons_demo", "app")
     index = json.loads((ROOT / "docs/index.json").read_text())
     assert all(f"/v{index['version']}/monodons-{index['version']}-" in address for address in index["wheels"].values())
-    assert "pip install monodons\n" in TEXT and f"`monodons=={index['version']}`" in TEXT
+    assert "uv add monodons\n" in TEXT and f"`uv add monodons=={index['version']}`" in TEXT
     assert f"version {index['version']}," in TEXT and f'toolchain: "{index["blood"]}"' in TEXT and f"--branch v{index['version']} " in TEXT
 
 

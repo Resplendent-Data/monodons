@@ -210,6 +210,7 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
         stypes.push(move ts)
     }
     if r.stepwise(ps, p, aggs)? is .Some(qs) { return qs }
+    if r.middle(ps, p, aggs)? is .Some(qs) { return qs }
     let n = total(ps)
     let next = r.feed(ps, 0, n)
     let env = r.g.env
@@ -246,7 +247,7 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
     let pairs = aggs.find_index({ a => a.distinct && Agg.new(a).may_pair() && a.kids[0].ty.phys() != .S }) is .Some(_)
     // Without groups, numbers in memory need not be read to be added up.
     let sums: Vec<Option<Sums>> = []
-    if sets.len() == 1 && sets[0].len() == 0 { for q in ps { sums.push(r.sums_of(q, aggs)) } }
+    if sets.len() == 1 && sets[0].len() == 0 { for q in ps { sums.push(r.sums_of(q, aggs, [])) } }
     let hands: Vec<Handing> = []
     for ts in stypes { hands.push(Handing { flat: flat.clone(), ftypes: ftypes.clone(), stypes: ts.clone(), nk: p.exprs.len(), timed, keeps, first: wants_first(p) }) }
     let more = (effort(p.exprs) + effort_aggs(aggs)) * sets.len()
@@ -309,7 +310,7 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
                         break
                     }
                     let (i, m) = locate(ps, k)
-                    if sums[i] is .Some(s) { if r.add_sums(ps[i], m, s, mut own[0].g, k, mut w) {
+                    if sums[i] is .Some(s) { if r.add_sums(ps[i], m, s, mut own[0].g, k, crew.len() > 1, mut w) {
                         own[0].g.n = 1
                         continue
                     } }
@@ -656,7 +657,9 @@ fn Run.settle_nest(r: Run, move nest: Vec<Vec<Latest>>, move own: Vec<Latest>, s
         for a in b.g.aggs { kept += a.kept() + (if a.piles.len() > 0 { a.piles[0].all } else { 0 }) }
     }
     let alone = own.len() > 0 && own[0].g.keys.len() == 0
-    if alone || !shared && (own.len() < 2 && kept < 200000 || sum < 20000 && (kept < 200000 || sum < 2)) {
+    // One or two workers gain nothing by going a partition at a time where rows are only put in lists: that moves all that was kept once more.
+    let little: u64 = if r.threads < 2 || r.threads == 2 && own.all({ b => b.g.aggs.all({ a => !a.keeps_rows() || a.only_lists() }) }) { 4000000 } else { 200000 }
+    if alone || !shared && (own.len() < 2 && kept < little || sum < 20000 && (kept < little || sum < 2)) {
         own.reverse()
         let .Some(b) = own.try_pop() else { return (made, at) }
         let last: u64 = 0
@@ -776,6 +779,9 @@ fn finish_groups(move g: Groups, p: Plan, aggs: Vec<Expr>, set: Vec<u64>, at: [u
 struct Counted { g: Groups, n: Vec<i64> = [], vals: Vec<Val> = [], rows: u64 = 0 }
 fn Counted.new(types: Vec<Type>) -> Counted {
     let c = Counted { g: Groups.new(types, []) }
+    // Nobody asks where a group was first seen.
+    c.g.placed = false
+    c.g.hashed = true
     for i in 0..types.len() { c.vals.push(Val { at: i }) }
     c
 }
@@ -792,6 +798,22 @@ fn Counted.add(mut w: Counted, c: Chunk, env: Env) fails { Err } {
     }
     w.rows += c.n
 }
+/// Which of some rows of the left side, whose groups are `ids`, stay: `at` gives their places.
+fn Counted.keep(mut w: Counted, ids: [u32], op: SetOp, all: bool, mut used: Vec<bool>, at: |u64| -> u32, mut sel: Vec<u32>) {
+    while w.n.len() < w.g.n { w.n.push(0) }
+    while used.len() < w.g.n { used.push(false) }
+    for i in 0..ids.len {
+        let k = ids[i].to_u64()
+        let there = w.n[k] > 0
+        if all {
+            if there { w.n[k] -= 1 }
+            if there == (op == .Intersect) { sel.push(at(i)) }
+        } else if !used[k] && there == (op == .Intersect) {
+            used[k] = true
+            sel.push(at(i))
+        }
+    }
+}
 /// The rows of the left side that INTERSECT or EXCEPT keeps, with ALL counting repeats.
 fn Counted.pick(mut w: Counted, a: Chunk, op: SetOp, all: bool, env: Env) -> Chunk fails { Err } {
     env.check(0)?
@@ -806,25 +828,113 @@ fn Counted.pick(mut w: Counted, a: Chunk, op: SetOp, all: bool, env: Env) -> Chu
         env.check(0)?
         let to = if a.n - from <= STRIDE { a.n } else { from + STRIDE }
         if from == 0 && to == a.n { w.g.assign(w.vals, a, 0, mut ids) } else { w.g.assign(w.vals, a.rows(from, to), 0, mut ids) }
-        while w.n.len() < w.g.n { w.n.push(0) }
-        while used.len() < w.g.n { used.push(false) }
-        for i in 0..ids.len() {
-            let k = ids[i].to_u64()
-            let there = w.n[k] > 0
-            if all {
-                if there { w.n[k] -= 1 }
-                if there == (op == .Intersect) { sel.push((from + i).to_u32()) }
-            } else if !used[k] && there == (op == .Intersect) {
-                used[k] = true
-                sel.push((from + i).to_u32())
-            }
-        }
+        w.keep(ids, op, all, mut used, { i => (from + i).to_u32() }, mut sel)
         from = to
     }
     let cols: Vec<Col> = []
     for x in a.cols { cols.push(x.pick(sel, env.flag)) }
     env.check(0)?
     Chunk { n: sel.len(), cols }
+}
+
+/// From how many rows on, of both sides, INTERSECT and EXCEPT go a partition at a time, if there are many different ones.
+const SIDES_FROM: u64 = 200000
+/// Whether at least a quarter of a table's rows seem to be different ones, by how many of the first come again. One table of few rows is quicker than many.
+fn many_differ(t: Table, env: Env) -> bool fails { Err } {
+    let w = Counted.new(t.types)
+    for c in t.chunks {
+        if w.rows >= SIDES_FROM / 8 { break }
+        if c.n > SIDES_FROM / 8 { w.add(c.rows(0, SIDES_FROM / 8), env)? } else { w.add(c, env)? }
+    }
+    let again = w.rows - w.g.n
+    again == 0 || w.rows.to_f64() * w.rows.to_f64() / (2.0 * again.to_f64()) > t.n.to_f64() / 4.0
+}
+/// The rows of a table by their hash: for each chunk the hashes, the rows of each partition side by side, and where each begins.
+fn Run.parted(r: Run, t: Table) -> Vec<(Vec<u64>, Vec<u32>, Vec<u64>)> needs { std.tasks.Tasks } {
+    let vals: Vec<Val> = []
+    for i in 0..t.types.len() { vals.push(Val { at: i }) }
+    unlace(par_map(lanes(r.threads, t.chunks.len()), { ks =>
+        at_work()
+        let out: Vec<(Vec<u64>, Vec<u32>, Vec<u64>)> = []
+        for k in ks {
+            let hs = hashes(vals, t.chunks[k])
+            let (sel, from) = by_part(hs)
+            out.push((move hs, move sel, move from))
+        }
+        out
+    }))
+}
+/// What INTERSECT or EXCEPT keeps of `a`, in its order: every thread compares partitions of rows, whose tables stay small, and says which rows stay.
+fn Run.compare(r: Run, a: Table, b: Table, op: SetOp, all: bool) -> Table needs { std.tasks.Tasks } fails { Err } {
+    let env = r.g.env
+    let pa = r.parted(a)
+    let pb = r.parted(b)
+    env.check(0)?
+    let kept = unlace(par_map(lanes(r.threads, SPLIT), { ms =>
+        at_work()
+        let out: Vec<Result<Vec<Vec<u32>>, Err>> = []
+        for m in ms { out.push(try {
+            env.check(0)?
+            let w = Counted.new(a.types)
+            let ids: Vec<u32> = []
+            for k in 0..b.chunks.len() {
+                let mine: [u32] = pb[k].1
+                let some = mine[pb[k].2[m]..pb[k].2[m + 1]]
+                w.g.assign_rows(w.vals, b.chunks[k], some, false, false, take_u64(pb[k].0, some), 0, [], mut ids)
+                while w.n.len() < w.g.n { w.n.push(0) }
+                for i in ids { w.n[i.to_u64()] += 1 }
+                w.rows += some.len
+            }
+            let there: i64 = 0
+            for x in w.n { there += x }
+            balanced("INTERSECT or EXCEPT", w.rows, there.to_u64())?
+            let used: Vec<bool> = []
+            let sels: Vec<Vec<u32>> = []
+            for k in 0..a.chunks.len() {
+                let mine: [u32] = pa[k].1
+                let some = mine[pa[k].2[m]..pa[k].2[m + 1]]
+                w.g.assign_rows(w.vals, a.chunks[k], some, false, false, take_u64(pa[k].0, some), 0, [], mut ids)
+                let sel: Vec<u32> = []
+                w.keep(ids, op, all, mut used, { i => some[i] }, mut sel)
+                sels.push(move sel)
+            }
+            sels
+        }) }
+        out
+    }))
+    let parts: Vec<Vec<Vec<u32>>> = []
+    for x in move kept { match move x {
+        .Ok(y) => { parts.push(move y) }
+        .Err(e) => fail e.clone(),
+    } }
+    let chunks = unlace(par_map(lanes(r.threads, a.chunks.len()), { ks =>
+        at_work()
+        let out: Vec<Chunk> = []
+        for k in ks {
+            let c = a.chunks[k]
+            let stays: Vec<u8> = Vec.filled(c.n, 0)
+            let n: u64 = 0
+            for p in parts {
+                for i in p[k] { stays[i.to_u64()] = 1 }
+                n += p[k].len()
+            }
+            let sel: Vec<u32> = Vec.filled(n + 1, 0)
+            let at: u64 = 0
+            for i in 0..c.n {
+                sel[at] = i.to_u32()
+                at += stays[i].to_u64()
+            }
+            sel.truncate(n)
+            let cols: Vec<Col> = []
+            for x in c.cols { cols.push(x.pick(sel, env.flag)) }
+            out.push(Chunk { n, cols })
+        }
+        out
+    }))
+    env.check(0)?
+    let some: Vec<Chunk> = []
+    for c in move chunks { if c.n > 0 { some.push(move c) } }
+    table_in(a.types, move some)
 }
 
 /// How many rows a worker holds on to until it is clear whether most groups have one row.

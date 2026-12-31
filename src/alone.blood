@@ -9,19 +9,51 @@ struct Few { c: Chunk, rows: Vec<(u64, u32, u32)> = [] }
 
 /// Gives rows with the same hash the number of their group in `of`, from `n + 1` on, and those that are alone 0. Returns the last
 /// number, or nothing if more than `most` rows have a hash that one before them has. `room` is there to be used again.
+///
+/// Nearly all are alone, and most of those are told without a guess, as in `once`: nobody else marks their bit.
+@overflow(wrap)
 fn not_alone(hs: [u64], most: u64, n: u64, mut of: Vec<u32>, mut room: Vec<u64>) -> Option<u64> {
+    if of.len() < hs.len { of = Vec.filled(hs.len + hs.len / 8, 0) }
+    let to = of.slice_mut(0, hs.len)
+    for x in mut to { x = 0 }
+    let bits: u64 = 8
+    while 1u64 << bits < hs.len * 8 { bits += 1 }
+    let (at, half) = (64 - bits, 1u64 << (bits - 6))
+    if room.len() < half * 2 { room = Vec.filled(half * 2, 0) }
+    let odd: Vec<u32> = []
+    {
+        let marks = room.slice_mut(0, half * 2)
+        for x in mut marks { x = 0 }
+        let hits: u64 = 0
+        for h in hs {
+            let (w, z) = (h >> at >> 6, (h >> at) & 63)
+            let was = marks[w]
+            marks[w] = was | 1u64 << z
+            let again = (was >> z) & 1
+            hits += again
+            marks[half + w] = marks[half + w] | again << z
+        }
+        if hits == 0 { return .Some(n) }
+        // Each bit marked again is shared by one more row than it was marked again.
+        odd = Vec.filled((hits * 2).min_with(hs.len) + 1, 0)
+        let k: u64 = 0
+        for j in 0..hs.len {
+            let h = hs[j] >> at
+            odd[k] = j.to_u32()
+            k += (marks[half + (h >> 6)] >> (h & 63)) & 1
+        }
+        odd.truncate(k)
+    }
     let cap: u64 = 256
-    while cap * 2 <= (hs.len + 1) * 3 { cap *= 2 }
+    while cap * 2 <= (odd.len() + 1) * 3 { cap *= 2 }
     let (mask, by) = (cap - 1, top_bits(cap))
     if room.len() < cap { room = Vec.filled(cap, 0) }
-    if of.len() < hs.len { of = Vec.filled(hs.len + hs.len / 8, 0) }
     // The upper half of a hash and the row it is from plus one.
     let slots = room.slice_mut(0, cap)
-    let to = of.slice_mut(0, hs.len)
     for x in mut slots { x = 0 }
-    for x in mut to { x = 0 }
     let (left, last) = (most, n)
-    for j in 0..hs.len {
+    for row in odd {
+        let j = row.to_u64()
         let h = hs[j]
         let p = (h >> by) & mask
         loop {

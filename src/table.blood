@@ -91,6 +91,12 @@ pub shareable extern service Mem {
     fn slice_rows(id: u64, g: u64, k: u64) -> u64 = "monodons_arrow_slice_rows";
     fn within(id: u64, at: u64, width: u32, base: i64, ok: u64, n: u64, lo: i64, hi: i64, not: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_mem_within";
     fn within_view(h: u64, lo: i64, hi: i64, not: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_arrow_within";
+    fn belt(id: u64, at: u64, ok: u64, n: u64, real: u32, w: u32, base: i64, flip: i64, lo: i64, hi: i64, mut to: [u64], mut tell: [i64]) -> i64 = "monodons_mem_belt";
+    fn belt_view(h: u64, flip: i64, lo: i64, hi: i64, mut to: [u64], mut tell: [i64]) -> i64 = "monodons_arrow_belt";
+    fn add_reals(id: u64, at: u64, ok: u64, n: u64, loose: u32, mut to: [i64]) -> u32 = "monodons_mem_add_reals";
+    fn add_reals_view(h: u64, loose: u32, mut to: [i64]) -> u32 = "monodons_arrow_add_reals";
+    fn within_real(id: u64, at: u64, ok: u64, n: u64, lo: i64, hi: i64, not: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_mem_within_real";
+    fn within_real_view(h: u64, lo: i64, hi: i64, not: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_arrow_within_real";
     fn same_texts(id: u64, col: u64, from: u64, at: u64, text: u64, ok: u64, n: u64, x: [u8], not: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_mem_same_texts";
     fn same_texts_view(h: u64, x: [u8], not: u32, pick: [u32], mut to: [u32]) -> i64 = "monodons_arrow_same_texts";
     fn texts_in(id: u64, col: u64, from: u64, at: u64, text: u64, ok: u64, n: u64, x: [u8], len: [u32], pick: [u32], mut to: [u32]) -> i64 = "monodons_mem_texts_in";
@@ -600,8 +606,16 @@ fn cut_of(id: u64, at: u64, ty: Type) -> Cut needs { Mem } {
 /// is `text`, or with `not` that it is another. With `len` the text is a pattern's, as in `Parts`: its texts of so many bytes each.
 /// With `bar` the text is 8 bytes that the first 8 of one must not come after, or with `not` not before.
 /// With `among` it is one of these numbers, which ascend. With `any` it is one of the texts of so many bytes each.
-pub struct Here { col: u64, lo: i64 = 0, hi: i64 = 0, among: Vec<i64> = [], text: Option<Vec<u8>> = .None, not: bool = false, len: Vec<u32> = [], any: bool = false, before: bool = false, after: bool = false, bar: bool = false }
+/// With `real` the column has floats, and `lo` and `hi` are the `real_key` of some.
+pub struct Here { col: u64, lo: i64 = 0, hi: i64 = 0, among: Vec<i64> = [], text: Option<Vec<u8>> = .None, not: bool = false, len: Vec<u32> = [], any: bool = false, before: bool = false, after: bool = false, bar: bool = false, real: bool = false }
 fn Here.how(t: Here) -> u32 { (if t.before { 1 } else { 0 }) + (if t.after { 2 } else { 0 }) + (if t.not { 4 } else { 0 }) + (if t.bar { 8 } else { 0 }) }
+/// A float as a whole number that sorts the way floats do: 0.0 whatever its sign, and NaN as the greatest.
+fn real_key(v: f64) -> i64 {
+    if v != v { return 0x7FF8000000000000 }
+    if v == 0.0 { return 0 }
+    let b = v.to_bits().to_i64()
+    if b < 0 { b ^ std.i64.MAX } else { b }
+}
 /// Adds another condition on the same numbers, if both together are still one.
 fn Here.meet(mut a: Here, b: Here) -> bool {
     if a.col != b.col || a.not || b.not || a.among.len() > 0 || b.among.len() > 0 || a.text is .Some(_) || b.text is .Some(_) { return false }
@@ -622,7 +636,7 @@ fn rows_here(id: u64, at: u64, from: u64, n: u64, t: Here, pick: [u32], mut to: 
             // Rows of more than one batch are rare enough to be read.
             if from >= seen && from + n <= seen + m {
                 let h = Mem.view(id, g, j, at & 0xFFFFF, from - seen, n)
-                let k = if t.text is .Some(x) { if t.len.len() > 0 { Mem.like_view(h, x, t.len, t.how(), pick, mut to) } else { Mem.same_texts_view(h, x, not, pick, mut to) } } else { Mem.within_view(h, t.lo, t.hi, not, pick, mut to) }
+                let k = if t.text is .Some(x) { if t.len.len() > 0 { Mem.like_view(h, x, t.len, t.how(), pick, mut to) } else { Mem.same_texts_view(h, x, not, pick, mut to) } } else if t.real { Mem.within_real_view(h, t.lo, t.hi, not, pick, mut to) } else { Mem.within_view(h, t.lo, t.hi, not, pick, mut to) }
                 Mem.unview(h)
                 return k
             }
@@ -660,6 +674,7 @@ fn rows_here(id: u64, at: u64, from: u64, n: u64, t: Here, pick: [u32], mut to: 
         p += pad8(h[4].to_u64() * h[5].to_u64()) + pad8(h[7].to_u64() * h[8].to_u64()) + h[10].to_u64() * 8
         return if t.any { Mem.texts_in(id, at, from, p + from * 4, texts, ok, n, x, t.len, pick, mut to) } else if t.len.len() > 0 { Mem.like(id, p + from * 4, texts, ok, n, x, t.len, t.how(), pick, mut to) } else { Mem.same_texts(id, at, from, p + from * 4, texts, ok, n, x, not, pick, mut to) }
     }
+    if t.real { return if h[10] < (from + n).to_i64() { -1 } else { Mem.within_real(id, p + pad8(h[4].to_u64() * h[5].to_u64()) + pad8(h[7].to_u64() * h[8].to_u64()) + from * 8, ok, n, t.lo, t.hi, not, pick, mut to) } }
     if h[4] == 0 { return -1 }
     if t.among.len() > 0 {
         if pick.len > 0 { return -1 }
@@ -711,6 +726,68 @@ fn fold_col(id: u64, at: u64, n: u64, what: u32, mut to: [i64]) -> bool needs { 
     Mem.get_i64(id, at, 8, 0, mut h)
     if h[1] != 0 || h[4] == 0 { return false }
     Mem.fold(id, at + HEAD * 8 + pad8(h[2].to_u64()) + pad8(h[3].to_u64()), h[5].to_u32(), h[6], if h[2] > 0 { at + HEAD * 8 } else { 0 }, n, what, mut to) != 0
+}
+/// The same for floats: adds how many have a value to `to[0]`, and their sum to the float with the bits `to[1]`. With `loose` they
+/// come in any order, which can change the last digits.
+fn add_reals(id: u64, at: u64, n: u64, loose: bool, mut to: [i64]) -> bool needs { Mem } {
+    let free: u32 = if loose { 1 } else { 0 }
+    if is_lent(at) {
+        if at < LENT_FIELD { return false }
+        let g = (at - LENT_FIELD) >> 20
+        for j in 0..Mem.slices(id, g) {
+            let h = Mem.view(id, g, j, at & 0xFFFFF, 0, Mem.slice_rows(id, g, j))
+            let done = Mem.add_reals_view(h, free, mut to)
+            Mem.unview(h)
+            if done == 0 { return false }
+        }
+        return true
+    }
+    if is_holed(at) || has_others(at) || Mem.sound(id, at) != 1 { return false }
+    let h: Vec<i64> = Vec.filled(HEAD, 0)
+    Mem.get_i64(id, at, 8, 0, mut h)
+    if h[1] != 0 || h[10] < n.to_i64() { return false }
+    let p = at + HEAD * 8 + pad8(h[2].to_u64()) + pad8(h[3].to_u64()) + pad8(h[4].to_u64() * h[5].to_u64()) + pad8(h[7].to_u64() * h[8].to_u64())
+    Mem.add_reals(id, p, if h[2] > 0 { at + HEAD * 8 } else { 0 }, n, free, mut to) != 0
+}
+/// Adds the numbers of a column that lie in a belt to `kept`, as `Piles` has them, and counts all and those below in `tell`. False if
+/// they have to be read first.
+fn belt_col(id: u64, at: u64, n: u64, ty: Type, b: Belt, mut kept: Vec<u64>, mut tell: [i64]) -> bool needs { Mem } {
+    let real = ty.phys() == .F
+    let top = std.i64.MIN
+    let flip: i64 = if !real && flip_of(ty) == 0 { top } else { 0 }
+    let (lo, hi) = (b.lo.to_i64() ^ top, b.hi.to_i64() ^ top)
+    let near: Vec<u64> = Vec.filled(4096, 0)
+    if is_lent(at) {
+        if at < LENT_FIELD { return false }
+        let g = (at - LENT_FIELD) >> 20
+        for j in 0..Mem.slices(id, g) {
+            let rows = Mem.slice_rows(id, g, j)
+            let h = Mem.view(id, g, j, at & 0xFFFFF, 0, rows)
+            tell[2] = 0
+            while tell[2] < rows.to_i64() {
+                let k = Mem.belt_view(h, flip, lo, hi, mut near, mut tell)
+                if k < 0 {
+                    Mem.unview(h)
+                    return false
+                }
+                for i in 0..k.to_u64() { kept.push(near[i]) }
+            }
+            Mem.unview(h)
+        }
+        return true
+    }
+    if is_holed(at) || has_others(at) || Mem.sound(id, at) != 1 { return false }
+    let h: Vec<i64> = Vec.filled(HEAD, 0)
+    Mem.get_i64(id, at, 8, 0, mut h)
+    if h[1] != 0 || (if real { h[10] < n.to_i64() } else { h[4] < n.to_i64() }) { return false }
+    let p = at + HEAD * 8 + pad8(h[2].to_u64()) + pad8(h[3].to_u64()) + (if real { pad8(h[4].to_u64() * h[5].to_u64()) + pad8(h[7].to_u64() * h[8].to_u64()) } else { 0 })
+    tell[2] = 0
+    while tell[2] < n.to_i64() {
+        let k = Mem.belt(id, p, if h[2] > 0 { at + HEAD * 8 } else { 0 }, n, if real { 1 } else { 0 }, if real { 8 } else { h[5].to_u32() }, h[6], flip, lo, hi, mut near, mut tell)
+        if k < 0 { return false }
+        for i in 0..k.to_u64() { kept.push(near[i]) }
+    }
+    true
 }
 /// How long the texts of `n` rows from `from` on are, or with `some` those of the rows `pick` of them, if that is known without reading them.
 fn lens_here(id: u64, at: u64, from: u64, n: u64, some: bool, pick: [u32]) -> Option<Col> needs { Mem } {
@@ -782,8 +859,6 @@ fn lens_here(id: u64, at: u64, from: u64, n: u64, some: bool, pick: [u32]) -> Op
     }
     .None
 }
-/// Whether so few of `n` rows are wanted that it is better to fetch each by itself.
-fn few_of(pick: [u32], n: u64) -> bool { pick.len > 0 && pick.len * 2 < n }
 /// `n` rows from `from` on of a column that lies there for it, or with `some` only the rows `pick` of them, which ascend.
 /// With `words` texts come with a dictionary if few of them differ.
 fn cut_col(id: u64, at: u64, ty: Type, from: u64, n: u64, some: bool, pick: [u32], words: bool) -> Col needs { Mem } {
@@ -806,8 +881,8 @@ fn cut_col(id: u64, at: u64, ty: Type, from: u64, n: u64, some: bool, pick: [u32
     Mem.get_i64(id, at, 8, 0, mut h)
     // Numbers without a width are each one more than the last.
     let p = at + HEAD * 8
-    if some && (few_of(pick, n) || h[4] > 0 && h[5] == 0 && pick.len > 0) && h[1] == 0 && h[3] == 0 && h[11] == 0 && (h[4] > 0 || h[10] > 0) {
-        // Few numbers are fetched one by one, and so are those that lie nowhere.
+    if some && pick.len > 0 && h[1] == 0 && h[3] == 0 && h[11] == 0 && (h[4] > 0 || h[10] > 0) {
+        // Numbers are fetched one by one: reading all of them first and picking then is more work, however many are wanted.
         let r = Col { ty: ty.clone(), n: pick.len }
         let q = p + pad8(h[2].to_u64())
         let done = true

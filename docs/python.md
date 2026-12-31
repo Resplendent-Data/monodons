@@ -28,6 +28,6 @@ with monodons.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
 
 **Unexpected engine.** Print `monodons.__file__`, `monodons.__version__` and, when using DuckDB, `duckdb.connect.__module__`. Take `monodons/shim` off `PYTHONPATH` before starting a comparison. The compatibility module reports DuckDB's version. Run the smoke test with `-I` outside the source import path.
 
-**Library cannot load.** Check processor and OS support, then unset `MONODONS_LIB`. Rebuild with `sh tools/py.sh` and reinstall with `.venv/bin/python -m pip install --force-reinstall --no-deps .` if the installed copy is stale. On Linux arm64 use Clang 19. Install `tzdata` for named zones, and OpenSSL 3 (`libssl3`) with `ca-certificates` for remote reads on Linux.
+**Library cannot load.** Check processor and OS support, then unset `MONODONS_LIB`. Rebuild with `sh tools/py.sh` and reinstall with `uv pip install --reinstall-package monodons --no-deps .` if the installed copy is stale. On Linux arm64 use Clang 19. Install `tzdata` for named zones, and OpenSSL 3 (`libssl3`) with `ca-certificates` for remote reads on Linux.
 
 **Out of memory.** Limit threads, project fewer columns and consume results in batches. Use a disk-backed `temp_directory` with free space, in a folder that exists, and set `max_temp_directory_size`. A memory-backed temporary folder consumes RAM. Budget separately for returned data, the interpreter, native libraries and other connections.

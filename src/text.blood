@@ -95,8 +95,15 @@ fn push_f_as(mut out: Vec<u8>, x: f64, single: bool, json: bool) {
     }
     let a = if x < 0.0 { 0.0 - x } else { x }
     if x.to_bits() >> 63 == 1 { out.push_byte('-') }
-    // A FLOAT holds every whole number only up to here; past it fewer digits tell one from the next.
-    if a < (if single { 16777216.0 } else { 1e15 }) && a == a.trunc() {
+    if !single {
+        let b: [u8; 40] = [0; 40]
+        let end = float_at(mut b, 0, a)
+        if end != 0 {
+            out.push_bytes(b[0..end])
+            return
+        }
+    } else if a < 16777216.0 && a == a.trunc() {
+        // A FLOAT holds every whole number only up to here; past it fewer digits tell one from the next.
         out.push_u64(a.to_u64())
         out.push_str(".0")
         return
@@ -279,7 +286,12 @@ pub fn push_val(mut out: Vec<u8>, c: Col, i: u64, env: Env) {
         .Null | .Lambda | .Named => { out.push_str("NULL") }
         .Enum => { out.push_str(c.ty.names[c.i[p].to_u64()]) }
         .Bool => { out.push_str(if c.b[p] != 0 { "true" } else { "false" }) }
-        .Int => { if c.ty.s == 0 { out.push_u64(c.i[p].to_u64()) } else { out.push_i64(c.i[p]) } }
+        .Int => {
+            if c.ty.s == 0 { push_num(mut out, c.i[p].to_u64()) } else {
+                if c.i[p] < 0 { out.push_byte('-') }
+                push_num(mut out, c.i[p].unsigned_abs())
+            }
+        }
         .Huge => { c.big(i).push_text(mut out) }
         .UHuge => { bare_text(flipped(c.big(i)), mut out) }
         .Float => { push_f(mut out, c.f[p], c.ty.p == 32) }

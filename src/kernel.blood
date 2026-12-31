@@ -471,22 +471,32 @@ pub fn logic_col(a: Col, b: Col, stop: u8) -> Col {
 /// Writes a choice's values to the rows that made it: one value for all, those that lie at the same places, or the next each.
 @inline(always)
 fn lay<T: Copy>(from: [T], one: bool, next: bool, pick: [u32], me: u32, mut to: [T]) { if one { lay_one(from, pick, me, mut to) } else if next { lay_next(from, pick, me, mut to) } else { lay_same(from, pick, me, mut to) } }
+/// Both values are read before one is chosen: a processor can then take several rows at once, and never has to guess.
 fn lay_one<T: Copy>(from: [T], pick: [u32], me: u32, mut to: [T]) {
     let v = from[0]
     let ps = pick[0..to.len]
-    for i in 0..to.len { to[i] = if ps[i] == me { v } else { to[i] } }
+    for i in 0..to.len {
+        let was = to[i]
+        to[i] = if ps[i] == me { v } else { was }
+    }
 }
 fn lay_same<T: Copy>(from: [T], pick: [u32], me: u32, mut to: [T]) {
     let ps = pick[0..to.len]
     let xs = from[0..to.len]
-    for i in 0..to.len { to[i] = if ps[i] == me { xs[i] } else { to[i] } }
+    for i in 0..to.len {
+        let (was, x) = (to[i], xs[i])
+        to[i] = if ps[i] == me { x } else { was }
+    }
 }
 fn lay_next<T: Copy>(from: [T], pick: [u32], me: u32, mut to: [T]) {
     let ps = pick[0..to.len]
     let j: u64 = 0
-    for i in 0..to.len { if ps[i] == me {
-        to[i] = from[j]
-        j += 1
+    // Where nobody could guess who is next, the next value is read whether it is wanted or not.
+    let last = from.len - from.len.min_with(1)
+    if from.len > 0 { for i in 0..to.len {
+        let mine = ps[i] == me
+        to[i] = if mine { from[j.min_with(last)] } else { to[i] }
+        j += if mine { 1 } else { 0 }
     } }
 }
 /// Gives the rows with choice `other` where `c` is true the choice `me`, and says how many those are.
@@ -568,6 +578,7 @@ pub fn blend(ty: Type, parts: Vec<Val>, compact: Vec<bool>, pick: [u32], c: Chun
         }
     }
     let ph = ty.phys()
+    if n > 0 && parts.len() > 2 && (ph == .I || ph == .F) && parts.all({ p => p.col(c).konst }) { return blend_constants(ty, parts, pick, c) }
     if ph == .I || ph == .F || ph == .B {
         // One pass per choice over plain values.
         let r = Col { ty: ty.clone(), n }
@@ -628,6 +639,33 @@ pub fn blend(ty: Type, parts: Vec<Val>, compact: Vec<bool>, pick: [u32], c: Chun
     r
 }
 
+/// Of several constants each row's is looked up. One that nobody chose may have no value.
+fn blend_constants(ty: Type, parts: Vec<Val>, pick: [u32], c: Chunk) -> Col {
+    let r = Col { ty: ty.clone(), n: pick.len }
+    let there: Vec<u8> = []
+    for p in parts { there.push(bit(p.col(c).is_ok(0))) }
+    if there.contains(0) {
+        r.ok = Vec.filled(pick.len, 0)
+        lay_each(there, pick, mut r.ok.slice_mut(0, pick.len))
+        if !r.ok.contains(0) { r.ok = [] }
+    }
+    if ty.phys() == .I {
+        let vs: Vec<i64> = []
+        for k in 0..parts.len() { vs.push(if there[k] == 1 && parts[k].col(c).i.len() > 0 { parts[k].col(c).i[0] } else { 0 }) }
+        r.i = Vec.filled(pick.len, 0)
+        lay_each(vs, pick, mut r.i.slice_mut(0, pick.len))
+    } else {
+        let vs: Vec<f64> = []
+        for k in 0..parts.len() { vs.push(if there[k] == 1 && parts[k].col(c).f.len() > 0 { parts[k].col(c).f[0] } else { 0.0 }) }
+        r.f = Vec.filled(pick.len, 0.0)
+        lay_each(vs, pick, mut r.f.slice_mut(0, pick.len))
+    }
+    r
+}
+fn lay_each<T: Copy>(vs: [T], pick: [u32], mut to: [T]) {
+    let ps = pick[0..to.len]
+    for i in 0..to.len { to[i] = vs[ps[i].to_u64()] }
+}
 fn blend_texts(ty: Type, parts: Vec<Val>, compact: Vec<bool>, pick: [u32], c: Chunk) -> Col {
     let n = pick.len
     // Where each row's text is in its part, how long it is, and where it goes.

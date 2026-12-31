@@ -391,12 +391,12 @@ fn sifts(p: Plan) -> bool {
     }
 }
 
-/// About how many lines a file has, going by its first ones.
-fn lines_in(s: [u8]) -> f64 {
+/// About how many lines a file of `size` bytes has, going by its first ones.
+fn lines_in(s: [u8], size: u64) -> f64 {
     let some = s.len.min_with(65536)
     let n: u64 = 0
     for i in 0..some { if s[i] == '\n' || s[i] == '\r' && (i + 1 >= s.len || s[i + 1] != '\n') { n += 1 } }
-    if n == 0 { 1.0 } else { n.to_f64() * s.len.to_f64() / some.to_f64() }
+    if n == 0 { 1.0 } else { n.to_f64() * size.to_f64() / some.to_f64() }
 }
 fn list_len(es: Vec<Expr>) -> f64 {
     if es.len() == 1 && es[0].k == .Func && es[0].name == "file_rows" { return 1.0 }
