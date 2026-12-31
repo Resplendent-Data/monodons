@@ -413,15 +413,27 @@ export function hasOverlayQuads(frame) {
   return false
 }
 
-// The site materials of `ui.wgsl` (glow, sunken glass, matte face, soft shadow) for browsers
-// without WebGPU: same shapes, without the grain.
+// Linear light to an sRGB colour, and the alpha that dims an sRGB colour as `a` dims linear light.
+const lit = c => `rgb(${linToSrgbByte(c[0])},${linToSrgbByte(c[1])},${linToSrgbByte(c[2])})`
+const litAlpha = a => linToSrgbByte(a) / 255
+
+// The site materials of `ui.wgsl` (glow, sunken glass, matte face, soft shadow) for browsers that
+// draw in Canvas 2D: same shapes and colours, without the grain. The shader adds light in linear
+// space and the canvas mixes in sRGB, so the ends of each ramp are worked out in linear light here.
+// `fill` and `ink` are premultiplied linear, as in the instance.
 function paintMaterial(ctx, kind, x, y, w, h, radii, amt, fill, ink, scale) {
+  if (!(fill[3] > 0)) return
   const path = () => { ctx.beginPath(); ctx.roundRect(x, y, w, h, radii) }
+  const base = fill.slice(0, 3).map(c => c / fill[3])
+  const plus = (c, light) => c.map((v, i) => v + light[i])
   if (kind === 65 || kind === 68) {
     // Only the shadow of a shape far to the left lands here: `filter` is missing in older Safari.
-    const grow = kind === 65 ? amt : amt * 3, away = 20000
-    ctx.shadowColor = fill
-    ctx.shadowBlur = Math.max(grow * 0.7, 1) * scale
+    // A glow over a part is mixed in linear light by the shader, one by itself in sRGB: the mean of both.
+    const glow = kind === 65, grow = amt * (glow ? 0.6 : 3), away = 20000
+    ctx.shadowColor = glow
+      ? formatRgba(base.map(linToSrgbByte), (fill[3] + litAlpha(fill[3])) / 2)
+      : formatRgba(base.map(linToSrgbByte), 1 - litAlpha(1 - fill[3]))
+    ctx.shadowBlur = Math.max(amt * (glow ? 0.6 : 2), 1) * scale
     ctx.shadowOffsetX = away * scale
     ctx.fillStyle = '#000'
     ctx.beginPath()
@@ -429,27 +441,38 @@ function paintMaterial(ctx, kind, x, y, w, h, radii, amt, fill, ink, scale) {
     ctx.fill()
     return
   }
+  const glass = kind === 66, round = Math.max(...radii, 2)
   path()
-  ctx.fillStyle = fill
+  ctx.save()
+  ctx.globalAlpha = Math.min(1, fill[3])
+  if (glass) {
+    ctx.fillStyle = lit(base)
+  } else {
+    const face = ctx.createLinearGradient(0, y, 0, y + h)
+    for (const at of [0, 0.5, 1]) face.addColorStop(at, lit(base.map(c => c * (1 + amt * (0.5 - at)))))
+    ctx.fillStyle = face
+  }
   ctx.fill()
   ctx.clip()
-  const g = ctx.createLinearGradient(0, y, 0, kind === 66 ? y + Math.min(amt * 1.6, h) : y + h)
-  if (kind === 66) {
-    g.addColorStop(0, 'rgba(0,0,0,.7)')
-    g.addColorStop(1, 'rgba(0,0,0,0)')
-  } else {
-    g.addColorStop(0, `rgba(255,255,255,${0.05 * amt})`)
-    g.addColorStop(1, `rgba(0,0,0,${0.16 * amt})`)
+  if (glass) {
+    const depth = amt * 1.45, shade = ctx.createLinearGradient(0, y, 0, y + depth)
+    for (const at of [0, 0.31, 0.5, 0.75, 1]) {
+      const near = Math.min(1, 1.45 * (1 - at))
+      shade.addColorStop(at, `rgba(0,0,0,${1 - litAlpha(1 - 0.85 * near * near)})`)
+    }
+    ctx.fillStyle = shade
+    ctx.fillRect(x, y, w, Math.min(depth, h))
   }
-  ctx.fillStyle = g
-  ctx.fillRect(x, y, w, h)
-  const edge = ctx.createLinearGradient(0, y, 0, y + h)
-  edge.addColorStop(kind === 66 ? 0.55 : 0, kind === 66 ? 'rgba(0,0,0,0)' : ink)
-  edge.addColorStop(kind === 66 ? 1 : Math.min(1, (radii[0] || 2) / h), kind === 66 ? ink : 'rgba(0,0,0,0)')
+  // The lip of light: along the top of a face, along the bottom of the glass.
+  const from = glass ? y + h * 0.55 : y + round, to = glass ? y + h : y
+  const edge = ctx.createLinearGradient(0, from, 0, to)
+  const rim = plus(glass ? base : base.map(c => c * (1 + amt * 0.5)), ink).map(linToSrgbByte)
+  for (const t of [0, 0.25, 0.5, 0.75, 1]) edge.addColorStop(t, formatRgba(rim, t * t * (3 - 2 * t)))
   path()
   ctx.lineWidth = 2
   ctx.strokeStyle = edge
   ctx.stroke()
+  ctx.restore()
 }
 
 // Rounded rectangles, rounded clips, and linear gradients for browsers without WebGPU, sharing
@@ -458,6 +481,7 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
   const half = p => decodeHalf(data.getUint16(p, true))
   // Canvas expects straight sRGB; the GPU records contain premultiplied linear color.
   const color = p => decodePremulColor(data, p)
+  const linear = p => [half(p), half(p + 2), half(p + 4), half(p + 6)].map(finiteNonNeg)
   return function drawOne(p, flags) {
     if ((field || pointerFocus) && isSuppressedQuad(data, p, field, pointerFocus)) return
     const x = data.getFloat32(p + QUAD.rect, true)
@@ -488,7 +512,7 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
         ])
       }
       if (kind > 64 && kind < 69) {
-        paintMaterial(ctx, kind, x, y, w, h, radii, border, color(p + QUAD.fill), color(p + QUAD.secondInk), scale)
+        paintMaterial(ctx, kind, x, y, w, h, radii, border, linear(p + QUAD.fill), linear(p + QUAD.secondInk), scale)
         return
       }
       let hasShadow = false
@@ -929,8 +953,13 @@ function buildStrokeBuckets(data, count, clipCount, part) {
   return { order, baseFirst, ovFirst }
 }
 
+// Text and shapes lie in turns over each other, so a frame copies the WebGPU canvas onto the 2D one
+// several times. WebKit loses some of those copies on iPhones (whole rows of the benchmarks were
+// missing), with no error to notice it by, so every browser built on it draws on the 2D canvas alone.
+const losesCopies = () => /^Apple/.test(navigator.vendor ?? '')
+
 export async function renderer(back, fail, overlay = null) {
-  if (typeof navigator !== 'undefined' && navigator.gpu) {
+  if (typeof navigator !== 'undefined' && navigator.gpu && !losesCopies()) {
     let device = null
     let destroyed = false
     try {
