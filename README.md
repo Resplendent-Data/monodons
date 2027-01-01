@@ -32,7 +32,7 @@ uv add monodons
 
 `uv pip install monodons` puts it into the virtual environment you are in.
 
-There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.4 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.4) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
+There are wheels for macOS 15+ on Apple silicon and for Linux with glibc 2.36+, such as Debian 12 and Ubuntu 24.04, on arm64 or x86-64-v3 (AVX2). The [0.3.5 release](https://github.com/Resplendent-Data/monodons/releases/tag/v0.3.5) has the same files with their checksums. `import monodons` works directly, and `import duckdb` stays DuckDB.
 
 ## Python from source
 

@@ -3,7 +3,7 @@ namespace monodons
 // Table functions that describe Parquet files and the language itself.
 
 /// The version. `version()`, the footers of Parquet files, the Python package and its wheel all take it from this line.
-const VERSION: str = "0.3.4"
+const VERSION: str = "0.3.5"
 
 const PHYS: [str; 8] = ["BOOLEAN", "INT32", "INT64", "INT96", "FLOAT", "DOUBLE", "BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY"]
 const CONVERTED: [str; 25] = ["UTF8", "MAP", "MAP_KEY_VALUE", "LIST", "ENUM", "DECIMAL", "DATE", "TIME_MILLIS", "TIME_MICROS", "TIMESTAMP_MILLIS", "TIMESTAMP_MICROS", "UINT_8", "UINT_16", "UINT_32", "UINT_64", "INT_8", "INT_16", "INT_32", "INT_64", "JSON", "BSON", "INTERVAL", "?", "?", "PARQUET_NULL"]

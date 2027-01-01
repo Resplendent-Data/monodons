@@ -33,7 +33,7 @@ function getVersion() {
   const n = e.monodons_wasm_version(ptr, 64) >>> 0
   const s = dec.decode(new Uint8Array(e.memory.buffer, ptr, Math.min(n, 64)))
   e.blood_free(ptr, 64)
-  return s || '0.3.4'
+  return s || '0.3.5'
 }
 
 async function preloadSamples() {

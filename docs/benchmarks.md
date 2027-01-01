@@ -23,9 +23,9 @@ The report records wall and process CPU nanoseconds, whole-process peak resident
 
 ## Where other engines win
 
-In the included reports of Monodons 0.3.4, Monodons leads all six Parquet queries in wall time, processor time and peak memory at 10 million, 100 million and 1 billion rows.
+In the included reports of Monodons 0.3.5, Monodons leads all six Parquet queries in wall time, processor time and peak memory at 10 million, 100 million and 1 billion rows.
 
-Six integer queries cannot show every weakness. We also race the three engines privately on the queries of TPC-H, ClickBench and db-benchmark, each on a small and a big input, from Parquet and from Arrow memory. These are not official results of those benchmarks. Of 320 races at two threads, Monodons 0.3.4 is fastest in 286, within 2% of the fastest in 7 and behind Polars in 27. It is behind DuckDB in none.
+Six integer queries cannot show every weakness. We also race the three engines privately on the queries of TPC-H, ClickBench and db-benchmark, each on a small and a big input, from Parquet and from Arrow memory. These are not official results of those benchmarks. They were measured with 0.3.4, which 0.3.5 changes by one fix to window frames. Of 320 races at two threads, Monodons 0.3.4 is fastest in 286, within 2% of the fastest in 7 and behind Polars in 27. It is behind DuckDB in none.
 
 Where other engines win:
 

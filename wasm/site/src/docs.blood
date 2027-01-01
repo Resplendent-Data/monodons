@@ -249,7 +249,7 @@ fn draw_doc(s: Model, mut v: ui.View<Msg>, w: f32) {
             },
             7u64 => {
                 title(mut v, "Where others win")
-                prose(mut v, "p1", "Monodons 0.3.4 leads all six queries above in time, CPU and memory at 10M, 100M and 1B rows. They cannot show every weakness, so we also race on TPC-H, ClickBench and db-benchmark queries. Of 320 races at two threads it is fastest in 286, level in 7 and behind Polars in 27.", w)
+                prose(mut v, "p1", "Monodons 0.3.5 leads all six queries above in time, CPU and memory at 10M, 100M and 1B rows. They cannot show every weakness, so we also race on TPC-H, ClickBench and db-benchmark queries. Of 320 races at two threads 0.3.4, which differs by one fix, is fastest in 286, level in 7 and behind Polars in 27.", w)
                 entry(mut v, "e1", "ClickBench", "Polars is up to 23% faster at some counts by text or by user, and at an average and a lookup in Parquet, where it used more than its two threads.", w)
                 entry(mut v, "e2", "Very short Arrow scans", "Below two milliseconds Polars can take half the time.", w)
                 entry(mut v, "e3", "Memory", "DuckDB or Polars peaks lower in 68 of the 320, by more than 10 MB in two. With many threads on little data DuckDB sometimes does as well.", w)

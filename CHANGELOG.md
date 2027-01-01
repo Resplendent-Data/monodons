@@ -1,5 +1,12 @@
 # Release notes
 
+## 0.3.5 · Developer preview
+
+This release corrects wrong answers. Update if you use window frames that go back or forward by months.
+
+- A frame such as `RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW` could miss rows where the rows of a partition, or all rows without `PARTITION BY`, do not fit in the memory limit. Sums and counts were then too low. It needs a month that is shorter than the one before or after it: a month before March 29 and a month before March 30 are both February 29. Earlier versions, 0.3.4 among them, have this error. Frames by days over `TIMESTAMP WITH TIME ZONE` could miss rows in the same way where clocks change.
+- Nothing else changes. Database files and the Python package work as in 0.3.4.
+
 ## 0.3.4 · Developer preview
 
 - Writing Parquet takes less than half the time with Zstandard and about a quarter with Snappy, the default. Numbers and texts are packed by code that knows where each value begins. The files are standard: DuckDB, Polars and PyArrow read them as before. Snappy files are about 3% larger than in 0.3.3, Zstandard files 9% smaller.

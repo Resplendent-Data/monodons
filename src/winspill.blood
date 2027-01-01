@@ -381,15 +381,14 @@ fn Run.spans(mut r: Run, src: Vec<Pipe>, types: Vec<Type>, st: WinStep, pid: u64
                 x.ends.push(move near)
             }
             for s in st.near.by {
-                let key = both_ends(eval_col(s.e, c, env)?)
+                let keys = eval_col(s.e, c, env)?
+                let key = both_ends(keys)
                 for e in st.near.exprs { if !e.x[0].rows && !e.x[0].groups {
                     let y = e.x[0]
                     // Where one side is open the other says how far to look, but no less than to the row's own ties.
                     let (l, h) = (y.lo != .Unbounded, y.hi != .Unbounded)
-                    let low = if l { far_key(y.lo_e, y.lo, key, s, env)? } else if y.hi == .Pre { far_key(y.hi_e, y.hi, key, s, env)? } else { key.clone() }
-                    let high = if h { far_key(y.hi_e, y.hi, key, s, env)? } else if y.lo == .Fol { far_key(y.lo_e, y.lo, key, s, env)? } else { key.clone() }
-                    x.low.push(low.slice(0, 1).flat())
-                    x.high.push(high.slice(1, 2).flat())
+                    x.low.push(if l { far_key(y.lo_e, y.lo, keys, false, s, env)? } else if y.hi == .Pre { far_key(y.hi_e, y.hi, keys, false, s, env)? } else { key.slice(0, 1).flat() })
+                    x.high.push(if h { far_key(y.hi_e, y.hi, keys, true, s, env)? } else if y.lo == .Fol { far_key(y.lo_e, y.lo, keys, true, s, env)? } else { key.slice(1, 2).flat() })
                 } }
                 x.by.push(move key)
             }
@@ -660,11 +659,18 @@ fn by_peers(e: Expr) -> bool {
         _ => x.worder.len() > 0 && !x.rows && !whole_frame(x),
     }
 }
-/// The first or last ORDER BY value a frame reaches from each of `key`: that itself when it stops at the row's ties.
-fn far_key(by: Vec<Expr>, b: FrameB, key: Col, s: Sort, env: Env) -> Col needs { Store } fails { Err } {
-    if by.len() == 0 { return key.clone() }
-    let d = all_same(by[0].lit[0], 0, key.n)
-    Col.flat(edge(.Some(d), by, b == .Pre, key, s.desc, env)? ?? key.clone())
+/// The first ORDER BY value that the frames of the rows with these keys reach, or the `last` one. Keys are in order, but where frames end need not be:
+/// a month before March 30 is before what that is for a later hour of March 29, and a day before or after may come to the hour a clock left out.
+fn far_key(by: Vec<Expr>, b: FrameB, keys: Col, last: bool, s: Sort, env: Env) -> Col needs { Store } fails { Err } {
+    let n = keys.n
+    let key = if by.len() > 0 && by[0].ty.k == .Interval { keys.clone().flat() } else if last { keys.slice(n - 1, n).flat() } else { keys.slice(0, 1).flat() }
+    if by.len() > 0 {
+        let d = all_same(by[0].lit[0], 0, key.n)
+        if edge(.Some(d), by, b == .Pre, key, s.desc, env)? is .Some(v) { key = v.clone().flat() }
+    }
+    let far: u64 = 0
+    for i in 1..key.n { if cmp_sort(key, i, key, far, s.desc, s.nulls_first) == (if last { .Greater } else { .Less }) { far = i } }
+    key.slice(far, far + 1).flat()
 }
 
 /// A column with the values of `a` for its first rows and of `z` for its last ones.
