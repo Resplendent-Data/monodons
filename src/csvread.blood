@@ -23,9 +23,9 @@ struct CsvFeed {
     /// Tells it from the others in a query, from 1 on.
     no: u64
     path: str
-    /// All of it, if it is packed.
+    /// Whether it is packed, and then the one that unpacks it. Then `size` is more than any file has, for nobody knows it yet.
     packed: bool
-    text: Vec<u8>
+    zip: Vec<Unpacked>
     size: u64
     each: u64
     /// Lines before the first row.
@@ -48,10 +48,20 @@ struct CsvFeed {
     seen: Vec<std.sync.Atomic<u64>>
     /// Where each piece begins: outside of quotes (1), inside (2), both with where the line begins that is there, or with a line at a place that is known (3).
     known: Vec<std.sync.Atomic<u64>>
+    /// Of a packed file, how many pieces there are as far as others go, which pieces are made, the first one that is not, and how many the last
+    /// worker has made from the last one on: it goes on to the end, wherever that is.
+    pieces: u64
+    gone: Vec<std.sync.Atomic<u64>>
+    low: std.sync.Atomic<u64>
+    tail: std.sync.Atomic<u64>
 }
 const CSV_OUT: u64 = 1
 const CSV_IN: u64 = 2
 const CSV_AT: u64 = 3
+/// Where a packed file ends, as long as nobody knows.
+const CSV_FAR: u64 = 1u64 << 60
+/// The kind of the error for text that was let go of because somebody has found out meanwhile what it was wanted for.
+const CSV_GONE: str = "GONE"
 
 /// Where values and lines end in the text at hand.
 struct CsvMarks {
@@ -82,6 +92,11 @@ struct CsvRoom {
     base: u64 = 0
     len: u64 = 0
     m: CsvMarks = CsvMarks {}
+    /// The piece to go on with after the last one of a packed file, or 0.
+    next: u64 = 0
+    /// Unpacks the file once more, for what the others have let go of. With `asks` it only says so.
+    own: Vec<Unpacked> = []
+    asks: bool = false
 }
 /// Rows found that way: those whose first value ends at `ends[at]`.
 @derive(Copy)
@@ -247,13 +262,12 @@ fn csv_below(mut p: Plan, move all: Vec<Expr>, move turns: Vec<i64>, move tests:
 // ---------------------------------------------------------------- the file
 
 /// The file that `csv_rows(how it is packed, settings, null texts, path, size, how to read other types, conditions, values)` reads: see `csv_part`.
-fn CsvFeed.of(e: Expr, no: u64, flag: u64) -> CsvFeed needs { Store } fails { Err } {
+fn CsvFeed.of(e: Expr, no: u64, flag: u64, rolls: u64) -> CsvFeed {
     let v = e.kids[1].lit[0].kids[0].i
     let none = e.kids[2].lit[0].kids[0]
     let cuts = e.kids[4].lit[0].kids[0].i
     let path = e.kids[3].lit[0].text(0)
     let packed = e.kids[0].lit[0].is_ok(0)
-    let text: Vec<u8> = if packed { unpacked(path, e.kids[0].lit[0].text(0))? } else { [] }
     let n = v[10].to_u64()
     let by: Vec<u8> = []
     for i in 0..n { by.push(v[11 + i].to_u8()) }
@@ -273,12 +287,16 @@ fn CsvFeed.of(e: Expr, no: u64, flag: u64) -> CsvFeed needs { Store } fails { Er
     for i in 7..e.kids.len().max_with(7) { gives.push(e.kids[i].clone()) }
     let turns: Vec<u64> = []
     if direct { for i in 0..e.kids[6].lit[0].n { turns.push(e.kids[6].lit[0].i[i].to_u64()) } }
-    let size = if packed { text.len() } else { cuts[1].to_u64() }
+    let size = if packed { CSV_FAR } else { cuts[1].to_u64() }
     let each = cuts[2].to_u64().max_with(1)
-    let pieces = (size + each - 1) / each
+    let pieces = if packed { cuts[3].to_u64().max_with(1) } else { (size + each - 1) / each }
+    let zip: Vec<Unpacked> = []
+    if packed { zip.push(Unpacked.new(path, e.kids[0].lit[0].text(0), rolls)) }
+    // The last worker needs to know of two pieces beside its own.
+    let more: u64 = if packed { 3 } else { 0 }
     CsvFeed {
-        no, path, packed, text, size, each, first: v[5].to_u64(), width, signs, plain: !odd, empty_only: rule.none.len() == 1 && rule.none[0] == "",
-        direct, turns, tests: if direct { e.kids[6].kids.clone() } else { [] }, gives, seen: std.Vec.zeroed_atomic_u64(pieces * 2), known: std.Vec.zeroed_atomic_u64(pieces + 1), o, rule,
+        no, path, packed, zip, size, each, pieces, gone: std.Vec.zeroed_atomic_u64(if packed { pieces } else { 0 }), low: std.sync.Atomic.new(0u64), tail: std.sync.Atomic.new(0u64), first: v[5].to_u64(), width, signs, plain: !odd, empty_only: rule.none.len() == 1 && rule.none[0] == "",
+        direct, turns, tests: if direct { e.kids[6].kids.clone() } else { [] }, gives, seen: std.Vec.zeroed_atomic_u64((pieces + 1 + more) * 2), known: std.Vec.zeroed_atomic_u64(pieces + 1 + more), o, rule,
     }
 }
 /// Whether a file has other signs than most, or an escape among the texts for NULL: then it is walked through.
@@ -293,9 +311,36 @@ fn Style.signs(o: Style) -> CsvSigns {
     let by: [u8] = o.by
     CsvSigns { by: if by.len > 0 { by[0] } else { 0 }, quote: o.quote, esc: if o.esc == o.quote { 0 } else { o.esc }, crlf: o.ends == ENDS_RN, twice: o.esc == o.quote }
 }
-fn CsvFeed.pieces(f: CsvFeed) -> u64 { f.known.len() - 1 }
+/// Where it is noted what piece `k` is like.
+fn CsvFeed.slot(f: CsvFeed, k: u64) -> u64 { if k <= f.pieces { k } else { f.pieces + 1 + k % 3 } }
+/// The smaller one of `to` and where the file ends.
+fn CsvFeed.upto(f: CsvFeed, to: u64) -> u64 needs { Store } fails { Err } { if f.packed { f.zip[0].upto(to)? } else { to.min_with(f.size) } }
+/// Whether the file ends at `at`.
+fn CsvFeed.ends(f: CsvFeed, at: u64) -> bool needs { Store } fails { Err } { if f.packed { f.zip[0].upto(at + 1)? == at } else { at == f.size } }
+/// Whether nothing of a packed file begins at `at` or later, as far as somebody has found out.
+fn CsvFeed.over(f: CsvFeed, at: u64) -> bool { at >= (if f.packed { f.zip[0].ends_at() } else { f.size }) }
+/// What part of the file piece `k` is, times how many pieces there are. Of a packed one some may be empty.
+fn CsvFeed.part(f: CsvFeed, k: u64) -> f64 {
+    if !f.packed { return 1.0 }
+    if f.over(k * f.each) { return 0.0 }
+    (f.pieces * f.each).to_f64() / f.zip[0].looks().max_with((k + 1) * f.each).to_f64()
+}
+/// Notes that piece `k` is made. Of a packed file nobody needs the text any more that comes before the first piece which is not.
+fn CsvFeed.made(f: CsvFeed, k: u64) {
+    let last = f.pieces - 1
+    if k < last { f.gone[k].store(1, .Release) } else { let _ = f.tail.fetch_add(1, .Release) }
+    let i = f.low.load(.Relaxed)
+    while i < last && f.gone[i].load(.Acquire) != 0 { i += 1 }
+    f.low.store(i, .Relaxed)
+    if i == last { i += f.tail.load(.Acquire) }
+    if f.over(i * f.each) { return f.zip[0].shut() }
+    // Where that one begins may hang on those before.
+    while i > 0 && f.known[f.slot(i)].load(.Relaxed) == 0 { i -= 1 }
+    let keep = (f.known[f.slot(i)].load(.Relaxed) >> 2).min_with(i * f.each)
+    f.zip[0].wants(keep.max_with(2) - 2)
+}
 
-/// Sees to it that at least the file from `from` to `to` is at hand. What is there from the same place on stays.
+/// Sees to it that at least the file from `from` to `to` is at hand, which does not end before that. What is there from the same place on stays.
 fn CsvRoom.load(mut r: CsvRoom, f: CsvFeed, from: u64, to: u64) needs { Store } fails { Err } {
     if from != r.base || f.no != r.no { r.len = 0 }
     r.no = f.no
@@ -312,7 +357,7 @@ fn CsvRoom.load(mut r: CsvRoom, f: CsvFeed, from: u64, to: u64) needs { Store } 
         r.text = move more
     }
     let at = from + r.len
-    if f.packed { let _ = std.slice.copy_bytes(mut r.text[r.len..size], f.text[at..to]) } else {
+    if f.packed { r.unpacked(f.zip[0], at, to)? } else {
         let file = Store.open(f.path)?
         let got = try Store.read_into(f.path, file, at, mut r.text[r.len..size])
         Store.close(file)
@@ -320,6 +365,32 @@ fn CsvRoom.load(mut r: CsvRoom, f: CsvFeed, from: u64, to: u64) needs { Store } 
     }
     r.len = size
     if f.rule.flag != 0 && flag_up(f.rule.flag, false) { fail why_stop(f.rule.flag, 0) }
+}
+
+/// The same for a packed file.
+fn CsvRoom.unpacked(mut r: CsvRoom, z: Unpacked, at: u64, to: u64) needs { Store } fails { Err } {
+    let (a, b) = (at - r.base, to - r.base)
+    let own = std.mem.take(mut r.own)
+    let alone = own.len() > 0
+    if !alone {
+        z.reach(to)?
+        if z.give(at, mut r.text[a..b]) { return }
+        if r.asks { fail Err { kind: CSV_GONE, msg: "" } }
+        own.push(z.again())
+    }
+    loop {
+        own[0].wants(at)
+        own[0].reach(to)?
+        if own[0].give(at, mut r.text[a..b]) { break }
+        own[0].shut()
+        own[0] = z.again()
+    }
+    if alone { r.own = move own } else { own[0].shut() }
+}
+/// Lets go of what it unpacked by itself.
+fn CsvRoom.alone_no_more(mut r: CsvRoom) {
+    for i in 0..r.own.len() { r.own[i].shut() }
+    r.own = []
 }
 
 // ---------------------------------------------------------------- 64 bytes at a time
@@ -444,14 +515,14 @@ fn CsvMarks.last_line(m: CsvMarks, s: [u8]) -> u64 {
 /// Where the file's first row begins.
 fn CsvFeed.start(f: CsvFeed) -> u64 needs { Store } fails { Err } {
     let r = CsvRoom {}
-    let size = (if f.first == 0 { 3 } else { f.each.max_with(65536).min_with(CSV_PIECE) }).min_with(f.size)
+    let size = f.upto(if f.first == 0 { 3 } else { f.each.max_with(65536).min_with(CSV_PIECE) })?
     loop {
         r.load(f, 0, size)?
         let s = r.text[0..size]
         if f.first == 0 { return if s.len == 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF { 3 } else { 0 } }
         let (at, done) = past_lines(s, f.o, f.first, f.o.ends == ENDS_RN)?
-        if size < f.size && (done || at + 2 >= size) {
-            size = (size * 4).min_with(f.size)
+        if (done || at + 2 >= size) && !f.ends(size)? {
+            size = f.upto(size * 4)?
             continue
         }
         // Fails if the lines to skip end somewhere else.
@@ -462,30 +533,39 @@ fn CsvFeed.start(f: CsvFeed) -> u64 needs { Store } fails { Err } {
 /// How piece `k` begins.
 fn CsvFeed.bound(f: CsvFeed, k: u64) -> u64 needs { Store } fails { Err } {
     let b = k
-    while b > 0 && f.known[b].load(.Relaxed) == 0 { b -= 1 }
-    let x = f.known[b].load(.Relaxed)
+    while b > 0 && f.known[f.slot(b)].load(.Relaxed) == 0 { b -= 1 }
+    let x = f.known[f.slot(b)].load(.Relaxed)
     if x == 0 {
         x = (f.start()? << 2) | CSV_AT
         f.known[0].store(x, .Relaxed)
     }
     while b < k {
-        x = f.next_bound(b, x)?
+        let next = match (try f.next_bound(b, x, true)) {
+            .Ok(y) => y,
+            .Err(e) => {
+                if e.kind != CSV_GONE { fail e.clone() }
+                // Then mostly somebody has noted it meanwhile.
+                if f.known[f.slot(b + 1)].load(.Acquire) != 0 { f.known[f.slot(b + 1)].load(.Relaxed) } else { f.next_bound(b, x, false)? }
+            }
+        }
+        x = next
         b += 1
-        f.known[b].store(x, .Relaxed)
+        f.known[f.slot(b)].store(x, .Relaxed)
     }
     x
 }
-/// How the piece after `b` begins, which itself begins like `x`.
-fn CsvFeed.next_bound(f: CsvFeed, b: u64, x: u64) -> u64 needs { Store } fails { Err } {
+/// How the piece after `b` begins, which itself begins like `x`. With `asks` it fails if the text is not there any more.
+fn CsvFeed.next_bound(f: CsvFeed, b: u64, x: u64, asks: bool) -> u64 needs { Store } fails { Err } {
     let lo = b * f.each
-    let hi = (lo + f.each).min_with(f.size)
     let row = x >> 2
+    if x & 3 == CSV_AT && row >= lo + f.each { return x }
+    let hi = f.upto(lo + f.each)?
     if x & 3 == CSV_AT && row >= hi { return x }
     if f.plain {
-        let r = CsvRoom {}
+        let r = CsvRoom { asks }
         if x & 3 != CSV_AT || row == lo && b > 0 {
             let inside = x & 3 == CSV_IN
-            let i = b * 2 + (if inside { 1 } else { 0 })
+            let i = f.slot(b) * 2 + (if inside { 1 } else { 0 })
             let seen = f.seen[i].load(.Relaxed)
             if seen == 0 {
                 r.load(f, lo - 1, hi)?
@@ -502,7 +582,7 @@ fn CsvFeed.next_bound(f: CsvFeed, b: u64, x: u64) -> u64 needs { Store } fails {
         }
     }
     // What comes after a broken line does not count.
-    let (to, broken) = f.walk_on(row, hi, 0, mut CsvRoom {})?
+    let (to, broken) = f.walk_on(row, hi, 0, mut CsvRoom { asks })?
     ((if broken { f.size } else { to }) << 2) | CSV_AT
 }
 /// What there is to say for the next piece about one that begins in quotes or not: see `CsvFeed.seen`.
@@ -523,7 +603,7 @@ fn csv_after(seen: u64, inside: bool, row: u64) -> u64 {
 /// before it is the last thing that counts, which then ends there. The text at hand begins `back` bytes before.
 fn CsvFeed.walk_on(f: CsvFeed, from: u64, to: u64, back: u64, mut r: CsvRoom) -> (u64, bool) needs { Store } fails { Err } {
     if from >= to { return (from, false) }
-    let size = (to - from + CSV_MORE).min_with(f.size - from)
+    let size = f.upto(to + CSV_MORE)? - from
     let w = CsvWalk.new(SKIPS, f.o, CsvRule { flag: f.rule.flag })
     w.most = 1u64 << 62
     let want = to - from
@@ -535,7 +615,7 @@ fn CsvFeed.walk_on(f: CsvFeed, from: u64, to: u64, back: u64, mut r: CsvRoom) ->
     loop {
         r.load(f, from - back, from + size)?
         let s = r.text[back..back + size]
-        let whole = from + size == f.size
+        let whole = f.ends(from + size)?
         while w.at < s.len {
             if !half { w.run(s)? }
             half = false
@@ -559,13 +639,14 @@ fn CsvFeed.walk_on(f: CsvFeed, from: u64, to: u64, back: u64, mut r: CsvRoom) ->
             if broken || w.at >= want { return (from + w.at, broken) }
             w.now = AT_END
         }
-        if whole { return (f.size, broken) }
-        size = (size * 2).min_with(f.size - from)
+        if whole { return (from + size, broken) }
+        size = f.upto(from + size * 2)? - from
     }
 }
 /// How many lines there are before the one that begins at `to`.
 fn CsvFeed.lines_before(f: CsvFeed, to: u64) -> u64 needs { Store } fails { Err } {
     let r = CsvRoom {}
+    if f.packed { r.own.push(f.zip[0].again()) }
     let n = f.first
     let at = f.known[0].load(.Relaxed) >> 2
     let size = CSV_PIECE
@@ -584,6 +665,7 @@ fn CsvFeed.lines_before(f: CsvFeed, to: u64) -> u64 needs { Store } fails { Err 
         n += w.line
         at += w.at.max_with(1)
     }
+    r.alone_no_more()
     n
 }
 
@@ -591,6 +673,22 @@ fn CsvFeed.lines_before(f: CsvFeed, to: u64) -> u64 needs { Store } fails { Err 
 
 /// The rows of piece `k`.
 fn CsvFeed.piece(f: CsvFeed, k: u64, mut r: CsvRoom, env: Env) -> Chunk needs { Store } fails { Err } {
+    if !f.packed { return f.rows(k, mut r, env)? }
+    if k >= f.pieces {
+        f.known[f.slot(k + 1)].store(0, .Relaxed)
+        if k > f.pieces { for i in 0..2u64 { f.seen[f.slot(k) * 2 + i].store(0, .Relaxed) } }
+    }
+    let got = try f.rows(k, mut r, env)
+    r.next = if k + 1 >= f.pieces && !f.over((k + 1) * f.each) { k + 1 } else { 0 }
+    if got is .Err(e) {
+        r.alone_no_more()
+        // Text that makes no sense mostly comes from a file that is damaged further on.
+        if e.kind != "IO" && e.kind != "INTERRUPT" && e.kind != "Out of Memory" { sound_pack(f.path, f.zip[0].how)? }
+    }
+    f.made(k)
+    got?
+}
+fn CsvFeed.rows(f: CsvFeed, k: u64, mut r: CsvRoom, env: Env) -> Chunk needs { Store } fails { Err } {
     let lines = f.lines_of(k, mut r)?
     let n: u64 = 0
     match lines {
@@ -658,21 +756,24 @@ fn csv_keep(mut made: Vec<Col>, have: Vec<bool>, mut base: Option<Vec<u32>>, mut
 fn CsvFeed.lines_of(f: CsvFeed, k: u64, mut r: CsvRoom) -> CsvLines needs { Store } fails { Err } {
     let none = CsvLines.Marked(CsvTab { at: 1, rows: 0, width: f.width, crlf: false, quotes: false, twice: false, high: false })
     let lo = k * f.each
-    let hi = (lo + f.each).min_with(f.size)
+    if f.over(lo) { return none }
+    let end = f.upto(lo + f.each + CSV_MORE)?
+    let hi = (lo + f.each).min_with(end)
+    if lo >= hi { return none }
     if !f.plain {
         let x = f.bound(k)? >> 2
-        if f.each != CSV_PIECE && x + 1 == f.size && x > f.known[0].load(.Relaxed) >> 2 && f.o.ends == ENDS_R {
+        if f.each != CSV_PIECE && x < f.size && x > f.known[0].load(.Relaxed) >> 2 && f.o.ends == ENDS_R && f.ends(x + 1)? {
             // With a `buffer_size` of which one begins with the last byte, DuckDB does not mind that it is the `\n` of a line that has ended in `\r`.
-            r.load(f, x, f.size)?
+            r.load(f, x, x + 1)?
             if r.text[0] == '\n' { return none }
         }
         return if x >= hi { none } else { CsvLines.Walked(f.walked(x, hi, mut r)?) }
     }
     if k > 0 {
-        r.load(f, lo - 1, (hi + CSV_MORE).min_with(f.size))?
+        r.load(f, lo - 1, end)?
         CsvMarks.begin(mut r.m, false, r.text[0], f.signs)
         CsvMarks.scan(mut r.m, r.text, 1, hi - r.base, f.signs)
-        if f.seen[k * 2].load(.Relaxed) == 0 { let _ = f.note(r, k * 2) }
+        if f.seen[f.slot(k) * 2].load(.Relaxed) == 0 { let _ = f.note(r, f.slot(k) * 2) }
     }
     let x = f.bound(k)?
     let row = x >> 2
@@ -680,17 +781,17 @@ fn CsvFeed.lines_of(f: CsvFeed, k: u64, mut r: CsvRoom) -> CsvLines needs { Stor
     let from = if x & 3 == CSV_AT || row == lo { row } else { NO_END }
     if from != NO_END && from >= hi { return none }
     if k == 0 || from != NO_END && from != lo {
-        r.load(f, from, (hi + CSV_MORE).min_with(f.size))?
+        r.load(f, from, end)?
         CsvMarks.begin(mut r.m, false, '\n', f.signs)
         CsvMarks.scan(mut r.m, r.text, 0, hi - r.base, f.signs)
-        if !r.m.bad { f.known[k + 1].store(csv_after(r.noted(false), false, row), .Relaxed) }
+        if !r.m.bad { f.known[f.slot(k + 1)].store(csv_after(r.noted(false), false, row), .Relaxed) }
     } else {
         if x & 3 == CSV_IN {
             CsvMarks.begin(mut r.m, true, r.text[0], f.signs)
             CsvMarks.scan(mut r.m, r.text, 1, hi - r.base, f.signs)
-            if f.seen[k * 2 + 1].load(.Relaxed) == 0 { let _ = f.note(r, k * 2 + 1) }
+            if f.seen[f.slot(k) * 2 + 1].load(.Relaxed) == 0 { let _ = f.note(r, f.slot(k) * 2 + 1) }
         }
-        if !r.m.bad { f.known[k + 1].store(csv_after(f.seen[k * 2 + (if x & 3 == CSV_IN { 1 } else { 0 })].load(.Relaxed), x & 3 == CSV_IN, row), .Relaxed) }
+        if !r.m.bad { f.known[f.slot(k + 1)].store(csv_after(f.seen[f.slot(k) * 2 + (if x & 3 == CSV_IN { 1 } else { 0 })].load(.Relaxed), x & 3 == CSV_IN, row), .Relaxed) }
     }
     if r.m.bad {
         if from == NO_END {
@@ -717,7 +818,7 @@ fn CsvFeed.whole_lines(f: CsvFeed, hi: u64, mut r: CsvRoom) -> bool needs { Stor
     if !r.m.inside && r.text[hi - 1 - r.base] == '\n' { return true }
     let at = hi - r.base
     loop {
-        if r.base + at == f.size {
+        if f.ends(r.base + at)? {
             // The last line needs no end.
             if r.m.inside || r.m.cr { return false }
             if f.signs.crlf {
@@ -732,7 +833,7 @@ fn CsvFeed.whole_lines(f: CsvFeed, hi: u64, mut r: CsvRoom) -> bool needs { Stor
             r.m.lines += 1
             return !r.m.bad
         }
-        if at == r.len { r.load(f, r.base, (r.base + r.len + (r.len / 2).max_with(CSV_MORE)).min_with(f.size))? }
+        if at == r.len { r.load(f, r.base, f.upto(r.base + r.len + (r.len / 2).max_with(CSV_MORE))?)? }
         let to = (at + 1024).min_with(r.len)
         let n = r.m.n
         let lines = r.m.lines
@@ -783,21 +884,22 @@ fn CsvFeed.walked(f: CsvFeed, from: u64, hi: u64, mut r: CsvRoom) -> Chunk needs
     // How long a line is counts from the end of the one before, if there is one.
     let back: u64 = if from == f.known[0].load(.Relaxed) >> 2 { 0 } else if f.signs.crlf { 2 } else { 1 }
     let k = (hi + f.each - 1) / f.each
-    let x = f.known[k].load(.Relaxed)
+    let x = f.known[f.slot(k)].load(.Relaxed)
     // Where somebody has found the next piece to begin, or for them.
     let (to, broken) = if x & 3 == CSV_AT && x >> 2 < f.size { (x >> 2, false) } else { f.walk_on(from, hi, back, mut r)? }
-    f.known[k].store(((if broken { f.size } else { to }) << 2) | CSV_AT, .Relaxed)
+    f.known[f.slot(k)].store(((if broken { f.size } else { to }) << 2) | CSV_AT, .Relaxed)
     r.load(f, from - back, to)?
-    let row = match (try f.walk(r.text[0..to + back - from], 0, back, to)) {
+    let more = !f.ends(to)?
+    let row = match (try f.walk(r.text[0..to + back - from], 0, back, more)) {
         .Ok(c) => c,
         // Only then does somebody want to know which line it is.
-        .Err(_) => f.walk(r.text[0..to + back - from], f.lines_before(from)?, back, to)?,
+        .Err(_) => f.walk(r.text[0..to + back - from], f.lines_before(from)?, back, more)?,
     }
-    if broken && to < f.size { fail Err { kind: "INTERNAL", msg: "a broken line of a CSV file went unnoticed" } }
+    if broken && more { fail Err { kind: "INTERNAL", msg: "a broken line of a CSV file went unnoticed" } }
     Chunk { n: row.n, cols: [move row] }
 }
-/// The rows of `s`, which is the file up to `to`, as a struct of texts. The first `back` bytes end a line, and `line` is how many come before.
-fn CsvFeed.walk(f: CsvFeed, s: [u8], line: u64, back: u64, to: u64) -> Col fails { Err } {
+/// The rows of `s` as a struct of texts. The first `back` bytes end a line, `line` is how many come before, and with `more` the file goes on.
+fn CsvFeed.walk(f: CsvFeed, s: [u8], line: u64, back: u64, more: bool) -> Col fails { Err } {
     let ty = t_k(.Struct)
     for i in 0..f.width {
         ty.names.push("c$i")
@@ -806,7 +908,7 @@ fn CsvFeed.walk(f: CsvFeed, s: [u8], line: u64, back: u64, to: u64) -> Col fails
     let r = Col.new(ty)
     let w = CsvWalk.taking(s, f.o, f.rule, f.width, 0, false, false, false)?
     w.line = line
-    w.follows = to < f.size
+    w.follows = more
     w.at = back
     w.last = back
     if back > 0 { w.now = AT_END }

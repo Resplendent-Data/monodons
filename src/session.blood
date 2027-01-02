@@ -501,6 +501,7 @@ fn Conn.now_older(c: Conn) needs { Mem } {
 }
 /// Nothing more is read, so tables and files may go.
 fn Conn.let_go(mut c: Conn) needs { Web, Mem } {
+    packs_clear(c.rolls)
     Web.rest(c.ses)
     Web.forget(c.ses)
     for id in c.held { Mem.drop(id) }
@@ -696,7 +697,7 @@ fn Conn.open(mut c: Conn, mut cx: Cx, move p: Plan) -> Answer needs { Store, Mem
     let soon = Soon { cx: move own, p: move p, room: most, steps: set.get("enable_profiling") != "" }
     // Every worker reads a row group of its own, so where there is little room fewer of them get further.
     let threads = if most == 0 { set.threads() } else { set.threads().min_with((most / 16777216).max_with(1)) }
-    let temp = if most == 0 || set.temp_dir() == "" { 0 } else { Mem.temp(set.temp_dir(), set.temp_said(), c.db) }
+    let temp = if most == 0 || set.temp_dir() == "" { 0 } else { Mem.temp(set.temp_dir(), set.temp_said(), c.db, at_hand(threads)) }
     if temp != 0 {
         Mem.heed(temp, c.ses)
         c.held.push(temp)
@@ -851,6 +852,7 @@ fn Conn.step(mut c: Conn, st: Stmt, args: Vec<(str, Expr)>, set: Settings, words
             let env = load_env(c.tz, c.time())?
             env.flag = c.flag
             env.rolls = c.rolls
+            env.packs = c.rolls
             let names: Vec<str> = []
             for i in 0..a.names.len() { if i > 0 || !fenced { names.push(a.names[i].clone()) } }
             let n: u64 = 0

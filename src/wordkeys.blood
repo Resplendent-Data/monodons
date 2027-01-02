@@ -1,0 +1,285 @@
+namespace monodons
+
+// Grouping by texts of which there are few. Where there are many groups all the same, such as those of a city, a shop and a month, each row had
+// its texts compared with those of its group. So texts get numbers first, the same ones from every worker: a dictionary is looked up once, and then
+// the numbers go where the texts would have gone, to the tables that all share, the shelves and the temporary file. Which text gets which
+// number is chance, so this is for groups that may come in any order.
+
+/// From how many rows on that is worth it, the most different texts a key may have, and for how many groups others are as fast. Fewer rows are
+/// put in parts by their hash before tables outgrow the caches, and numbers made that take up to twice the time.
+const TELL_ROWS: f64 = 8000000.0
+const TELL_WORDS: f64 = 4096.0
+const TELL_GROUPS: f64 = 65536.0
+/// What stands for the number of a text among the keys.
+const WORD_NUMBER: str = "\x01number"
+
+/// What a worker knows of the numbers of a key: the texts it has met, the number of each, and those of the last dictionary.
+struct Numbering { own: Groups, known: Vec<i64> = [], had: Col, to: Vec<i64> = [], ids: Vec<u32> = [] }
+/// The texts behind the numbers that columns have.
+struct WordsOn { of: Vec<(u64, Col)> }
+
+/// Which keys of a grouping are to be numbers.
+fn Run.texts_to_tell(r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<u64> {
+    if !p.any_order || p.exprs.len() < 2 || p.cond.len() > 0 || takes_apart(p) || facts_in(p.exprs).volatile { return [] }
+    let out: Vec<u64> = []
+    for k in 0..p.exprs.len() { if p.exprs[k].ty.k == .Str && !loose(p.exprs[k].ty) { out.push(k) } }
+    if out.len() == 0 { return [] }
+    let rows = r.rows_to_come(ps, p.kids[0])
+    let groups = groups_of(r.g, p.kids[0], p.exprs, rows)
+    if rows < TELL_ROWS || groups < TELL_GROUPS { return [] }
+    // Where most rows are groups of their own nothing is compared that often, and with room for them all they had better stay as they are, see `alone.blood`.
+    if groups * 2.0 > rows && (r.lim.memory == 0 || rows * (12 + p.kids[0].fields.len() * 6).to_f64() < r.beyond_hand().to_f64() / 2.0) { return [] }
+    out.retain({ k => many_of(r.g, p.kids[0], p.exprs[k], rows).n <= TELL_WORDS })
+    out
+}
+fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let (of, which) = r.to_tally(ps, p)
+    if of.len() > 0 { return r.aggregate_tallied(ps, p, of, which)? }
+    let told = r.texts_to_tell(ps, p)
+    let q = if told.len() > 0 { p.clone() } else { Plan { k: .Agg } }
+    let words: Vec<std.sync.Mutex<Groups>> = []
+    for k in told {
+        let g = Groups.new([p.exprs[k].ty.clone()], [])
+        g.placed = false
+        words.push(std.sync.Mutex.new(move g))
+        q.exprs[k] = typed(e_func(WORD_NUMBER, [p.exprs[k].clone()]), t_big())
+        q.fields[k].ty = t_big()
+    }
+    let own: view Plan = if told.len() > 0 { q } else { p }
+    let none: Vec<Tally> = []
+    let got = try r.aggregate_by(ps, own, words, none)
+    for x in move none { let _ = x.end() }
+    let of: Vec<(u64, Col)> = []
+    let i: u64 = 0
+    for m in move words {
+        let g = std.sync.Mutex.into_inner(move m)
+        let w = std.mem.replace(mut g.keys[0], Col { ty: t_null() })
+        // Rows that are null need a word too.
+        if w.off.len() < 2 { w = Col { ty: w.ty.clone(), n: 1, off: [0, 0] } }
+        of.push((told[i], move w))
+        i += 1
+    }
+    let out = (move got)?
+    if out.len() > 0 { r.add_op(mut out, 0, Op.Words(WordsOn { of })) }
+    out
+}
+fn Numbering.new(ty: Type) -> Numbering {
+    let own = Groups.new([ty.clone()], [])
+    own.placed = false
+    Numbering { own, had: Col.new(ty) }
+}
+/// The numbers of the texts `x`, of which there are `n`. `all` has those of all workers.
+fn Numbering.of(mut t: Numbering, x: Col, n: u64, all: std.sync.Mutex<Groups>) -> Col {
+    if t.meets(x, n) {
+        let had = t.known.len()
+        if t.own.n > had {
+            let fresh: Vec<u32> = []
+            for k in had..t.own.n { fresh.push(k.to_u32()) }
+            let f = Chunk { n: fresh.len(), cols: [t.own.keys[0].take(fresh)] }
+            let got: Vec<u32> = []
+            std.sync.Mutex.with(all, { mut g => Groups.assign(mut g, [Val { at: 0 }], f, 0, mut got) })
+            for z in got { t.known.push(z.to_i64()) }
+        }
+        t.to.clear()
+        for k in t.ids { t.to.push(t.known[k.to_u64()]) }
+    }
+    t.numbers(x, n)
+}
+/// The same where nobody else counts.
+fn Numbering.alone(mut t: Numbering, x: Col, n: u64) -> Col {
+    if t.meets(x, n) {
+        t.to.clear()
+        for k in t.ids { t.to.push(k.to_i64()) }
+    }
+    t.numbers(x, n)
+}
+/// Looks up the different texts of `x`, unless they are the words of the last dictionary.
+fn Numbering.meets(mut t: Numbering, x: Col, n: u64) -> bool {
+    let coded = x.dict && !x.konst
+    let many = if x.konst { 1 } else if coded { x.off.len() - 1 } else { n }
+    if coded && x.off.len() == t.had.off.len() && x.b.len() == t.had.b.len() && t.to.len() == many && std.slice.eq(x.off, t.had.off) && std.bytes.eq(x.b, t.had.b) { return false }
+    // The words as a column of their own. A null may have any code.
+    let w = if coded { Col { ty: x.ty.clone(), n: many, off: x.off.clone(), b: x.b.clone() } } else if x.konst { x.only() } else { x.clone() }
+    let c = Chunk { n: many, cols: [move w] }
+    if many > 0 { Groups.assign(mut t.own, [Val { at: 0 }], c, 0, mut t.ids) } else { t.ids.clear() }
+    t.had = if coded { std.mem.replace(mut c.cols[0], Col { ty: t_null() }) } else { Col.new(x.ty) }
+    true
+}
+fn Numbering.numbers(t: Numbering, x: Col, n: u64) -> Col {
+    let coded = x.dict && !x.konst
+    let many = t.to.len()
+    let out = Col { ty: t_big(), n, ok: x.ok.clone() }
+    if x.konst {
+        out.i = t.to.clone()
+        out.konst = true
+    } else if coded {
+        out.i = Vec.with_capacity(n)
+        let last = many.to_u32() - 1
+        for k in x.codes[0..n] { out.i.push(t.to[(if k < last { k } else { last }).to_u64()]) }
+    } else { out.i = t.to.clone() }
+    out
+}
+/// Puts the texts in the place of their numbers.
+fn WordsOn.put(w: WordsOn, mut c: Chunk) {
+    for (k, words) in w.of {
+        let x = std.mem.replace(mut c.cols[k], Col { ty: t_null() }).flat()
+        let codes: Vec<u32> = Vec.with_capacity(x.n)
+        if x.ok.len() == 0 { for z in x.i { codes.push(z.to_u32()) } } else { for i in 0..x.n { codes.push(if x.ok[i] != 0 { x.i[i].to_u32() } else { 0 }) } }
+        // For a few rows all words would be more than their texts.
+        let y = if words.n > x.n { words.take(codes) } else { Col { ty: words.ty.clone(), n: x.n, dict: true, codes, off: words.off.clone(), b: words.b.clone() } }
+        y.ok = move x.ok
+        c.cols[k] = move y
+    }
+}
+
+// ---------------------------------------------------------------- texts of which a group keeps each once
+
+/// How many groups have to be there for that, how many texts there may be, and how many bytes they may take.
+const SPELL_GROUPS: u64 = 1024
+const SPELL_WORDS: u64 = 1048576
+const SPELL_BYTES: u64 = 268435456
+/// How many of the bits of a key say which text it is.
+const WORD_BITS: i64 = 21
+
+/// Whether `list(DISTINCT town)` and its like had better keep numbers of texts, with those of their groups in one word, than compare the texts
+/// of each row with those its group has.
+fn Agg.may_spell(st: Agg, x: Col) -> bool {
+    st.n >= SPELL_GROUPS && !st.unspelt && st.set.len() > 0 && !st.may_pair() && x.has_words() && lift_worth(x) && x.ty.k == .Str && st.set_args().len() == 1
+}
+fn Agg.begin_spelling(mut st: Agg) {
+    let s = Groups.new([t_big()], [])
+    s.placed = st.set[0].placed
+    s.flag = st.set[0].flag
+    let old = std.mem.replace(mut st.set[0], move s)
+    st.spelt.push(Numbering.new(old.keys[1].ty))
+    st.loose = (st.a.name == "list" || st.a.name == "string_agg") && !st.counted && st.timed && own_args(st.a) == st.a.kids.len()
+    if old.n == 0 { return }
+    let ks = st.spelt_keys(old.keys[1], old.keys[0])
+    st.set_again(old.first, Chunk { n: old.n, cols: [move ks] })
+}
+/// How many texts there may be for that, and from how many rows on few of them may be repeated ones.
+const LOOSE_WORDS: u64 = 63
+const LOOSE_ROWS: u64 = 65536
+/// Adds rows by the keys of `spelt_keys` without looking up which ones are there. Most groups have few rows with few texts, of which hardly any are the
+/// same, so finding that out for each would cost more than all else. A bit for each text of a group says whether it is there, and where it is
+/// and comes after all rows of its group it is of no use. Others are kept and go once the rows are in order. Returns whether it did.
+fn Agg.add_loose(mut st: Agg, x: Col, seq0: u64, seqs: [i64]) -> bool {
+    if !st.loose { return false }
+    if st.spelt[0].own.n > LOOSE_WORDS || st.set[0].n > st.unlike * 4 + LOOSE_ROWS {
+        st.tighten()
+        return false
+    }
+    let ks: [i64] = x.i[0..x.n]
+    let top: i64 = 0
+    for k in ks { top = if k > top { k } else { top } }
+    let size = ((top >> WORD_BITS).to_u64() + 1) * 2
+    if st.seen.len() < size {
+        st.seen.reserve(size - st.seen.len())
+        while st.seen.len() < size { st.seen.push(0) }
+    }
+    let placed = st.set[0].placed
+    let sel: Vec<u32> = Vec.with_capacity(ks.len)
+    let unlike: u64 = 0
+    {
+        let seen = st.seen.slice_mut(0, size)
+        for i in 0..ks.len {
+            let g = (ks[i] >> WORD_BITS).to_u64() * 2
+            let one = 1u64 << (ks[i] & 63).to_u64()
+            let at = place_at(seq0, seqs, i)
+            let there = seen[g] & one != 0
+            if there && (!placed || at >= seen[g + 1]) { continue }
+            if !there { unlike += 1 }
+            seen[g] |= one
+            if at > seen[g + 1] { seen[g + 1] = at }
+            sel.push(i.to_u32())
+        }
+    }
+    st.unlike += unlike
+    let n = sel.len()
+    st.set[0].keys[0].i.reserve(n)
+    for i in sel { st.set[0].keys[0].i.push(ks[i.to_u64()]) }
+    st.set[0].keys[0].n += n
+    st.set[0].n += n
+    if placed {
+        st.set[0].first.reserve(n)
+        for i in sel { st.set[0].first.push(place_at(seq0, seqs, i.to_u64())) }
+    }
+    true
+}
+/// Goes back to having each text of a group once.
+fn Agg.tighten(mut st: Agg) {
+    st.loose = false
+    st.seen = []
+    let s = Groups.new([t_big()], [])
+    s.placed = st.set[0].placed
+    s.flag = st.set[0].flag
+    let old = std.mem.replace(mut st.set[0], move s)
+    if old.n > 0 { st.set_again(old.first, Chunk { n: old.n, cols: [std.mem.replace(mut old.keys[0], Col { ty: t_null() })] }) }
+}
+/// Leaves each text of a group where it comes first. `rows` are those of one group after another, which begin at `start`, and `said` is the text of each.
+fn drop_repeated(mut rows: Vec<u32>, mut start: Vec<u32>, said: [u8]) {
+    let to: u64 = 0
+    let from: u64 = 0
+    for g in 1..start.len() {
+        let end = start[g].to_u64()
+        let seen: u64 = 0
+        for j in from..end {
+            let r = rows[j]
+            let one = 1u64 << said[r.to_u64()].to_u64()
+            if seen & one != 0 { continue }
+            seen |= one
+            rows[to] = r
+            to += 1
+        }
+        from = end
+        start[g] = to.to_u32()
+    }
+    rows.truncate(to)
+}
+/// Puts what a set had into the new one, where each comes at the place it had.
+fn Agg.set_again(mut st: Agg, first: Vec<u64>, c: Chunk) {
+    let vals: Vec<Val> = []
+    for k in 0..c.cols.len() { vals.push(Val { at: k }) }
+    let seqs: Vec<i64> = []
+    for x in first { seqs.push(x.to_i64()) }
+    if st.loose { if st.add_loose(c.cols[0], 0, seqs) { return } }
+    let ids: Vec<u32> = []
+    if seqs.len() > 0 { Groups.assign_at(mut st.set[0], vals, c, seqs, mut ids) } else { Groups.assign(mut st.set[0], vals, c, 0, mut ids) }
+}
+/// The one key that stands for a group and a text, where a null is a text of its own.
+fn Agg.spelt_keys(mut st: Agg, x: Col, of: Col) -> Col {
+    let ws = Numbering.alone(mut st.spelt[0], x, of.n)
+    let out: Vec<i64> = Vec.with_capacity(of.n)
+    for i in 0..of.n { out.push((of.i[i] << WORD_BITS) | (if ws.is_ok(i) { ws.i[ws.at(i)] + 1 } else { 0 })) }
+    Col { ty: t_big(), n: of.n, i: out }
+}
+/// The texts of rows that are kept, or of all of them, as words with codes.
+fn Agg.spelt_out(st: Agg, rows: [u32], whole: bool) -> Col {
+    let ks: [i64] = st.set[0].keys[0].i
+    let words = st.spelt[0].own.keys[0]
+    let n = if whole { st.set[0].n } else { rows.len }
+    let out = Col { ty: words.ty.clone(), n, dict: true, codes: Vec.with_capacity(n), off: if words.n == 0 { [0, 0] } else { words.off.clone() }, b: words.b.clone() }
+    let some = false
+    for i in 0..n {
+        let w = ks[if whole { i } else { rows[i].to_u64() }] & ((1i64 << WORD_BITS) - 1)
+        if w == 0 { some = true }
+        out.codes.push(if w == 0 { 0 } else { (w - 1).to_u32() })
+    }
+    if some { for i in 0..n { out.ok.push(if ks[if whole { i } else { rows[i].to_u64() }] & ((1i64 << WORD_BITS) - 1) == 0 { 0 } else { 1 }) } }
+    out
+}
+/// Goes back to keeping the texts themselves, when they turn out to be many or long.
+fn Agg.stop_spelling(mut st: Agg) {
+    let of = Col { ty: t_big(), n: st.set[0].n, i: Vec.with_capacity(st.set[0].n) }
+    for x in st.set[0].keys[0].i { of.i.push(x >> WORD_BITS) }
+    let x = st.spelt_out([], true)
+    st.spelt.clear()
+    st.loose = false
+    st.seen = []
+    let s = Groups.new([t_big(), x.ty.clone()], [])
+    s.placed = st.set[0].placed
+    s.flag = st.set[0].flag
+    let old = std.mem.replace(mut st.set[0], move s)
+    st.unspelt = true
+    st.set_again(old.first, Chunk { n: of.n, cols: [move of, move x] })
+}

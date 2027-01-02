@@ -51,10 +51,11 @@ fn Groups.bytes(g: Groups) -> u64 {
     n
 }
 fn Agg.bytes(a: Agg) -> u64 {
-    let n = (a.cnt.len() + a.i.len() + a.hi.len() + a.f.len() + a.f2.len() + a.f3.len() + a.f4.len() + a.seq.len() + a.known.len()) * 8 + (a.slot.len() + a.gid.len()) * 4 + a.places.bytes()
+    let n = (a.cnt.len() + a.i.len() + a.hi.len() + a.f.len() + a.f2.len() + a.f3.len() + a.f4.len() + a.seq.len() + a.known.len() + a.seen.len()) * 8 + (a.slot.len() + a.gid.len()) * 4 + a.places.bytes()
     for c in a.rows { n += c.bytes() }
     for b in a.bufs { n += b.cap() + 24 }
     for s in a.set { n += s.bytes() }
+    for t in a.spelt { n += t.own.bytes() }
     for p in a.pairs { n += p.xs.cap() * 8 + (p.gs.cap() + p.slots.cap()) * 4 }
     for b in a.bits { n += b.bytes() }
     for s in a.flat { n += s.bytes() }
@@ -115,7 +116,9 @@ fn Run.give_back(r: Run, n: u64) {
 /// Goes back to what was held before some work, plus whatever that stored to stay (or less what it gave up).
 fn Run.settle_at(r: Run, used: u64, kept: u64) {
     let now = used + r.kept
-    r.used.store(if now > kept { now - kept } else { 0 }, .Relaxed)
+    let left = if now > kept { now - kept } else { 0 }
+    r.used.store(left, .Relaxed)
+    r.whole.store(r.whole.load(.Relaxed).min_with(left), .Relaxed)
 }
 /// Counts a structure that grew from `was` bytes to `to`, and returns `to`.
 fn Run.grown(r: Run, was: u64, to: u64) -> u64 fails { Err } {
@@ -224,7 +227,7 @@ pub fn Cursor.open(move g: Program, threads: u64, lim: Limits) -> Cursor needs {
         for p in mut g.subs { csv_direct(mut p, true) }
     }
     let types = plan.types()
-    let r = Run { g, done, threads: threads.max_with(1), lim: lim.clone(), used: std.sync.Atomic.new(0u64), busy: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), others: std.sync.Atomic.new(0u64), prof: Prof.new(pids, began) }
+    let r = Run { g, done, threads: threads.max_with(1), lim: lim.clone(), used: std.sync.Atomic.new(0u64), busy: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), whole: std.sync.Atomic.new(0u64), others: std.sync.Atomic.new(0u64), prof: Prof.new(pids, began) }
     if lim.memory > 0 && lim.memory < 4294967296 {
         // Each worker has a row group unpacked, the rows made of it and what goes on from there.
         let most = scan_bytes(r.g, plan)
@@ -232,6 +235,15 @@ pub fn Cursor.open(move g: Program, threads: u64, lim: Limits) -> Cursor needs {
         for p in r.g.subs { most = most.max_with(scan_bytes(r.g, p)) }
         let all = most * 3 * r.threads
         r.hands = all - (lim.memory / 8).min_with(all)
+    }
+    if r.lim.memory > 0 && r.lim.temp != 0 {
+        r.on_themselves(mut plan)?
+        for k in 0..r.g.shared.len() {
+            let one = std.mem.replace(mut r.g.shared[k], Plan { k: .Single })
+            let bad = try r.on_themselves(mut one)
+            r.g.shared[k] = move one
+            bad?
+        }
     }
     let skip: u64 = 0
     let left: i64 = -1
@@ -280,7 +292,8 @@ pub fn Cursor.open(move g: Program, threads: u64, lim: Limits) -> Cursor needs {
         .Scan { .. } => {}
         .Tab(_) => { waits = true }
         _ => {
-            grows = false
+            // What is grouped part by part makes few rows, and every round would wait for its largest part.
+            if !p.ops.any({ id => r.ops[id] is .Group(_) }) { grows = false }
             waits = true
         }
     } }
@@ -648,6 +661,7 @@ fn Cursor.clear(mut c: Cursor) {
     c.r.tables = []
     c.r.late = []
     c.r.shelved = []
+    for i in 0..c.r.feeds.len() { if c.r.feeds[i].packed { c.r.feeds[i].zip[0].shut() } }
 }
 /// The most memory the query held at once.
 pub fn Cursor.peak(c: Cursor) -> u64 { c.r.peak.load(.Relaxed) }

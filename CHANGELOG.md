@@ -1,5 +1,23 @@
 # Release notes
 
+## 0.3.6 · Developer preview
+
+This release is about large inputs. We wrote 28 queries over 100 million rows: groupings, joins, windows, sorts, distinct counts and exports. With 12 threads and 8 GB they take 16.4 s together, where 0.3.5 took 41.0 s, and 27 of them take less than a second, where 16 did. The other one sorts all rows into a file. With two threads and 512 MB they take 74.6 s instead of 153.0 s. None is slower there; with 12 threads one of them, a grouping by text, takes 7% longer. Times below are for 12 threads and 8 GB on an Apple M4 Max, as the median of three runs.
+
+Smaller inputs gain less. 34 other queries over 30 million rows in Arrow memory take 4.0 s together instead of 10.6 s with 12 threads, and 16.4 s instead of 28.7 s with two. Over 10 million rows they take about 8% less.
+
+- `ORDER BY` of more rows than fit in memory reads the first rows to learn where to cut the order into ranges, and then sends each row to its range. Rows are written and read once, instead of being merged from sorted runs. Sorting 100 million rows into a Parquet file takes 2.7 s instead of 6.9 s.
+- Window functions over the same rows share their frames, move each row once and keep only what they need of it. `lag` by buyer takes 0.72 s instead of 2.5 s, and a moving range of 30 days 0.67 s instead of 2.8 s.
+- `count(DISTINCT)` by group sets one bit for each pair where the Parquet file says how far the numbers reach. Three of them by town take 0.81 s instead of 3.2 s.
+- `count(DISTINCT)`, `median` and `list` by group find out early whether their values will fit in memory, and choose their way once. Before, some went to the temporary file halfway. Two distinct counts by 256 groups over 30 million rows in Arrow take 0.12 s instead of 2.5 s.
+- Groupings stop growing tables that will not hold all groups, leave rows where they are when nearly each of them is a group, and give repeated texts numbers that all threads share. What is grouped by the key of the join or window before it is grouped part by part, without going to disk again. The top ten buyers by month and town take 0.54 s instead of 3.3 s.
+- Joins: a side whose Parquet file is in the order of the key is read a stretch at a time and never goes to the temporary file. A table joined with groups of its own rows is read once. An `ASOF JOIN` takes 0.84 s instead of 2.7 s.
+- `COPY ... TO` Parquet packs its row groups on all threads while the rows are still being made.
+- Gzipped CSV files are unpacked a block at a time, and may be longer than 4 GB. Counting 10 million rows of one takes a process of 71 MB, where 0.3.5 took 417 MB. Gzipped JSON files are no longer unpacked twice.
+- A query gives back its memory on another thread when it is done, so large ones end some milliseconds sooner.
+- What costs more: groupings of 10 million rows in which nearly each row is a group take up to half more memory where there is plenty. One of our own queries, a grouping over three joins, takes up to 219 MB instead of 88 MB under a limit of 512 MB. With 12 threads, `list` by millions of groups takes up to a fifth longer over 10 million rows, though a fifth less over 30 million, and `count(DISTINCT)` by a million groups takes up to 7% longer over 30 million.
+- Database files and the Python package work as in 0.3.5.
+
 ## 0.3.5 · Developer preview
 
 This release corrects wrong answers. Update if you use window frames that go back or forward by months.

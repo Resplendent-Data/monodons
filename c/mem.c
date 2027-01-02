@@ -1,5 +1,8 @@
 // Where tables live: blocks of bytes in memory, or in a database file that is mapped for reading. Blocks are written
 // once and then read by any number of queries at a time.
+
+// Blocks of a temporary store stay in memory while there is plenty of it. The place of such a block is its address with this bit.
+#define HERE (1ull << 60)
 #ifdef __wasm__
 #include "wasm_shim.h"
 
@@ -48,13 +51,15 @@ void monodons_mem_drop(uint64_t id) {
     free(m->blocks);
     free(m);
 }
-uint64_t monodons_mem_temp(const uint8_t *dir, size_t n, uint64_t most, uint64_t db) {
+uint64_t monodons_mem_temp(const uint8_t *dir, size_t n, uint64_t most, uint64_t db, uint64_t work) {
+    (void)work;
     (void)dir; (void)n; (void)most; (void)db;
     return monodons_mem_new();
 }
 void monodons_mem_heed(uint64_t id, uint64_t ses) { mem(id)->stop = monodons_web_stop_at(ses); }
 uint64_t monodons_mem_share(uint64_t id, uint64_t held) { (void)id; (void)held; return 0; }
 uint64_t monodons_mem_size(uint64_t id) { return mem(id)->size; }
+uint64_t monodons_mem_all(uint64_t id) { return mem(id)->size; }
 uint64_t monodons_mem_cost(uint64_t id) { Mem *m = mem(id); return m->size + m->n * 64; }
 int32_t monodons_mem_on_disk(uint64_t id) { (void)id; return 0; }
 void monodons_mem_used(uint64_t id, uint64_t slot, const uint64_t *at, size_t n, const uint64_t *len, size_t nlen) {
@@ -179,6 +184,7 @@ typedef struct Mem {
     char *dir;                   // of a temporary store: where its file goes, made when something is first put there
     uint64_t most;               // the bytes a temporary store may take, with the blocks on disk of the account `pays`, or 0
     uint32_t pays;
+    uint64_t work, here;         // of a temporary store: the memory that what it keeps in memory has to leave, and how much that is
     uint64_t db, held;           // whose query it is for, and what that has in memory
     struct Mem *other;           // the next temporary store there is
     void *lent;                  // the caller's own columns, which arrow.c reads, and how to let go of them
@@ -200,6 +206,7 @@ static Mem *temps;
 static pthread_mutex_t temps_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void monodons_heap_ease(void);
+int monodons_heap_fits(uint64_t n);
 uint32_t monodons_heap_whose(void);
 int64_t monodons_heap_filed(uint32_t a, int64_t n);
 static Mem *mem(uint64_t id) { return (Mem *)(uintptr_t)id; }
@@ -318,13 +325,15 @@ void monodons_mem_drop(uint64_t id) {
 }
 int monodons_temp_file(const char *dir);
 // A store for what a query cannot keep in memory. Its file has no name, so nothing is left behind.
-uint64_t monodons_mem_temp(const uint8_t *dir, size_t n, uint64_t most, uint64_t db) {
+// `work` is the memory its query works with, which what this store keeps in memory leaves alone.
+uint64_t monodons_mem_temp(const uint8_t *dir, size_t n, uint64_t most, uint64_t db, uint64_t work) {
     uint64_t id = monodons_mem_new();
     char *d = malloc(n + 1);
     memcpy(d, dir, n);
     d[n] = 0;
     mem(id)->dir = d;
     mem(id)->most = most;
+    mem(id)->work = work;
     mem(id)->pays = monodons_heap_whose();
     mem(id)->db = db;
     pthread_mutex_lock(&temps_mu);
@@ -355,6 +364,8 @@ uint64_t monodons_mem_share(uint64_t id, uint64_t held) {
     return n;
 }
 uint64_t monodons_mem_size(uint64_t id) { return __atomic_load_n(&mem(id)->size, __ATOMIC_RELAXED); }
+// The same with what a temporary store has in memory: no column of it can be longer.
+uint64_t monodons_mem_all(uint64_t id) { return monodons_mem_size(id) + __atomic_load_n(&mem(id)->here, __ATOMIC_RELAXED); }
 // The bytes a store in memory takes with what each block costs besides.
 uint64_t monodons_mem_cost(uint64_t id) {
     Mem *m = mem(id);
@@ -443,6 +454,23 @@ static uint64_t from_gaps(Mem *m, uint64_t len) {
 // Adds `len` bytes at the end and returns where they start, or all ones when there is no memory.
 uint64_t monodons_mem_block(uint64_t id, uint64_t len) {
     Mem *m = mem(id);
+    if (m->dir && len && monodons_heap_fits(len + m->work)) {
+        uint8_t *p = malloc(len);
+        if (p) {
+            pthread_mutex_lock(&m->mu);
+            int ok = m->n < m->cap;
+            if (!ok) {
+                size_t cap = m->cap ? m->cap * 2 : 64;
+                Block *b = realloc(m->blocks, cap * sizeof *b);
+                if (b) { m->blocks = b; m->cap = cap; ok = 1; }
+            }
+            if (ok) m->blocks[m->n++] = (Block){HERE | (uint64_t)(uintptr_t)p, len, p};
+            if (ok) __atomic_store_n(&m->here, m->here + len, __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&m->mu);
+            if (ok) return HERE | (uint64_t)(uintptr_t)p;
+            free(p);
+        }
+    }
     if (m->dir) {
         if (__atomic_load_n(&m->fd, __ATOMIC_ACQUIRE) < 0) {
             pthread_mutex_lock(&m->mu);
@@ -525,7 +553,7 @@ static void write_at(Mem *m, uint64_t at, const void *from, uint64_t n) {
 }
 // This thread is about to put pieces from `at` on, up to the next `monodons_mem_put_end`.
 void monodons_mem_put_begin(uint64_t id, uint64_t at) {
-    if (!mem(id)->dir) return;
+    if (!mem(id)->dir || at & HERE) return;
     uint8_t *b = malloc(STAGE);
     if (b) out = (Stage){.m = mem(id), .at = at, .buf = b};
 }
@@ -609,6 +637,7 @@ void monodons_mem_reason(int32_t code, uint8_t *err, size_t cap) {
 
 // The `len` bytes at `at`, or NULL when a damaged file names bytes it does not have.
 static uint8_t *find(uint64_t id, uint64_t at, uint64_t len) {
+    if (at & HERE) return (uint8_t *)(uintptr_t)(at & ~HERE);
     Mem *m = mem(id);
     uint8_t *p = NULL;
     pthread_mutex_lock(&m->mu);
@@ -715,7 +744,7 @@ uint32_t monodons_mem_sound(uint64_t id, uint64_t at) {
 // For what works on columns where they lie: see edit.c.
 uint8_t *monodons_mem_find(uint64_t id, uint64_t at, uint64_t len) { return mem(id)->dir ? NULL : find(id, at, len); }
 void monodons_mem_put(uint64_t id, uint64_t at, const uint8_t *p, size_t n) {
-    if (mem(id)->fd >= 0) { write_at(mem(id), at, p, n); return; }
+    if (mem(id)->fd >= 0 && !(at & HERE)) { write_at(mem(id), at, p, n); return; }
     uint8_t *q = find(id, at, n); if (q && n) memcpy(q, p, n);
 }
 // Read rather than mapped, so that it never counts as this process's memory.
@@ -730,7 +759,7 @@ static void read_now(Mem *m, uint64_t at, uint8_t *p, size_t n) {
 }
 // This thread is about to read the `len` bytes at `at` in order, up to the next `monodons_mem_get_end`.
 void monodons_mem_get_begin(uint64_t id, uint64_t at, uint64_t len) {
-    if (!mem(id)->dir || !len) return;
+    if (!mem(id)->dir || !len || at & HERE) return;
     uint8_t *b = malloc(len < STAGE ? len : STAGE);
     if (b) in = (Stage){.m = mem(id), .at = at, .end = at + len, .buf = b};
 }
@@ -741,7 +770,7 @@ void monodons_mem_get_end(uint64_t id) {
 }
 void monodons_mem_get(uint64_t id, uint64_t at, uint8_t *p, size_t n) {
     Mem *m = mem(id);
-    if (m->dir) {
+    if (m->dir && !(at & HERE)) {
         while (n && in.m == m && at >= in.at && at + n <= in.end) {
             if (at < in.at + in.n) {
                 size_t k = in.at + in.n - at < n ? in.at + in.n - at : n;
@@ -762,7 +791,7 @@ void monodons_mem_get(uint64_t id, uint64_t at, uint8_t *p, size_t n) {
 // The texts of some rows, one after another: `off` says where each row's text lies from `at` on.
 void monodons_mem_get_some(uint64_t id, uint64_t at, const uint32_t *off, size_t noff, const uint32_t *rows, size_t n, uint8_t *out, size_t cap) {
     if (!n || !cap) return;
-    const uint8_t *q = mem(id)->dir ? NULL : find(id, at + off[0], off[noff - 1] - off[0]);
+    const uint8_t *q = mem(id)->dir && !(at & HERE) ? NULL : find(id, at + off[0], off[noff - 1] - off[0]);
     size_t p = 0;
     for (size_t i = 0; i < n; i++) {
         uint32_t from = off[rows[i]], len = off[rows[i] + 1] - from;
@@ -839,7 +868,7 @@ uint32_t monodons_mem_width(const int64_t *p, size_t n, int64_t *base, size_t on
 #define EACH(T, body) { T *q = (T *)find(id, at, n * sizeof(T)); if (q) for (size_t i = 0; i < n; i++) body; }
 void monodons_mem_put_i64(uint64_t id, uint64_t at, uint32_t w, int64_t base, const int64_t *p, size_t n) {
     uint64_t b = (uint64_t)base;
-    if (w && mem(id)->fd >= 0) {
+    if (w && mem(id)->fd >= 0 && !(at & HERE)) {
         uint64_t some[4096];
         for (size_t from = 0; from < n; from += 4096) {
             size_t k = n - from < 4096 ? n - from : 4096, each = w == 3 ? 4 : w;
@@ -856,11 +885,12 @@ void monodons_mem_put_i64(uint64_t id, uint64_t at, uint32_t w, int64_t base, co
     if (w == 1) EACH(uint8_t, q[i] = (uint8_t)((uint64_t)p[i] - b))
     else if (w == 2) EACH(uint16_t, q[i] = (uint16_t)((uint64_t)p[i] - b))
     else if (w == 4) EACH(uint32_t, q[i] = (uint32_t)((uint64_t)p[i] - b))
+    else if (w == 3) EACH(uint32_t, { uint64_t d = (uint64_t)p[i] - b; q[i] = (uint32_t)(d >> 32 << 17 | (d & 0x1FFFF)); })
     else if (w == 8) EACH(uint64_t, q[i] = (uint64_t)p[i] - b)
 }
 void monodons_mem_get_i64(uint64_t id, uint64_t at, uint32_t w, int64_t base, int64_t *p, size_t n) {
     uint64_t b = (uint64_t)base;
-    if (w && mem(id)->dir) {
+    if (w && mem(id)->dir && !(at & HERE)) {
         uint64_t some[4096];
         for (size_t from = 0; from < n; from += 4096) {
             size_t k = n - from < 4096 ? n - from : 4096, each = w == 3 ? 4 : w;
@@ -878,6 +908,7 @@ void monodons_mem_get_i64(uint64_t id, uint64_t at, uint32_t w, int64_t base, in
     else if (w == 1) EACH(uint8_t, p[i] = (int64_t)(q[i] + b))
     else if (w == 2) EACH(uint16_t, p[i] = (int64_t)(q[i] + b))
     else if (w == 4) EACH(uint32_t, p[i] = (int64_t)(q[i] + b))
+    else if (w == 3) EACH(uint32_t, { uint64_t d = q[i]; p[i] = (int64_t)(((d >> 17 << 32) | (d & 0x1FFFF)) + b); })
     else EACH(uint64_t, p[i] = (int64_t)(q[i] + b))
 }
 // The same for the rows `rows` alone, and for floats and the bytes that say what is null. Returns 0 when they cannot be

@@ -44,7 +44,7 @@ fn Run.turn(mut r: Run, mut ps: Vec<Pipe>, mut builds: Vec<Table>, outs: Vec<Opt
     // A condition on both of them picks from the pairs, and others may know better ways to do that.
     for e in p.exprs { if any_in(facts(e).refs, to, to + w) && any_in(facts(e).refs, p.id, p.id + p.kids[0].width()) { return .None } }
     let .Some(most) = r.source_rows(ps) else { return .None }
-    if !worth_turning(most, few, by.len() > 0) || r.lim.memory > 0 && heft(most.to_f64(), p.kids[0]) > r.room().to_f64() / 8.0 { return .None }
+    if !worth_turning(most, few, by.len() > 0) || r.lim.memory > 0 && heft(most.to_f64(), p.kids[0]) > r.all_room().to_f64() / 8.0 { return .None }
     let t = r.packed(r.collect(ps, p.kids[0].types(), -1)?, read_by(p, p.id, p.kids[0].width()))?
     r.used_up(ps)
     if !worth_turning(t.n, few, by.len() > 0) {

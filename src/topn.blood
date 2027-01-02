@@ -53,7 +53,7 @@ fn Run.first_pipes(mut r: Run, q: Plan, k: u64) -> Vec<Pipe> needs { Store, std.
         all = r.sort_held(move rest, from.types(), q.sorts, q.pid, k)?
     } else { all = r.sort_pipes(ps, q, true, k)? }
     // How many rows a stretch of runs on disk has shows when it is read.
-    if !(all[0].src is .Late(id) && r.late[id].sort.len() > 0) { return all }
+    if !(all[0].src is .Late(id) && r.late[id].staked.len() > 0) { return all }
     let t = r.collect(all, from.types(), k.to_i64())?
     r.used_up(all)
     r.tab(slice_table(move t, 0, k.to_i64())?)
@@ -334,7 +334,7 @@ fn Run.apart(r: Run, ps: Vec<Pipe>, ms: Vec<u64>, held: bool) -> Option<Vec<Chun
     let busy: u64 = 0
     for x in load { busy = busy.max_with(x) }
     let best = most.max_with(all / r.threads)
-    if busy < best + APART || busy * 4 < best * 5 || (!held && all > HELD) || (r.lim.memory > 0 && r.used.load(.Relaxed) + all * 2 > r.room() / 2) { return .None }
+    if busy < best + APART || busy * 4 < best * 5 || (!held && all > HELD) || (r.lim.memory > 0 && r.used.load(.Relaxed) + all * 2 > r.all_room() / 2) { return .None }
     let tests = filters.clone()
     remap_all(mut tests, to)
     let steps: Vec<u64> = []
@@ -428,7 +428,7 @@ fn Run.apart(r: Run, ps: Vec<Pipe>, ms: Vec<u64>, held: bool) -> Option<Vec<Chun
         for c in move out { done.push(r.through(ps[0].ops, move c)?) }
         return .Some(done)
     }
-    let most = if r.lim.memory > 0 { (r.room() / 2).saturating_sub(r.used.load(.Relaxed)) } else { std.u64.MAX }
+    let most = if r.lim.memory > 0 { (r.all_room() / 2).saturating_sub(r.used.load(.Relaxed)) } else { std.u64.MAX }
     let bytes = std.sync.Atomic.new(0u64)
     let got = par_map(lanes(r.threads, out.len()), { l =>
         at_work()
@@ -604,7 +604,7 @@ fn Run.late_rows(mut r: Run, p: Plan) -> Option<Vec<Pipe>> needs { Store, std.ta
     let none: Vec<Vec<bool>> = []
     let slim = r.with_places(from)
     let m = prune_tight(mut slim, and_place(need[0..w].to_vec()), mut none)
-    if r.lim.memory > 0 && r.est_bytes(slim) > r.room().to_f64() / 4.0 { return .None }
+    if r.lim.memory > 0 && r.est_bytes(slim) > r.all_room().to_f64() / 4.0 { return .None }
     let q = win.clone()
     let es = p.exprs.clone()
     let to = m[0..w].to_vec()
@@ -647,7 +647,7 @@ fn Run.late_rows(mut r: Run, p: Plan) -> Option<Vec<Pipe>> needs { Store, std.ta
     let left = unasked(from)
     let at = prune_tight(mut left, rest, mut none)
     // The other way can do with less memory than all of the rows take.
-    if r.lim.memory > 0 && r.used.load(.Relaxed).to_f64() + r.est_bytes(left) / est(r.g, left) * t.n.to_f64() * 2.0 > r.room().to_f64() / 2.0 {
+    if r.lim.memory > 0 && r.used.load(.Relaxed).to_f64() + r.est_bytes(left) / est(r.g, left) * t.n.to_f64() * 2.0 > r.all_room().to_f64() / 2.0 {
         r.settle_at(used, kept)
         return .None
     }

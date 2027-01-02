@@ -11,23 +11,25 @@ fn Framed.sorted(f: Framed, move c: Col) -> Col { if f.perm.len() == 0 { c.flat(
 
 fn Run.window(r: Run, move c: Chunk, p: Plan) -> Chunk needs { Store, std.tasks.Tasks } fails { Err } {
     let specs = win_specs(p)
-    let perms = win_orders(c, p, specs, r.g.env)?
+    let perms = win_orders(mut c, p, specs, r.g.env)?
     let (out, order) = windows(move c, p, specs, perms, 0, r.g.env)?
     if order is .Some(o) { r.take_all(move out, o) } else { out }
 }
 /// The order each of `specs` sorts the rows in, which is empty when they are in it.
-fn win_orders(c: Chunk, p: Plan, specs: Vec<u64>, env: Env) -> Vec<Vec<u32>> needs { Store } fails { Err } {
+fn win_orders(mut c: Chunk, p: Plan, specs: Vec<u64>, env: Env) -> Vec<Vec<u32>> needs { Store } fails { Err } {
     let perms: Vec<Vec<u32>> = []
     for i in specs {
         let sorts = win_sorts(p.exprs[i].x[0])
-        let keys = Chunk { n: c.n, cols: sort_keys(c, sorts, env)? }
-        perms.push(if sorts.len() == 0 || steps_up(keys, identity(sorts.len()), sorts, c.n) { [] } else { sort_order(move keys.cols, sorts, c.n, env)? })
+        let width = c.cols.len()
+        let at = Chunk.key_cols(mut c, sorts, env)?
+        perms.push(if sorts.len() == 0 || steps_up(c, at, sorts, c.n) { [] } else { Chunk.order_by(mut c, move at, sorts, env)? })
+        c.cols.truncate(width)
     }
     perms
 }
 /// The rows with windows `p`, in the order of the last of `specs`. `sorted` says that they are in that of the only one.
 fn windowed(move c: Chunk, p: Plan, specs: Vec<u64>, sorted: bool, env: Env) -> Chunk needs { Store } fails { Err } {
-    let perms: Vec<Vec<u32>> = if sorted { [[]] } else { win_orders(c, p, specs, env)? }
+    let perms: Vec<Vec<u32>> = if sorted { [[]] } else { win_orders(mut c, p, specs, env)? }
     let (out, order) = windows(move c, p, specs, perms, 0, env)?
     if order is .Some(o) { out.take(o) } else { out }
 }
@@ -83,9 +85,10 @@ fn windows(move c: Chunk, p: Plan, specs: Vec<u64>, perms: Vec<Vec<u32>>, from: 
         let f = framed(c, x, perms[q], peers, from, env)?
         let inv: Vec<u32> = Vec.filled(f.perm.len(), 0)
         for k in 0..f.perm.len() { inv[f.perm[k].to_u64()] = k.to_u32() }
+        let z = Bounds {}
         for k in mine {
             env.check(0)?
-            let v = win_fn(p.exprs[k], c, f, env)?
+            let v = win_fn(p.exprs[k], c, f, mut z, env)?
             done[k] = .Some(if v.konst || inv.len() == 0 { move v } else { v.take(inv) })
         }
         if x.part.len() + x.worder.len() > 0 { order = if f.perm.len() > 0 { .Some(f.perm.clone()) } else { .None } }
@@ -108,9 +111,9 @@ fn framed(c: Chunk, x: Ext, perm: Vec<u32>, peers: bool, from: u64, env: Env) ->
     let np = x.part.len()
     let sorts = win_sorts(x)
     if !peers { sorts.truncate(np) }
-    let keys = sort_keys(c, sorts, env)?
+    let keys = sort_vals(c, sorts, env)?
     let new: Vec<u8> = Vec.filled(c.n, 0)
-    for k in 0..keys.len() { mark_new(keys[k], perm, if k < np { 3 } else { 1 }, mut new) }
+    for k in 0..keys.len() { mark_new(keys[k].col(c), perm, if k < np { 3 } else { 1 }, mut new) }
     let part: Vec<u32> = Vec.with_capacity(c.n)
     let peer: Vec<u32> = Vec.with_capacity(c.n)
     let ps: u32 = 0
@@ -160,17 +163,40 @@ fn ends(marks: [u32]) -> Vec<u32> {
 
 fn const_of(e: Expr, c: Chunk, env: Env) -> Col needs { Store } fails { Err } { eval_col(e, c, env)? }
 
+/// Where the partition and the ties of each row end, and the frames of the window `of`. What goes over the same rows shares them.
+struct Bounds { pend: Vec<u32> = [], qend: Vec<u32> = [], of: Vec<Ext> = [], lo: Vec<u32> = [], hi: Vec<u32> = [] }
+/// Finds the frames of a window unless they are there.
+fn Bounds.find(mut z: Bounds, x: Ext, c: Chunk, f: Framed, env: Env) needs { Store } fails { Err } {
+    if z.of.len() > 0 && same_frame(z.of[0], x) { return }
+    let (lo, hi) = frames(x, c, f, z.pend, z.qend, env)?
+    z.lo = move lo
+    z.hi = move hi
+    z.of = [x.clone()]
+}
+/// Whether two windows that go over the same rows have the same frames for sure.
+fn same_frame(a: Ext, b: Ext) -> bool {
+    a.rows == b.rows && a.groups == b.groups && a.framed == b.framed && a.lo == b.lo && a.hi == b.hi && a.worder.len() == b.worder.len() && same_exprs(a.lo_e, b.lo_e) && same_exprs(a.hi_e, b.hi_e) &&
+        a.lo_e.all({ e => e.k == .Const || e.k == .Ref }) && a.hi_e.all({ e => e.k == .Const || e.k == .Ref })
+}
+
 /// Computes one window call over the ordered rows; the result is in that order.
-fn win_fn(e: Expr, c: Chunk, f: Framed, env: Env) -> Col needs { Store } fails { Err } {
+fn win_fn(e: Expr, c: Chunk, f: Framed, mut z: Bounds, env: Env) -> Col needs { Store } fails { Err } {
     let n = c.n
     let x = e.x[0]
     let r = Col.new(e.ty)
-    let pend = ends(f.part)
-    let qend = ends(f.peer)
-    if by_order(e) {
-        let (lo, hi) = frames(x, c, f, pend, qend, env)?
-        return win_by_order(e, c, f, qend, lo, hi, env)?
+    let own = by_order(e)
+    if !own && (e.name == "lag" || e.name == "lead") && !x.ignore_nulls && e.kids.len() < 3 { if rows_away(e, c, f, env)? is .Some(v) { return v } }
+    let starts = !own && (e.name == "row_number" || e.name == "rank" || e.name == "dense_rank")
+    if !starts && z.pend.len() == 0 {
+        z.pend = ends(f.part)
+        z.qend = ends(f.peer)
     }
+    if own {
+        z.find(x, c, f, env)?
+        return win_by_order(e, c, f, z.qend, z.lo, z.hi, env)?
+    }
+    let pend: [u32] = z.pend
+    let qend: [u32] = z.qend
     match e.name {
         "row_number" => {
             for i in 0..n { r.push_i(i.to_i64() - f.part[i].to_i64() + 1) }
@@ -235,7 +261,10 @@ fn win_fn(e: Expr, c: Chunk, f: Framed, env: Env) -> Col needs { Store } fails {
         }
         _ => {}
     }
-    let (lo, hi) = frames(x, c, f, pend, qend, env)?
+    z.find(x, c, f, env)?
+    let qend: [u32] = z.qend
+    let lo: [u32] = z.lo
+    let hi: [u32] = z.hi
     if e.name == "first_value" || e.name == "last_value" || e.name == "nth_value" || x.order.len() == 0 && x.filter.len() == 0 && (e.name == "first" || e.name == "last" || e.name == "any_value") {
         let v = eval_col(e.kids[0], c, env)?
         let skip = x.ignore_nulls || e.name == "any_value"
@@ -279,6 +308,27 @@ fn win_fn(e: Expr, c: Chunk, f: Framed, env: Env) -> Col needs { Store } fails {
         return r
     }
     win_agg(e, c, f, qend, lo, hi, env)?
+}
+
+/// `lag` and `lead` where every row looks equally far, or nothing.
+fn rows_away(e: Expr, c: Chunk, f: Framed, env: Env) -> Option<Col> needs { Store } fails { Err } {
+    let k: i64 = 1
+    if e.kids.len() > 1 {
+        let o = eval_col(e.kids[1], c, env)?
+        if !o.konst || c.n == 0 || !o.is_ok(0) { return .None }
+        k = within_reach(o.i[0])
+    }
+    if e.name == "lag" { k = 0 - k }
+    let v = eval_col(e.kids[0], c, env)?
+    let pend: Vec<u32> = if k > 0 { ends(f.part) } else { [] }
+    let from: Vec<u32> = Vec.with_capacity(c.n)
+    for i in 0..c.n {
+        let at = i.to_i64() + k
+        from.push(if at >= f.part[i].to_i64() && (k <= 0 || at < pend[i].to_i64()) { f.row(at.to_u64()).to_u32() } else { SKIP })
+    }
+    let r = take_or_null(v, from, true, env.flag)
+    r.ty = e.ty.clone()
+    .Some(r)
 }
 
 /// Which of its frame's values a row wants, from 1 on. A null wants none.
@@ -439,8 +489,32 @@ fn moves_on(edge: Option<Col>, f: Framed, desc: bool) -> bool {
     let .Some(v) = edge else { return true }
     if !plain_nums(v) { return false }
     let flip: i64 = if desc { -1 } else { 0 }
+    if f.perm.len() == 0 {
+        let back: u8 = 0
+        let at: [i64] = v.i
+        let part: [u32] = f.part
+        for i in 1..part.len { back = back | (bit((at[i] ^ flip) < (at[i - 1] ^ flip)) & bit(part[i] == part[i - 1])) }
+        return back == 0
+    }
     for i in 1..f.part.len() { if (v.i[f.row(i)] ^ flip) < (v.i[f.row(i - 1)] ^ flip) && f.part[i] == f.part[i - 1] { return false } }
     true
+}
+/// Where each frame begins that takes in what is not before its edge `vs`, which comes before the row's own key and never goes back. Returns a row
+/// whose edge does not.
+@overflow(wrap)
+fn begin_behind(ks: [i64], vs: [i64], part: [u32], flip: i64, mut lo: Vec<u32>) -> Option<u64> {
+    let p: u64 = 0
+    for i in 0..part.len {
+        let e = vs[i] ^ flip
+        if e > ks[i] ^ flip { return .Some(i) }
+        p = p.max_with(part[i].to_u64())
+        // Most begin none, one or two rows further on than the one before, and nobody can foresee which: that is added up and not asked. None gets past row i.
+        p += bit((ks[p] ^ flip) < e).to_u64()
+        p += bit((ks[p] ^ flip) < e).to_u64()
+        while (ks[p] ^ flip) < e { p += 1 }
+        lo.push(p.to_u32())
+    }
+    .None
 }
 /// RANGE frames with an offset: bounds are found by value along the single ORDER BY key. An offset of null reaches the rows that tie, as `CURRENT ROW` does.
 fn range_frames(x: Ext, c: Chunk, f: Framed, pend: [u32], qend: [u32], a: Option<Col>, b: Option<Col>, env: Env) -> (Vec<u32>, Vec<u32>) needs { Store } fails { Err } {
@@ -448,12 +522,18 @@ fn range_frames(x: Ext, c: Chunk, f: Framed, pend: [u32], qend: [u32], a: Option
     let lo: Vec<u32> = Vec.with_capacity(n)
     let hi: Vec<u32> = Vec.with_capacity(n)
     let s = x.worder[0]
-    let key = eval_col(s.e, c, env)?
+    let keyed = eval(s.e, c, env)?
+    let key = keyed.col(c)
     let la = edge(a, x.lo_e, x.lo == .Pre, key, s.desc, env)?
     let hb = edge(b, x.hi_e, x.hi == .Pre, key, s.desc, env)?
     // Plain numbers can be compared as they are, and mostly edges only move on.
     if plain_nums(key) && moves_on(la, f, s.desc) && moves_on(hb, f, s.desc) {
         let flip: i64 = if s.desc { -1 } else { 0 }
+        if f.perm.len() == 0 && x.lo == .Pre && hb is .None { if la is .Some(v) {
+            if begin_behind(key.i, v.i, f.part, flip, mut lo) is .Some(i) { check_edge(la, x.lo, key, i, s)? }
+            // None begins past its own row, which is in it.
+            return (lo, if x.hi == .Unbounded { pend.to_vec() } else { qend.to_vec() })
+        } }
         let p: u64 = 0
         let q: u64 = 0
         for i in 0..n {
@@ -1241,6 +1321,13 @@ fn running_sum(a: Expr, c: Chunk, keep: Option<Col>, leave: Leave, peer: [u32], 
     let r = Col.new(a.ty)
     let holes = leave != .Nothing
     if counts {
+        if !holes {
+            r.n = n
+            r.i = Vec.filled(n, 0)
+            let to = r.i.slice_mut(0, n)
+            for i in 0..n { to[i] = cnt[hi[i].to_u64()] - cnt[lo[i].to_u64()] }
+            return .Some(r)
+        }
         for i in 0..n {
             let (l, h) = (lo[i].to_u64(), hi[i].to_u64())
             let m = cnt[h] - cnt[l]
@@ -1267,6 +1354,24 @@ fn running_sum(a: Expr, c: Chunk, keep: Option<Col>, leave: Leave, peer: [u32], 
             for i in 0..n {
                 if cnt[i + 1] != cnt[i] { t += x.i[i] }
                 sums.push(t)
+            }
+            if !holes && name == "sum" {
+                // Where nothing is added up the sum of the words is 0 as well.
+                r.n = n
+                r.i = Vec.filled(n, 0)
+                let to = r.i.slice_mut(0, n)
+                let none = false
+                for i in 0..n {
+                    let (l, h) = (lo[i].to_u64(), hi[i].to_u64())
+                    to[i] = sums[h] - sums[l]
+                    if cnt[h] == cnt[l] { none = true }
+                }
+                if none {
+                    r.ok = Vec.filled(n, 1)
+                    for i in 0..n { if cnt[hi[i].to_u64()] == cnt[lo[i].to_u64()] { r.ok[i] = 0 } }
+                }
+                if r.ty.phys() == .H { r.hi = signs(r.i) }
+                return .Some(r)
             }
             for i in 0..n {
                 let l = lo[i].to_u64()

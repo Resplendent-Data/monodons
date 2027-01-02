@@ -75,7 +75,7 @@ fn Wording.words(h: Wording, c: Col, ix: [u32], all: bool, map: [u32]) -> Vec<u6
             .I => (if h.twice { (c.i[q] << 1).to_u64() } else { c.i[q].to_u64() }) ^ (if uns { 0 } else { 0x8000000000000000 }),
             .B => c.b[q].to_u64() << 1,
             .F => float_word(c.f[q]),
-            .H => (if c.hi.len() > 0 { c.hi[q] } else { c.i[q] >> 63 }).to_u64() ^ 0x8000000000000000,
+            .H => wide_word(c.i[q], if c.hi.len() > 0 { c.hi[q] } else { c.i[q] >> 63 }),
             .S => {
                 let t = c.str_at(i)
                 let n = h.skip.len()
@@ -436,7 +436,26 @@ fn Run.goes_up(r: Run, cs: Vec<Chunk>, sorts: Vec<Sort>) -> bool needs { std.tas
     })
     off.load(.Relaxed) == 0
 }
+/// Whether a column has no nulls and its words are in the order of its values.
+fn sorts_by_word(x: Col) -> bool { x.ty.phys() == .I && !x.konst && x.ok.len() == 0 && !(x.ty.k == .Int && x.ty.s == 0 && x.ty.p == 64) }
+/// Whether none that are `tied` with the one before are out of order. Only those that are the same stay tied.
+fn words_up(v: [i64], desc: bool, mut tied: [u8]) -> bool {
+    let bad: u8 = 0
+    for i in 1..v.len {
+        let (a, b) = if desc { (v[i], v[i - 1]) } else { (v[i - 1], v[i]) }
+        bad |= tied[i] & (if a > b { 1 } else { 0 })
+        tied[i] &= if a == b { 1 } else { 0 }
+    }
+    bad == 0
+}
 fn steps_up(c: Chunk, at: Vec<u64>, sorts: Vec<Sort>, n: u64) -> bool {
+    // Most rows that are in no order show it at once. Otherwise a column at a time, as far as those before it are the same.
+    if n > 256 && at.len() > 1 && at.all({ k => sorts_by_word(c.cols[k]) }) {
+        if !steps_up(c, at, sorts, 256) { return false }
+        let tied: Vec<u8> = Vec.filled(n, 1)
+        for s in 0..at.len() { if !words_up(c.cols[at[s]].i[0..n], sorts[s].desc, mut tied) { return false } }
+        return true
+    }
     let x = c.cols[at[0]]
     let plain = x.ty.phys() == .I && !x.konst && x.ok.len() == 0 && !(x.ty.k == .Int && x.ty.s == 0 && x.ty.p == 64)
     let v: [i64] = x.i

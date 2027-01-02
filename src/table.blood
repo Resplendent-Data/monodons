@@ -9,6 +9,7 @@ pub shareable extern service Mem {
     fn keep(id: u64) = "monodons_mem_keep";
     fn drop(id: u64) = "monodons_mem_drop";
     fn size(id: u64) -> u64 = "monodons_mem_size";
+    fn all(id: u64) -> u64 = "monodons_mem_all";
     fn cost(id: u64) -> u64 = "monodons_mem_cost";
     fn seal(id: u64, at: u64, len: u64) = "monodons_mem_seal";
     fn mark(id: u64, at: u64) = "monodons_mem_mark";
@@ -21,7 +22,7 @@ pub shareable extern service Mem {
     fn flush(id: u64) -> i32 = "monodons_mem_flush";
     fn sync(id: u64) -> i32 = "monodons_mem_sync";
     fn spill(id: u64, dir: [u8]) -> i32 = "monodons_mem_spill";
-    fn temp(dir: [u8], most: u64, db: u64) -> u64 = "monodons_mem_temp";
+    fn temp(dir: [u8], most: u64, db: u64, work: u64) -> u64 = "monodons_mem_temp";
     /// Has it give up once the query of a session is told to stop.
     fn heed(id: u64, ses: u64) = "monodons_mem_heed";
     fn share(id: u64, held: u64) -> u64 = "monodons_mem_share";
@@ -205,9 +206,15 @@ fn pad8(n: u64) -> u64 { (n + 7) / 8 * 8 }
 
 /// Bytes a column takes, with the columns inside it.
 fn col_room(c: Col, tight: bool) -> u64 needs { Mem } {
+    let ws: Vec<Widths> = []
+    room_and_widths(c, tight, mut ws)
+}
+/// The same, and how wide the numbers of it and of each column inside are, in the order `write_as` wants them in.
+fn room_and_widths(c: Col, tight: bool, mut ws: Vec<Widths>) -> u64 needs { Mem } {
     let w = widths(c, tight)
+    ws.push(w)
     let n = HEAD * 8 + pad8(if c.has_nulls() { c.ok.len() } else { 0 }) + pad8(c.b.len()) + pad8(c.i.len() * across(w.i)) + pad8(c.hi.len() * across(w.hi)) + c.f.len() * 8 + pad8(c.off.len() * w.off.to_u64()) + pad8(c.codes.len() * w.codes.to_u64())
-    for k in c.kids { n += col_room(k, tight) }
+    for k in c.kids { n += room_and_widths(k, tight, mut ws) }
     n
 }
 /// How many bytes each number of a column takes, and what integers are the distance from. The temporary file, where columns
@@ -221,7 +228,16 @@ fn widths(c: Col, tight: bool) -> Widths needs { Mem } {
     let w = Widths { i, base: base[0], hi, hbase: hbase[0] }
     if tight {
         w.off = Mem.len_width(c.off)
-        if c.codes.len() > 0 && c.off.len() > 0 { w.codes = if c.off.len() <= 256 { 1 } else if c.off.len() <= 65536 { 2 } else { 4 } }
+        if c.codes.len() > 0 {
+            // Without their words, which are somewhere else, the codes say themselves how large they are.
+            let words = c.off.len()
+            if words == 0 {
+                let most: u32 = 0
+                for k in c.codes { most = if k > most { k } else { most } }
+                words = most.to_u64() + 1
+            }
+            w.codes = if words <= 256 { 1 } else if words <= 65536 { 2 } else { 4 }
+        }
     }
     w
 }
@@ -329,17 +345,19 @@ const SIEVE_FROM: u64 = 8192
 fn sieve_room(n: u64) -> u64 needs { Mem } { if n < SIEVE_FROM { 0 } else { Mem.sieve_len(n, SIEVE_ROWS) } }
 
 /// Rows that wait in the temporary file: how many, where each column is, and how many bytes they take, all side by side.
-struct Away { n: u64, at: Vec<u64>, len: u64 }
+/// `words` has the words of columns of which only the codes lie there, and which those are.
+struct Away { n: u64, at: Vec<u64>, len: u64, words: Vec<(u64, Col)> = [] }
 
 /// Puts rows in a temporary store, given as one or more sets of columns, and returns where each set is.
 fn keep_cols(id: u64, move sets: Vec<Vec<Col>>) -> Vec<Away> needs { Mem } fails { Err } {
     let out: Vec<Away> = []
     let all: u64 = 0
+    let ws: Vec<Widths> = []
     for cs in sets {
         let a = Away { n: cs[0].n, at: [], len: 0 }
         for c in cs {
             a.at.push(a.len)
-            a.len += col_room(c, true)
+            a.len += room_and_widths(c, true, mut ws)
         }
         all += a.len
         out.push(move a)
@@ -349,11 +367,12 @@ fn keep_cols(id: u64, move sets: Vec<Vec<Col>>) -> Vec<Away> needs { Mem } fails
     if at != 0xFFFFFFFFFFFFFFFF {
         Mem.put_begin(id, at)
         let k: u64 = 0
+        let next: u64 = 0
         // Each set goes as soon as it is written.
         for cs in move sets {
             for i in 0..cs.len() {
                 out[k].at[i] += at
-                let _ = write_col(id, out[k].at[i], cs[i], true)
+                let _ = write_as(id, out[k].at[i], cs[i], ws, mut next)
             }
             at += out[k].len
             k += 1
@@ -370,8 +389,10 @@ fn fetch_cols(id: u64, a: Away, types: Vec<Type>) -> Vec<Col> needs { Mem } fail
     defer Mem.get_end(id)
     for k in 0..types.len() {
         let (c, _) = get_col(id, a.at[k], types[k])?
-        out.push(move c)
+        // Places in steps.
+        out.push(if c.off.len() > 0 && types[k].phys() == .I { c.unstep() } else { move c })
     }
+    for (k, w) in a.words { out[k].worded(w) }
     temp_ok(id)?
     out
 }
@@ -388,7 +409,15 @@ fn temp_ok(id: u64) needs { Mem } fails { Err } {
 
 /// Writes a column at a place that has room for it, and returns the bytes it took.
 fn write_col(id: u64, at: u64, c: Col, tight: bool) -> u64 needs { Mem } {
-    let w = widths(c, tight)
+    let ws: Vec<Widths> = []
+    let _ = room_and_widths(c, tight, mut ws)
+    let k: u64 = 0
+    write_as(id, at, c, ws, mut k)
+}
+/// The same with widths `k` and those after it.
+fn write_as(id: u64, at: u64, c: Col, ws: Vec<Widths>, mut k: u64) -> u64 needs { Mem } {
+    let w = ws[k]
+    k += 1
     let head: Vec<i64> = []
     // Widths of positions and codes other than four bytes, which tables never have, follow those two.
     let flags: i64 = (if c.konst { 1 } else { 0 }) + (if c.dict { 2 } else { 0 }) + (w.off % 4).to_i64() * 4 + (w.codes % 4).to_i64() * 16
@@ -412,7 +441,7 @@ fn write_col(id: u64, at: u64, c: Col, tight: bool) -> u64 needs { Mem } {
     if w.codes == 4 { Mem.put_u32(id, p, c.codes) } else { Mem.put_small(id, p, w.codes, 0, c.codes) }
     p += pad8(c.codes.len() * w.codes.to_u64())
     // Children follow as columns of their own.
-    for k in c.kids { p += write_col(id, p, k, tight) }
+    for x in c.kids { p += write_as(id, p, x, ws, mut k) }
     p - at
 }
 
@@ -532,7 +561,7 @@ fn get_col(id: u64, at: u64, ty: Type) -> (Col, u64) needs { Mem } fails { Err }
     if is_lent(at) { return (lent_col(id, at, ty), 0) }
     let h: Vec<i64> = Vec.filled(HEAD, 0)
     Mem.get_i64(id, at, 8, 0, mut h)
-    let size = Mem.size(id)
+    let size = Mem.all(id)
     for k in [0u64, 2, 3, 4, 5, 7, 8, 10, 11, 12] { if h[k] < 0 { fail damaged() } }
     // Numbers that go up by one take no room, and neither do repeated ones.
     for k in [2u64, 3, 10, 11, 12] { if h[k].to_u64() > size { fail damaged() } }

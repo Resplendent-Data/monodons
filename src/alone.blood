@@ -3,6 +3,10 @@ namespace monodons
 // Where hardly any two rows have the same keys, the rows are the answer nearly as they are. Their decks keep them in the order they
 // came in, and only their hashes are dealt out, which tell the few that are not alone. Those are grouped aside.
 
+/// One row of how many may have the keys of one before it. An answer in any order can be made well enough partition by partition.
+const ODD: u64 = 8
+const ODD_LOOSE: u64 = 64
+
 /// The groups of some partitions that have several rows, and where those rows are: which deck, which of its rows, and which of the
 /// groups it is the first row of, or `SKIP`.
 struct Few { c: Chunk, rows: Vec<(u64, u32, u32)> = [] }
@@ -93,8 +97,7 @@ fn Run.few(r: Run, w: AggWork, ms: Vec<u64>) -> Option<Few> needs { Store } fail
         hs.clear()
         hs.reserve(all)
         for d in w.decks { push_all(d.hs[d.from[m]..d.from[m + 1]], mut hs) }
-        // An answer in any order can be made well enough partition by partition.
-        let now = not_alone(hs, all / (if w.p.any_order { 64 } else { 8 }) + 16, n, mut of, mut room)
+        let now = not_alone(hs, all / (if w.p.any_order { ODD_LOOSE } else { ODD }) + 16, n, mut of, mut room)
         r.leave(had)
         let .Some(k) = now else { return .None }
         if k == n { continue }

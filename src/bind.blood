@@ -1369,6 +1369,7 @@ fn Cx.env(cx: Cx) -> Env needs { Store } fails { Err } {
     env.zero_fails = cx.set.on("error_on_division_by_zero")
     env.flag = cx.flag
     env.rolls = cx.rolls
+    env.packs = cx.rolls
     env.long = cx.long
     env.room = cx.room
     env

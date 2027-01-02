@@ -353,7 +353,12 @@ fn order_words(mut w: Vec<u64>, bits: u64, mut ix: Vec<u32>, keep: bool, flag: u
 }
 /// How many of the highest bits to sort `n` numbers by, digit by digit. Few of them agree on that many, and those are
 /// put right one by one.
-fn first_bits(n: u64, bits: u64) -> u64 { bits.min_with((64 - n.leading_zeros() + 5).max_with(16)) }
+fn first_bits(n: u64, bits: u64) -> u64 {
+    let some = (64 - n.leading_zeros() + 5).max_with(16)
+    // A bit or two are not worth another pass.
+    if some > 22 && some < 25 { some = 22 }
+    bits.min_with(some)
+}
 /// Sorts different numbers by the `bits` above the lowest `by`; the lower ones ascend already where the others agree.
 @overflow(wrap)
 fn sort_numbers(mut w: Vec<u64>, by: u64, bits: u64, flag: u64) {
@@ -414,10 +419,13 @@ fn sort_pairs(mut ks: Vec<Key>, bits: u64, flag: u64) {
         let mask = (1u64 << digit) - 1
         for x in ks { count[((x.k >> at) & mask) + 1] += 1 }
         for d in 0..mask + 1 { count[d + 1] += count[d] }
-        for x in ks {
-            let d = (x.k >> at) & mask
-            next[count[d].to_u64()] = x
-            count[d] += 1
+        {
+            let to = next.slice_mut(0, n)
+            for x in ks {
+                let d = (x.k >> at) & mask
+                to[count[d].to_u64()] = x
+                count[d] += 1
+            }
         }
         std.mem.swap(mut ks, mut next)
         at += digit
@@ -434,5 +442,17 @@ fn sort_pairs(mut ks: Vec<Key>, bits: u64, flag: u64) {
     }
 }
 fn sort_few(mut ks: [Key]) {
+    if ks.len <= 20 {
+        for j in 1..ks.len {
+            let x = ks[j]
+            let z = j
+            while z > 0 && (ks[z - 1].k > x.k || ks[z - 1].k == x.k && ks[z - 1].i > x.i) {
+                ks[z] = ks[z - 1]
+                z -= 1
+            }
+            ks[z] = x
+        }
+        return
+    }
     std.slice.sort_unstable_by(mut ks, { a, b => if a.k != b.k { if a.k < b.k { .Less } else { .Greater } } else if a.i < b.i { .Less } else { .Greater } })
 }

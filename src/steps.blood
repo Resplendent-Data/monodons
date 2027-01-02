@@ -68,7 +68,7 @@ fn Run.stepwise(mut r: Run, ps0: Vec<Pipe>, p: Plan, aggs: Vec<Expr>) -> Option<
     if r.lim.memory > 0 {
         // Nothing of the answer goes to the temporary file here.
         for t in types { if t.phys() == .S || t.phys() == .L || t.phys() == .T { return .None } }
-        if (r.source_rows(ps0) ?? 0) * (types.len() * 16 + 8) > r.room() / 4 { return .None }
+        if (r.source_rows(ps0) ?? 0) * (types.len() * 16 + 8) > r.all_room() / 4 { return .None }
     }
     let ps = ps0.clone()
     if ps[0].cut > 1 {

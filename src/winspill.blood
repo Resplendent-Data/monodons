@@ -932,7 +932,10 @@ fn Run.near_part(r: Run, w: SpanWork, c: Chunk, m: u64) -> Vec<Col> needs { Stor
 /// Some of the columns that were put away.
 fn some_cols(a: Away, cols: Vec<u64>) -> Away {
     let o = Away { n: a.n, at: [], len: 0 }
-    for k in cols { o.at.push(a.at[k]) }
+    for k in cols {
+        for (j, w) in a.words { if j == k { o.words.push((o.at.len(), w.clone())) } }
+        o.at.push(a.at[k])
+    }
     if cols.len() > 0 {
         let last = cols[cols.len() - 1]
         o.len = (if last + 1 < a.at.len() { a.at[last + 1] } else { a.at[0] + a.len }) - a.at[cols[0]]
@@ -952,8 +955,8 @@ fn Run.win_steps(mut r: Run, move src: Vec<Pipe>, sorted: bool, types0: Vec<Type
         let sorts = st.sorts()
         if sorts.len() > 0 && placed { sorts.push(Sort { e: e_ref(types0.len() - 1, t_big()), desc: false, nulls_first: false }) }
         if sorts.len() > 0 && (k > 0 || !sorted) {
-            let (parts, runs, bytes) = r.sort_runs(src, types, sorts, false)?
-            src = r.merge_runs(move parts, move runs, bytes, types, sorts, p.pid)?
+            let (parts, shelves, _) = r.sort_parts(src, types, sorts, false)?
+            src = r.in_ranges(move parts, move shelves, types, sorts, p.pid)?
             r.used.store(used, .Relaxed)
         }
         src = r.spans(src, types, st, p.pid)?

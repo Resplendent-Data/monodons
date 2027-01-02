@@ -1460,6 +1460,13 @@ fn cast_num(c: Col, to: Type, soft: bool) -> Col fails { Err } {
         }
         return out
     }
+    if pf == .B && pt == .I && to.k == .Int {
+        out.i = Vec.filled(m, 0)
+        let to = out.i.slice_mut(0, m)
+        let xs = c.b[0..m]
+        for i in 0..m { to[i] = if xs[i] != 0 { 1 } else { 0 } }
+        return out
+    }
     // Integer widening keeps the bits.
     if widens(from, to) || pf == .I && pt == .I && from.k == .Int && to.k == .Int && to.p >= from.p && (to.s == from.s || (to.s == 1 && to.p > from.p)) {
         out.i = c.i.clone()

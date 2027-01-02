@@ -1,0 +1,603 @@
+namespace monodons
+
+// Sorting what has no room. The first rows that workers hold are from all over the input, and say where to cut the order into ranges. From then on every
+// row goes to the shelf of its range, so it is written once, read once and sorted once, a range at a time as somebody asks for it.
+
+/// How many rows there are for each one that has a say in where the cuts are.
+const STAKE_EACH: u64 = 64
+/// A range of more bytes is cut again, whatever room there is, and one of fewer never.
+const RANGE_MOST: u64 = 1073741824
+const RANGE_LEAST: u64 = 1048576
+
+/// Where ranges begin, in order: the sort keys of the first row of every range but the first one, and its place, by which rows go that tie.
+struct Stakes { rails: Vec<Rail>, place: Vec<i64> }
+/// One key of all of them, as words that sort the way it does. Those of whole numbers, floats and booleans say all about the value. For any other key
+/// they go by the different values `vals` the stakes have, in order: twice the number of those that come before a value, and one more if it is the next one.
+struct Rail {
+    words: Vec<u64> = []
+    vals: Col
+    /// The first bytes of each of `vals` that are texts.
+    front: Vec<u64> = []
+    /// Which stakes have no value, if any.
+    none: Vec<u8> = []
+    /// Where those end that have the same value as each one, and the same as it for all keys before this one.
+    ends: Vec<u32>
+    desc: bool
+    nulls_first: bool
+}
+
+/// Whether a word says all about a value of that type.
+fn says_all(t: Type) -> bool { match t.phys() { .I | .F | .B => true, _ => false } }
+/// How many of some words in order are smaller than `v`.
+@inline
+@overflow(wrap)
+fn smaller(ws: [u64], v: u64) -> u64 {
+    if ws.len == 0 { return 0 }
+    let at: u64 = 0
+    let n = ws.len
+    while n > 1 {
+        let half = n / 2
+        at += half * bit(ws[at + half - 1] < v).to_u64()
+        n -= half
+    }
+    at + bit(ws[at] < v).to_u64()
+}
+/// How many of `vals` come before row `i` of a column, twice, and one more if the next one is the same.
+fn Rail.rank(h: Rail, c: Col, i: u64) -> u64 {
+    let from: u64 = 0
+    let to = h.vals.n
+    if h.front.len() > 0 {
+        let w = first_word(c.str_at(i)) ^ (if h.desc { std.u64.MAX } else { 0 })
+        from = smaller(h.front, w)
+        to = from
+        while to < h.front.len() && h.front[to] == w { to += 1 }
+    }
+    let end = to
+    while from < to {
+        let mid = (from + to) / 2
+        if cmp_sort(h.vals, mid, c, i, h.desc, h.nulls_first) == .Less { from = mid + 1 } else { to = mid }
+    }
+    from * 2 + (if from < end && cmp_sort(h.vals, from, c, i, h.desc, h.nulls_first) == .Equal { 1 } else { 0 })
+}
+/// The word of each row, which means nothing where there is no value.
+@overflow(wrap)
+fn Rail.words_of(h: Rail, c: Col, n: u64) -> Vec<u64> {
+    if c.konst { return Vec.filled(n, h.words_of(c.only(), 1)[0]) }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let turn: u64 = if h.desc { std.u64.MAX } else { 0 }
+    match c.ty.phys() {
+        .I => {
+            let flip = turn ^ (if c.ty.k == .Int && c.ty.s == 0 && c.ty.p == 64 { 0 } else { 0x8000000000000000 })
+            for x in c.i[0..n] { out.push(x.to_u64() ^ flip) }
+        }
+        .F => { for x in c.f[0..n] { out.push(float_word(x) ^ turn) } }
+        .B => { for x in c.b[0..n] { out.push(x.to_u64() ^ turn) } }
+        _ => {
+            if c.dict && c.off.len() <= n {
+                let words = c.dict_only()
+                let to: Vec<u64> = []
+                for k in 0..words.n { to.push(h.rank(words, k)) }
+                for i in 0..n { out.push(if c.is_ok(i) { to[c.codes[i].to_u64()] } else { 0 }) }
+            } else { for i in 0..n { out.push(if c.is_ok(i) { h.rank(c, i) } else { 0 }) } }
+        }
+    }
+    out
+}
+/// Where the stakes are that a value leaves open, of those from `from` to before `to`, which agree with it on all keys before this one.
+@inline
+fn Rail.narrow(h: Rail, v: u64, there: bool, from: u64, to: u64) -> (u64, u64) {
+    let (a, z) = (from, to)
+    if h.none.len() > 0 {
+        // Those without a value are side by side at one end.
+        if h.nulls_first { while a < z && h.none[a] != 0 { a += 1 } } else { while a < z && h.none[z - 1] != 0 { z -= 1 } }
+    }
+    if !there { return if h.nulls_first { (from, a) } else { (z, to) } }
+    let at = a + smaller(h.words[a..z], v)
+    if at < z && h.words[at] == v { (at, h.ends[at].to_u64().min_with(z)) } else { (at, at) }
+}
+/// The words of a column's dictionary as rows.
+fn Col.dict_only(c: Col) -> Col { Col { ty: c.ty.clone(), n: c.off.len() - 1, off: c.off.clone(), b: c.b.clone() } }
+
+/// As many ranges as `parts`, `SPLIT` at most, of about as many rows each, going by the keys and the places of some of the rows.
+fn stakes_of(move some: Vec<Col>, move place: Vec<i64>, sorts: Vec<Sort>, parts: u64) -> Stakes {
+    let m = place.len()
+    let n = some.len()
+    let at = identity(n + 1)
+    let by = sorts.clone()
+    by.push(Sort { e: e_ref(0, t_big()) })
+    some.push(Col { ty: t_big(), n: m, i: move place })
+    let ks = Keyed { c: Chunk { n: m, cols: move some }, at, sorts: by }
+    let order = ks.order()
+    let sel: Vec<u32> = []
+    for j in 1..parts {
+        let x = j * m / parts
+        if x > 0 && x != (j - 1) * m / parts { sel.push(order[x]) }
+    }
+    let k = sel.len()
+    let f = Stakes { rails: [], place: take_i(ks.c.cols[n].i, sel) }
+    let ends: Vec<u32> = Vec.filled(k, k.to_u32())
+    for s in 0..n {
+        let c = ks.c.cols[s].take(sel).flat()
+        for e in 1..k.max_with(1) {
+            let z = k - 1 - e
+            if ends[z] > z.to_u32() + 1 && cmp_sort(c, z, c, z + 1, false, false) == .Equal { ends[z] = ends[z + 1] } else { ends[z] = z.to_u32() + 1 }
+        }
+        let h = Rail { vals: Col.new(c.ty), ends: ends.clone(), desc: sorts[s].desc, nulls_first: sorts[s].nulls_first }
+        if c.ok.len() > 0 { for i in 0..k { h.none.push(1 - c.ok[i]) } }
+        if h.none.all({ x => x == 0 }) { h.none = [] }
+        if !says_all(c.ty) {
+            let own = Keyed { c: Chunk { n: k, cols: [c.clone()] }, at: [0], sorts: [sorts[s].clone()] }
+            let each: Vec<u32> = []
+            for i in own.order() { if c.is_ok(i.to_u64()) { if each.len() == 0 || cmp_sort(c, each[each.len() - 1].to_u64(), c, i.to_u64(), false, false) != .Equal { each.push(i) } } }
+            h.vals = c.take(each).flat()
+            if c.ty.phys() == .S && c.kids.len() == 0 { for i in 0..h.vals.n { h.front.push(first_word(h.vals.str_at(i)) ^ (if h.desc { std.u64.MAX } else { 0 })) } }
+        }
+        h.words = h.words_of(c, k)
+        f.rails.push(move h)
+    }
+    f
+}
+/// The range of each row, as a number that `part_of` takes for it. The keys are the columns `at`, and the places go up from `seq` unless they are there.
+@overflow(wrap)
+fn Stakes.ranges(f: Stakes, c: Chunk, at: Vec<u64>, seq: u64, places: [i64]) -> Vec<u64> {
+    let n = c.n
+    let m = f.place.len()
+    if m == 0 { return Vec.filled(n, 0) }
+    let from: Vec<u32> = []
+    let to: Vec<u32> = []
+    for s in 0..f.rails.len() {
+        let h = f.rails[s]
+        let x = c.cols[at[s]]
+        let nulls = x.ok.len() > 0
+        if s == 0 {
+            from = Vec.with_capacity(n)
+            to = Vec.with_capacity(n)
+            if x.konst {
+                let one = x.only()
+                let (a, z) = h.narrow(h.words_of(one, 1)[0], one.is_ok(0), 0, m)
+                from = Vec.filled(n, a.to_u32())
+                to = Vec.filled(n, z.to_u32())
+            } else if x.dict && x.off.len() <= n {
+                // All rows with the same word go the same way.
+                let words = x.dict_only()
+                let ways: Vec<(u32, u32)> = []
+                for v in h.words_of(words, words.n) {
+                    let (a, z) = h.narrow(v, true, 0, m)
+                    ways.push((a.to_u32(), z.to_u32()))
+                }
+                let (a0, z0) = h.narrow(0, false, 0, m)
+                for i in 0..n {
+                    let (a, z) = if nulls && x.ok[i] == 0 { (a0.to_u32(), z0.to_u32()) } else { ways[x.codes[i].to_u64()] }
+                    from.push(a)
+                    to.push(z)
+                }
+            } else {
+                let ws = h.words_of(x, n)
+                for i in 0..n {
+                    let (a, z) = h.narrow(ws[i], !nulls || x.ok[i] != 0, 0, m)
+                    from.push(a.to_u32())
+                    to.push(z.to_u32())
+                }
+            }
+            continue
+        }
+        let open = false
+        for i in 0..n { if from[i] < to[i] {
+            open = true
+            break
+        } }
+        if !open { break }
+        let ws = h.words_of(x, n)
+        for i in 0..n { if from[i] < to[i] {
+            let (a, z) = h.narrow(ws[i], x.is_ok(i), from[i].to_u64(), to[i].to_u64())
+            from[i] = a.to_u32()
+            to[i] = z.to_u32()
+        } }
+    }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a = from[i].to_u64()
+        let z = to[i].to_u64()
+        // A range begins with the row its stake is from.
+        if a < z {
+            let place = if places.len > 0 { places[i] } else { (seq + i).to_i64() }
+            while a < z && f.place[a] <= place { a += 1 }
+        }
+        out.push(a << 32)
+    }
+    out
+}
+
+/// What workers know together of the order: some rows' keys and places, and the stakes once one of them had to have them.
+struct Surveyed { cols: Vec<Col>, place: Vec<i64> = [], done: Vec<Stakes> = [] }
+/// Rows with the keys that have to be worked out as more columns.
+fn Run.with_keys(r: Run, move c: Chunk, sorts: Vec<Sort>) -> Chunk needs { Store } fails { Err } {
+    let keys: Vec<Col> = []
+    for s in sorts { if s.e.k != .Ref { keys.push(eval_col(s.e, c, r.g.env)?) } }
+    for x in move keys { c.cols.push(move x) }
+    c
+}
+/// Some of a chunk's rows have a say in where the stakes are.
+fn Run.survey(r: Run, all: std.sync.Mutex<Surveyed>, c: Chunk, seq: u64, sorts: Vec<Sort>) needs { Store } fails { Err } {
+    let sel: Vec<u32> = []
+    let place: Vec<i64> = []
+    // Not every so many rows exactly, so that no pattern in the data goes unseen.
+    let i = mix(seq, 0) % STAKE_EACH
+    while i < c.n {
+        sel.push(i.to_u32())
+        place.push((seq + i).to_i64())
+        i += STAKE_EACH / 2 + mix(seq, i) % STAKE_EACH + 1
+    }
+    if sel.len() == 0 { return }
+    let few: Vec<Col> = []
+    let some: Chunk = c.take(sel)
+    for s in sorts { few.push(eval_col(s.e, some, r.g.env)?) }
+    std.sync.Mutex.with(all, { mut x =>
+        if x.done.len() == 0 {
+            for k in 0..few.len() { Col.append(mut x.cols[k], few[k]) }
+            x.place.append_copy(place)
+        }
+    })
+}
+fn stakes_in(all: std.sync.Mutex<Surveyed>, sorts: Vec<Sort>) -> Stakes {
+    std.sync.Mutex.with(all, { mut x =>
+        if x.done.len() == 0 {
+            let cols = std.mem.take(mut x.cols)
+            x.done.push(stakes_of(move cols, std.mem.take(mut x.place), sorts, SPLIT))
+        }
+        x.done[0].clone()
+    })
+}
+/// Puts rows on the shelf of their range.
+fn Run.stake_in(r: Run, mut s: Shelf, f: Stakes, move c: Chunk, seq: u64, at: Vec<u64>, sorts: Vec<Sort>) needs { Store } fails { Err } {
+    if c.n == 0 { return }
+    let c = r.with_keys(move c, sorts)?
+    let hs = f.ranges(c, at, seq, [])
+    s.add_from(c, hs, seq)
+}
+fn Run.stake_all(r: Run, mut s: Shelf, f: Stakes, move parts: Vec<Part>, at: Vec<u64>, sorts: Vec<Sort>) needs { Store } fails { Err } {
+    for x in move parts {
+        r.stake_in(mut s, f, move x.c, x.at, at, sorts)?
+        // Text whose words were shared takes more room from here on.
+        if r.short(s.bytes(), r.largest(s)) { r.put_away(mut s)? }
+    }
+}
+/// The types of the rows as they are put away, with the keys that are worked out and last the place, and where each key is.
+fn sort_shape(types: Vec<Type>, sorts: Vec<Sort>) -> (Vec<Type>, Vec<u64>) {
+    let out = types.clone()
+    let at: Vec<u64> = []
+    for s in sorts {
+        if s.e.k == .Ref { at.push(s.e.idx) } else {
+            at.push(out.len())
+            out.push(s.e.ty.clone())
+        }
+    }
+    out.push(t_big())
+    (out, at)
+}
+/// Has rows that tie go by their place, which is in the last column.
+fn Keyed.then_place(mut k: Keyed) {
+    k.at.push(k.c.cols.len() - 1)
+    k.sorts.push(Sort { e: e_ref(0, t_big()) })
+}
+
+/// Reads what the pipes return in order to sort it. While there is room for it, it comes back as it came, in order; `loose` says that it is not going to be
+/// put in one table. What there is no room for is on shelves by its range. Returns the bytes of all rows, too.
+fn Run.sort_parts(r: Run, ps: Vec<Pipe>, types: Vec<Type>, sorts: Vec<Sort>, loose: bool) -> (Vec<Part>, Vec<Shelf>, u64) needs { Store, std.tasks.Tasks } fails { Err } {
+    let n = total(ps)
+    // What a row takes beside itself: ranges are sorted a few at a time, a table all at once with places and order.
+    let beside: u64 = if loose { 12 } else { 40 + sorts.len() * 8 }
+    if r.apart(ps, r.no_more(n), true)? is .Some(cs) {
+        let parts: Vec<Part> = []
+        let bytes: u64 = 0
+        // No two rows may have the same place, or ranges that part ties lose some.
+        let rows: u64 = 0
+        for c in move cs {
+            bytes += c.bytes() + c.n * 8
+            r.hold(c.n * beside)?
+            let n = c.n
+            parts.push(Part { at: rows, c })
+            rows += n
+        }
+        return (parts, [], bytes)
+    }
+    let (stypes, at) = sort_shape(types, sorts)
+    let next = r.spread(ps, n)
+    let first: Vec<Col> = []
+    for s in sorts { first.push(Col.new(s.e.ty)) }
+    let all = std.sync.Mutex.new(Surveyed { cols: move first })
+    let staked = std.sync.Atomic.new(0u64)
+    let limited = r.lim.temp != 0 && r.lim.memory > 0
+    let got = par_map(r.crew(ps, n, effort_of(sorts)), { _ =>
+        at_work()
+        let mine: Vec<Part> = []
+        let shelf: Vec<Shelf> = []
+        let by: Vec<Stakes> = []
+        let w = Walk.new()
+        let held: u64 = 0
+        let open: u64 = 0
+        let bytes: u64 = 0
+        // The text in each column, all of which one range could get.
+        let texts: Vec<u64> = Vec.filled(types.len(), 0)
+        let bad = try {
+            loop {
+                let .Some(c) = r.pull(ps, next, n, mut w)? else { break }
+                bytes += c.bytes() + c.n * 8
+                if shelf.len() > 0 { r.stake_in(mut shelf[0], by[0], move c, w.seq, at, sorts)? } else {
+                    let long: u64 = 0
+                    for k in 0..types.len() { if types[k].phys() != .I && types[k].phys() != .F {
+                        texts[k] += c.cols[k].at_most()
+                        long = long.max_with(texts[k])
+                    } }
+                    if limited { r.survey(all, c, w.seq, sorts)? }
+                    open += c.bytes() + c.n * beside
+                    mine.push(Part { at: w.seq, c })
+                    let more = open - held.min_with(open)
+                    if staked.load(.Relaxed) > 0 || (if loose { r.piled(more, long * r.threads) } else { r.too_many(more) }) && open > r.room() / (16 * r.threads) {
+                        by.push(stakes_in(all, sorts))
+                        staked.store(1, .Relaxed)
+                        shelf.push(Shelf.in_steps(stypes))
+                        r.stake_all(mut shelf[0], by[0], std.mem.take(mut mine), at, sorts)?
+                        open = 0
+                    }
+                }
+                let size = open + (if shelf.len() > 0 { shelf[0].bytes() } else { 0 })
+                if shelf.len() > 0 && r.full_shelf(shelf[0], (size - held.min_with(size)) + r.taken() / 3) {
+                    r.put_away(mut shelf[0])?
+                    size = shelf[0].bytes()
+                }
+                held = r.grown(held, size)?
+            }
+            for s in mut shelf { r.put_above(mut s, 1)? }
+            held = r.grown(held, open)?
+        }
+        r.let_go(mut w)
+        (mine, shelf, bytes, bad)
+    })
+    let know = std.sync.Mutex.into_inner(move all)
+    let parts: Vec<Part> = []
+    let shelves: Vec<Shelf> = []
+    let bytes: u64 = 0
+    for (mine, shelf, b, bad) in move got {
+        if bad is .Err(e) { fail e.clone() }
+        for x in move mine { parts.push(move x) }
+        for x in move shelf { shelves.push(move x) }
+        bytes += b
+    }
+    r.all_in(next, ps, "a sort", parts_rows(parts) + shelf_rows(shelves))?
+    std.slice.sort_by(mut parts, { a, b => cmp_i(a.at.to_i64(), b.at.to_i64()) })
+    if shelves.len() > 0 && parts.len() > 0 {
+        // Of workers that had read all of theirs before there were stakes.
+        let rows = parts_rows(parts) + shelf_rows(shelves)
+        let gone: u64 = 0
+        for x in parts { gone += x.c.bytes() + x.c.n * beside }
+        r.stake_all(mut shelves[0], know.done[0], std.mem.take(mut parts), at, sorts)?
+        r.put_above(mut shelves[0], 1)?
+        r.give_back(gone)
+        balanced("a sort", rows, shelf_rows(shelves))?
+    }
+    (parts, shelves, bytes)
+}
+/// The counter that hands out the morsels of files all over them from the beginning, so that the first few of them stand for all.
+fn Run.spread(r: Run, ps: Vec<Pipe>, n: u64) -> Feed needs { Store } {
+    let f = r.feed(ps, 0, n)
+    if n < 8 || !ps.all({ p => p.src is .Scan { .. } && p.far is .None }) { return f }
+    // Steps of the golden section leave no large gap, however many are taken.
+    let by = (n.to_f64() * 0.618034).to_u64() | 1
+    while common_part(by, n) > 1 { by += 2 }
+    f.by = by
+    f
+}
+/// The largest number that both are multiples of.
+fn common_part(a: u64, b: u64) -> u64 { if b == 0 { a } else { common_part(b, a % b) } }
+
+/// Ranges of rows on shelves, one to a morsel: the partitions from `of[m].1` to before `of[m].2` of the shelves `sets[of[m].0]`. The sort keys not among the rows' own `width` columns come
+/// after those, and the place last.
+struct Staked { sets: Vec<Vec<Shelf>>, of: Vec<(u32, u32, u32)>, types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>, width: u64 }
+
+/// What `sort_parts` returned as pipes, in order, with nothing of it in memory any more.
+fn Run.in_ranges(mut r: Run, move parts: Vec<Part>, move shelves: Vec<Shelf>, types: Vec<Type>, sorts: Vec<Sort>, pid: u64) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let (stypes, at) = sort_shape(types, sorts)
+    let rows = parts_rows(parts) + shelf_rows(shelves)
+    if parts.len() > 0 { shelves = r.stake_held(move parts, stypes, at, sorts)? }
+    let w = Staked { sets: [move shelves], of: [], types: stypes, at, sorts: sorts.clone(), width: types.len() }
+    // Every worker has one of them, and once more in order.
+    let most = (r.all_room() / (2 * r.threads)).min_with(RANGE_MOST).max_with(RANGE_LEAST)
+    for p in 0..SPLIT { r.part_range(mut w, 0, p, most)? }
+    let all: u64 = 0
+    for (s, p, end) in w.of { for q in p..end { all += shelf_part_rows(w.sets[s.to_u64()], q.to_u64()) } }
+    balanced("the ranges of a sort", rows, all)?
+    let n = w.of.len()
+    r.add_late(Late { staked: [move w] }, n, 0, pid)
+}
+/// Rows in memory on shelves by ranges that all of them had a say in.
+fn Run.stake_held(r: Run, move parts: Vec<Part>, stypes: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>) -> Vec<Shelf> needs { Store, std.tasks.Tasks } fails { Err } {
+    let first: Vec<Col> = []
+    for s in sorts { first.push(Col.new(s.e.ty)) }
+    let all = std.sync.Mutex.new(Surveyed { cols: move first })
+    let bad = try { for x in parts { r.survey(all, x.c, x.at, sorts)? } }
+    let know = std.sync.Mutex.into_inner(move all)
+    bad?
+    let f = stakes_of(move know.cols, move know.place, sorts, SPLIT)
+    let some: Vec<std.sync.Mutex<Vec<Part>>> = []
+    for x in move parts { some.push(std.sync.Mutex.new([move x])) }
+    let next = std.sync.Atomic.new(0u64)
+    let got = par_map(r.workers(some.len()), { _ =>
+        at_work()
+        let s = Shelf.in_steps(stypes)
+        let held: u64 = 0
+        let bad = try {
+            loop {
+                let k = next.fetch_add(1, .Relaxed)
+                if k >= some.len() { break }
+                let mine = std.sync.Mutex.with(some[k], { mut x => std.mem.take(mut x) })
+                let gone: u64 = 0
+                for x in mine { gone += x.c.bytes() + x.c.n * 12 }
+                r.stake_all(mut s, f, move mine, at, sorts)?
+                r.give_back(gone)
+                held = r.grown(held, s.bytes())?
+            }
+            r.put_above(mut s, 1)?
+            r.give_back(held)
+        }
+        (s, bad)
+    })
+    for x in move some { let _ = std.sync.Mutex.into_inner(move x) }
+    let out: Vec<Shelf> = []
+    for (s, bad) in move got {
+        if bad is .Err(e) { fail e.clone() }
+        out.push(move s)
+    }
+    out
+}
+/// Adds a partition to what is sorted at once, which are those before it too as long as all of them have no more than `some` bytes: who looks around each
+/// range, as windows do, would otherwise read the same rows for very many of them. Each is still put in order by itself.
+fn Staked.add(mut w: Staked, set: u64, p: u64, some: u64) {
+    let k = w.of.len()
+    if k > 0 && w.of[k - 1].0.to_u64() == set {
+        let n: u64 = 0
+        for q in w.of[k - 1].1.to_u64()..p + 1 { n += part_bytes(w.sets[set], q) }
+        if n <= some {
+            w.of[k - 1].2 = p.to_u32() + 1
+            return
+        }
+    }
+    w.of.push((set.to_u32(), p.to_u32(), p.to_u32() + 1))
+}
+/// Adds a partition to the ranges, or more of them where it is too large for memory: the first rows did not stand for all, or there are very many.
+fn Run.part_range(r: Run, mut w: Staked, set: u64, p: u64, most: u64) needs { Store, std.tasks.Tasks } fails { Err } {
+    let rows = shelf_part_rows(w.sets[set], p)
+    if rows == 0 { return }
+    if part_bytes(w.sets[set], p) <= most || rows < 2 || r.lim.temp == 0 {
+        w.add(set, p, (r.room() / (12 * r.threads)).max_with(RANGE_LEAST))
+        return
+    }
+    let ss = r.cut_again(w, set, p, most)?
+    balanced("a range of a sort", rows, shelf_rows(ss))?
+    let (k, whole) = (w.sets.len(), shelf_part_rows(ss, 0) == rows)
+    w.sets.push(move ss)
+    if whole { w.of.push((k.to_u32(), 0, 1)) } else { for q in 0..SPLIT { r.part_range(mut w, k, q, most)? } }
+}
+/// The rows of one partition on shelves of their own, by ranges that all of its pieces had a say in.
+fn Run.cut_again(r: Run, w: Staked, set: u64, p: u64, most: u64) -> Vec<Shelf> needs { Store, std.tasks.Tasks } fails { Err } {
+    let ss = w.sets[set]
+    let pieces: Vec<(u64, u64)> = []
+    for s in 0..ss.len() { for k in 0..ss[s].pieces(p) { pieces.push((s, k)) } }
+    let keys: Vec<Col> = []
+    let last = w.types.len() - 1
+    for a in w.at { keys.push(Col.new(w.types[a])) }
+    let cols = w.at.clone()
+    cols.push(last)
+    std.slice.sort_unstable(mut cols)
+    cols.dedup()
+    let ktypes: Vec<Type> = []
+    for c in cols { ktypes.push(w.types[c].clone()) }
+    let place: Vec<i64> = []
+    let each = (shelf_part_rows(ss, p) / 65536).max_with(1)
+    for l in move par_map(lanes(r.threads, pieces.len()), { ks =>
+        at_work()
+        let some: Vec<Col> = []
+        for t in ktypes { some.push(Col.new(t)) }
+        let bad = try { for k in ks {
+            r.check()?
+            let (s, z) = pieces[k]
+            let c = if z < ss[s].away[p].len() { 
+                let x = r.fetch(some_cols(ss[s].away[p][z], cols), ktypes)?
+                ss[s].reword(cols, mut x.cols)
+                x
+            } else {
+                let all = ss[s].opened(p)
+                let few: Vec<Col> = []
+                for x in cols { few.push(all.cols[x].clone()) }
+                Chunk { n: all.n, cols: few }
+            }
+            let sel: Vec<u32> = []
+            let i = mix(k, 0) % each
+            while i < c.n {
+                sel.push(i.to_u32())
+                i += each / 2 + mix(k, i) % each + 1
+            }
+            for x in 0..cols.len() { Col.append(mut some[x], c.cols[x].take(sel)) }
+        } }
+        (some, bad)
+    }) {
+        let (some, bad) = move l
+        if bad is .Err(e) { fail e.clone() }
+        for k in 0..w.at.len() { Col.append(mut keys[k], some[cols.find_index({ x => x == w.at[k] }) ?? 0]) }
+        place.append_copy(some[cols.len() - 1].i)
+    }
+    // Each of the new ranges takes some memory however few rows it has, so there are only as many as make them small enough.
+    let f = stakes_of(move keys, move place, w.sorts, (part_bytes(ss, p) / (most / 8).max_with(1) + 2).min_with(SPLIT))
+    let next = std.sync.Atomic.new(0u64)
+    let got = par_map(r.workers(pieces.len()), { _ =>
+        at_work()
+        let out = Shelf.new(w.types)
+        let held: u64 = 0
+        let bad = try { loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= pieces.len() { break }
+            r.check()?
+            let c = r.piece(ss[pieces[k].0], p, pieces[k].1)?
+            let hs = f.ranges(c, w.at, 0, c.cols[c.cols.len() - 1].i)
+            out.add(c, hs)
+            if r.short(out.bytes() - held.min_with(out.bytes()), r.largest(out)) { r.put_away(mut out)? }
+            held = r.grown(held, out.bytes())?
+        }
+        r.put_above(mut out, 1)?
+        r.give_back(held) }
+        (out, bad)
+    })
+    let out: Vec<Shelf> = []
+    for (s, bad) in move got {
+        if bad is .Err(e) { fail e.clone() }
+        out.push(move s)
+    }
+    out
+}
+/// The rows of range `m`, in order.
+fn Run.staked_part(r: Run, w: Staked, m: u64, got: u64) -> Chunk needs { Store } fails { Err } {
+    let (s, from, to) = w.of[m]
+    let cs: Vec<Chunk> = []
+    let rows: Vec<u64> = []
+    for p in from..to {
+        let n: u64 = 0
+        for c in move r.part(w.sets[s.to_u64()], p.to_u64())? {
+            n += c.n
+            cs.push(move c)
+        }
+        if n > 0 { rows.push(n) }
+    }
+    if cs.len() == 0 { return Chunk { n: 0, cols: [] } }
+    let size: u64 = 0
+    for c in cs { size += c.bytes() }
+    let held = r.grown(0, on_top(got, size * 2))?
+    let c = merged(move cs, w.types, r.g.env.flag)
+    r.g.env.check(0)?
+    let perm: Vec<u32> = []
+    if rows.len() > 1 {
+        // The places of rows say which of those that tie came first only within a partition, and those of the next one come after all of them anyway.
+        let a: u64 = 0
+        for n in rows {
+            let keys = Chunk { n, cols: [] }
+            for k in w.at { keys.cols.push(c.cols[k].slice(a, a + n)) }
+            keys.cols.push(c.cols[w.types.len() - 1].slice(a, a + n))
+            let by = Keyed { c: keys, at: identity(w.at.len()), sorts: w.sorts.clone(), flag: r.g.env.flag }
+            by.then_place()
+            for i in by.order() { perm.push(a.to_u32() + i) }
+            r.g.env.check(0)?
+            a += n
+        }
+    } else {
+        let by = Keyed { c, at: w.at.clone(), sorts: w.sorts.clone(), flag: r.g.env.flag }
+        by.then_place()
+        perm = by.order()
+        if by.c.n > 65536 { r.g.env.check(0)? }
+        c = move by.c
+    }
+    let out: Vec<Col> = []
+    // Each column goes once its rows are in order, so that there are never two copies of all of them.
+    for k in 0..w.width { out.push(std.mem.replace(mut c.cols[k], Col.new(w.types[k])).pick(perm, r.g.env.flag)) }
+    r.g.env.check(0)?
+    r.give_back(held)
+    Chunk { n: c.n, cols: out }
+}

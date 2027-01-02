@@ -292,6 +292,15 @@ fn whole_rows(p: Plan) -> bool {
     for k in 0..p.exprs.len() { if p.exprs[k].k != .Ref || p.exprs[k].idx != k { return false } }
     true
 }
+/// Whether a window says the same of a row in whatever order those come that its keys do not tell apart: it goes by values alone.
+fn ignores_ties(e: Expr) -> bool {
+    if e.x.len() == 0 || e.x[0].order.len() > 0 || counts_by_row(e) { return false }
+    match e.name {
+        "rank" | "dense_rank" | "percent_rank" | "cume_dist" => e.kids.len() == 0,
+        "count" | "count_star" | "min" | "max" | "sum" | "avg" => (!e.x[0].rows || e.x[0].lo == .Unbounded && e.x[0].hi == .Unbounded) && !in_turn(e),
+        _ => false,
+    }
+}
 /// Marks every step whose rows may come in any order because nothing above it can tell.
 fn note_order(mut p: Plan, free: bool) {
     p.any_order = free
@@ -309,6 +318,7 @@ fn note_order(mut p: Plan, free: bool) {
         .Distinct => {
             note_order(mut p.kids[0], free && whole_rows(p))
         }
+        .Window => { note_order(mut p.kids[0], free && p.exprs.all({ e => ignores_ties(e) })) }
         .Join => {
             note_order(mut p.kids[0], free && !p.asof)
             note_order(mut p.kids[1], !p.asof && (free || p.jk == .Semi || p.jk == .Anti || p.mark || p.single))
@@ -743,7 +753,9 @@ fn with_filters(move p: Plan, move es: Vec<Expr>) -> Plan {
 fn filter_by(mut p: Plan, move es: Vec<Expr>) {
     es.retain({ e => truth(e) != 1 && !is_hint(e) })
     if es.len() == 0 { return }
+    let free = p.any_order
     let q = plan_1(.Filter, lifted(mut p))
+    q.any_order = free
     q.exprs = move es
     arrange(mut q.exprs)
     p = move q

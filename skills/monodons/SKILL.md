@@ -7,7 +7,7 @@ description: Install, use and embed Monodons, an analytical SQL engine that runs
 
 Monodons runs analytical SQL inside your process. There is no server. Its SQL and Python API follow DuckDB 2.0.1 and cover a part of it, so write DuckDB SQL and check the [differences](#what-differs-from-duckdb) first.
 
-This skill describes version 0.3.5, a developer preview. Use it with SQL and data you trust, and back up its database files before an upgrade.
+This skill describes version 0.3.6, a developer preview. Use it with SQL and data you trust, and back up its database files before an upgrade.
 
 ## Install for Python
 
@@ -16,7 +16,7 @@ uv add monodons
 uv run python -c "import monodons; print(monodons.__version__)"
 ```
 
-The second command prints `0.3.5`. The minor version may change the API, so pin it with `uv add monodons==0.3.5`. Without a uv project, use `uv pip install monodons` in the virtual environment you are in.
+The second command prints `0.3.6`. The minor version may change the API, so pin it with `uv add monodons==0.3.6`. Without a uv project, use `uv pip install monodons` in the virtual environment you are in.
 
 You need Python 3.12 or newer on one of these machines:
 
@@ -112,7 +112,7 @@ You need a C toolchain and Blood 0.0.28. Python is not needed. Ask before you ru
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
-git clone --depth 1 --branch v0.3.5 https://github.com/Resplendent-Data/monodons
+git clone --depth 1 --branch v0.3.6 https://github.com/Resplendent-Data/monodons
 ```
 
 `workspace.blood`:

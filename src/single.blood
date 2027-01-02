@@ -13,7 +13,7 @@ fn Run.single_first(mut r: Run, p: Plan) -> Option<Plan> needs { Store, std.task
         let asked = false
         for k in facts_in(p.exprs).refs { if k >= t.at && k < to { asked = true } }
         if !asked { continue }
-        let (rows, put) = r.stored(below, [], false)?
+        let (rows, put) = r.stored(below, [], false, false)?
         if put.len() > 0 { return .None }
         let c = r.whole(move rows)?
         // More rows than one are an error, which is up to the join.
@@ -76,7 +76,7 @@ fn Run.at_most_one(mut r: Run, mut s: Plan) -> bool needs { Store, std.tasks.Tas
         if s.kids[i + 1].k != .Values {
             let used = r.used.load(.Relaxed)
             let got = try {
-                let (rows, put) = r.stored(s.kids[i + 1], [], false)?
+                let (rows, put) = r.stored(s.kids[i + 1], [], false, false)?
                 if put.len() > 0 { Option<Chunk>.None } else { Option<Chunk>.Some(r.whole(move rows)?) }
             }
             // One that fails does so again when its turn comes.

@@ -1,6 +1,6 @@
 # Monodons
 
-> Embedded analytical SQL in Blood. Developer preview 0.3.5. Use trusted data and SQL. The compatibility target is DuckDB 2.0.1, with partial SQL and Python coverage.
+> Embedded analytical SQL in Blood. Developer preview 0.3.6. Use trusted data and SQL. The compatibility target is DuckDB 2.0.1, with partial SQL and Python coverage.
 
 ## Start here
 

@@ -507,7 +507,7 @@ fn Run.read_aside(mut r: Run, p: Plan, slim: Plan, first: Vec<bool>, m: Vec<u64>
         rest.push(!first[z] && p.passes(z))
         if rest[z] { some = true }
     }
-    if !some || n >= 0xFFFFFFFF || r.lim.memory > 0 && r.used.load(.Relaxed).to_f64() + r.est_bytes(slim) * 2.0 + n.to_f64() * 24.0 + seen_bytes(p, n, r.est_bytes(slim).to_u64()).to_f64() > r.room().to_f64() / 2.0 { return .None }
+    if !some || n >= 0xFFFFFFFF || r.lim.memory > 0 && r.taken().to_f64() + r.est_bytes(slim) * 2.0 + n.to_f64() * 24.0 + seen_bytes(p, n, r.est_bytes(slim).to_u64()).to_f64() > r.room().to_f64() / 2.0 { return .None }
     let used = r.used.load(.Relaxed)
     let kept = r.kept
     let ps = r.pipes(slim)?
@@ -591,6 +591,30 @@ fn WinParts.finish(q: WinParts, move g: Groups, env: Env) -> Vec<Col> fails { Er
     for a in mut g.aggs { Agg.grow(mut a, g.n) }
     let c = finish_groups(move g, Plan { k: .Agg }, q.aggs, [], [], env)?
     c.cols
+}
+
+/// A part of rows that had no room, with their windows.
+fn Run.win_groups(r: Run, w: WinWork, m: u64, got: u64) -> Chunk needs { Store } fails { Err } {
+    let env = r.g.env
+    let c = r.part_table(w.shelves, m, w.p.kids[0].types())?.whole()
+    if c.n == 0 { return Chunk { n: 0, cols: [] } }
+    let held = r.grown(0, on_top(got, c.bytes() * 2 + seen_bytes(w.p, c.n, c.bytes())))?
+    let done: Vec<Option<Col>> = []
+    for _ in w.p.exprs { done.push(.None) }
+    for q in parts_in(w.p) {
+        let vals: Vec<Val> = []
+        for e in q.keys { vals.push(eval(e, c, env)?) }
+        let g = q.table()
+        let ids: Vec<u32> = []
+        Groups.assign(mut g, vals, c, 0, mut ids)
+        feed(mut g, q.aggs, c, ids, 0, [], env)?
+        env.check(0)?
+        let cols = q.finish(move g, env)?
+        for z in 0..q.at.len() { done[q.at[z]] = .Some(cols[z].take(ids)) }
+    }
+    for x in move done { if move x is .Some(v) { c.cols.push(move v) } }
+    r.give_back(held)
+    c
 }
 
 // ---------------------------------------------------------------- in memory

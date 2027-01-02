@@ -31,7 +31,7 @@ fn prefixes(c: Col, desc: bool, nulls_first: bool) -> Vec<u64> {
                     if b >> 63 == 1 { ~b } else { b | 0x8000000000000000 }
                 }
             }
-            .H => c.hi[q].to_u64() ^ 0x8000000000000000,
+            .H => wide_word(c.i[q], c.hi[q]),
             .S => first_word(c.str_at(i)),
             _ => 0,
         }
@@ -61,12 +61,20 @@ fn Col.sort_words(c: Col, n: u64, desc: bool) -> Vec<u64> {
             .I => c.i[q].to_u64() ^ flip_of(c.ty),
             .F => word_of_bits(f_bits(c.f[q])),
             .B => c.b[q].to_u64(),
-            .H => c.hi[q].to_u64() ^ 0x8000000000000000,
+            .H => wide_word(c.i[q], c.hi[q]),
             .S => first_word(c.str_at(i)),
             _ => 0,
         })
     } }
     out
+}
+/// A word that sorts like a number of 128 bits. Nearly all of them are sums that are far from that large, so up to 2^62 either way the
+/// word says all there is to them; those past that have the outer quarters, and share a word with others close by.
+@inline
+@overflow(wrap)
+fn wide_word(lo: i64, hi: i64) -> u64 {
+    if hi == lo >> 63 && lo >> 62 == hi { return lo.to_u64() ^ 0x8000000000000000 }
+    (hi >> 1).to_u64() + (if hi < 0 { 0x4000000000000000 } else { 0xC000000000000000 })
 }
 /// The first eight bytes as a number that sorts like them.
 @inline
@@ -90,6 +98,25 @@ fn sort_keys(c: Chunk, sorts: Vec<Sort>, env: Env) -> Vec<Col> needs { Store } f
     keys
 }
 
+/// Where each key is among the columns of `c`, which gets those that have to be worked out as more of them.
+fn Chunk.key_cols(mut c: Chunk, sorts: Vec<Sort>, env: Env) -> Vec<u64> needs { Store } fails { Err } {
+    let at: Vec<u64> = []
+    for s in sorts { if s.e.k == .Ref { at.push(s.e.idx) } else {
+        let key = eval_col(s.e, c, env)?
+        at.push(c.cols.len())
+        c.cols.push(move key)
+    } }
+    at
+}
+/// The order that sorts the rows of `c` by its columns `at`; equal rows keep theirs.
+fn Chunk.order_by(mut c: Chunk, move at: Vec<u64>, sorts: Vec<Sort>, env: Env) -> Vec<u32> fails { Err } {
+    let ks = Keyed { c: std.mem.replace(mut c, Chunk { n: 0, cols: [] }), at, sorts: sorts.clone(), flag: env.flag }
+    let out = ks.order()
+    c = move ks.c
+    if c.n > 65536 { env.check(0)? }
+    out
+}
+
 /// The same without a copy of keys that are columns of `c`.
 fn sort_vals(c: Chunk, sorts: Vec<Sort>, env: Env) -> Vec<Val> needs { Store } fails { Err } {
     let keys: Vec<Val> = []
@@ -100,16 +127,8 @@ fn sort_vals(c: Chunk, sorts: Vec<Sort>, env: Env) -> Vec<Val> needs { Store } f
 /// The first `most` rows of a chunk in order.
 fn Run.sort_chunk(r: Run, move c: Chunk, sorts: Vec<Sort>, most: u64) -> Chunk needs { Store, std.tasks.Tasks } fails { Err } {
     let width = c.cols.len()
-    let at: Vec<u64> = []
-    for s in sorts { if s.e.k == .Ref { at.push(s.e.idx) } else {
-        at.push(c.cols.len())
-        let key = eval_col(s.e, c, r.g.env)?
-        c.cols.push(move key)
-    } }
-    let ks = Keyed { c, at, sorts: sorts.clone(), flag: r.g.env.flag }
-    let ix = ks.order()
-    let c = move ks.c
-    if c.n > 65536 { r.g.env.check(0)? }
+    let at = Chunk.key_cols(mut c, sorts, r.g.env)?
+    let ix = Chunk.order_by(mut c, move at, sorts, r.g.env)?
     c.cols.truncate(width)
     balanced("a sort", c.n, ix.len())?
     if ix.len() > most { ix.truncate(most) }

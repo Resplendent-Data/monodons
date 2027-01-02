@@ -64,6 +64,7 @@ static struct {
     pthread_mutex_t mu;
     Big *of[SIZES], *newest, *oldest;
     size_t waiting, used, high;  // bytes, the last the most in use since `monodons_heap_ease`
+    size_t leaving;              // bytes of blocks another thread is giving back
 } heap = {.mu = PTHREAD_MUTEX_INITIALIZER};
 
 // ---- whose memory it is
@@ -249,11 +250,25 @@ static inline int nearly_full(size_t n) {
 }
 // How many bytes may wait: as many as were in use before and are not now, so that a query which frees and asks again and again gets the same
 // memory while the most it ever takes does not grow. Fresh memory is dear, above all where the system gives it out in pieces of 4 KB.
-// In any case an eighth of what is in use, and at least 3 MB; at most 64, and no more than 3 once the account is short.
+// In any case an eighth of what is in use, and at least 3 MB. An account with plenty left has a quarter of that wait once much was in
+// use: work on many rows puts them away some hundred megabytes at a time and asks for as many again. Once it is short it is a part of what may lie in memory: a scan
+// frees the columns of one row group and asks for the same again with the next. At most 1 GB, and 64 MB where nobody set a limit.
+#ifndef WAIT_SHORT
+#define WAIT_SHORT 3
+#endif
 static size_t may_wait(void) {
     size_t n = heap.used / 8, was = heap.high > heap.used ? heap.high - heap.used : 0, lo = 3 << 20, hi = 64 << 20;
     if (n < was) n = was;
-    return n < lo || nearly_full(0) ? lo : n > hi ? hi : n;
+    int64_t soft = whose ? __atomic_load_n(&accounts[whose].soft, __ATOMIC_RELAXED) : 0, left = soft - __atomic_load_n(&accounts[whose].used, __ATOMIC_RELAXED);
+    if (soft) hi = 1 << 30;
+    if (left > (256 << 20) && heap.high > (96 << 20) && n < (size_t)(left / 4)) n = (size_t)(left / 4);
+    if (nearly_full(0)) {
+        int64_t most = __atomic_load_n(&accounts[whose].soft, __ATOMIC_RELAXED);
+        if (!most) return lo;
+        most /= WAIT_SHORT;
+        if (hi > (size_t)most) hi = (size_t)most;
+    }
+    return n < lo || hi < lo ? lo : n > hi ? hi : n;
 }
 
 // A block that grows gets room for twice as much, and what nobody has written to yet takes no memory. How much of what was asked for
@@ -550,6 +565,7 @@ static int64_t others(void) {
 // Whether `n` more bytes should not come from memory: 1 when it is time for the disk, 2 when memory is full. What waits, what is free in
 // pieces and what nobody counts takes memory too. It may not be this account's, but then a query only gets slower.
 static int64_t unused(void);
+static int empty_out(void);
 static inline int full(size_t n) {
     if (!nearly_full(n)) return 0;
     Account *x = &accounts[whose];
@@ -1079,6 +1095,32 @@ static Big *away_new(size_t n, size_t room, size_t spare, int need, int *zeros) 
     listed(b, w);
     return b;
 }
+// Takes out a block that waits and has room for `n` bytes, which are of size `k`. The caller holds the lock.
+static Big *fitting(int k, size_t n) {
+    Big *b = heap.of[k];
+    if (!b && k + 1 < SIZES) b = heap.of[k + 1];
+    if (b && b->room < n + HEAD) b = NULL;   // the last size has no upper end
+    if (b) take_out(b);
+    return b;
+}
+// Gives back what only waits, the oldest first, until `n` bytes more need not lie on disk, and says whether there was any.
+static int make_room(size_t n) {
+    int any = empty_out();
+    // What another thread is giving back is gone in some milliseconds, which is less than a file takes.
+    for (int i = 0; i < 1000 && __atomic_load_n(&heap.leaving, __ATOMIC_RELAXED) && full(n); i++) {
+        nanosleep(&(struct timespec){0, 100000}, NULL);
+        any = 1;
+    }
+    while (full(n)) {
+        lock_soon(&heap.mu);
+        Big *x = heap.waiting ? surplus(heap.waiting - 1) : NULL;
+        pthread_mutex_unlock(&heap.mu);
+        if (!x) break;
+        unmap_all(x);
+        any = 1;
+    }
+    return any;
+}
 // With `touched`, that gets how much of the block others may have used, and `monodons_heap_close` says later how much this one did.
 static void *big_get(size_t n, size_t spare, int *fresh, size_t *touched) {
     size_t room, more;
@@ -1086,19 +1128,27 @@ static void *big_get(size_t n, size_t spare, int *fresh, size_t *touched) {
     int k = size_for(n + HEAD, &room);
     if (is_over(n)) in_turn(n);
     int need = full(n);
+    Big *b = NULL;
+    if (need) {
+        // One that waits is in memory already. Without one the others make room, for a block on disk is far dearer than fresh pages.
+        lock_soon(&heap.mu);
+        b = fitting(k, n);
+        pthread_mutex_unlock(&heap.mu);
+        need = full(n);
+        if (need && make_room(n)) need = full(n);
+        if (need && b) { munmap(b, b->room); b = NULL; need = full(n); }
+    }
     int zeros;
-    Big *b = need ? away_new(n, room, spare, need, &zeros) : NULL;
-    if (b) {
+    Big *d = need ? away_new(n, room, spare, need, &zeros) : NULL;
+    if (d) {
+        b = d;
         if (fresh) *fresh = zeros;
         if (touched) *touched = b->most;
         return (char *)b + HEAD;
     }
     if (need && !promised) in_turn(n);
     lock_soon(&heap.mu);
-    b = heap.of[k];
-    if (!b && k + 1 < SIZES) b = heap.of[k + 1];
-    if (b && b->room < n + HEAD) b = NULL;   // the last size has no upper end
-    if (b) take_out(b);
+    if (!b) b = fitting(k, n);
     heap.used += n;
     if (heap.used > heap.high) heap.high = heap.used;
     Big *x = b ? NULL : surplus(may_wait());
@@ -1237,7 +1287,7 @@ static struct Team { _Alignas(128) pthread_mutex_t mu; Piece *by[ORDERS + 1]; in
 static int64_t unused(void) {
     int64_t n = 0;
     for (int i = 0; i < TEAMS; i++) n += __atomic_load_n(&teams[i].open, __ATOMIC_RELAXED);
-    return n * UNIT + (int64_t)__atomic_load_n(&heap.waiting, __ATOMIC_RELAXED);
+    return n * UNIT + (int64_t)__atomic_load_n(&heap.waiting, __ATOMIC_RELAXED) + (int64_t)__atomic_load_n(&heap.leaving, __ATOMIC_RELAXED);
 }
 static inline Piece *piece_of(void *p) {
     char *b = __atomic_load_n(&mid.base, __ATOMIC_RELAXED);
@@ -1323,6 +1373,7 @@ static void *mid_new(size_t n) {
     uint32_t me = (uint32_t)(((uint64_t)(uintptr_t)pthread_self() * 0x9E3779B97F4A7C15u) >> 40) % TEAMS;
     if (is_over(n)) in_turn(n);
     int away = full(n);
+    if (away && make_room(n)) away = full(n);
     if (n <= KEPT && away < 2) away = 0;
 again:
     if (away) { me = TEAMS; lock_soon(&teams[me].mu); }
@@ -1360,6 +1411,33 @@ again:
     if (!away) charge(whose, (int64_t)units * UNIT);
     return (char *)c + (size_t)u * UNIT;
 }
+// Empty pieces a team keeps while memory is not short. Rows that go to the temporary file leave as many as the next ones take, and
+// fresh pages are dear.
+#ifndef EMPTY_KEPT
+#define EMPTY_KEPT 16
+#endif
+// Gives back all but one of each team, and says whether there were any.
+static int empty_out(void) {
+    int any = 0;
+    for (int i = 0; i < TEAMS; i++) {
+        struct Team *t = &teams[i];
+        Piece *out = NULL;
+        lock_soon(&t->mu);
+        for (Piece *c = t->by[ORDERS], *n; c && t->empty > 1; c = n) {
+            n = c->next;
+            if (c->used) continue;
+            t->empty--;
+            t->open -= UNITS - OWN_UNITS;
+            if (c->next) c->next->at = c->at;
+            *c->at = c->next;
+            c->next = out;
+            out = c;
+        }
+        pthread_mutex_unlock(&t->mu);
+        while (out) { Piece *n = out->next; piece_drop(out); out = n; any = 1; }
+    }
+    return any;
+}
 static void mid_free(Piece *c, void *p) {
     if (c->away && c->whom >> 32 != disk.age) return;
     struct Team *t = &teams[c->team];
@@ -1369,7 +1447,7 @@ static void mid_free(Piece *c, void *p) {
     c->used -= c->len[u];
     t->open += c->len[u];
     open_up(c, u, c->len[u]);
-    int drop = !c->used && (t->empty >= 1 || c->away);
+    int drop = !c->used && (c->away || t->empty >= (nearly_full(0) ? 1 : EMPTY_KEPT));
     if (drop) {
         t->open -= UNITS - OWN_UNITS;
         if (c->next) c->next->at = c->at;
@@ -1482,6 +1560,11 @@ void monodons_heap_give(const void *q) {
 
 // The other files of an account take of the same room on disk.
 uint32_t monodons_heap_whose(void) { return whose; }
+// Whether the account this thread works for has memory for `n` more bytes without putting any on disk.
+int monodons_heap_fits(uint64_t n) {
+    int64_t soft = whose ? __atomic_load_n(&accounts[whose].soft, __ATOMIC_RELAXED) : 0;
+    return soft && n < (uint64_t)soft && __atomic_load_n(&accounts[whose].used, __ATOMIC_RELAXED) + owed + (int64_t)n + unused() + others() < soft;
+}
 int64_t monodons_heap_filed(uint32_t a, int64_t n) { return __atomic_add_fetch(&accounts[a].filed, n, __ATOMIC_RELAXED) + __atomic_load_n(&accounts[a].away, __ATOMIC_RELAXED); }
 // What an account has in memory and on disk, for tests.
 void monodons_heap_now(uint32_t a, int64_t *to) { to[0] = __atomic_load_n(&accounts[a].used, __ATOMIC_RELAXED); to[1] = __atomic_load_n(&accounts[a].away, __ATOMIC_RELAXED); }
@@ -1497,14 +1580,30 @@ void monodons_heap_away(uint64_t *to, size_t n) {
     for (int i = 0; i < FILES; i++) { to[0] += disk.of[i].size; to[1] += disk.of[i].live; to[2] += disk.of[i].parts; }
     pthread_mutex_unlock(&disk.mu);
 }
+// Giving back some hundred megabytes takes longer than many a query, so another thread does it. They count as long as they are there.
+#define LEAVES 33554432
+static void *leave(void *list) {
+    for (Big *b = list, *n; b; b = n) {
+        size_t most = b->most;
+        n = b->next;
+        munmap(b, b->room);
+        __atomic_fetch_sub(&heap.leaving, most, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
 // Called when a query is over. After a large one the system's allocator gives back what it kept too.
 void monodons_heap_ease(void) {
+    empty_out();
     lock_soon(&heap.mu);
     int much = heap.high > (64 << 20) && heap.used < heap.high / 4;
     heap.high = heap.used;
+    size_t were = heap.waiting;
     Big *x = surplus(may_wait());
+    size_t go = were - heap.waiting;
+    if (go >= LEAVES) __atomic_fetch_add(&heap.leaving, go, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&heap.mu);
-    unmap_all(x);
+    pthread_t th;
+    if (go < LEAVES) unmap_all(x); else if (pthread_create(&th, NULL, leave, x)) leave(x); else pthread_detach(th);
 #ifdef __GLIBC__
     if (much) malloc_trim(0);
 #else
@@ -1559,6 +1658,7 @@ static void in_child(void) {
     has_turn = 0;
     look_in = 0;
     memset(crew, 0, sizeof crew);
+    heap.leaving = 0;                    // the thread that gave them back is the parent's
     pthread_cond_t none = PTHREAD_COND_INITIALIZER;
     watcher.cv = none;                       // the parent's thread may wait for it
     unlocked();

@@ -1,0 +1,326 @@
+namespace monodons
+
+// Joins that have no room, with a file that is about in the order of the key, as it is where rows were numbered when they came. What the file
+// says of its row groups tells which of them have the keys from here to there. So the other side goes to shelves by such stretches of keys, not by
+// their hash, and this one stays where it is: whoever joins a stretch reads the few row groups it needs. Where both sides are like that, nothing goes
+// to the temporary file at all.
+
+/// From how many rows on a side may stay in its file.
+const STAY_ROWS: f64 = 100000.0
+/// How many times the room that is left it would take to store it.
+const STAY_OVER: f64 = 1.25
+
+/// The first key of each stretch, which goes on to the next one. `of` has the stretch that a key may be in at the earliest, by the upper bits of
+/// its distance from the second one's first.
+struct Stretches { from: Vec<i64>, shift: u64 = 0, of: Vec<u8> = [] }
+/// A side of a join that stays in its files: where its key is, and for each morsel the ends of that. `parts` has the morsels a stretch needs, and
+/// `rows` how many rows those have, of `width` bytes. `all` is how many rows there are, where nothing leaves some out, and `nulls` whether some may have
+/// no key.
+struct InFile { ps: Vec<Pipe>, key: u64, by: Stretches, ends: Vec<(i64, i64)>, parts: Vec<Vec<u64>>, rows: Vec<u64>, width: u64, all: Option<u64>, nulls: bool }
+
+/// By how many of its upper bits a distance finds its stretch.
+const STRETCH_BITS: u64 = 12
+@overflow(wrap)
+fn Stretches.new(move from: Vec<i64>) -> Stretches {
+    let n = from.len()
+    let s = Stretches { from }
+    if n < 3 { return s }
+    let wide = (s.from[n - 1] - s.from[1]).to_u64()
+    let bits = 64 - wide.leading_zeros()
+    if bits > STRETCH_BITS { s.shift = bits - STRETCH_BITS }
+    let k: u64 = 1
+    for b in 0..(wide >> s.shift) + 1 {
+        let x = s.from[1] + (b << s.shift).to_i64()
+        while k + 1 < n && s.from[k + 1] <= x { k += 1 }
+        s.of.push(k.to_u8())
+    }
+    s
+}
+/// The stretch that a key is in.
+@inline
+@overflow(wrap)
+fn Stretches.at(s: Stretches, x: i64) -> u64 {
+    let n = s.from.len()
+    if n < 2 || x < s.from[1] { return 0 }
+    if x >= s.from[n - 1] { return n - 1 }
+    let k = s.of[(x - s.from[1]).to_u64() >> s.shift].to_u64()
+    while x >= s.from[k + 1] { k += 1 }
+    k
+}
+/// Numbers that `part_of` takes for these stretches. Where nulls go is all the same: none finds anything.
+fn Stretches.words(s: Stretches, x: Col, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    if x.konst || x.ok.len() > 0 { for i in 0..n { out.push(if x.is_ok(i) { s.at(x.i[x.at(i)]) << 32 } else { 0 }) } } else { for v in x.i[0..n] { out.push(s.at(v) << 32) } }
+    out
+}
+
+/// Whether the numbers of a type are in the order of its values, and equal only where those are.
+fn by_number(t: Type) -> bool { t.phys() == .I && match t.k { .Int => t.s == 1, .Date | .Ts | .TsTz | .Dec => true, _ => false } }
+/// The column that a key is, whatever the width of its numbers.
+fn key_column(e: Expr) -> Option<u64> {
+    if !by_number(e.ty) { return .None }
+    if e.k == .Ref { return .Some(e.idx) }
+    if e.k == .Cast && e.ty.k == .Int && e.kids[0].k == .Ref && e.kids[0].ty.k == .Int && e.kids[0].ty.s == 1 && e.kids[0].ty.p <= e.ty.p { return .Some(e.kids[0].idx) }
+    .None
+}
+/// A side as it stays in its files, if these say where their keys are: in stretches `by`, or in some that have about as many rows each of the side
+/// that will be stored. That is this one, or another one with keys `like` these, in order. Rows are `width` bytes wide.
+fn Run.in_file(r: Run, ps0: Vec<Pipe>, key: Expr, width: u64, by: Option<Stretches>, like: Vec<i64>) -> Option<InFile> needs { Store } {
+    let kept = by is .None && like.len() == 0
+    let .Some(col) = key_column(key) else { return .None }
+    let ps = ps0.clone()
+    let ends: Vec<(i64, i64)> = []
+    let rows: Vec<u64> = []
+    let (sure, some_null) = (true, false)
+    // Texts may be longer than a guess has them: the files say how many bytes their pages have.
+    let stored: u64 = 0
+    for p in mut ps { p.uncut() }
+    for p in ps {
+        if p.far is .Some(_) || p.pick is .Some(_) || p.soon > 0 || p.from > 0 || p.to > 0 || p.tells.len() > 0 { return .None }
+        let .Scan { path: _, meta, groups, cols, filters, outs: _ } = p.src else { return .None }
+        let .Some(at) = r.scanned(p, col) else { return .None }
+        if filters.len() > 0 || !p.ops.all({ o => r.ops[o] is .Project(_) }) { sure = false }
+        let fm = r.g.metas[meta]
+        for m in p.skip..p.skip + p.morsels {
+            let n = fm.group_rows(groups[m])
+            let (nulls, least, most) = fm.range(groups[m], cols[at])
+            rows.push(n)
+            if !fm.inside { for i in cols {
+                if fm.is_place(i) || fm.is_made(i) || fm.meta.nodes[i].leaf < 0 { continue }
+                let x = fm.meta.groups[groups[m]].parts[fm.meta.nodes[i].leaf.to_u64()].plain
+                if x > 0 { stored += x.to_u64() }
+            } }
+            some_null = some_null || nulls != .Some(0)
+            if least is .Some(a) && most is .Some(b) {
+                if !by_number(a.ty) || a.ty.k != key.ty.k || a.ty.s != key.ty.s || !a.is_ok(0) || !b.is_ok(0) || a.i[0] > b.i[0] { return .None }
+                ends.push((a.i[0], b.i[0]))
+            } else {
+                if nulls != .Some(n) { return .None }
+                ends.push((std.i64.MIN, std.i64.MIN))
+            }
+        }
+    }
+    let n = ends.len()
+    if n < 2 { return .None }
+    let all: u64 = 0
+    let long: u64 = 0
+    for x in rows {
+        all += x
+        long = long.max_with(x)
+    }
+    let width = width.max_with(stored / all.max_with(1))
+    // A worker has one row group in hand.
+    if r.lim.memory > 0 && long * width * r.threads > r.all_room() / 4 { return .None }
+    let order = identity32(n)
+    std.slice.sort_unstable_by(mut order, { a, b => if ends[a.to_u64()].0 != ends[b.to_u64()].0 { cmp_i(ends[a.to_u64()].0, ends[b.to_u64()].0) } else { cmp_i(a.to_i64(), b.to_i64()) } })
+    // How many of the rows to store come before the first key of each next one.
+    let sums: Vec<u64> = []
+    let z: u64 = 0
+    for k in 0..n {
+        if like.len() == 0 { z += rows[order[k].to_u64()] } else if k + 1 == n { z = like.len() } else {
+            let to = ends[order[k + 1].to_u64()].0
+            while z < like.len() && like[z] < to { z += 1 }
+        }
+        sums.push(z)
+    }
+    let each = z / SPLIT + 1
+    for _ in 0..4u64 {
+        let s = if by is .Some(x) { x.clone() } else {
+            // A stretch begins with a row group, so that as few as possible are in two.
+            let from: Vec<i64> = [std.i64.MIN]
+            let base: u64 = 0
+            for k in 1..n {
+                let lo = ends[order[k].to_u64()].0
+                if sums[k - 1] - base >= each && lo > from[from.len() - 1] && from.len() < SPLIT {
+                    from.push(lo)
+                    base = sums[k - 1]
+                }
+            }
+            Stretches.new(move from)
+        }
+        let parts: Vec<Vec<u64>> = []
+        let held: Vec<u64> = Vec.filled(SPLIT, 0)
+        for _ in 0..SPLIT { parts.push([]) }
+        let reads: u64 = 0
+        for k in 0..n {
+            let (a, b) = (s.at(ends[k].0), s.at(ends[k].1))
+            for z in a..b + 1 {
+                parts[z].push(k)
+                held[z] += rows[k]
+            }
+            reads += b - a + 1
+        }
+        let most: u64 = 0
+        for x in held { most = most.max_with(x) }
+        // Reading more of them twice costs as much as the other way.
+        if s.from.len() > 1 && reads * 10 <= n * 13 {
+            if kept && r.lim.memory > 0 && most * (width + INDEX) > r.all_room() / 4 { return .None }
+            return .Some(InFile { ps, key: col, by: s, ends, parts, rows: held, width, all: if sure { .Some(all) } else { .None }, nulls: some_null })
+        }
+        if by is .Some(_) { return .None }
+        each *= 2
+    }
+    .None
+}
+/// About how many bytes a row of a plan takes.
+fn Run.row_bytes(r: Run, p: Plan) -> u64 {
+    let n = est(r.g, p)
+    if n < 1.0 { return 8 }
+    (r.est_bytes(p) / n).to_u64().max_with(8)
+}
+/// Whether a plan is a file's rows, or some of them.
+fn just_reads(p: Plan) -> bool { p.k == .Scan || (p.k == .Project || p.k == .Filter) && !facts_in(p.exprs).unnest && just_reads(p.kids[0]) }
+/// From how many row groups on one of them is read to see where keys are, and how many keys stand for each.
+const LOOK_GROUPS: u64 = 16
+const LIKE_EACH: u64 = 32
+
+/// Keys that lie about as those of files do, in order, or none where these do not say enough.
+@overflow(wrap)
+fn Run.keys_like(r: Run, ps: Vec<Pipe>, key: Expr) -> Vec<i64> needs { Store } fails { Err } {
+    let .Some(col) = key_column(key) else { return [] }
+    let ends: Vec<(i64, i64)> = []
+    let at_all: Vec<u64> = []
+    let before: u64 = 0
+    let (lo, hi) = (std.i64.MAX, std.i64.MIN)
+    for p in ps {
+        let .Scan { path: _, meta, groups, cols, filters: _, outs: _ } = p.src else { return [] }
+        let .Some(at) = r.scanned(p, col) else { return [] }
+        for m in p.skip..p.skip + p.morsels {
+            let (nulls, least, most) = r.g.metas[meta].range(groups[m], cols[at])
+            if least is .Some(a) && most is .Some(b) {
+                if !by_number(a.ty) || a.ty.k != key.ty.k || a.ty.s != key.ty.s || !a.is_ok(0) || !b.is_ok(0) || a.i[0] > b.i[0] { return [] }
+                ends.push((a.i[0], b.i[0]))
+                at_all.push(before + m - p.skip)
+                if a.i[0] < lo { lo = a.i[0] }
+                if b.i[0] > hi { hi = b.i[0] }
+            } else if nulls != .Some(r.g.metas[meta].group_rows(groups[m])) { return [] }
+        }
+        before += p.morsels
+    }
+    if ends.len() == 0 { return [] }
+    // Row groups that have keys from everywhere do not say where most of them are, but one is like another.
+    let wide: Vec<u64> = []
+    for k in 0..ends.len() { if (ends[k].1 - ends[k].0).to_u64() > (hi - lo).to_u64() / 8 { wide.push(at_all[k]) } }
+    let seen: Vec<i64> = []
+    if wide.len() >= LOOK_GROUPS {
+        let k = wide[wide.len() / 2]
+        let one = Feed.new(k)
+        let w = Walk.new()
+        w.quiet = true
+        loop {
+            let .Some(c) = r.pull(ps, one, k + 1, mut w)? else { break }
+            let x = eval_col(key, c, r.g.env)?
+            for i in 0..c.n { if x.is_ok(i) { seen.push(x.i[x.at(i)]) } }
+        }
+    }
+    let each = (65536 / ends.len()).min_with(LIKE_EACH).max_with(1)
+    let out: Vec<i64> = []
+    for k in 0..ends.len() {
+        let far = (ends[k].1 - ends[k].0).to_u64()
+        if seen.len() >= each && far > (hi - lo).to_u64() / 8 { for i in 0..each { out.push(seen[(i * ends.len() + k) * seen.len() / (each * ends.len())]) } } else { for i in 0..each { out.push(ends[k].0 + (far / each * i).to_i64()) } }
+    }
+    std.slice.sort_unstable(mut out)
+    out
+}
+/// The side of a join that is to be stored, in stretches of a key, where it has no room and the files of it or of the other side, the stream, are
+/// in the order of that. Nothing otherwise.
+fn Run.stretched(mut r: Run, l: Plan, lkeys: Vec<Expr>, p: Plan, keys: Vec<Expr>) -> Vec<Shelf> needs { Store, std.tasks.Tasks } fails { Err } {
+    if r.lim.memory == 0 || r.lim.temp == 0 || !just_reads(p) { return [] }
+    let n = est(r.g, p)
+    if n < STAY_ROWS || r.est_bytes(p) + n * INDEX.to_f64() < r.all_room().to_f64() * STAY_OVER { return [] }
+    let types = p.types()
+    let ps = r.pipes(p)?
+    let same: Vec<bool> = []
+    for z in 0..keys.len() { same.push(lkeys[z].ty.k == keys[z].ty.k && lkeys[z].ty.s == keys[z].ty.s) }
+    for z in 0..keys.len() { if same[z] { if r.in_file(ps, keys[z], r.row_bytes(p), .None, []) is .Some(f) { return stays_there(types, z, f) } } }
+    if !just_reads(l) || est(r.g, l) < STAY_ROWS { return [] }
+    let qs = r.pipes(l)?
+    for z in 0..keys.len() {
+        if !same[z] || (key_column(lkeys[z]) ?? std.u64.MAX) >= l.width() { continue }
+        let like = r.keys_like(ps, keys[z])?
+        if like.len() == 0 { continue }
+        let .Some(f) = r.in_file(qs, lkeys[z], r.row_bytes(l), .None, like) else { continue }
+        // Where most rows are in a few stretches these have no room, and by their hash they might.
+        let held: Vec<u64> = Vec.filled(SPLIT, 0)
+        for x in like { held[f.by.at(x)] += 1 }
+        let top: u64 = 0
+        for x in held { top = top.max_with(x) }
+        if top > like.len() / 16 && top.to_f64() / like.len().to_f64() * r.est_bytes(p) > r.all_room().to_f64() / 4.0 { continue }
+        let (used, kept) = (r.used.load(.Relaxed), r.kept)
+        let ss = r.shelve_by(ps, types, keys[z], f.by, !p.any_order)?
+        r.settle_at(used, kept)
+        // The same once it is known.
+        let most: u64 = 0
+        for m in 0..SPLIT { most = most.max_with(part_bytes(ss, m)) }
+        if most > r.all_room() / 4 && most > shelf_bytes(ss) / 16 { continue }
+        r.hold(shelf_bytes(ss))?
+        if ss.len() > 0 { ss[0].cut.push((z, f.by.clone())) }
+        return ss
+    }
+    []
+}
+/// All rows of the pipes on shelves, by stretches of a key.
+fn Run.shelve_by(mut r: Run, ps: Vec<Pipe>, types: Vec<Type>, key: Expr, by: Stretches, placed: bool) -> Vec<Shelf> needs { Store, std.tasks.Tasks } fails { Err } {
+    r.stretch = .Some(by.clone())
+    let got = try r.gather(ps, types, [key.clone()], true, 0, if placed { .Each } else { .None })
+    r.stretch = .None
+    let (_, out) = (move got)?
+    out
+}
+/// A shelf that only says where the rows are.
+fn stays_there(types: Vec<Type>, z: u64, move f: InFile) -> Vec<Shelf> {
+    let s = Shelf.new(types)
+    s.cut.push((z, f.by.clone()))
+    s.file.push(move f)
+    [move s]
+}
+fn in_files(ss: Vec<Shelf>) -> bool { ss.len() > 0 && ss[0].file.len() > 0 }
+/// The join of such a side, which is the right one, with the left side.
+fn Run.by_stretch(mut r: Run, p: Plan, move right: Vec<Shelf>) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let (used, kept) = (r.used.load(.Relaxed), r.kept)
+    let types = p.kids[0].types()
+    let (z, by) = right[0].cut[0].clone()
+    let ps = r.pipes(p.kids[0])?
+    if r.in_file(ps, p.exprs[z], r.row_bytes(p.kids[0]), .Some(by.clone()), []) is .Some(f) { return r.pair(p, stays_there(types, z, f), move right)? }
+    let left = r.shelve_by(ps, types, p.exprs[z], by, !p.kids[0].any_order)?
+    r.settle_at(used, kept)
+    r.hold(shelf_bytes(left))?
+    r.pair(p, move left, move right)?
+}
+
+/// The rows that morsel number `at` of stretch `m` has of it.
+fn Run.read_stretch(r: Run, f: InFile, m: u64, at: u64, mut out: Vec<Chunk>) needs { Store } fails { Err } {
+    let k = f.parts[m][at]
+    let one = Feed.new(k)
+    let w = Walk.new()
+    w.quiet = true
+    loop {
+        let .Some(c) = r.pull(f.ps, one, k + 1, mut w)? else { break }
+        let c = f.own(move c, m, k)?
+        if c.n > 0 { out.push(move c) }
+    }
+}
+/// The rows of morsel `k` that are in stretch `m`. One without a key is where the first ones of its morsel are.
+fn InFile.own(f: InFile, move c: Chunk, m: u64, k: u64) -> Chunk fails { Err } {
+    let (lo, hi) = f.ends[k]
+    let (a, b) = (f.by.at(lo), f.by.at(hi))
+    let x = c.cols[f.key].clone().flat()
+    let bad = false
+    if x.ok.len() == 0 { for v in x.i[0..c.n] { if v < lo || v > hi { bad = true } } } else { for i in 0..c.n { if x.ok[i] != 0 && (x.i[i] < lo || x.i[i] > hi) { bad = true } } }
+    if bad { fail Err { kind: "Invalid Input", msg: "a file says that the keys of its rows are others than they are" } }
+    if a == b { return c }
+    let sel: Vec<u32> = Vec.with_capacity(c.n)
+    for i in 0..c.n { if (if x.is_ok(i) { f.by.at(x.i[i]) } else { a }) == m { sel.push(i.to_u32()) } }
+    if sel.len() == c.n { c } else { c.take(sel) }
+}
+/// About how many bytes the rows of stretch `m` take.
+fn InFile.need(f: InFile, m: u64) -> u64 { f.rows[m] * f.width }
+/// All rows of stretch `m`.
+fn Run.stretch_table(r: Run, f: InFile, m: u64, types: Vec<Type>) -> Table needs { Store } fails { Err } {
+    let cs: Vec<Chunk> = []
+    for at in 0..f.parts[m].len() { r.read_stretch(f, m, at, mut cs)? }
+    if cs.len() == 0 { return empty_table(types) }
+    let c = merged(move cs, types, r.g.env.flag)
+    r.g.env.check(0)?
+    table_of(types, move c)
+}

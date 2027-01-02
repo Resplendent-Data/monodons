@@ -162,6 +162,9 @@ fn unit_arg(c: Col, i: u64) -> U fails { Err } {
     u
 }
 
+/// The unit that all rows name, if it is the same one.
+fn unit_known(c: Col) -> Option<U> fails { Err } { if c.konst && c.is_ok(0) { .Some(unit_arg(c, 0)?) } else { .None } }
+
 /// Applies `f` to each stored word of a column, keeping its nulls.
 @inline(always)
 fn map_i(x: Col, ty: Type, f: |i64| -> i64) -> Col {
@@ -422,8 +425,9 @@ fn call_date(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Option<Col> fails {
             let u = vals[0].col(c)
             let x = vals[1].col(c)
             if x.ty.k == .Interval {
+                let known = unit_known(u)?
                 out = each(env, vals, c, e.ty, { i, mut r =>
-                    let p = unit_arg(u, i)?
+                    let p = if known is .Some(k) { k } else { unit_arg(u, i)? }
                     if e.ty.k == .Float { r.push_f(iv_secs(x.iv(i))) } else { r.push_i(iv_part(p, x.iv(i))?) }
                 })?
             } else if e.ty.k == .Float && u.konst && u.is_ok(0) && unit_arg(u, 0)? == .Epoch {
@@ -462,7 +466,10 @@ fn call_date(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Option<Col> fails {
         "date_trunc" => {
             let u = vals[0].col(c)
             let x = vals[1].col(c)
-            if x.ty.k == .Interval { out = each(env, vals, c, e.ty, { i, mut r => r.push_iv(trunc_iv(unit_arg(u, i)?, x.iv(i))?) })? } else if u.konst && u.is_ok(0) { out = trunc_col(x, unit_arg(u, 0)?, e.ty, env)? } else {
+            if x.ty.k == .Interval {
+                let known = unit_known(u)?
+                out = each(env, vals, c, e.ty, { i, mut r => r.push_iv(trunc_iv(if known is .Some(k) { k } else { unit_arg(u, i)? }, x.iv(i))?) })?
+            } else if u.konst && u.is_ok(0) { out = trunc_col(x, unit_arg(u, 0)?, e.ty, env)? } else {
                 out = each(env, vals, c, e.ty, { i, mut r =>
                     r.push_i(if x.ty.k == .TsTz { zoned_trunc(unit_arg(u, i)?, x.i[x.at(i)], env.tz)? } else { trunc_ts(unit_arg(u, i)?, local_us(x, i, env)?)? })
                 })?
@@ -472,7 +479,7 @@ fn call_date(e: Expr, vals: Vec<Val>, c: Chunk, env: Env) -> Option<Col> fails {
             let u = vals[0].col(c)
             let a = vals[1].col(c)
             let b = vals[2].col(c)
-            let known: Option<U> = if u.konst && u.is_ok(0) { .Some(unit_arg(u, 0)?) } else { .None }
+            let known = unit_known(u)?
             if known is .Some(k) { if name == "date_diff" { if (if a.ty.k == .TsTz { quick_zoned(a, b, c.n, k, e.ty, env)? } else { quick_diff(a, b, c.n, k, e.ty) }) is .Some(r) { return .Some(r) } } }
             out = each(env, vals, c, e.ty, { i, mut r =>
                 let p = if known is .Some(k) { k } else { unit_arg(u, i)? }

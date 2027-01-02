@@ -125,7 +125,7 @@ fn Run.slot_for(mut r: Run, mut a: Ahead, mut s: Star, x: Expr, z: u64) -> Optio
         let n = t.j.rows.n
         // One thread does this, while the others wait.
         if t.j.p.mark || a.rows < n.to_f64() * OF_EACH * r.threads.to_f64() || multiplies(x) { return .None }
-        if r.lim.memory > 0 && t.j.rows.bytes() > r.room() / 16 { return .None }
+        if r.lim.memory > 0 && t.j.rows.bytes() > r.all_room() / 16 { return .None }
         let (es, slots) = compact([x.clone()], s.types.len())
         let all = Chunk { n, cols: [] }
         let none = Chunk { n: 1, cols: [] }
@@ -137,7 +137,7 @@ fn Run.slot_for(mut r: Run, mut a: Ahead, mut s: Star, x: Expr, z: u64) -> Optio
         let .Ok(l) = (try eval_col(es[0], none, r.g.env)) else { return .None }
         // The last one is for rows that find nothing.
         let c = in_words(c, l)
-        if r.lim.memory > 0 && c.bytes() > r.room() / 4 { return .None }
+        if r.lim.memory > 0 && c.bytes() > r.all_room() / 4 { return .None }
         r.kept += r.grown(0, c.bytes())?
         s.made.push(move c)
     }

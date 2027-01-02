@@ -136,8 +136,8 @@ fn Run.numbered(mut r: Run, ps: Vec<Pipe>, p: Plan, held: Vec<bool>) -> Option<N
             let q = t.j.p
             if q.mark || q.single || (q.jk != .Inner && q.jk != .Left && q.jk != .Cross) || t.out is .Some(_) || t.j.near.len() > 0 { continue }
             gaps = q.jk == .Left
-            if r.lim.memory > 0 && t.j.rows.bytes() > r.room() / 16 { continue }
-        } else if first > AHEAD_ROWS || (r.lim.memory > 0 && first * s.w * 32 > r.room() / 16) { continue }
+            if r.lim.memory > 0 && t.j.rows.bytes() > r.all_room() / 16 { continue }
+        } else if first > AHEAD_ROWS || (r.lim.memory > 0 && first * s.w * 32 > r.all_room() / 16) { continue }
         if rows == 0 || rows.to_f64() * FOLD > made { continue }
         let es: Vec<Expr> = []
         let of: Vec<u64> = []

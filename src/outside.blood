@@ -35,7 +35,7 @@ fn Run.leave_out(r: Run, p: Plan, i: u64) -> Option<Lean> needs { Store } {
     let scan = q.clone()
     let m = r.g.paths.find_index({ x => x == scan.path }) ?? 0
     let fm = r.g.metas[m]
-    if !fm.inside || fm.rows < OUTSIDE_FROM || (r.lim.memory > 0 && fm.rows * 64 > r.room() / 2) { return .None }
+    if !fm.inside || fm.rows < OUTSIDE_FROM || (r.lim.memory > 0 && fm.rows * 64 > r.all_room() / 2) { return .None }
     // Whatever is compared is stored.
     let need: Vec<bool> = Vec.filled(w, false)
     mark_refs(t.rkeys, mut need)

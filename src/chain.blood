@@ -80,7 +80,7 @@ fn Run.thin(mut r: Run, p: Plan) -> Option<Vec<Pipe>> needs { Store, std.tasks.T
         t = r.finished(ps, types)?
         r.settle_at(used, kept)
     }
-    if late is .Some(_) || (r.lim.memory > 0 && r.used.load(.Relaxed) + t.bytes() * 2 > r.room()) {
+    if late is .Some(_) || (r.lim.memory > 0 && r.used.load(.Relaxed) + t.bytes() * 2 > r.all_room()) {
         // They would be in the way of whoever wants room, so each window takes its rows itself.
         let id = r.done.len()
         if late is .Some((from, m, rows)) {

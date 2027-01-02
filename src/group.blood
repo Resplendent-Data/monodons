@@ -165,7 +165,7 @@ fn Run.hand_in(r: Run, x: Chunk, hs: Vec<u64>, pile: bool, seq: u64, vals: Vec<V
     let gone: Vec<u32> = []
     if !shared { own.g.take_known(vals, x, identity32(x.n), hs, seq, seqs, h.flat, h.nk, to, h.timed, env, mut gone)? } else { r.share(nest, hs, seq >> 32, { mut t, mine => try {
         // Memory can run short halfway through a chunk.
-        if !full && !(if h.keeps { r.tight(0) } else { r.short(0, 0) }) {
+        if !full && !(if h.keeps { r.too_many(0) } else { r.short(0, 0) }) {
             if t.len() == 0 {
                 t.push(Latest.of(Groups.new(h.stypes, h.flat), h.first))
                 Groups.heed(mut t[0].g, env.flag)
@@ -175,9 +175,9 @@ fn Run.hand_in(r: Run, x: Chunk, hs: Vec<u64>, pile: bool, seq: u64, vals: Vec<V
         } else if t.len() == 0 { gone.append_copy(mine.to_vec()) } else { t[0].g.take_known(vals, x, mine, hs, seq, seqs, h.flat, h.nk, to, h.timed, env, mut gone)? }
     } })? }
     // Better texts of known groups come after the ones they beat, so tables go on growing.
-    if full { seek = gone.len() * 8 < x.n * 7 && !r.crammed() }
+    if full { seek = gone.len() * 2 < x.n && !r.crammed() }
     if gone.len() == 0 { return }
-    if !full { shelf.push(Shelf.new(h.ftypes)) }
+    if !full { shelf.push(Shelf.placed(h.ftypes, h.timed || h.first)) }
     if gone.len() == x.n && x.cols.len() > to {
         shelf[0].add(x, hs)
         return
@@ -189,7 +189,7 @@ fn Run.hand_in(r: Run, x: Chunk, hs: Vec<u64>, pile: bool, seq: u64, vals: Vec<V
     shelf[0].add(left, some)
 }
 
-fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+fn Run.aggregate_by(mut r: Run, ps: Vec<Pipe>, p0: Plan, words: Vec<std.sync.Mutex<Groups>>, tally: Vec<Tally>) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
     let p = p0.clone()
     // Counted exactly here, so what is known about counting applies.
     for a in mut p.aggs { if a.name == "approx_count_distinct" {
@@ -209,7 +209,9 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
         for k in s { ts.push(p.exprs[k].ty.clone()) }
         stypes.push(move ts)
     }
-    if r.stepwise(ps, p, aggs)? is .Some(qs) { return qs }
+    if tally.len() == 0 { if r.stepwise(ps, p, aggs)? is .Some(qs) { return qs } }
+    let along = ps.clone()
+    if r.group_along(mut along, p, aggs) { return along }
     if r.middle(ps, p, aggs)? is .Some(qs) { return qs }
     let n = total(ps)
     let next = r.feed(ps, 0, n)
@@ -229,16 +231,28 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
     // not waited for: where a condition leaves rows in one of many row groups, that is nearly everybody.
     let single = std.sync.Atomic.new(if pools_none(aggs) { 0u64 } else { 1 })
     let small = sets.len() == 1 && aggs.all({ a => ends_well(a) })
-    let steady = !facts_in(p.exprs).volatile && !facts_in(aggs).volatile
+    let steady = words.len() == 0 && !facts_in(p.exprs).volatile && !facts_in(aggs).volatile
     // Where one grouping set has all the keys of the others (CUBE, ROLLUP), its groups are added up for those instead of the rows.
     let widest: Option<u64> = if keeps { .None } else { widest_of(sets) }
     // Hashes of texts, or of keys that are not there again before the end, are kept while there is room, and all where nearly
     // every row is a group.
     let hashed = !p.any_order || p.exprs.find_index({ e => e.ty.phys() != .I }) is .Some(_)
+    // The sets whose tables will have more groups than there is room for, as soon as one worker has found out.
+    let over = std.sync.Atomic.new(0u64)
     let said = std.sync.Atomic.new(0u64)
     let silent = std.sync.Atomic.new(0u64)
     let most = std.sync.Atomic.new(0u64)
     let nearly = std.sync.Atomic.new(0u64)
+    // The first rows of millions of groups all have one of their own, so the columns have to allow as many, and what comes next is asked once more.
+    let odd = (if p.any_order { ODD_LOOSE } else { ODD }).to_f64()
+    let apt: f64 = 1.0
+    if hold_any(sets, keeps) && p.kids.len() > 0 {
+        let rows = r.rows_to_come(ps, p.kids[0])
+        for e in p.exprs { apt = apt * many_of(r.g, p.kids[0], e, rows).n.max(1.0) }
+    }
+    let sampled = std.sync.Mutex.new(Sampled {})
+    // Whether rows are dealt out, which the first worker to decide does for all: 1 for no, 2 for yes. Groups of some rows in tables and the rest in decks would have to be put together.
+    let agreed = std.sync.Atomic.new(0u64)
     let held0 = r.used.load(.Relaxed)
     let nests: Vec<Vec<std.sync.Mutex<Vec<Latest>>>> = []
     for s in sets { nests.push(if s.len() > 0 { new_nest() } else { [] }) }
@@ -277,6 +291,9 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
         // Rows of groups there is no room for. `seek` tells whether it is worth looking among the groups there are first.
         let shelves: Vec<Vec<Shelf>> = Vec.filled(sets.len(), [])
         let seek: Vec<bool> = Vec.filled(sets.len(), true)
+        // How the groups in the nest grow, and the sets that will have more than there is room for.
+        let nested: Vec<Growth> = Vec.filled(sets.len(), Growth {})
+        let past: Vec<bool> = Vec.filled(sets.len(), false)
         // Rows that are looked up later, a partition at a time.
         let deal = Dealer {}
         // The only set that has got the rows so far. When it has too many groups all have what was read, and the rest goes to each.
@@ -287,13 +304,17 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
         let pile_hs: Vec<u64> = []
         // The first rows, whose groups are given up if they turn out to be single rows.
         let had: Vec<(Chunk, u64)> = []
-        let hold = sets.len() == 1 && sets[0].len() > 0 && steady && !keeps
+        let hold = hold_any(sets, keeps) && steady
         let told = false
         let (look, kept) = (FIRST_LOOK / 2, 0u64)
         let rows: u64 = 0
         let w = Walk.new()
+        let numbers: Vec<Numbering> = []
+        if words.len() > 0 { for e in p.exprs { if e.name == WORD_NUMBER { numbers.push(Numbering.new(e.kids[0].ty)) } } }
+        let tallies: Vec<TallyOwn> = []
+        for k in 0..tally.len() { tallies.push(tally[k].own()) }
         let ids: Vec<u32> = []
-        let held: u64 = 0
+        let (held, laid, asked) = (0u64, 0u64, 0u64)
         // The rows to work on, how many of them are done, and how many there are at a time. Rows are stored once more on their
         // way to other threads or to the shelves, and for every grouping set, so there they come in smaller pieces.
         let (src, done, step) = (Chunk { n: 0, cols: [] }, 0u64, 0u64)
@@ -336,8 +357,13 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
             let seq = w.seq + done
             let c = if k == src.n { std.mem.replace(mut src, Chunk { n: k, cols: [] }) } else { src.rows(done, done + k) }
             done += k
+            if tally.len() > 0 { c = tally[0].add(mut tallies[0], move c, env)? }
             let keys: Vec<Val> = []
-            for e in p.exprs { keys.push(eval(e, c, env)?) }
+            let z: u64 = 0
+            for e in p.exprs { if words.len() > 0 && e.name == WORD_NUMBER {
+                keys.push(Val { own: [Numbering.of(mut numbers[z], eval_col(e.kids[0], c, env)?, c.n, words[z])] })
+                z += 1
+            } else { keys.push(eval(e, c, env)?) } }
             for e in p.cond { let _ = eval(e, c, env)? }
             rows += c.n
             let wide: Option<Chunk> = .None
@@ -352,9 +378,23 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
                 if small && rows == c.n {
                     let cap = (4194304.0 / crew.len().to_f64()).min(2097152.0)
                     let each_slot = (4 + p.exprs.len() * 8 + aggs.len() * 16).to_f64()
-                    let room_cap = if r.lim.memory == 0 { cap } else { (r.room().to_f64() / 4.0 - r.used.load(.Relaxed).to_f64()).max(0.0) / (crew.len().to_f64() * each_slot) }
+                    let room_cap = if r.lim.memory == 0 { cap } else { (r.room().to_f64() / 4.0 - r.taken().to_f64()).max(0.0) / (crew.len().to_f64() * each_slot) }
                     let most = (all / crew.len().to_f64() / EACH).min(cap).min(room_cap)
                     if most >= 1024.0 { own[s].g.near.most = most.to_u64() }
+                }
+                // Rows that are left where they are because nearly each of them seemed to be a group, when it turns out that they are not.
+                if deal.on && deal.plain && shelves[s].len() == 0 {
+                    if asked < deal.decks.len() && single.load(.Relaxed) == 3 {
+                        if std.sync.Mutex.with(sampled, { mut x => x.turned(deal.decks, asked, all, odd) }) { single.store(2, .Relaxed) }
+                        asked = deal.decks.len()
+                    }
+                    if single.load(.Relaxed) != 3 {
+                        deal.on = false
+                        shared[s] = true
+                        shelves[s].push(Shelf.placed(ftypes, timed || wants_first(p)))
+                        past[s] = true
+                        seek[s] = false
+                    }
                 }
                 // Groups that are found without a hash stay with the worker, as long as each has many rows.
                 let stays = own[s].g.near.on && own[s].g.near.map.len() <= own[s].g.near.most
@@ -373,7 +413,7 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
                 if decides && !told {
                     told = true
                     if likely * 2.0 >= all { let _ = most.fetch_add(1, .Relaxed) }
-                    if likely * 10.0 >= all * 9.0 { let _ = nearly.fetch_add(1, .Relaxed) }
+                    if (all - likely.min(apt)) * odd <= all { let _ = nearly.fetch_add(1, .Relaxed) }
                     let _ = said.fetch_add(1, .Relaxed)
                 }
                 if decides && (had.len() == 0 || single.load(.Relaxed) > 0 || said.load(.Relaxed) * 2 + silent.load(.Relaxed) >= crew.len()) {
@@ -383,11 +423,14 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
                         let lists: u64 = 0
                         for a in own[s].g.aggs { if a.keeps_rows() { lists += a.bytes() } }
                         let x = flat_chunk(aggs, keys, mut c, false, env)?
-                        deal.on = r.deals(x, ftypes.len() - 1, p.exprs.len(), timed || own[s].g.placed, all, likely, lists.to_f64() / (rows - c.n).max_with(1).to_f64())
+                        deal.on = agreed.load(.Relaxed) == 2 || agreed.load(.Relaxed) == 0 && r.deals(x, ftypes.len() - 1, p.exprs.len(), timed || own[s].g.placed, all, likely, lists.to_f64() / (rows - c.n).max_with(1).to_f64())
                         let _ = single.compare_exchange(0, if nearly.load(.Relaxed) * 2 >= said.load(.Relaxed) { 3 } else if most.load(.Relaxed) * 2 >= said.load(.Relaxed) { 2 } else { 1 }, .Relaxed, .Relaxed)
-                        if had.len() > 0 && single.load(.Relaxed) > 1 && r.spares(all * x.bytes().to_f64() / x.n.max_with(1).to_f64()) { deal.on = true }
+                        let one = had.len() > 0 && single.load(.Relaxed) > 1
+                        let stay = one && single.load(.Relaxed) == 3 && r.stays_whole(x, ftypes.len() - 1, all)
+                        if stay || one && r.spares(all, all * x.bytes().to_f64() / x.n.max_with(1).to_f64(), 4.0) { deal.on = true }
+                        let _ = agreed.compare_exchange(0, if deal.on { 2 } else { 1 }, .Relaxed, .Relaxed)
                         if deal.on {
-                            if single.load(.Relaxed) > 1 { deal.keep_hashes(hashed, single.load(.Relaxed) == 3, r.spares(all * 12.0)) }
+                            if single.load(.Relaxed) > 1 { deal.keep_hashes(hashed, single.load(.Relaxed) == 3, stay || r.spares(all, all * 12.0, 4.0)) }
                             if single.load(.Relaxed) > 1 && had.len() > 0 { r.deal_again(shelves[s], mut had, mut own[s], mut deal, aggs, p, ftypes, timed)? }
                         }
                         wide = .Some(if deal.on { move x } else { with_place(move x, seq) })
@@ -441,10 +484,20 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
                     }
                     r.hand_in(x, hs, false, seq, vals, mut own[s], nests[s], shared[s], mut shelves[s], mut seek[s], hands[s], room[s])?
                 }
+                // Tables that take all the room there is leave none for the partitions, so they stop growing as soon as it is clear
+                // that they will not hold all groups.
+                let set = 1u64 << (s % 64)
+                if shared[s] && !keeps && r.lim.temp != 0 && shelves[s].len() == 0 && (over.load(.Relaxed) & set != 0 || r.overgrown(nests[s], mut nested[s], all)) {
+                    let _ = over.fetch_or(set, .Relaxed)
+                    shelves[s].push(Shelf.placed(ftypes, timed || wants_first(p)))
+                    past[s] = true
+                    // Looking for the groups there are takes longer than putting all rows in parts.
+                    seek[s] = false
+                }
             }
             if hold { kept += c.bytes() }
             // Rows on the shelves are not in the tables that would be given up for them.
-            if deal.on || shared[0] || !hold || shelves[0].len() > 0 || (r.lim.memory > 0 && kept * r.threads * 16 > r.room()) {
+            if deal.on || shared[0] || !hold || shelves[0].len() > 0 || (r.lim.memory > 0 && kept * r.threads * 16 > r.all_room()) {
                 had.clear()
                 kept = 0
                 hold = false
@@ -454,37 +507,45 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
             for b in own { size += b.bytes() }
             for x in shelves { size += shelf_bytes(x) }
             size += deal.bytes() + pile.bytes() + kept
+            // What had all the room when it was decided has it for good.
+            if (deal.plain || rows.to_f64() / w.share(n) < (SPLIT * PART_ROWS).to_f64()) && deal.size > laid {
+                let _ = r.whole.fetch_add(deal.size - laid, .Relaxed)
+                laid = deal.size
+            }
             let more = size - held.min_with(size)
             // Lists and texts of a group lie in one column, however the groups are split up.
-            let short = if keeps { r.tight(more) } else {
+            let short = if keeps { r.lim.temp != 0 && r.lim.memory > 0 && r.used.load(.Relaxed) + more > r.kept_most(own) } else {
                 let long: u64 = 0
                 for b in own { long = long.max_with(b.bytes() * 2) }
                 for x in shelves { for y in x { long = long.max_with(r.largest(y)) } }
                 r.short(more, long)
             }
-            // Few groups with many different values each: those have to be split up instead.
-            if apart && !shared[0] && !deal.on && ((short && own[0].g.n < SPLIT * 4) || (own[0].g.n * 16 < rows && own[0].g.values() * 2 > rows)) {
+            let full = short || (keeps && r.keeps_much(own, grown, (rows + src.n - done).to_f64() / w.share(n), more, held0, w.share(n) * crew.len().to_f64()))
+            // Few groups with many different values each: those have to be split up instead, which begins with the first row once more.
+            // Among other queries that waits until there is no room: what they hold now they may soon give back, and whoever reads twice stays longer.
+            let fresh = rows.to_f64() * AFRESH * crew.len().to_f64() < (rows + src.n - done).to_f64() / w.share(n)
+            if apart && !shared[0] && !deal.on && shelves[0].len() == 0 && (((short || (full && !r.in_company())) && (own[0].g.n < SPLIT * 4 || own[0].g.n * 64 < rows)) || (fresh && own[0].g.n * 16 < rows && own[0].g.values() * 2 > rows)) {
                 again.store(1, .Relaxed)
                 break
             }
-            let full = short || (keeps && r.lim.temp != 0 && r.lim.memory > 0 && r.used.load(.Relaxed) + size - held.min_with(size) > r.room() / 8)
             if full { if only is .Some(x) {
                 add_up_groups(mut own, sets, x, env)?
                 only = .None
                 step = step.min_with(FIRST_LOOK)
             } }
-            if full { for s in 0..sets.len() {
-                if sets[s].len() == 0 { continue }
+            for s in 0..sets.len() {
+                let share = shelves[s].len() > 0 && r.has_share(shelves[s][0])
+                if sets[s].len() == 0 || !full && !past[s] && !share { continue }
                 if shelves[s].len() == 0 {
-                    shelves[s].push(Shelf.new(ftypes))
+                    shelves[s].push(Shelf.placed(ftypes, timed || wants_first(p)))
                     seek[s] = !keeps
                 }
                 // A few rows at a time would be a great many small blocks.
-                if !short || shelf_bytes(shelves[s]) < r.room() / (r.threads * 8 * sets.len()) { continue }
+                if !short && !past[s] && !share || shelf_bytes(shelves[s]) < r.room() / (r.threads * 8 * sets.len()) { continue }
                 size -= shelf_bytes(shelves[s])
                 r.put_away(mut shelves[s][0])?
                 size += shelf_bytes(shelves[s])
-            } }
+            }
             held = r.grown(held, size)?
         }
         if only is .Some(x) { add_up_groups(mut own, sets, x, env)? }
@@ -500,12 +561,13 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
         // Whoever got few rows did not come to decide anything.
         if !deal.on && had.len() > 0 && single.load(.Relaxed) > 1 && bad is .Ok(_) {
             deal.on = true
-            deal.keep_hashes(hashed, single.load(.Relaxed) == 3, r.spares(0.0))
+            deal.keep_hashes(hashed, single.load(.Relaxed) == 3, r.spares(0.0, 0.0, 4.0))
             bad = try { r.deal_again(shelves[0], mut had, mut own[0], mut deal, aggs, p, ftypes, timed)? }
         }
         deal.deal(timed || own[0].g.placed)
         (own, shared, shelves, deal, had, bad)
     })
+    let _ = std.sync.Mutex.into_inner(move sampled)
     let by_set: Vec<Vec<Latest>> = []
     let waits: Vec<Vec<Shelf>> = []
     let used: Vec<bool> = Vec.filled(sets.len(), false)
@@ -521,11 +583,12 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
         if bad is .Err(e) { why = .Some(e.clone()) }
         if !deal.on && had.len() > 0 && single.load(.Relaxed) > 1 && why is .None {
             deal.on = true
-            deal.keep_hashes(hashed, single.load(.Relaxed) == 3, r.spares(0.0))
+            deal.keep_hashes(hashed, single.load(.Relaxed) == 3, r.spares(0.0, 0.0, 4.0))
             if try { r.deal_again(shelves[0], mut had, mut own[0], mut deal, aggs, p, ftypes, timed)? } is .Err(e) { why = .Some(e.clone()) }
             deal.deal(timed || own[0].g.placed)
         }
-        if deal.on { deals.push(move deal) }
+        // Those that turned to the shelves halfway have both.
+        if deal.decks.len() > 0 { deals.push(move deal) }
         let s: u64 = 0
         for b in move own {
             sums[s] += b.g.taken
@@ -559,7 +622,7 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
         by_set.clear()
         waits.clear()
         r.used.store(held0, .Relaxed)
-        return r.each_value(ps, p)?
+        return r.each_value(ps, p, tally)?
     }
     r.all_read(next, ps)?
     let all = next.gave.load(.Relaxed)
@@ -585,13 +648,13 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
             let decks = all_decks(std.mem.take(mut deals))
             let away: u64 = 0
             for x in shelves { away += x.all - x.bytes() }
-            for x in nest { bytes += held_by(x) }
+            let own = with_nest(move own, move nest)
             for b in own { bytes += b.bytes() }
-            let split = par_map(identity(own.len()), { i => at_work(); own[i].g.scatter() })
+            let split = par_map(identity(own.len()), { i => at_work(); own[i].g.scatter(0) })
             let in_turn = one_by_one(decks)
-            let lone = single.load(.Relaxed) > 1 && own.len() == 0 && !any_rows(shelves) && nest.find_index({ x => x.len() > 0 }) is .None
+            let lone = single.load(.Relaxed) > 1 && own.len() == 0 && !any_rows(shelves)
             let ones: Vec<AggWork> = []
-            ones.push(AggWork { nest, own, split, shelves, decks, rows: all, lone, hashed: decks.find_index({ d => d.hs.len() < d.n }) is .None, in_turn, timed, p: p.clone(), aggs: aggs.clone(), flat: flat.clone(), set: sets[at].clone(), keys: stypes[at].clone() })
+            ones.push(AggWork { own, split, shelves, decks, rows: all, lone, hashed: decks.find_index({ d => d.hs.len() < d.n }) is .None, in_turn, timed, p: p.clone(), aggs: aggs.clone(), flat: flat.clone(), set: sets[at].clone(), keys: stypes[at].clone() })
             let made: Option<Vec<Pipe>> = .None
             if lone && ones[0].decks.all({ d => d.plain }) { made = r.singles(mut ones, types, p.pid)? }
             if lone && made is .None && !p.any_order { made = r.lone_parts(mut ones, types, p.pid)? }
@@ -601,7 +664,7 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
             }
             let work = Late { agg: move ones }
             // Held until now, so counted already.
-            more = if p.any_order || r.tight(away) { r.add_late(move work, SPLIT, bytes, p.pid) } else { r.all_parts(types, work, p.pid)? }
+            more = if p.any_order || r.too_many(away) { r.add_late(move work, SPLIT, bytes, p.pid) } else { r.all_parts(types, work, p.pid)? }
         } else {
             if sets[at].len() == 0 {
                 if own.len() == 0 { own.push(Latest.of(Groups.new([], aggs), false)) }
@@ -613,6 +676,71 @@ fn Run.aggregate(mut r: Run, ps: Vec<Pipe>, p0: Plan) -> Vec<Pipe> needs { Store
         for q in move more { pipes.push(move q) }
     }
     pipes
+}
+
+/// Whether aggregates that keep their rows had better get them in parts, when `more` is held on top of the rest, of which `before` was there
+/// at first, and workers are through with `part` of the `all` rows. Tables with many groups are then small enough for the caches. With few groups rows are only
+/// put at the end of their lists, which is faster in memory as long as there is room for all: what is in the tables by then would have to be put together
+/// with the parts, so that is asked as soon as it can be foreseen.
+fn Run.keeps_much(r: Run, own: Vec<Latest>, grown: Vec<Growth>, all: f64, more: u64, before: u64, part: f64) -> bool {
+    if r.lim.temp == 0 || r.lim.memory == 0 { return false }
+    // Values that lie in piles are told apart a pile at a time, which goes on being faster in memory, and so do rows that only go to the end of a few lists.
+    let (far, many, pairs) = (false, false, own.any({ x => any_pairs(x.g) }))
+    for s in 0..own.len() { if own[s].g.keys.len() > 0 {
+        let some = grown[s].among(all)
+        if some > LISTS { many = true }
+        if any_pairs(own[s].g) && some * r.threads.to_f64() > PAIRED_GROUPS { far = true }
+    } }
+    let (now, most) = (r.used.load(.Relaxed) + more, if far { r.room() / 2 } else if pairs || !many { r.kept_most(own) } else { r.all_room() / 6 })
+    if now > most || (now > most / 16 && (now - before.min_with(now)).to_f64() / part.min(1.0) > (most - before.min_with(most)).to_f64()) { return true }
+    // Each of them may grow as well, and if all took half of what the others leave now, they would not fit together.
+    if now > r.all_room() / 8 && r.in_company() { return true }
+    if r.taken() + more <= r.room() / 64 { return false }
+    for s in 0..own.len() { if own[s].g.keys.len() > 0 && grown[s].among(all) > KEPT_GROUPS { return true } }
+    false
+}
+/// Which part of the rows may have been read for nothing before a grouping begins once more.
+const AFRESH: f64 = 8.0
+const KEPT_GROUPS: f64 = 400000.0
+/// From how many lists on their ends are too many for the caches.
+const LISTS: f64 = 4096.0
+fn any_pairs(g: Groups) -> bool { g.aggs.any({ a => a.pairs.len() > 0 || a.pairing }) }
+/// How much aggregates that keep their rows hold in tables at most. Lists lie in one column, which has to stay below the 4 GB that its positions reach.
+fn Run.kept_most(r: Run, own: Vec<Latest>) -> u64 {
+    let most = r.vast_room() / 2
+    if own.any({ x => x.g.aggs.any({ a => a.keeps_rows() && !a.pairing }) }) { most.min_with(r.all_room() / 3 * 2) } else { most }
+}
+/// From how many groups on, those of all workers together, the different values of one are far from those of the next.
+const PAIRED_GROUPS: f64 = 100000.0
+
+/// The hashes of one partition of the rows that all workers left where they are, and how many different ones there were after how many. All the rows of
+/// some groups are among them, so they tell far sooner than as many rows of all groups would.
+struct Sampled { hs: Vec<u64> = [], next: u64 = 2048, grown: Growth = Growth {} }
+/// Adds those of the decks from number `from` on. Returns whether of `all` rows that there will be more than one in `odd` is going to have the keys
+/// of another one before it.
+fn Sampled.turned(mut t: Sampled, ds: Vec<Deck>, from: u64, all: f64, odd: f64) -> bool {
+    if t.next > SAMPLE_MOST { return false }
+    for d in ds[from..ds.len()] { if d.hs.len() == d.n { push_all(d.hs[d.from[0]..d.from[1]], mut t.hs) } }
+    if t.hs.len() < t.next { return false }
+    t.next = t.hs.len() * 2
+    let hs = t.hs.clone()
+    hs.sort()
+    let n: u64 = 1
+    for k in 1..hs.len() { if hs[k] != hs[k - 1] { n += 1 } }
+    t.grown.marks.push((hs.len(), n))
+    // A few say nothing about how fast they become more.
+    if hs.len() - n < 64 { return false }
+    let rows = (all / SPLIT.to_f64()).max(hs.len().to_f64())
+    (rows - t.grown.among(rows)) * odd > rows
+}
+const SAMPLE_MOST: u64 = 65536
+
+/// Whether a grouping may turn out to have a group for each row, and then leaves the rows where they are.
+fn hold_any(sets: Vec<Vec<u64>>, keeps: bool) -> bool { sets.len() == 1 && sets[0].len() > 0 && !keeps }
+/// How many rows pipes give, going by what is known of them and of the plan they come from.
+fn Run.rows_to_come(r: Run, ps: Vec<Pipe>, p: Plan) -> f64 {
+    let n = est(r.g, p)
+    if r.source_rows(ps) is .Some(k) { n.min(k.to_f64()) } else { n }
 }
 
 /// The grouping set that has every key of all others, if there are any.
@@ -675,10 +803,10 @@ fn Run.settle_nest(r: Run, move nest: Vec<Vec<Latest>>, move own: Vec<Latest>, s
         return (made, seen)
     }
     let near: Option<Vec<Scatter>> = if shared || kept > 0 { .None } else { by_place(own) }
-    let split = near ?? par_map(identity(own.len()), { i => at_work(); own[i].g.scatter() })
+    let split = near ?? par_map(identity(own.len()), { i => at_work(); own[i].g.scatter(NEST_BY) })
     let cells: Vec<std.sync.Mutex<Vec<Latest>>> = []
     for x in move nest { cells.push(std.sync.Mutex.new(move x)) }
-    while cells.len() < SPLIT { cells.push(std.sync.Mutex.new([])) }
+    while cells.len() < NEST { cells.push(std.sync.Mutex.new([])) }
     // How many groups the tables have, each of which goes into one of them all share, if it is not there yet.
     let there: u64 = 0
     for b in own { there += b.g.n }
@@ -687,7 +815,7 @@ fn Run.settle_nest(r: Run, move nest: Vec<Vec<Latest>>, move own: Vec<Latest>, s
     let came = std.sync.Atomic.new(0u64)
     let blind = std.sync.Atomic.new(0u64)
     let groups = std.sync.Atomic.new(0u64)
-    let done = unlace(par_map(lanes(r.threads, SPLIT), { ms =>
+    let done = unlace(par_map(lanes(r.threads, NEST), { ms =>
         at_work()
         let out: Vec<Result<(Chunk, Vec<u64>), Err>> = []
         let to: Vec<Vec<u32>> = Vec.filled(own.len(), [])

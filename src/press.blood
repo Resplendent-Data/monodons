@@ -1,0 +1,253 @@
+namespace monodons
+
+// A Parquet file written while its rows are made. Every worker does whatever is there to do next: pack a column of a row group whose rows are all there, cut rows
+// in two where one row group ends and the next one begins, or make more rows. So none of them waits until all others are through with one of these.
+
+/// One column of row group `g`, in the pieces its rows came in, that takes `bytes`.
+struct Bale { g: u64, k: u64, cs: Vec<Chunk>, bytes: u64 }
+/// Rows that belong to several row groups: for each of them its number, the place of this piece there, and the rows it gets.
+struct Long { c: Chunk, to: Vec<(u64, u64, u64, u64)> }
+/// A row group on its way: the pieces it has so far with their places, how many were promised, and its columns once they are packed.
+struct Sheaf { rows: u64 = 0, bytes: u64 = 0, full: bool = false, given: u64 = 0, pieces: Vec<(u64, Chunk)> = [], left: u64 = 0, cols: Vec<Vec<ColumnOut>> = [] }
+enum Chore { Cut(Long), Pack(Bale), Make { k: u64, first: bool }, Wait, Done }
+
+/// What all of them go by. Rows are made a morsel at a time, each by one worker, and those of a morsel wait until all before it are through.
+struct Desk {
+    /// How many morsels there are, and up to which one they may be made now.
+    n: u64
+    upto: u64 = 0
+    width: u64
+    group_rows: u64
+    /// A row group may also end because its rows take so many bytes.
+    group_bytes: u64
+    /// How far ahead of the first morsel that is not through others are begun, and how many bytes may wait to be packed.
+    ahead: u64
+    room: u64
+    lots: Vec<Vec<Chunk>>
+    through: Vec<bool>
+    first: u64 = 0
+    next: u64 = 0
+    sheaves: Vec<Sheaf> = []
+    cuts: Vec<Long> = []
+    cutting: u64 = 0
+    bales: Vec<Bale> = []
+    taken: u64 = 0
+    waits: u64 = 0
+    rows: u64 = 0
+    /// What is in the file: how many row groups, and up to which byte. One worker at a time writes.
+    groups: Vec<GroupOut> = []
+    at: u64
+    writing: bool = false
+    bad: Option<Err> = .None
+}
+/// What a worker, who has a morsel `mine` if it has begun one, does next.
+fn Desk.chore(mut d: Desk, mine: Option<u64>) -> Chore {
+    if d.bad is .Some(_) { return .Done }
+    if (try d.cuts.pop()) is .Ok(x) {
+        d.cutting += 1
+        return .Cut(x)
+    }
+    if d.taken < d.bales.len() {
+        let b = std.mem.replace(mut d.bales[d.taken], Bale { g: 0, k: 0, cs: [], bytes: 0 })
+        d.taken += 1
+        if d.taken == d.bales.len() {
+            d.bales = []
+            d.taken = 0
+        }
+        return .Pack(move b)
+    }
+    // Whoever has the first morsel always goes on: the rows that wait do so for its own.
+    if mine is .Some(k) { return if k == d.first || d.waits < d.room { .Make { k, first: k == d.first } } else { .Wait } }
+    if d.next < d.upto && (d.next == d.first || d.waits < d.room && d.next < d.first + d.ahead) {
+        d.next += 1
+        return .Make { k: d.next - 1, first: d.next - 1 == d.first }
+    }
+    if d.first == d.upto && d.cutting == 0 { .Done } else { .Wait }
+}
+/// Rows of morsel `k`, which take `bytes`.
+fn Desk.came(mut d: Desk, k: u64, move c: Chunk, bytes: u64) {
+    d.waits += bytes
+    d.rows += c.n
+    c.size = bytes
+    if k == d.first { d.lay(move c) } else { d.lots[k].push(move c) }
+}
+/// Morsel `k` is through.
+fn Desk.ended(mut d: Desk, k: u64) {
+    d.through[k] = true
+    while d.first < d.n && d.through[d.first] {
+        d.first += 1
+        if d.first < d.n { for c in move std.mem.take(mut d.lots[d.first]) { d.lay(move c) } }
+    }
+    if d.first == d.n && d.sheaves.len() > 0 {
+        let g = d.sheaves.len() - 1
+        if !d.sheaves[g].full {
+            d.sheaves[g].full = true
+            d.ripe(g)
+        }
+    }
+}
+/// The next rows of the file go to the row group that is open, and to more of them if there are too many.
+fn Desk.lay(mut d: Desk, move c: Chunk) {
+    let to: Vec<(u64, u64, u64, u64)> = []
+    let from: u64 = 0
+    while from < c.n {
+        if d.sheaves.len() == 0 || d.sheaves[d.sheaves.len() - 1].full { d.sheaves.push(Sheaf {}) }
+        let g = d.sheaves.len() - 1
+        let n = (c.n - from).min_with(d.group_rows - d.sheaves[g].rows)
+        to.push((g, d.sheaves[g].given, from, from + n))
+        d.sheaves[g].given += 1
+        d.sheaves[g].rows += n
+        d.sheaves[g].bytes += (c.size.to_f64() * n.to_f64() / c.n.to_f64()).to_u64()
+        if d.sheaves[g].rows == d.group_rows || d.sheaves[g].bytes > d.group_bytes { d.sheaves[g].full = true }
+        from += n
+    }
+    if to.len() == 1 {
+        let (g, at, _, _) = to[0]
+        d.sheaves[g].pieces.push((at, move c))
+        d.ripe(g)
+    } else if to.len() > 1 { d.cuts.push(Long { c, to }) }
+}
+/// Once a row group has all of its rows its columns can be packed, the largest first.
+fn Desk.ripe(mut d: Desk, g: u64) {
+    if !d.sheaves[g].full || d.sheaves[g].pieces.len() < d.sheaves[g].given { return }
+    let pieces = std.mem.take(mut d.sheaves[g].pieces)
+    std.slice.sort_by(mut pieces, { a, b => cmp_i(a.0.to_i64(), b.0.to_i64()) })
+    let bales: Vec<Bale> = []
+    for k in 0..d.width { bales.push(Bale { g, k, cs: [], bytes: 0 }) }
+    for (_, c) in move pieces {
+        let k: u64 = 0
+        let n = c.n
+        for x in move c.cols {
+            bales[k].bytes += x.bytes()
+            bales[k].cs.push(Chunk { n, cols: [move x] })
+            k += 1
+        }
+    }
+    d.sheaves[g].left = d.width
+    d.sheaves[g].cols = Vec.filled(d.width, [])
+    std.slice.sort_by(mut bales, { a, b => cmp_i(b.bytes.to_i64(), a.bytes.to_i64()) })
+    for b in move bales { d.bales.push(move b) }
+}
+/// The columns of the next row group of the file, if they are all there and nobody writes just now.
+fn Desk.next_out(mut d: Desk) -> Option<(u64, u64, Vec<Vec<ColumnOut>>)> {
+    let g = d.groups.len()
+    if d.writing || d.bad is .Some(_) || g >= d.sheaves.len() || !d.sheaves[g].full || d.sheaves[g].cols.len() == 0 || d.sheaves[g].left > 0 { return .None }
+    d.writing = true
+    .Some((d.sheaves[g].rows, d.at, std.mem.take(mut d.sheaves[g].cols)))
+}
+
+/// Whether the rows of a query can be made that way: all of them, in the order they come, by workers who never wait for each other's memory.
+fn Cursor.can_press(q: Cursor, opts: WriteOpts) -> bool {
+    opts.group_bytes == 0 && q.hands.len() > 1 && q.skip == 0 && q.left < 0 && q.steps.len() == 0 && !q.fence.on && !q.over && q.ready.len() == 0 && q.ahead == 0 && total(q.ps) > 1 && q.ps.all({ p => match p.src {
+        .Scan { .. } => p.far is .None,
+        .Late(id) => q.r.late[id].pair.len() == 0,
+        .Tab(_) | .Count { .. } => true,
+        _ => false,
+    } })
+}
+/// How many morsels for each worker may be begun before all those before them are through, and how many are made before memory is given back.
+const PRESS_AHEAD: u64 = 4
+const PRESS_ROUND: u64 = 8
+
+/// Writes all row groups, after the first `at` bytes of the file, and returns them with how many rows they have.
+fn Cursor.press(mut q: Cursor, types: Vec<Type>, opts: WriteOpts, path: str, fd: std.os.Fd, at: u64) -> (Vec<GroupOut>, u64) needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
+    let ps = std.mem.take(mut q.ps)
+    let n = total(ps)
+    let most = q.r.lim.memory
+    let d = Desk { n, width: types.len(), group_rows: opts.group_rows.max_with(1), group_bytes: if most > 0 { most / 4 } else { std.u64.MAX }, ahead: q.r.threads * PRESS_AHEAD, room: if most > 0 { (q.r.ours() / 8).min_with(AHEAD_MOST) } else { AHEAD_MOST }, lots: Vec.filled(n, []), through: Vec.filled(n, false), at }
+    // What rows are from that wait in memory goes after each round.
+    let frees = ps.any({ p => match p.src { .Late(id) => q.r.late[id].staked.len() == 0, .Tab(_) => true, _ => false } })
+    let next = Feed.new(0)
+    // Nobody takes a morsel from there: the desk says which one is next.
+    next.at.store(n, .Relaxed)
+    let codec = opts.codec
+    let hands = q.hands.len()
+    while d.upto < n {
+        d.upto = if frees { (d.upto + hands * PRESS_ROUND).min_with(n) } else { n }
+        let desk = std.sync.Mutex.new(move d)
+        let _ = par_map(identity(hands), { _ =>
+            at_work()
+            let w = Walk.new()
+            w.quiet = true
+            w.hasty = true
+            let sc = Packer {}
+            let mine: Option<u64> = .None
+            let bad = try { loop {
+                q.r.check()?
+                match move std.sync.Mutex.with(desk, { mut d => d.chore(mine) }) {
+                    .Cut(x) => {
+                        let some: Vec<(u64, u64, Chunk)> = []
+                        for (g, at, from, to) in x.to { some.push((g, at, x.c.part(from, to))) }
+                        std.sync.Mutex.with(desk, { mut d =>
+                            for (g, at, c) in move some {
+                                d.sheaves[g].pieces.push((at, move c))
+                                d.ripe(g)
+                            }
+                            d.cutting -= 1
+                        })
+                    }
+                    .Pack(b) => {
+                        let (g, k, bytes) = (b.g, b.k, b.bytes)
+                        let cs = move b.cs
+                        let out = if cs.len() == 1 { encode_any(cs[0].cols[0], types[k], codec, mut sc) } else { encode_any(merge_words(cs, 0) ?? merge_col(cs, types[k], 0), types[k], codec, mut sc) }
+                        cs = []
+                        for o in out { if o.bad is .Some(e) { fail e.clone() } }
+                        q.r.give_back(bytes)
+                        let some = std.sync.Mutex.with(desk, { mut d =>
+                            d.waits -= bytes.min_with(d.waits)
+                            d.sheaves[g].cols[k] = move out
+                            d.sheaves[g].left -= 1
+                            d.next_out()
+                        })
+                        while move some is .Some((rows, at, cols)) {
+                            let g = GroupOut { rows, at, cols: [] }
+                            for l in move cols { for o in move l { g.put(move o, mut at, path, fd)? } }
+                            some = std.sync.Mutex.with(desk, { mut d =>
+                                d.groups.push(move g)
+                                d.at = at
+                                d.writing = false
+                                d.next_out()
+                            })
+                        }
+                    }
+                    .Make { k, first } => {
+                        if mine is .None {
+                            mine = .Some(k)
+                            w.due = .Some(k)
+                        }
+                        w.only = first
+                        if q.r.pull(ps, next, n, mut w)? is .Some(c) {
+                            let bytes = c.bytes()
+                            q.r.hold(bytes)?
+                            std.sync.Mutex.with(desk, { mut d => d.came(k, move c, bytes) })
+                        } else if w.due is .Some(_) { Store.nap() } else {
+                            mine = .None
+                            std.sync.Mutex.with(desk, { mut d => d.ended(k) })
+                        }
+                    }
+                    .Wait => Store.nap(),
+                    .Done => break,
+                }
+            } }
+            q.r.let_go(mut w)
+            if bad is .Err(e) { std.sync.Mutex.with(desk, { mut d => if d.bad is .None { d.bad = .Some(e.clone()) } }) }
+        })
+        d = std.sync.Mutex.into_inner(move desk)
+        if d.bad is .Some(e) { fail e.clone() }
+        q.r.forget(ps, d.upto)
+    }
+    q.r.all_in(next, ps, "COPY", d.rows)?
+    let there: u64 = 0
+    for g in d.groups { there += g.rows }
+    balanced("COPY", d.rows, there)?
+    (move d.groups, there)
+}
+/// Writes a column behind those that are there. From then on its size is all that is needed of its bytes.
+fn GroupOut.put(mut g: GroupOut, move o: ColumnOut, mut at: u64, path: str, fd: std.os.Fd) needs { std.sys.Fs } fails { Err } {
+    if o.bad is .Some(e) { fail e.clone() }
+    put(path, fd, o.bytes)?
+    o.size = o.bytes.len()
+    at += o.size
+    o.bytes = []
+    g.cols.push(move o)
+}

@@ -102,6 +102,9 @@ struct Latest {
     /// Values to order by; one that is simply a column of the row is read from there.
     keys: Vec<Col> = []
     seq: Vec<u64> = []
+    /// How many bytes it had when that was last counted in a nest, and how many groups if only more of those make it larger.
+    held: u64 = 0
+    held_of: u64 = 0
     /// Where each group's row is.
     at: Vec<u32> = []
     /// The word of that row's first value to order by, which tells most rows from better ones without a look at the row itself.
@@ -361,7 +364,7 @@ struct Uniq {
     /// Its own keys, until they go to the nest.
     b: Latest
     shared: bool = false
-    /// How many rows it has, and how many keys to expect in each table of the nest.
+    /// How many rows it was given, and how many keys to expect in each table of the nest.
     rows: u64 = 0
     room: u64 = 0
     grown: Growth = Growth {}
@@ -370,6 +373,9 @@ struct Uniq {
     /// Rows there is no room for. `seek` tells whether it is worth looking for their keys first.
     shelf: Vec<Shelf> = []
     seek: bool = true
+    /// How the keys in the nest grow, and whether it was clear early that there will be more than there is room for.
+    nested: Growth = Growth {}
+    past: bool = false
     types: Vec<Type>
 }
 fn Uniq.new(types: Vec<Type>, p: Plan) -> Uniq { Uniq { b: Latest.new(types, p), types: types.clone() } }
@@ -403,6 +409,7 @@ fn Uniq.add(mut u: Uniq, r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, move c:
         u.rows += c.n
         return
     }
+    u.rows += c.n
     let hs = hashes(vals, c)
     if u.deal.on && !full {
         u.deal.add(mut c, u.types, hs, seq, u.b.g.placed)
@@ -425,9 +432,14 @@ fn Uniq.add(mut u: Uniq, r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, move c:
             x[0].add_rows(c, vals, mine, hs, seq, p, env)?
         } else if x.len() == 0 || p.sorts.len() > 0 { gone.append_copy(mine.to_vec()) } else { x[0].unknown(c, vals, mine, hs, seq, mut gone) }
     } })? }
-    if full { u.seek = gone.len() * 8 < c.n * 7 }
+    if full { u.seek = gone.len() * 2 < c.n }
+    if !full && u.shared && r.lim.temp != 0 && r.overgrown(nest, mut u.nested, u.rows.to_f64() / share) {
+        u.past = true
+        u.seek = false
+        u.shelf.push(u.new_shelf())
+    }
     if gone.len() == 0 { return }
-    if !full { u.shelf.push(u.new_shelf()) }
+    if u.shelf.len() == 0 { u.shelf.push(u.new_shelf()) }
     let of: Vec<u64> = Vec.with_capacity(gone.len())
     for i in gone { of.push(hs[i.to_u64()]) }
     u.shelf[0].add(with_place(move c, seq).take(gone), of)
@@ -435,11 +447,11 @@ fn Uniq.add(mut u: Uniq, r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, move c:
 fn Uniq.new_shelf(u: Uniq) -> Shelf {
     let types = u.types.clone()
     types.push(t_big())
-    Shelf.new(types)
+    Shelf.placed(types, u.b.full || u.b.g.placed)
 }
 /// Puts rows into the temporary file when memory is short.
 fn Uniq.ease(mut u: Uniq, r: Run, short: bool) needs { Store } fails { Err } {
-    if !short { return }
+    if !short && !(u.past && shelf_bytes(u.shelf) >= r.room() / (r.threads * 8)) { return }
     if u.shelf.len() == 0 { u.shelf.push(u.new_shelf()) }
     r.put_away(mut u.shelf[0])?
 }
@@ -461,6 +473,8 @@ fn Latest.unknown(mut b: Latest, c: Chunk, vals: Vec<Val>, mine: [u32], hs: [u64
 }
 /// Keeps one row for each key: the first, or the best in the order given.
 fn Run.distinct(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let along = ps.clone()
+    if r.group_along(mut along, p, []) { return along }
     let types = p.types()
     let n = total(ps)
     let next = r.feed(ps, 0, n)
@@ -523,11 +537,11 @@ fn Run.one_each(mut r: Run, move us: Vec<Uniq>, move nest: Vec<Vec<Latest>>, p: 
         let decks = all_decks(move deals)
         let away: u64 = 0
         for s in shelves { away += s.all - s.bytes() }
-        for x in nest { bytes += held_by(x) }
+        let own = with_nest(move own, move nest)
         for b in own { bytes += b.bytes() }
-        let split = par_map(identity(own.len()), { i => at_work(); own[i].g.scatter() })
-        let work = Late { rows: [RowsWork { nest, own, split, shelves, decks, p: p.clone(), types: types.clone() }] }
-        if p.any_order || r.tight(away) { return r.add_late(move work, SPLIT, bytes, p.pid) }
+        let split = par_map(identity(own.len()), { i => at_work(); own[i].g.scatter(0) })
+        let work = Late { rows: [RowsWork { own, split, shelves, decks, p: p.clone(), types: types.clone() }] }
+        if p.any_order || r.too_many(away) { return r.add_late(move work, SPLIT, bytes, p.pid) }
         return r.all_parts(types, work, p.pid)?
     }
     let (made, at) = r.settle_nest(move nest, move own, shared, p, [], [], 0)?

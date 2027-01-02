@@ -26,6 +26,8 @@ struct Books {
 struct Feed {
     at: std.sync.Atomic<u64>
     from: u64
+    /// How far the next morsel is from the last one, where all there are go round: see `Run.spread`.
+    by: u64 = 1
     began: std.sync.Atomic<u64>
     ended: std.sync.Atomic<u64>
     morsels: std.sync.Atomic<u64>
@@ -79,19 +81,20 @@ fn Run.walk_ends(r: Run, mut w: Walk, f: Feed) fails { Err } {
 fn Op.name(op: Op) -> str {
     match op {
         .Filter(_) => "a filter",
-        .Project(_) | .More { w: _, es: _ } => "a projection",
+        .Project(_) | .More { w: _, es: _ } | .Words(_) | .Tally(_) => "a projection",
         .Probe(_) | .Star(_) => "a join",
         .Unnest { lists: _, outer: _, outs: _ } => "UNNEST",
         .Known(_) | .Win(_) => "a window",
         .Beside(_) | .Back(_) | .Fetch(_) => "columns that are fetched later",
         .Answers(_) => "a subquery",
+        .Group(_) => "the grouping",
         .Top(_) => "the first rows of each partition",
     }
 }
 /// Whether every row that goes in comes out as one.
 fn Op.keeps_rows(op: Op) -> bool {
     match op {
-        .Project(_) | .More { w: _, es: _ } | .Known(_) | .Beside(_) | .Back(_) | .Fetch(_) | .Win(_) => true,
+        .Project(_) | .More { w: _, es: _ } | .Known(_) | .Beside(_) | .Back(_) | .Fetch(_) | .Win(_) | .Words(_) | .Tally(_) => true,
         .Probe(j) => j.p.mark || j.p.single && j.p.jk == .Left,
         _ => false,
     }
@@ -183,7 +186,7 @@ fn Late.name(w: Late) -> str {
     if w.agg.len() > 0 { return "the grouping" }
     if w.rows.len() > 0 { return "DISTINCT" }
     if w.pair.len() > 0 { return if w.pair[0].p.k == .SetOp { "INTERSECT or EXCEPT" } else { "a join in parts" } }
-    if w.sort.len() > 0 || w.order.len() > 0 { return "a sort" }
+    if w.staked.len() > 0 || w.order.len() > 0 { return "a sort" }
     if w.laid.len() > 0 || w.lone.len() > 0 { return "putting groups in order" }
     if w.as_is.len() > 0 { return "rows that were kept" }
     if w.beside.len() > 0 { return "POSITIONAL JOIN" }
@@ -191,9 +194,14 @@ fn Late.name(w: Late) -> str {
 }
 /// How many rows wait in such work: of groups that were made already each counts as one.
 fn Late.waiting(w: Late) -> Option<u64> {
-    if w.agg.len() > 0 { return .Some(units(w.agg[0].nest, w.agg[0].own, w.agg[0].shelves, w.agg[0].decks)) }
-    if w.rows.len() > 0 { return .Some(units(w.rows[0].nest, w.rows[0].own, w.rows[0].shelves, w.rows[0].decks)) }
-    if w.pair.len() > 0 { return .Some(shelf_rows(w.pair[0].left) + shelf_rows(w.pair[0].right)) }
+    if w.agg.len() > 0 { return .Some(units(w.agg[0].own, w.agg[0].shelves, w.agg[0].decks)) }
+    if w.rows.len() > 0 { return .Some(units(w.rows[0].own, w.rows[0].shelves, w.rows[0].decks)) }
+    if w.pair.len() > 0 {
+        let p = w.pair[0]
+        if in_files(p.left) { return .None }
+        if in_files(p.right) { return if p.right[0].file[0].all is .Some(n) { .Some(shelf_rows(p.left) + n) } else { .None } }
+        return .Some(shelf_rows(p.left) + shelf_rows(p.right))
+    }
     if w.win.len() > 0 { return .Some(shelf_rows(w.win[0].shelves)) }
     if w.order.len() > 0 { return .Some(w.order[0].all_rows()) }
     if w.laid.len() > 0 { return .Some(w.laid[0].n) }
@@ -201,8 +209,8 @@ fn Late.waiting(w: Late) -> Option<u64> {
     if w.known.len() > 0 { return .Some(w.known[0].rows[0].all_rows()) }
     if w.run.len() > 0 { return if w.run[0].ranges.len() > 0 { .Some(w.run[0].ranges[0].all_rows()) } else { .None } }
     let n: u64 = 0
-    if w.sort.len() > 0 {
-        for x in w.sort[0].runs { n += x.n() }
+    if w.staked.len() > 0 {
+        for (s, from, to) in w.staked[0].of { for p in from..to { n += shelf_part_rows(w.staked[0].sets[s.to_u64()], p.to_u64()) } }
         return .Some(n)
     }
     if w.as_is.len() > 0 {
@@ -229,19 +237,13 @@ fn Late.waiting(w: Late) -> Option<u64> {
     }
     .None
 }
-fn units(nest: Vec<Vec<Latest>>, own: Vec<Latest>, shelves: Vec<Shelf>, decks: Vec<Deck>) -> u64 {
+fn units(own: Vec<Latest>, shelves: Vec<Shelf>, decks: Vec<Deck>) -> u64 {
     let n = shelf_rows(shelves)
-    for x in nest { for b in x { n += b.g.n } }
     for b in own { n += b.g.n }
     for d in decks { n += d.n }
     n
 }
 fn Ranged.all_rows(w: Ranged) -> u64 { w.before[w.ranges()] }
-fn SortRun.n(x: SortRun) -> u64 {
-    let n: u64 = 0
-    for b in x.blocks { n += b.n }
-    n
-}
 /// The rows of partition `p`, by what is there of them.
 fn Shelf.part_rows(s: Shelf, p: u64) -> u64 {
     let n: u64 = 0

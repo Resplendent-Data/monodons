@@ -203,6 +203,8 @@ pub fn Col.iv(c: Col, i: u64) -> Iv {
 /// Intervals compare after normalizing 30-day months and 24-hour days.
 pub fn Iv.key(v: Iv) -> I128 {
     let days = v.mo.to_i64() * 30 + v.d.to_i64()
+    // Up to some 100,000 years of each, which fit 64 bits together.
+    if days.abs() < 40_000_000 && v.us > -4_000_000_000_000_000_000 && v.us < 4_000_000_000_000_000_000 { return I128.of(days * 86_400_000_000 + v.us) }
     (I128.of(days).mul(I128.of(86_400_000_000)) ?? I128.of(0)).add(I128.of(v.us))
 }
 

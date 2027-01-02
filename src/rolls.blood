@@ -4,12 +4,15 @@ namespace monodons
 // seed for one of its own, and that goes on from row to row. So such a statement runs on one thread, and says the same however many there may be.
 // Without `setseed` every thread throws the dice for itself, see `throw`.
 
+/// What a connection has for its running statement.
 struct Rolls {
     /// Whether anybody said where to begin.
     on: bool = false
     own: u64 = 0
     /// Where the calls of the running statement are. Each has its place in here as an argument.
     calls: Vec<u64> = []
+    /// The packed files it reads, see `packs_note`.
+    packs: Vec<(u64, u64)> = []
 }
 priv const ROLLS: std.hot.BoxKey<Rolls> = std.hot.box_key<Rolls>()
 fn rolls_new() -> u64 { std.hot.try_box_new_shared_with_key<Rolls>(Rolls {}, ROLLS).ok() ?? 0 }

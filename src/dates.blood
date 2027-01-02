@@ -19,6 +19,8 @@ pub struct Env {
     dice: u64 = 0
     /// Where it comes from once `setseed` was asked, see `Rolls`.
     rolls: u64 = 0
+    /// The same box as where packed files that are being read are noted, whether or not the statement asks for random numbers; see `packs_note`.
+    packs: u64 = 0
     /// Whether whole numbers divided by zero are an error rather than null.
     zero_fails: bool = false
     /// The most bytes one value may grow to, or 0 for any number.

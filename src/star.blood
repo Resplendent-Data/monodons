@@ -295,12 +295,17 @@ fn Star.partners(s: Star, i: u64, f: Frame, base: Chunk, env: Env) -> f64 needs 
     }
     made.to_f64() / n.max_with(1).to_f64()
 }
-/// The first rows of some pipes, which stay to be read, or nothing if that is more than a look at a table or file.
+/// Some of the first rows of some pipes, from all over them.
 fn Run.first_chunk(r: Run, ps: Vec<Pipe>) -> Option<Chunk> needs { Store } {
+    let .Some(c) = r.first_rows(ps) else { return .None }
+    .Some(c.some_of(TRIED))
+}
+/// The first rows of some pipes, which stay to be read, or nothing if that is more than a look at a table or file.
+fn Run.first_rows(r: Run, ps: Vec<Pipe>) -> Option<Chunk> needs { Store } {
     if ps.len() == 0 || r.g.env.rolls != 0 { return .None }
     let p = ps[0]
     if p.morsels == 0 || p.far is .Some(_) || p.tells.len() > 0 { return .None }
-    if p.src is .Tab(id) { if p.ops.len() == 0 && p.skip == 0 && r.tables[id].chunks.len() > 0 { return .Some(r.tables[id].chunks[0].some_of(TRIED)) } }
+    if p.src is .Tab(id) { if p.ops.len() == 0 && p.skip == 0 && r.tables[id].chunks.len() > 0 { return .Some(r.tables[id].chunks[0].clone()) } }
     if !(p.src is .Scan { path: _, meta: _, groups: _, cols: _, filters: _, outs: _ }) { return .None }
     for id in p.ops { match r.ops[id] {
         .Project(_) | .Filter(_) => {}
@@ -313,8 +318,7 @@ fn Run.first_chunk(r: Run, ps: Vec<Pipe>) -> Option<Chunk> needs { Store } {
     r.let_go(mut w)
     // Whoever reads them again counts them.
     r.prof.forget_sample(was)
-    let .Some(c) = got.ok() ?? .None else { return .None }
-    .Some(c.some_of(TRIED))
+    got.ok() ?? .None
 }
 /// Joined rows come in the order of the stream. When there are many more of them, and it alone says how they are sorted, the
 /// stream is sorted instead, and this returns true.

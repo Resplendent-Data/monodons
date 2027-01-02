@@ -52,6 +52,12 @@ enum Op {
     Top(TopRows)
     /// Only chunks with all rows of their partitions get here.
     Win(WinOn)
+    /// Texts in the place of their numbers.
+    Words(WordsOn)
+    /// Keys in the place of their number, and counts.
+    Tally(TallyBack)
+    /// Rows get here that have all others of their group in the same morsel.
+    Group(GroupOn)
 }
 
 /// A source and the operators, by number, its chunks pass through.
@@ -74,6 +80,10 @@ pub struct Run {
     far: Vec<(u64, u64, u64)> = []
     /// Inputs of joins that had no room, by the number a plan has for them.
     shelved: Vec<(u64, Vec<Shelf>)> = []
+    /// The stretches of keys by which rows go to shelves now, if not by their hash.
+    stretch: Option<Stretches> = .None
+    /// Whether what the next grouping reads is taken apart right after it, so that it cannot wait until somebody asks for its rows.
+    at_once: bool = false
     /// Tables that windows take whole, by the number a plan has for them.
     plain: Vec<u64> = []
     /// Results of shared queries, as table number plus one.
@@ -101,6 +111,8 @@ pub struct Run {
     /// What the rows take that workers have in hand, which nobody counts, as far as it is a large part of the limit.
     hands: u64 = 0
     /// What other queries on the same database hold, when a worker last asked.
+    /// Bytes of tables that joins look rows up in, which are worth having however large they are.
+    whole: std.sync.Atomic<u64>
     others: std.sync.Atomic<u64>
     /// Which step of the plan each of `ops` is.
     pids: Vec<u64> = []
@@ -292,9 +304,9 @@ fn Run.pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } 
                 return out
             }
             if reads_csv(p) {
-                r.feeds.push(CsvFeed.of(p.exprs[0], r.feeds.len() + 1, r.g.env.flag)?)
+                r.feeds.push(CsvFeed.of(p.exprs[0], r.feeds.len() + 1, r.g.env.flag, r.g.env.packs))
                 let k = r.feeds.len() - 1
-                return [Pipe { src: Src.Lines(k), ops: [], morsels: r.feeds[k].pieces(), pid: p.pid }]
+                return [Pipe { src: Src.Lines(k), ops: [], morsels: r.feeds[k].pieces, pid: p.pid }]
             }
             if reads_json(p) {
                 let (e, text) = json_ready(p.exprs[0])?
@@ -319,14 +331,16 @@ fn Run.pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } 
             let wide = p.jk == .Right || p.jk == .Full
             let none: Vec<Expr> = []
             let keys: view Vec<Expr> = if splits(p) { p.rkeys } else { none }
-            let (build, right) = if ready.len() > 0 { (empty_table([]), move ready) } else { r.stored(p.kids[1], keys, false)? }
-            if right.len() == 0 && wide && splits(p) && r.lim.temp != 0 && build.bytes() > r.room() / 8 {
+            if ready.len() == 0 && keys.len() > 0 && !p.null_aware && !p.asof { ready = r.stretched(p.kids[0], p.exprs, p.kids[1], keys)? }
+            if ready.len() > 0 && ready[0].cut.len() > 0 { return r.by_stretch(p, move ready)? }
+            let (build, right) = if ready.len() > 0 { (empty_table([]), move ready) } else { r.stored(p.kids[1], keys, false, p.asof)? }
+            if right.len() == 0 && wide && splits(p) && r.lim.temp != 0 && build.bytes() > r.all_room() / 8 {
                 r.give_back(build.bytes() + build.n * INDEX)
-                right = r.shelve_table(std.mem.replace(mut build, empty_table([])), p.rkeys)?
+                right = r.shelve_table(std.mem.replace(mut build, empty_table([])), p.rkeys, !p.kids[1].any_order)?
                 r.hold(shelf_bytes(right))?
             }
             if right.len() > 0 {
-                let (_, left) = r.stored(p.kids[0], p.exprs, true)?
+                let (_, left) = r.stored(p.kids[0], p.exprs, true, true)?
                 return r.pair(p, move left, move right)?
             }
             // With nothing stored no left row can survive, so the left side need not run at all.
@@ -553,7 +567,7 @@ fn Run.gathered(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks
             let out: Vec<Pipe> = []
             if move few is .Some(x) { out = r.group_star(ps, move x)? } else {
                 out = if r.lengths(mut ps, own) is .Some(q) { r.grouped(ps, q, [])? } else { r.grouped(ps, own, [])? }
-                r.used_up(ps)
+                if !goes_on(ps, out) { r.used_up(ps) }
             }
             if move heavy is .Some(x) { if out.len() > 0 { r.add_op(mut out, 0, Op.Project(move x.outs)) } }
             out
@@ -721,6 +735,8 @@ struct Walk {
     tally: Vec<Vec<u64>> = []
     /// What it remembers for each `Top`.
     tops: Vec<TopSeen> = []
+    /// What it has of the part it is at, for each `Group`.
+    groups: Vec<GroupsAt> = []
     sc: Scratch
     /// Whether somebody else asks for morsels ahead of time.
     quiet: bool = false
@@ -758,7 +774,7 @@ fn Item.done(it: Item) -> f64 {
     at.to_f64() / it.c.n.max_with(1).to_f64()
 }
 /// Whether all rows of the morsel it took last are out.
-fn Walk.idle(w: Walk) -> bool { w.stack.len() == 0 && w.group is .None && w.open.len() == 0 }
+fn Walk.idle(w: Walk) -> bool { w.stack.len() == 0 && w.group is .None && w.open.len() == 0 && w.csv.next == 0 }
 fn Walk.new() -> Walk { Walk { sc: Scratch.new() } }
 /// What share of `n` morsels it has read.
 fn Walk.share(w: Walk, n: u64) -> f64 { (w.did / n.max_with(1).to_f64()).max(1.0e-6).min(1.0) }
@@ -783,6 +799,18 @@ fn Run.pull_on(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Opti
             } else { r.shut(mut w) }
             continue
         }
+        if w.stack.len() == 0 && w.csv.next > 0 { if ps[w.pipe].src is .Lines(id) {
+            // The last piece of a packed file goes on to its end, of which nobody knew where it is.
+            let t0 = r.now()
+            let c = r.feeds[id].piece(w.csv.next, mut w.csv, r.g.env)?
+            r.note(ps[w.pipe].pid, c.n, t0)
+            if c.n > 0 {
+                w.sends(first_step(ps[w.pipe].ops), c.n)
+                w.stack.push(Item { op: 0, c })
+            }
+            continue
+        } }
+        if w.stack.len() == 0 && w.groups.len() > 0 && r.group_out(ps[w.pipe].ops, mut w)? { continue }
         if w.stack.len() == 0 {
             if std.mem.replace(mut w.group, .None) is .Some(q) { if ps[w.pipe].src is .Scan { path, meta, groups: _, cols, filters, outs } {
                 let t0 = r.now()
@@ -847,6 +875,7 @@ fn Run.pull_on(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Opti
             if w.parked.len() > 0 && r.unpark(ps, w.due ?? next.at.load(.Relaxed), end, mut w, false) { continue }
             if w.tells.len() > 0 { r.tell(mut w, true) }
             let k = if w.due is .Some(x) { x } else { next.at.fetch_add(1, .Relaxed) }
+            if next.by > 1 && k < end { k = k * next.by % end }
             if k >= end {
                 if r.unpark(ps, k, end, mut w, true) { continue }
                 r.walk_ends(mut w, next)?
@@ -964,7 +993,7 @@ fn Run.pull_on(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Opti
                 .Lines(id) => r.feeds[id].piece(m, mut w.csv, r.g.env)?,
             }
             r.note(ps[i].pid, c.n, t0)
-            w.did += 1.0
+            w.did += if ps[i].src is .Lines(id) { r.feeds[id].part(m) } else { 1.0 }
             if ps[i].src is .Tab(_) || ps[i].src is .Count { .. } {
                 w.books.took += c.n
                 w.books.read += c.n
@@ -1117,6 +1146,12 @@ fn Run.pull_on(r: Run, ps: Vec<Pipe>, next: Feed, end: u64, mut w: Walk) -> Opti
                 w.sends(to, c.n)
                 w.stack.push(Item { op, c })
             }
+            continue
+        }
+        if r.ops[id] is .Group(q) {
+            r.group_in(q, id, op, it.c, mut w)?
+            r.note(r.pids[id], 0, t0)
+            w.did_step(id, it.c.n, 0)
             continue
         }
         // Rows that get much wider here go through a few at a time.
@@ -1665,7 +1700,15 @@ fn apply(op: Op, move c: Chunk, env: Env) -> Chunk needs { Store } fails { Err }
             let seen: Vec<u8> = []
             j.probe(c, env, mut seen)?
         }
-        .Unnest { lists: _, outer: _, outs: _ } => c,
+        .Unnest { lists: _, outer: _, outs: _ } | .Group(_) => c,
+        .Words(q) => {
+            q.put(mut c)
+            c
+        }
+        .Tally(q) => {
+            q.put(mut c)
+            c
+        }
         .Win(q) => windowed(move c, q.p, q.specs, false, env)?,
     }
 }
@@ -2187,7 +2230,7 @@ fn Run.recursive(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Task
         let mine: u64 = 0
         for c in work.cs { mine += c.bytes() }
         r.used.store(used, .Relaxed)
-        if r.lim.temp != 0 && r.lim.memory > 0 && (work.away.len() > 0 || held + mine > r.room() / 8) {
+        if r.lim.temp != 0 && r.lim.memory > 0 && (work.away.len() > 0 || held + mine > r.all_room() / 8) {
             for c in move std.mem.take(mut out.chunks) { r.put_parts([Part { at: gone.len(), c }], mut gone)? }
             if small.len() > 0 { r.put_parts([Part { at: gone.len(), c: merge_chunks(std.mem.take(mut small), types) }], mut gone)? }
             held = 0

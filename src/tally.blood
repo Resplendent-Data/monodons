@@ -1,0 +1,326 @@
+namespace monodons
+
+// Counting different numbers by group with a bit for every number a group may have. A file says between which two its numbers lie. Where that
+// is not far, and groups are few, such as the customers of each town, all bits take less than a few of the pairs of a group and a number that
+// would have to be looked up, compared and, once there are too many, put on the disk. All workers share the bits, in stripes by the number,
+// so that each stripe is near while it gets its rows. Groups have numbers for that, which take the place of their keys from there on.
+// What has no bit, for a file may be wrong and a guess at how many groups there are even more so, is counted as ever: the aggregate stays, and
+// gets a null for each row that has one. Texts of which there are few get numbers first, as in `wordkeys.blood`.
+
+/// From how many rows on, how many bits there may be for each, and what part of the memory they may take, or how many bytes where there is no limit.
+const TALLY_ROWS: f64 = 20000.0
+const TALLY_BITS: f64 = 64.0
+const TALLY_PART: u64 = 4
+const TALLY_BYTES: u64 = 268435456
+const STRIPES: u64 = 256
+/// The most different texts that seem to be there, and that get numbers.
+const TALLY_WORDS: f64 = 32768.0
+/// Room for more words and groups than there seem to be.
+const MORE_WORDS: f64 = 2.0
+const MORE_GROUPS: f64 = 2.0
+
+/// One such count: of what, for which rows, and where the bits are. Number `x` of group `g` has bit `(g << by) + (x - lo) % (1 << by)` of stripe
+/// `(x - lo) >> by`. There are `many` numbers, and bits for the first `groups` groups. Of texts it is their numbers.
+struct Tallied { e: Expr, text: bool, filter: Vec<Expr>, lo: i64, many: u64, by: u64, groups: u64 }
+/// What is counted that way in a grouping by `keys`. The number of each row's group is column `w`, and then comes what is left to count.
+struct Tally { w: u64, keys: Vec<Expr>, all: std.sync.Mutex<Groups>, of: Vec<Tallied>, bits: Vec<Vec<std.sync.Mutex<Vec<u64>>>>, words: Vec<std.sync.Mutex<Groups>> }
+/// A worker's groups, the number of each that all workers know it by, and room to work in.
+struct TallyOwn { g: Groups, words: Vec<Numbering>, known: Vec<i64> = [], ids: Vec<u32> = [], whose: Vec<u32> = [] }
+/// The keys of each group by its number, and what comes on top of some columns.
+struct TallyBack { keys: Vec<Col>, more: Vec<(u64, Vec<i64>)> }
+
+/// The least and the greatest whole number that an expression over a plan's rows can be, going by what files say.
+fn span_told(g: Program, p: Plan, e: Expr) -> Option<(i64, i64)> {
+    if e.k == .Cast && e.ty.k == .Int && e.kids[0].ty.k == .Int && e.ty.phys() == .I { return span_told(g, p, e.kids[0]) }
+    if e.k == .Cast && e.ty.k == .Date && e.kids[0].ty.k == .Ts && e.kids[0].ty.p == 0 {
+        let .Some((a, b)) = span_told(g, p, e.kids[0]) else { return .None }
+        return .Some((a / DAY_US - 1, b / DAY_US + 1))
+    }
+    if e.k != .Ref || e.ty.phys() != .I || e.ty.k == .Int && e.ty.s == 0 && e.ty.p == 64 { return .None }
+    let i = e.idx
+    if i >= p.width() { return .None }
+    match p.k {
+        .Scan => {
+            let .Some(m) = g.meta_of(p) else { return .None }
+            let fm = g.metas[m]
+            let out: Option<(i64, i64)> = .None
+            for k in 0..fm.groups() {
+                let (none, least, top) = fm.range(k, p.cols[i])
+                if none is .Some(n) { if n == fm.group_rows(k) { continue } }
+                let .Some(a) = least else { return .None }
+                let .Some(b) = top else { return .None }
+                if a.n == 0 || b.n == 0 || a.i.len() == 0 || b.i.len() == 0 { return .None }
+                out = .Some(if out is .Some((x, y)) { (if a.i[0] < x { a.i[0] } else { x }, if b.i[0] > y { b.i[0] } else { y }) } else { (a.i[0], b.i[0]) })
+            }
+            out
+        }
+        .Project => span_told(g, p.kids[0], p.exprs[i]),
+        .Sort | .Filter | .Limit | .Distinct => span_told(g, p.kids[0], e),
+        .Window | .Unnest | .Apply => if i < p.kids[0].width() { span_told(g, p.kids[0], e) } else { .None },
+        .Agg => if i < p.exprs.len() { span_told(g, p.kids[0], p.exprs[i]) } else { .None },
+        .Join => {
+            let lw = p.kids[0].width()
+            if i < lw { span_told(g, p.kids[0], e) } else if i < lw + p.kids[1].width() { span_told(g, p.kids[1], e_ref(i - lw, e.ty)) } else { .None }
+        }
+        .Star => {
+            for k in 0..p.kids.len() {
+                let at = if k == 0 { p.id } else { p.steps[k - 1].at }
+                if i >= at && i < at + p.kids[k].width() { return span_told(g, p.kids[k], e_ref(i - at, e.ty)) }
+            }
+            .None
+        }
+        .CteScan => if p.id < g.shared.len() && g.shared[p.id].k != .Single && g.shared[p.id].k != .RecCte { span_told(g, g.shared[p.id], e) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The counts of a grouping that bits are for, and which aggregates those are.
+@overflow(wrap)
+fn Run.to_tally(r: Run, ps: Vec<Pipe>, p: Plan) -> (Vec<Tallied>, Vec<u64>) {
+    if p.sets.len() > 0 || p.exprs.len() == 0 || p.aggs.find_index({ a => a.distinct && a.name == "count" }) is .None { return ([], []) }
+    if facts_in(p.exprs).volatile || p.exprs.any({ e => loose(e.ty) }) || p.aggs.any({ a => a.name == "grouping" || a.name == "grouping_id" }) || r.in_parts(ps, p.exprs) { return ([], []) }
+    let rows = est(r.g, p.kids[0])
+    if r.source_rows(ps) is .Some(n) { rows = rows.min(n.to_f64()) }
+    if rows < TALLY_ROWS { return ([], []) }
+    let groups = groups_of(r.g, p.kids[0], p.exprs, rows).max(1.0)
+    let left = if r.lim.memory == 0 { TALLY_BYTES } else { r.room() / TALLY_PART }.to_f64() * 8.0
+    let of: Vec<Tallied> = []
+    let which: Vec<u64> = []
+    for i in 0..p.aggs.len() {
+        let a = p.aggs[i]
+        if !a.distinct || a.name != "count" || a.kids.len() != 1 || facts(a).volatile { continue }
+        let filter: Vec<Expr> = if a.x.len() > 0 { a.x[0].filter.clone() } else { [] }
+        if filter.len() > 0 && can_fail(a.kids[0]) { continue }
+        let text = a.kids[0].ty.k == .Str
+        let (lo, many) = (0i64, 0u64)
+        if text {
+            let some = many_of(r.g, p.kids[0], a.kids[0], rows).n
+            if some > TALLY_WORDS { continue }
+            many = (some * MORE_WORDS).to_u64() + 1
+        } else {
+            let .Some((from, to)) = span_told(r.g, p.kids[0], a.kids[0]) else { continue }
+            lo = from
+            many = to.to_u64() - from.to_u64()
+            if many > 0xFFFFFFFF { continue }
+            many += 1
+        }
+        let by: u64 = 6
+        while (many - 1) >> by >= STRIPES { by += 1 }
+        let each = (((many - 1) >> by) + 1) << by
+        let bits = each.to_f64() * groups
+        if bits > left || bits > rows * TALLY_BITS { continue }
+        // More groups than it seems may have bits, too, but a stripe has no more of them than 32 bits can number.
+        let most = (left / each.to_f64()).min((0x100000000u64 >> by).to_f64()).min(groups * MORE_GROUPS + 1.0)
+        left -= bits
+        which.push(i)
+        of.push(Tallied { e: a.kids[0].clone(), text, filter, lo, many, by, groups: most.to_u64() })
+    }
+    (of, which)
+}
+fn Tally.new(w: u64, keys: Vec<Expr>, of: Vec<Tallied>) -> Tally {
+    let bits: Vec<Vec<std.sync.Mutex<Vec<u64>>>> = []
+    let words: Vec<std.sync.Mutex<Groups>> = []
+    for x in of {
+        bits.push(new_stripes())
+        words.push(std.sync.Mutex.new(groups_by([x.e.clone()])))
+    }
+    Tally { w, keys: keys.clone(), all: std.sync.Mutex.new(groups_by(keys)), of: of.clone(), bits, words }
+}
+/// A table of groups that only tells them apart.
+fn groups_by(keys: Vec<Expr>) -> Groups {
+    let types: Vec<Type> = []
+    for e in keys { types.push(e.ty.clone()) }
+    let g = Groups.new(types, [])
+    g.placed = false
+    g
+}
+fn new_stripes() -> Vec<std.sync.Mutex<Vec<u64>>> {
+    let out: Vec<std.sync.Mutex<Vec<u64>>> = []
+    for _ in 0..STRIPES { out.push(std.sync.Mutex.new([])) }
+    out
+}
+fn Tally.own(t: Tally) -> TallyOwn {
+    let words: Vec<Numbering> = []
+    for x in t.of { words.push(Numbering.new(x.e.ty)) }
+    TallyOwn { g: groups_by(t.keys), words }
+}
+/// The numbers of the groups of `n` rows.
+fn TallyOwn.number(mut o: TallyOwn, move cols: Vec<Col>, n: u64, all: std.sync.Mutex<Groups>) -> Vec<i64> {
+    let vals: Vec<Val> = []
+    for k in 0..cols.len() { vals.push(Val { at: k }) }
+    Groups.assign(mut o.g, vals, Chunk { n, cols }, 0, mut o.ids)
+    if o.g.n > o.known.len() {
+        let fresh: Vec<u32> = []
+        for k in o.known.len()..o.g.n { fresh.push(k.to_u32()) }
+        let f = Chunk { n: fresh.len(), cols: [] }
+        for k in o.g.keys { f.cols.push(k.take(fresh)) }
+        let got: Vec<u32> = []
+        std.sync.Mutex.with(all, { mut g => Groups.assign(mut g, vals, f, 0, mut got) })
+        for z in got { o.known.push(z.to_i64()) }
+    }
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for k in o.ids { out.push(o.known[k.to_u64()]) }
+    out
+}
+/// Sets the bits of some rows, and adds the numbers of their groups and what is left of each count.
+fn Tally.add(t: Tally, mut o: TallyOwn, move c: Chunk, env: Env) -> Chunk needs { Store } fails { Err } {
+    let keys: Vec<Col> = []
+    for e in t.keys { keys.push(eval_col(e, c, env)?) }
+    let nr = TallyOwn.number(mut o, move keys, c.n, t.all)
+    let more: Vec<Col> = []
+    for k in 0..t.of.len() { more.push(t.of[k].add(t.bits[k], t.words[k], mut o.words[k], mut o.whose, nr, c, env)?) }
+    while c.cols.len() < t.w { c.cols.push(Col.nulls(t_null(), c.n)) }
+    c.cols.push(Col { ty: t_big(), n: c.n, i: move nr })
+    for x in move more { c.cols.push(move x) }
+    c
+}
+@overflow(wrap)
+fn Tallied.add(t: Tallied, bits: Vec<std.sync.Mutex<Vec<u64>>>, words: std.sync.Mutex<Groups>, mut mine: Numbering, mut whose: Vec<u32>, nr: [i64], c: Chunk, env: Env) -> Col needs { Store } fails { Err } {
+    let n = c.n
+    let x = eval_col(t.e, c, env)?
+    if !t.text { x = (move x).flat() }
+    let own = if t.text { Numbering.of(mut mine, x, n, words).flat() } else { Col.new(t_big()) }
+    let ok: Vec<u8> = []
+    if t.filter.len() > 0 { if select_rows(t.filter, c, env)? is .Some(sel) {
+        ok = Vec.filled(n, 0)
+        if x.ok.len() > 0 { for i in sel { ok[i.to_u64()] = if x.is_ok(i.to_u64()) { 1 } else { 0 } } } else { for i in sel { ok[i.to_u64()] = 1 } }
+    } else { ok = if t.text { own.ok.clone() } else { x.ok.clone() } } } else { ok = if t.text { own.ok.clone() } else { x.ok.clone() } }
+    // The stripe of each row. Those after the last one are for rows that have no bit, and for those that do not count.
+    let from: Vec<u64> = Vec.filled(STRIPES + 3, 0)
+    let (lo, many, by, groups) = (t.lo.to_u64(), t.many, t.by, t.groups)
+    let top: u64 = 0
+    whose.clear()
+    whose.reserve(n)
+    let xs: [i64] = if t.text { own.i[0..n] } else { x.i[0..n] }
+    for i in 0..n {
+        let d = xs[i].to_u64() - lo
+        let g = nr[i].to_u64()
+        let good = d < many && g < groups
+        let s = if good { d >> by } else { STRIPES }
+        if ok.len() > 0 { if ok[i] == 0 { s = STRIPES + 1 } }
+        top = if g > top { g } else { top }
+        whose.push(s.to_u32())
+        from[s + 1] += 1
+    }
+    for s in 0..STRIPES + 2 { from[s + 1] += from[s] }
+    let at = from.clone()
+    let to: Vec<u32> = Vec.filled(n, 0)
+    let low = (1u64 << by) - 1
+    for i in 0..n {
+        let s = whose[i].to_u64()
+        to[at[s]] = ((nr[i].to_u64() << by) + ((xs[i].to_u64() - lo) & low)).to_u32()
+        at[s] += 1
+    }
+    let need = ((top.min_with(groups - 1) + 1) << by) >> 6
+    let most = (groups << by) >> 6
+    let all: [u32] = to
+    for s in 0..STRIPES {
+        if from[s] == from[s + 1] { continue }
+        let rows = all[from[s]..from[s + 1]]
+        std.sync.Mutex.with(bits[s], { mut b =>
+            if b.len() < need {
+                let more: Vec<u64> = Vec.filled((b.len() * 2).max_with(need).min_with(most) - b.len(), 0)
+                b.append_copy(more)
+            }
+            let words = b.slice_mut(0, b.len())
+            for z in rows { words[(z >> 6).to_u64()] = words[(z >> 6).to_u64()] | (1u64 << (z & 63).to_u64()) }
+        })
+    }
+    if from[STRIPES] == from[STRIPES + 1] { return Col.nulls(x.ty, n) }
+    let left: Vec<u8> = Vec.with_capacity(n)
+    for s in whose { left.push(if s.to_u64() == STRIPES { 1 } else { 0 }) }
+    x = (move x).flat()
+    x.ok = move left
+    x
+}
+/// How many bits each of `n` groups has.
+fn Tallied.sums(t: Tallied, move bits: Vec<std.sync.Mutex<Vec<u64>>>, n: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled(n, 0)
+    let w = 1u64 << (t.by - 6)
+    for m in move bits {
+        let b = std.sync.Mutex.into_inner(move m)
+        let g: u64 = 0
+        while (g + 1) * w <= b.len() && g < n {
+            let k: u64 = 0
+            for z in b[g * w..(g + 1) * w] { k += z.popcount() }
+            out[g] += k.to_i64()
+            g += 1
+        }
+    }
+    out
+}
+/// The keys of every group, and how much each count has for it.
+fn Tally.end(move t: Tally) -> (Vec<Col>, Vec<Vec<i64>>) {
+    let g = std.sync.Mutex.into_inner(move t.all)
+    let out: Vec<Vec<i64>> = []
+    let k: u64 = 0
+    for b in move t.bits {
+        out.push(t.of[k].sums(move b, g.n))
+        k += 1
+    }
+    for w in move t.words { let _ = std.sync.Mutex.into_inner(move w) }
+    (move g.keys, out)
+}
+/// Puts the keys in the place of a group's number, and adds what bits have counted.
+fn TallyBack.put(t: TallyBack, mut c: Chunk) {
+    let nr = std.mem.replace(mut c.cols[0], Col { ty: t_null() }).flat()
+    let codes: Vec<u32> = Vec.with_capacity(nr.n)
+    for z in nr.i { codes.push(z.to_u32()) }
+    for (k, more) in t.more {
+        let x = std.mem.replace(mut c.cols[k], Col { ty: t_null() }).flat()
+        {
+            let to = x.i.slice_mut(0, x.n)
+            for i in 0..to.len { to[i] += more[codes[i].to_u64()] }
+        }
+        c.cols[k] = move x
+    }
+    let cols: Vec<Col> = []
+    for k in t.keys { cols.push(k.take(codes)) }
+    let first = true
+    for x in move std.mem.take(mut c.cols) {
+        if !first { cols.push(move x) }
+        first = false
+    }
+    c.cols = move cols
+}
+/// The grouping that is left to do where bits count the aggregates `which`.
+fn tally_left(of: Vec<Tallied>, p: Plan, which: Vec<u64>) -> Plan {
+    let q = p.clone()
+    let w = p.kids[0].width()
+    let below = Plan { k: .Project, kids: [p.kids[0].clone()] }
+    for i in 0..w {
+        below.exprs.push(e_ref(i, p.kids[0].fields[i].ty))
+        below.fields.push(p.kids[0].fields[i].clone())
+    }
+    below.exprs.push(typed(e_func(WORD_NUMBER, p.exprs.clone()), t_big()))
+    below.fields.push(anon(t_big()))
+    q.exprs = [e_ref(w, t_big())]
+    q.fields = [anon(t_big())]
+    for i in 0..p.aggs.len() { q.fields.push(p.fields[p.exprs.len() + i].clone()) }
+    for j in 0..which.len() {
+        let e = of[j].e
+        below.exprs.push(e.clone())
+        below.fields.push(anon(e.ty))
+        q.aggs[which[j]].kids[0] = e_ref(w + 1 + j, e.ty)
+    }
+    q.kids = [move below]
+    q
+}
+/// Groups with bits for what `of` counts, which the aggregates `which` want to know.
+fn Run.aggregate_tallied(mut r: Run, ps: Vec<Pipe>, p: Plan, of: Vec<Tallied>, which: Vec<u64>) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+    let q = tally_left(of, p, which)
+    let all: Vec<Tally> = []
+    all.push(Tally.new(p.kids[0].width(), p.exprs, of))
+    let none: Vec<std.sync.Mutex<Groups>> = []
+    let got = try r.aggregate_by(ps, q, none, all)
+    for x in move none { let _ = std.sync.Mutex.into_inner(move x) }
+    let back = TallyBack { keys: [], more: [] }
+    for x in move all {
+        let (keys, sums) = x.end()
+        back.keys = move keys
+        for k in 0..sums.len() { back.more.push((1 + which[k], sums[k].clone())) }
+    }
+    let out = (move got)?
+    if out.len() > 0 { r.add_op(mut out, 0, Op.Tally(move back)) }
+    out
+}

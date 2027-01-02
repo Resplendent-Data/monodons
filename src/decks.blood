@@ -387,12 +387,43 @@ fn Run.deals(r: Run, c: Chunk, w: u64, keys: u64, placed: bool, rows: f64, group
         row += a
         group += if k < keys { b } else { 8.0 }
     }
-    rows * row < (groups * group + rows * kept) * 1.25 && (r.lim.memory == 0 || r.used.load(.Relaxed).to_f64() + rows * row < r.room().to_f64() / 3.0)
+    rows * row < (groups * group + rows * kept) * 1.25 && (r.spares(rows, rows * row, 3.0) || kept > 0.0 && r.used.load(.Relaxed).to_f64() + rows * row < r.vast_room().to_f64() / 3.0)
 }
 
-/// Whether there is room for `n` bytes that only save time.
-fn Run.spares(r: Run, n: f64) -> bool { r.lim.memory == 0 || r.used.load(.Relaxed).to_f64() + n < r.room().to_f64() / 4.0 }
+/// Whether `rows` rows like those of `c` can all wait as they are, where nearly each is a group: they are the answer, so nothing else will
+/// hold them, and only their hashes are dealt out. What is worth having `at_hand` is left for what comes next.
+fn Run.stays_whole(r: Run, c: Chunk, w: u64, rows: f64) -> bool {
+    if r.lim.memory == 0 { return true }
+    let row: f64 = 12.0
+    for k in 0..w { row += both_widths(c.cols[k]).0 }
+    r.used.load(.Relaxed).to_f64() + rows * row < r.beyond_hand().to_f64() / 2.0
+}
+/// Whether there is room for `n` bytes of `rows` rows that only save time, which is one part of `part`. Partitions of so few rows that the groups of one
+/// are never far may take it from all there is.
+fn Run.spares(r: Run, rows: f64, n: f64, part: f64) -> bool {
+    if r.lim.memory == 0 || r.taken().to_f64() + n < r.room().to_f64() / part { return true }
+    rows < (SPLIT * PART_ROWS).to_f64() && r.used.load(.Relaxed).to_f64() + n < r.beyond_hand().to_f64() / part
+}
+const PART_ROWS: u64 = 65536
 
+/// Makes room for as many groups as `all` rows have, going by the first of them: a table that grows by and by is filled over and over.
+fn Groups.foresee(mut g: Groups, grown: Growth, all: u64) {
+    let some = grown.among(all.to_f64())
+    let n = grown.base + (some + 3.0 * some.sqrt()).min(all.to_f64()).to_u64()
+    // Texts take about as much room as those there are.
+    for k in mut g.keys { if k.ty.phys() == .S && !k.dict && k.n > 0 && n > k.n { k.b.reserve((n - k.n) * k.b.len() / k.n) } }
+    g.widen_to(n)
+}
+/// Learns from the groups `ids` of the next rows of a partition. Once those are enough, there is room for all that `all` rows have.
+fn Groups.learn(mut g: Groups, mut grown: Growth, ids: [u32], all: u64) {
+    grown.note(ids, g.n)
+    if grown.marks[grown.marks.len() - 1].0 >= LEARN_ROWS {
+        g.foresee(grown, all)
+        grown.marks = []
+        grown.told = true
+    }
+}
+const LEARN_ROWS: u64 = 4096
 /// How many rows of a partition are looked up together.
 const PLAY: u64 = 8192
 /// Takes in partition `m` of all decks, and says how many rows that were.
@@ -415,11 +446,7 @@ fn Run.play(r: Run, mut g: Groups, decks: Vec<Deck>, m: u64, vals: Vec<Val>, typ
         // After the first rows it is known about how many groups there will be.
         if g.n > 0 && ids.len() > 0 && !told {
             told = true
-            let some = grown.among(left.to_f64())
-            let all = (some + 3.0 * some.sqrt()).min(left.to_f64()).to_u64()
-            // Texts take about as much room as those there are.
-            for k in mut g.keys { if k.ty.phys() == .S && k.n > 0 && all > k.n { k.b.reserve((all - k.n) * k.b.len() / k.n) } }
-            g.widen_to(all)
+            g.foresee(grown, left)
         }
         seen += c.n
         g.assign_rows(vals, c, [], true, true, hashes(vals, c), 0, seqs, mut ids)

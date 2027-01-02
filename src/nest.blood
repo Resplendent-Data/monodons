@@ -16,10 +16,14 @@ fn crowded(groups: u64, more: u64, threads: u64) -> bool {
     groups > own || groups + more > own * 2
 }
 
-/// A nest's tables by partition, each made when its first row comes.
+/// How many tables a nest has: fewer than there are partitions, since a worker that brings rows goes to all of them, each with what others wrote there last.
+const NEST: u64 = SPLIT >> NEST_BY
+/// Each has the groups of 2 to the power of this partitions.
+const NEST_BY: u64 = 1
+/// A nest's tables, each made when its first row comes.
 fn new_nest() -> Vec<std.sync.Mutex<Vec<Latest>>> {
-    let out: Vec<std.sync.Mutex<Vec<Latest>>> = Vec.with_capacity(SPLIT)
-    for _ in 0..SPLIT { out.push(std.sync.Mutex.new([])) }
+    let out: Vec<std.sync.Mutex<Vec<Latest>>> = Vec.with_capacity(NEST)
+    for _ in 0..NEST { out.push(std.sync.Mutex.new([])) }
     out
 }
 fn end_nest(move nest: Vec<std.sync.Mutex<Vec<Latest>>>) -> Vec<Vec<Latest>> {
@@ -28,15 +32,15 @@ fn end_nest(move nest: Vec<std.sync.Mutex<Vec<Latest>>>) -> Vec<Vec<Latest>> {
     out
 }
 
-/// Gives every partition its rows of a chunk whose hashes are `hs`. Partitions somebody else works on come last.
+/// Gives every table its rows of a chunk whose hashes are `hs`. Those somebody else works on come last.
 fn Run.share(r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, hs: [u64], turn: u64, f: (mut Vec<Latest>, [u32]) -> Result<(), Err>) fails { Err } {
-    let (sel, from) = by_part(hs)
+    let (sel, from) = by_parts(hs, NEST_BY)
     let all: [u32] = sel
     // Workers go through the tables in orders of their own, or they would keep running into each other.
     let by = (turn * 0x9E3779B1 >> 16) * 2 + 1
-    let left: Vec<u64> = Vec.with_capacity(SPLIT)
-    for q in 0..SPLIT {
-        let p = (turn * 37 + q * by) % SPLIT
+    let left: Vec<u64> = Vec.with_capacity(NEST)
+    for q in 0..NEST {
+        let p = (turn * 37 + q * by) % NEST
         if from[p] < from[p + 1] { left.push(p) }
     }
     // A table somebody else is busy with comes later. Only when that has been of no use for a while is it waited for.
@@ -47,13 +51,13 @@ fn Run.share(r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, hs: [u64], turn: u6
         for p in left {
             let mine = all[from[p]..from[p + 1]]
             let got = if idle < 3 { std.sync.Mutex.try_with(nest[p], { mut x =>
-                let was = held_by(x)
+                let was = if x.len() > 0 { x[0].held } else { 0 }
                 let bad = f(mut x, mine)
-                (was, held_by(x), bad)
+                (was, count_held(mut x), bad)
             }) } else { Option.Some(std.sync.Mutex.with(nest[p], { mut x =>
-                let was = held_by(x)
+                let was = if x.len() > 0 { x[0].held } else { 0 }
                 let bad = f(mut x, mine)
-                (was, held_by(x), bad)
+                (was, count_held(mut x), bad)
             })) }
             if move got is .Some((was, now, bad)) {
                 idle = 0
@@ -67,13 +71,58 @@ fn Run.share(r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, hs: [u64], turn: u6
     }
     balanced("tables that all workers share", hs.len, done)?
 }
+/// Counts the bytes of a table of a nest. That reads all of it that is not with the groups, which another worker wrote last, so it is left out
+/// where nothing but new groups takes more room and there are none.
+fn count_held(mut x: Vec<Latest>) -> u64 {
+    if x.len() == 0 { return 0 }
+    if x[0].held_of > 0 && x[0].held_of == x[0].g.n { return x[0].held }
+    x[0].held = x[0].bytes()
+    x[0].held_of = if x[0].rows.len() == 0 && x[0].g.aggs.all({ a => a.bare }) { x[0].g.n } else { 0 }
+    x[0].held
+}
+/// Whether the tables of a nest will have more groups than there is room for, once they have enough to tell. One of them speaks for
+/// all. `all` is how many rows there will be. Tables that are larger than the caches are too many long before memory runs short: each row
+/// waits for the place its group has, where sorting rows into parts first finds all of them near.
+fn Run.overgrown(r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, mut seen: Growth, all: f64) -> bool {
+    if r.lim.memory == 0 { return false }
+    let .Some((rows, groups, each)) = std.sync.Mutex.try_with(nest[0], { mut x => if x.len() == 0 || x[0].g.n == 0 { (0u64, 0u64, 0u64) } else {
+        let size: u64 = 0
+        let width: u64 = 24 + x[0].g.aggs.len() * 8
+        for k in x[0].g.keys { size += k.bytes() }
+        for k in x[0].rows { size += k.bytes() }
+        (x[0].g.taken + x[0].g.poured, x[0].g.n, width + size / x[0].g.n)
+    } }) else { return false }
+    let m = seen.marks.len()
+    if groups == 0 || m > 0 && seen.marks[m - 1].0 * 9 / 8 >= rows { return false }
+    seen.marks.push((rows, groups))
+    let room = r.wide_room() / 3 * 2
+    // Long texts take longer to move with each row than to wait for.
+    let most = if each > NEST_LONG { room } else { room.min_with(NEST_MOST.max_with((r.vast_room() / 32).min_with(NEST_MOST * 4))) }
+    if groups * each * NEST < most / OVERGROWN { return false }
+    let size = (each * NEST).to_f64()
+    let more = seen.among(all / NEST.to_f64())
+    if more * size > room.to_f64() { return true }
+    // What is in the tables by now has to be put together with the rest later: that pays only where most rows are still to come, or
+    // where nearly each of them is a group, for which the tables would have to grow all the time.
+    if (rows * NEST * STILL_MOST).to_f64() > all && more * NEST.to_f64() * 4.0 < all * 3.0 { return false }
+    // Groups that had many rows already while new ones still come are those of some days, say, and of rows in the order of those: most are done with.
+    (if rows >= groups * SETTLED { seen.at_once() } else { more }) * size > most.to_f64()
+}
+/// How many bytes the tables of a nest may take, four times as many where there is plenty of memory, and which part of that they have when they are asked.
+const NEST_MOST: u64 = 67108864
+/// From how many bytes for each group on they may take all the room.
+const NEST_LONG: u64 = 80
+const OVERGROWN: u64 = 4
+const STILL_MOST: u64 = 5
+/// From how many rows each on groups show how many of them get rows at the same time.
+const SETTLED: u64 = 4
 fn held_by(x: Vec<Latest>) -> u64 { if x.len() > 0 { x[0].bytes() } else { 0 } }
 
 /// Whether an aggregate has to know where its rows came.
 fn wants_place(a: Expr) -> bool {
     match a.name {
-        "sum" | "count" | "count_star" | "min" | "max" | "avg" | "count_if" | "bool_or" | "bool_and" | "bit_or" | "bit_and" | "bit_xor" | "bitstring_agg" | "grouping" | "first_place" | "stddev_samp" | "stddev_pop" | "var_samp" | "var_pop" | "sem" | "product" | "fsum" | "kurtosis" | "kurtosis_pop" | "skewness" => a.distinct || a.kids.len() > 1,
-        _ => true,
+        "sum" | "count" | "count_star" | "min" | "max" | "avg" | "count_if" | "bool_or" | "bool_and" | "bit_or" | "bit_and" | "bit_xor" | "bitstring_agg" | "grouping" | "first_place" | "stddev_samp" | "stddev_pop" | "var_samp" | "var_pop" | "sem" | "product" | "fsum" | "kurtosis" | "kurtosis_pop" | "skewness" => a.distinct && in_order(a) || a.kids.len() > 1,
+        _ => in_order(a),
     }
 }
 
@@ -137,6 +186,10 @@ fn Groups.take_known(mut g: Groups, vals: Vec<Val>, x: Chunk, mine: [u32], hs: [
 fn Groups.seek(mut g: Groups, vals: Vec<Val>, c: Chunk, rows: [u32], hs: [u64], mut ids: Vec<u32>) {
     ids.clear()
     ids.reserve(rows.len)
+    if g.sure.on {
+        g.seek_sure(vals[0].col(c), rows, hs, mut ids)
+        return
+    }
     g.enter()
     let mask = g.slots.len() - 1
     for row in rows {
@@ -160,9 +213,17 @@ fn Groups.seek(mut g: Groups, vals: Vec<Val>, c: Chunk, rows: [u32], hs: [u64], 
     }
 }
 
+/// The tables of a nest next to those that workers kept to themselves, for when there is more than that: partitions then get their groups from all of them.
+fn with_nest(move own: Vec<Latest>, move nest: Vec<Vec<Latest>>) -> Vec<Latest> {
+    for x in move nest { for b in move x { if b.g.n > 0 {
+        b.g.settle_rows()
+        own.push(move b)
+    } } }
+    own
+}
 /// Hands a worker's own groups over to the nest.
 fn Run.pour(r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, b: Latest, p: Plan, turn: u64, room: u64) fails { Err } {
-    let s = b.g.scatter()
+    let s = b.g.scatter(NEST_BY)
     let to: Vec<u32> = []
     r.share(nest, s.hs, turn, { mut x, js =>
         if x.len() == 0 {
@@ -170,20 +231,21 @@ fn Run.pour(r: Run, nest: Vec<std.sync.Mutex<Vec<Latest>>>, b: Latest, p: Plan, 
             Groups.expect(mut x[0].g, room)
         }
         Latest.fold(mut x[0], b, js, s, p, r.g.env, mut to)
+        x[0].g.poured += b.g.taken * js.len / b.g.n.max_with(1)
         .Ok(())
     })?
 }
 
-/// The groups of a table by partition, and the rows each aggregate keeps by the partition of their group.
-struct Scatter { hs: Vec<u64> = [], sel: Vec<u32> = [], from: Vec<u64> = [], rows: Vec<(Vec<u32>, Vec<u64>)> = [] }
-fn Groups.scatter(g: Groups) -> Scatter {
+/// The groups of a table by partition, and the rows each aggregate keeps by the partition of their group. `by` says how many partitions are one.
+struct Scatter { by: u64 = 0, hs: Vec<u64> = [], sel: Vec<u32> = [], from: Vec<u64> = [], rows: Vec<(Vec<u32>, Vec<u64>)> = [] }
+fn Groups.scatter(g: Groups, by: u64) -> Scatter {
     let hs = g.hashes()
-    let (sel, from) = by_part(hs)
-    let out = Scatter { sel, from }
+    let (sel, from) = by_parts(hs, by)
+    let out = Scatter { by, sel, from }
     for a in g.aggs {
         let of: Vec<u64> = Vec.with_capacity(a.kept())
         for r in 0..a.kept() { of.push(hs[a.kept_by(r).to_u64()]) }
-        out.rows.push(if of.len() > 0 { by_part(of) } else { ([], []) })
+        out.rows.push(if of.len() > 0 { by_parts(of, by) } else { ([], []) })
     }
     out.hs = move hs
     out
@@ -202,17 +264,17 @@ fn by_place(own: Vec<Latest>) -> Option<Vec<Scatter>> {
     }
     if lo > hi || (hi - lo).to_u64() > 1 << 40 { return .None }
     if own[0].g.near.w.len() > 1 && (hi - lo).to_u64() < 16 { return .None }
-    let wide = (hi - lo).to_u64() / SPLIT + 1
+    let wide = (hi - lo).to_u64() / NEST + 1
     let out: Vec<Scatter> = []
     for b in own {
-        let s = Scatter { sel: Vec.with_capacity(b.g.n), from: [0] }
+        let s = Scatter { by: NEST_BY, sel: Vec.with_capacity(b.g.n), from: [0] }
         let map: [u32] = b.g.near.map
         let stride: u64 = 1
         for k in 1..b.g.near.w.len() { stride *= b.g.near.w[k] + 1 }
         // The first stride places are those of NULL in the first key.
         let less = if b.g.near.w[0] == 0 { 0 } else { (b.g.near.lo[0] - lo).to_u64() }
         let p: u64 = 0
-        for m in 1..SPLIT + 1 {
+        for m in 1..NEST + 1 {
             let end = ((m * wide).max_with(less) - less + 1) * stride
             while p < end && p < map.len {
                 if map[p] != 0 { s.sel.push(map[p] - 1) }

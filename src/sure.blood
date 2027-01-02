@@ -83,6 +83,30 @@ fn Groups.settle_rows(mut g: Groups) {
     }
     g.sure.seen = 0
 }
+/// The same as `Groups.seek`. Other workers go on adding groups to such a table, and it would have to be made anew for each of them.
+@overflow(wrap)
+fn Groups.seek_sure(g: Groups, x: Col, rows: [u32], hs: [u64], mut ids: Vec<u32>) {
+    let slots: [u64] = g.sure.slots
+    let cap = slots.len / 2
+    let nulls = x.ok.len() > 0 || x.konst && !x.is_ok(0)
+    for row in rows {
+        let i = row.to_u64()
+        if nulls && !x.is_ok(i) {
+            ids.push(if g.sure.none == 0 { SKIP } else { g.sure.none.to_u32() - 1 })
+            continue
+        }
+        let p = sure_place(hs[i], cap)
+        let id = SKIP
+        while slots[p + 1] != 0 {
+            if slots[p] == hs[i] {
+                id = (slots[p + 1] & 0xFFFFFFFF).to_u32() - 1
+                break
+            }
+            p = if p + 2 == slots.len { 0 } else { p + 2 }
+        }
+        ids.push(id)
+    }
+}
 /// Goes back to other ways of finding groups.
 fn Groups.end_sure(mut g: Groups) {
     if !g.sure.on { return }

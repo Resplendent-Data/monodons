@@ -1,0 +1,331 @@
+namespace monodons
+
+// Unpacking gzip and ZSTD files a block at a time, so that no more of the text is in memory than somebody still needs. What is packed can only be
+// read from its start on. So of all workers that read a file one at a time unpacks for the others: whichever needs text that is not there yet. Those
+// that have theirs make rows of it meanwhile.
+
+/// How much to unpack at once, and how much of a packed file to read at once at most.
+const UNPACK_STEP: u64 = 262144
+/// The same of a distant file, which is what one request brings, and how many of these to ask for ahead.
+const UNPACK_FAR: u64 = 4194304
+const UNPACK_AHEAD: u64 = 12
+/// The largest window of a ZSTD file, which is what `zstd -d` takes, too.
+const UNPACK_WINDOW: u64 = 134217728
+
+/// A packed file and how far it is unpacked.
+struct Unpack {
+    path: str
+    gzip: bool
+    /// How long the file is, and how much of it was read.
+    size: u64
+    took: u64 = 0
+    /// What was read last: `have` bytes, of which the first `at` are unpacked.
+    raw: Vec<u8> = []
+    have: u64 = 0
+    at: u64 = 0
+    step: u64
+    /// Up to where a distant file was asked for, if all of it will be wanted.
+    far: bool
+    asked: u64 = 0
+    /// Whether there may be more to come of what was read.
+    more: bool = false
+    over: bool = false
+    bad: bool = false
+    /// How long the text of its first part is, if a ZSTD file says so.
+    first: Option<u64> = .None
+    gz: std.compress.gzip.Decoder
+    zst: std.compress.zstd.Decoder
+}
+/// `want` is how much of the text somebody needs.
+fn Unpack.new(path: str, how: str, want: u64) -> Unpack needs { Store } fails { Err } {
+    let far = Store.far(path)
+    let some = (want / 4).max_with(65536).min_with(if far { UNPACK_FAR } else { UNPACK_STEP })
+    Unpack {
+        path: path.clone(), gzip: how == "gzip", size: Store.tail(path, 1)?.size, far: far && want == std.u64.MAX, step: some,
+        gz: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }),
+        zst: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: UNPACK_WINDOW }),
+    }
+}
+/// Reads on in the packed file.
+fn Unpack.read(mut u: Unpack) needs { Store } fails { Err } {
+    let n = u.step.min_with(u.size - u.took)
+    if u.far {
+        let spans: Vec<Stretch> = []
+        while u.asked < u.size && u.asked < u.took + UNPACK_FAR * UNPACK_AHEAD {
+            let len = UNPACK_FAR.min_with(u.size - u.asked)
+            spans.push(Stretch { at: u.asked, len })
+            u.asked += len
+        }
+        Store.ask(u.path, spans, false)
+    }
+    if u.raw.len() < n { u.raw = Vec.filled(n, 0) }
+    let file = Store.open(u.path)?
+    let got = try Store.read_into(u.path, file, u.took, mut u.raw[0..n])
+    Store.close(file)
+    if u.far { Store.skip(u.path, [Stretch { at: u.took, len: n }]) }
+    got?
+    if u.took == 0 && !u.gzip { if (try std.compress.zstd.inspect_frame_header(u.raw[0..n])) is .Ok(h) { u.first = h.content_size } }
+    u.took += n
+    u.have = n
+    u.at = 0
+}
+/// Puts about `most` more bytes of the text behind `out`. There are fewer only when it is over.
+fn Unpack.go_on(mut u: Unpack, most: u64, mut out: Vec<u8>) needs { Store } fails { Err } {
+    let had = out.len()
+    while !u.over && !u.bad && out.len() - had < most {
+        if u.at == u.have && !u.more {
+            heard()?
+            if u.took == u.size {
+                // Only here it shows that the end is missing.
+                if u.gzip { if (try u.gz.finish(mut out)) is .Err(_) { u.bad = true } } else if (try u.zst.finish_reuse(mut out)) is .Err(_) { u.bad = true }
+                u.over = !u.bad
+                break
+            }
+            u.read()?
+        }
+        let room = most - (out.len() - had)
+        let some: [u8] = u.raw[u.at..u.have]
+        if u.gzip { match (try u.gz.push_bounded(some, room, mut out)) {
+            .Ok(x) => {
+                u.at += x.0
+                u.more = x.1 >= room
+            }
+            .Err(_) => u.bad = true,
+        } } else { match (try u.zst.push_bounded(some, room, mut out)) {
+            .Ok(x) => {
+                u.at += x.0
+                u.more = x.1 > 0
+            }
+            .Err(_) => u.bad = true,
+        } }
+    }
+    if u.bad { fail Err { kind: "IO", msg: "\"${bare(u.path)}\" is no ${if u.gzip { "GZIP" } else { "ZSTD" }} file, or a damaged one" } }
+}
+/// How long the whole text is, judging by what there is of it, of which `made` bytes were handed out.
+fn Unpack.guess(u: Unpack, made: u64) -> u64 {
+    if u.over { return made }
+    // Some of what was read is still to be unpacked, or some of what was unpacked to be handed out.
+    let waits = u.have - u.at + (if u.gzip { u.gz.staged_input() } else { 0 })
+    let some = made + (if u.gzip { 0 } else { u.zst.pending(1u64 << 30).len })
+    let used = u.took - waits.min_with(u.took)
+    if used == 0 { some } else { some.max_with((u.size.to_f64() * some.to_f64() / used.to_f64()).to_u64() + 1) }
+}
+/// What a file says of how long its text is, if that fits with what it looks like once `made` bytes of it are there: the last bytes of a gzip
+/// file, which only mean its last part and no more than 4 GB, or the first of a ZSTD file, which only mean its first part.
+fn Unpack.said(u: Unpack, made: u64) -> Option<u64> needs { Store } fails { Err } {
+    let n: u64 = 0
+    if u.gzip {
+        let end = Store.tail(u.path, 4)?.bytes
+        if end.len() < 4 { return .None }
+        for k in 1..5u64 { n = n * 256 + end[end.len() - k].to_u64() }
+    } else { n = u.first ?? return .None }
+    let near = u.guess(made)
+    if n >= made && n > near / 2 && n / 2 < near { .Some(n) } else { .None }
+}
+/// Fails if something is wrong with a packed file, which may be why its text makes no sense.
+fn sound_pack(path: str, how: str) needs { Store } fails { Err } {
+    let u = Unpack.new(path, how, std.u64.MAX)?
+    let out: Vec<u8> = []
+    while !u.over {
+        out.truncate(0)
+        u.go_on(UNPACK_STEP, mut out)?
+    }
+}
+
+// ---------------------------------------------------------------- for several workers
+
+/// Blocks of text one after the other, of which the first begins at `base`, and some that are free.
+struct Blocks { base: u64 = 0, all: Vec<Vec<u8>> = [], free: Vec<Vec<u8>> = [] }
+
+/// The text of a packed file as far as somebody still needs it. Both boxes are made by who comes first, and go with `shut`, or with the query.
+struct Unpacked {
+    path: str
+    how: str
+    /// Whoever has this unpacks, with what is in the box `work`.
+    turn: std.sync.Semaphore
+    work: std.sync.Atomic<u64>
+    /// The box with what is there, which nobody holds for longer than it takes to copy some of it.
+    blocks: std.sync.Atomic<u64>
+    /// How far it is unpacked, where it ends, or `NO_END`, and how long it seems to be.
+    made: std.sync.Atomic<u64>
+    end: std.sync.Atomic<u64>
+    long: std.sync.Atomic<u64>
+    /// Nobody needs what lies before.
+    keep: std.sync.Atomic<u64>
+    /// Where the boxes are noted, see `packs_note`.
+    rolls: u64
+}
+priv const UNPACKER: std.hot.BoxKey<Unpack> = std.hot.box_key<Unpack>()
+priv const TEXT_HELD: std.hot.BoxKey<Blocks> = std.hot.box_key<Blocks>()
+
+fn Unpacked.new(path: str, how: str, rolls: u64) -> Unpacked {
+    Unpacked {
+        path: path.clone(), how: how.clone(), rolls, turn: std.sync.Semaphore.new(1), work: std.sync.Atomic.new(0u64), blocks: std.sync.Atomic.new(0u64),
+        made: std.sync.Atomic.new(0u64), end: std.sync.Atomic.new(NO_END), long: std.sync.Atomic.new(0u64), keep: std.sync.Atomic.new(0u64),
+    }
+}
+/// Where the text ends, or `NO_END` as long as nobody has come that far, and how long it looks, or 0.
+fn Unpacked.ends_at(z: Unpacked) -> u64 { z.end.load(.Acquire) }
+fn Unpacked.looks(z: Unpacked) -> u64 { z.long.load(.Relaxed) }
+/// Says that nobody needs what comes before `at`.
+fn Unpacked.wants(z: Unpacked, at: u64) { z.keep.store(at, .Relaxed) }
+/// Another one that begins at the start of the same file.
+fn Unpacked.again(z: Unpacked) -> Unpacked { Unpacked.new(z.path, z.how, z.rolls) }
+/// Sees to it that the text was unpacked up to `to`, or up to its end.
+fn Unpacked.reach(z: Unpacked, to: u64) needs { Store } fails { Err } {
+    while z.made.load(.Acquire) < to && z.end.load(.Acquire) == NO_END {
+        let got = z.turn.with_permit(1, { => try z.unpack_to(to) })
+        got?
+    }
+}
+/// The smaller one of `to` and where the text ends.
+fn Unpacked.upto(z: Unpacked, to: u64) -> u64 needs { Store } fails { Err } {
+    z.reach(to)?
+    to.min_with(z.end.load(.Acquire))
+}
+/// The same for who has the turn.
+fn Unpacked.unpack_to(z: Unpacked, to: u64) needs { Store } fails { Err } {
+    // Somebody else may have come that far meanwhile.
+    if z.made.load(.Acquire) >= to || z.end.load(.Acquire) != NO_END { return }
+    if z.work.load(.Acquire) == 0 {
+        let u = Unpack.new(z.path, z.how, std.u64.MAX)?
+        let .Ok(blocks) = std.hot.try_box_new_shared_with_key<Blocks>(Blocks {}, TEXT_HELD) else { fail too_many_packs() }
+        let .Ok(work) = std.hot.try_box_new_shared_with_key<Unpack>(move u, UNPACKER) else {
+            blocks_drop(blocks)
+            fail too_many_packs()
+        }
+        if !packs_note(z.rolls, work, blocks) {
+            blocks_drop(blocks)
+            unpack_drop(work)
+            fail too_many_packs()
+        }
+        z.blocks.store(blocks, .Release)
+        z.work.store(work, .Release)
+    }
+    loop { match std.hot.try_box_ticket<Unpack>(z.work.load(.Acquire), UNPACKER) {
+        .Claimed(t) => {
+            let (lease, u) = std.hot.box_open<Unpack>(move t)
+            let got = try z.unpack_on(mut u, to)
+            std.hot.box_restore(move lease, move u)
+            return got?
+        }
+        .Busy => {}
+        .Invalid => fail Err { kind: "INTERNAL", msg: "a packed file was read after its end" },
+    } }
+}
+fn too_many_packs() -> Err { Err { kind: "IO", msg: "Too many packed files are open at a time" } }
+fn Unpacked.unpack_on(z: Unpacked, mut u: Unpack, to: u64) needs { Store } fails { Err } {
+    let made = z.made.load(.Acquire)
+    let id = z.blocks.load(.Acquire)
+    while made < to && !u.over {
+        let b: Vec<u8> = []
+        with_blocks(id, { mut x => b = (try x.free.pop()).ok() ?? [] })
+        b.truncate(0)
+        b.reserve(UNPACK_STEP)
+        u.go_on(UNPACK_STEP, mut b)?
+        made += b.len()
+        let keep = z.keep.load(.Relaxed)
+        with_blocks(id, { mut x =>
+            x.all.push(std.mem.take(mut b))
+            let gone: u64 = 0
+            while gone < x.all.len() && x.base + x.all[gone].len() <= keep {
+                x.base += x.all[gone].len()
+                gone += 1
+            }
+            if gone > 0 {
+                let left: Vec<Vec<u8>> = []
+                for old in move std.mem.take(mut x.all) {
+                    if gone == 0 { left.push(move old) } else {
+                        gone -= 1
+                        if x.free.len() < 2 { x.free.push(move old) }
+                    }
+                }
+                x.all = move left
+            }
+        })
+        z.long.store(u.guess(made), .Relaxed)
+        z.made.store(made, .Release)
+    }
+    if u.over { z.end.store(made, .Release) }
+}
+/// Copies the text from `from` on, which was unpacked. Says whether it is still there.
+fn Unpacked.give(z: Unpacked, from: u64, mut into: [u8]) -> bool {
+    let done = false
+    with_blocks(z.blocks.load(.Acquire), { mut x =>
+        if from < x.base { return }
+        let (at, put) = (x.base, 0u64)
+        for b in x.all {
+            let next = at + b.len()
+            if next > from + put && put < into.len {
+                let skip = from + put - at
+                let n = (b.len() - skip).min_with(into.len - put)
+                let _ = std.slice.copy_bytes(mut into[put..put + n], b[skip..skip + n])
+                put += n
+            }
+            at = next
+        }
+        done = put == into.len
+    })
+    done
+}
+/// Lets go of everything, once nobody reads it any more.
+fn Unpacked.shut(z: Unpacked) {
+    let (work, blocks) = (z.work.load(.Acquire), z.blocks.load(.Acquire))
+    if work == 0 { return }
+    unpack_drop(work)
+    blocks_drop(blocks)
+    packs_forget(z.rolls, work)
+}
+
+/// Hands the box to `f`, and nothing where there is none.
+fn with_blocks(id: u64, f: |mut Blocks|) { if id != 0 { loop { match std.hot.try_box_ticket<Blocks>(id, TEXT_HELD) {
+    .Claimed(t) => {
+        let (lease, x) = std.hot.box_open<Blocks>(move t)
+        f(mut x)
+        std.hot.box_restore(move lease, move x)
+        return
+    }
+    .Busy => {}
+    .Invalid => return,
+} } } }
+fn blocks_drop(id: u64) { if id != 0 { loop { match std.hot.try_box_ticket<Blocks>(id, TEXT_HELD) {
+    .Claimed(t) => {
+        let (lease, _) = std.hot.box_open<Blocks>(move t)
+        std.hot.box_retire(move lease)
+        return
+    }
+    .Busy => {}
+    .Invalid => return,
+} } } }
+fn unpack_drop(id: u64) { if id != 0 { loop { match std.hot.try_box_ticket<Unpack>(id, UNPACKER) {
+    .Claimed(t) => {
+        let (lease, _) = std.hot.box_open<Unpack>(move t)
+        std.hot.box_retire(move lease)
+        return
+    }
+    .Busy => {}
+    .Invalid => return,
+} } } }
+
+// ---------------------------------------------------------------- what a query leaves behind
+
+/// A query may end anywhere, and then the boxes of all packed files that it reads go, two for each. They are noted in the box that `Rolls` has for its
+/// connection: a process has room for 65536 boxes, which a box more for each connection would use up long before there are too many of those.
+fn packs_note(id: u64, work: u64, blocks: u64) -> bool {
+    let done = false
+    with_rolls(id, { mut r =>
+        r.packs.push((work, blocks))
+        done = true
+    })
+    done
+}
+fn packs_forget(id: u64, work: u64) { with_rolls(id, { mut r => r.packs.retain({ y => y.0 != work }) }) }
+/// Lets go of all of them, when nobody reads any more.
+fn packs_clear(id: u64) {
+    let ids: Vec<(u64, u64)> = []
+    with_rolls(id, { mut r => ids = std.mem.take(mut r.packs) })
+    for x in ids {
+        unpack_drop(x.0)
+        blocks_drop(x.1)
+    }
+}

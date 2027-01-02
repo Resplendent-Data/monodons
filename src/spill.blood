@@ -4,7 +4,7 @@ namespace monodons
 // partition can be finished by itself. Once memory is short the partitions wait in the query's temporary file.
 
 /// How many partitions there are. Each has to fit in memory once for every worker.
-const SPLIT: u64 = 128
+const SPLIT: u64 = 256
 fn part_of(h: u64) -> u64 { (h >> 32) % SPLIT }
 
 /// One worker's partitions.
@@ -19,15 +19,194 @@ struct Shelf {
     rows: u64 = 0
     /// Bytes of all rows, wherever they are.
     all: u64 = 0
+    /// How many rows of each partition went to the temporary file last. About as many will come before the next time.
+    last: Vec<u64> = []
+    /// For each column how its texts are kept, and the numbers of all columns.
+    texts: Vec<Wordlist> = []
+    every: Vec<u64> = []
+    /// Whether the last column of its rows, their places, is not kept: where nobody can tell in which order they came it would be a good part of them.
+    unplaced: bool = false
+    /// Whether the last column, the places, has one for each run of rows that came together and not one for each row, see `Col.step`. They say which rows of a
+    /// partition came first, but not where among all rows.
+    stepped: bool = false
+    /// The side of a join that stays in its files, if that is what this stands for.
+    file: Vec<InFile> = []
+    /// Of the first shelf of a side that is in stretches of keys, by which key, and the stretches.
+    cut: Vec<(u64, Stretches)> = []
 }
 
+/// Wordlist that repeat are on a shelf once each. Its partitions have their numbers, in memory and in the temporary file: that is a fraction of
+/// the bytes, and whoever reads them again need not tell them apart by looking at every one.
+struct Wordlist {
+    /// Whether that is so, once the first rows have shown whether it is worth it.
+    on: bool = false
+    asked: bool = false
+    g: Groups
+    /// Whether what came later is kept as it is, and `g` only there for what lies in the file.
+    past: bool = false
+    /// The words of the last chunk, and the number of each here.
+    had: Col
+    to: Vec<u32> = []
+}
+/// The most words a shelf keeps, and the most bytes of them. Every partition has its share of the rows, so its codes would hardly be smaller.
+const MOST_WORDS: u64 = 65536
+const WORD_BYTES: u64 = 1048576
+/// How many rows each word of the first chunk should have.
+const ROWS_A_WORD: u64 = 8
+/// A chunk of plain texts with no more rows than this is looked up text by text.
+const FEW_TEXTS: u64 = 8192
+
+/// The value of a constant column as a column of one row.
+fn Col.only(c: Col) -> Col {
+    let one = c.clone()
+    one.konst = false
+    one.n = 1
+    one.undict()
+}
+/// Gives a column that only has codes its words.
+fn Col.worded(mut c: Col, words: Col) {
+    if !c.dict { return }
+    c.off = words.off.clone()
+    c.b = words.b.clone()
+}
+/// Whether the texts of `x` go to the shelf as numbers, which are in `t.to` then, for each of its words or for each row where it has none.
+fn Wordlist.take_in(mut t: Wordlist, x: Col, n: u64) -> bool {
+    let coded = x.dict && !x.konst
+    let words = if x.konst { 1 } else if coded { x.off.len() - 1 } else { n }
+    if !t.asked {
+        t.asked = true
+        t.on = (x.konst || coded) && words * ROWS_A_WORD <= n
+    }
+    if !t.on { return false }
+    if !coded && !x.konst && n > FEW_TEXTS { return false }
+    if coded && x.off.len() == t.had.off.len() && x.b.len() == t.had.b.len() && t.to.len() == words && std.slice.eq(x.off, t.had.off) && std.bytes.eq(x.b, t.had.b) { return true }
+    // The words as a column of their own. A null may have any code.
+    let w = if coded { Col { ty: x.ty.clone(), n: words, off: x.off.clone(), b: x.b.clone() } } else if x.konst { x.only() } else { x.clone() }
+    let vals: Vec<Val> = []
+    vals.push(Val { at: 0 })
+    t.to.clear()
+    if words > 0 { Groups.assign(mut t.g, vals, Chunk { n: words, cols: [w.clone()] }, 0, mut t.to) }
+    t.had = if coded { move w } else { Col.new(x.ty) }
+    t.g.n <= MOST_WORDS && t.g.keys[0].b.len() <= WORD_BYTES
+}
+/// The words of column `k`.
+fn Shelf.words(s: Shelf, k: u64) -> Col {
+    let w = s.texts[k].g.keys[0].clone()
+    // Rows that are null need a word too.
+    if w.off.len() < 2 { w = Col { ty: w.ty.clone(), n: 1, off: [0, 0] } }
+    w
+}
+/// Gives those of the columns `at` of its rows that only have the numbers of their words the words, which are here once for all pieces in the file.
+fn Shelf.reword(s: Shelf, at: [u64], mut cs: Vec<Col>) {
+    for k in 0..cs.len() { if cs[k].dict && cs[k].off.len() == 0 && (s.texts[at[k]].on || s.texts[at[k]].past) { cs[k].worded(s.words(at[k])) } }
+}
+/// The words of every column that pieces in the file may only have the numbers of, for pieces that leave the shelf.
+fn Shelf.all_words(s: Shelf) -> Vec<(u64, Col)> {
+    let out: Vec<(u64, Col)> = []
+    for k in 0..s.texts.len() { if s.texts[k].on || s.texts[k].past { out.push((k, s.words(k))) } }
+    out
+}
+/// Column `k` has plain texts from here on. What lies in the file goes on by the words there are.
+fn Shelf.untold(mut s: Shelf, k: u64) {
+    let w = s.words(k)
+    for p in 0..SPLIT { if s.open[p].len() > 0 && s.open[p][k].dict {
+        let c = std.mem.replace(mut s.open[p][k], Col.new(s.types[k]))
+        c.worded(w)
+        s.open[p][k] = c.undict()
+    } }
+    let past = s.last.len() > 0
+    let g = if past { std.mem.replace(mut s.texts[k].g, Groups { keys: [] }) } else { Groups { keys: [] } }
+    s.texts[k] = Wordlist { asked: true, g: move g, past, had: Col.new(s.types[k]) }
+}
+/// Adds `n` rows that came together, of which the first one has the place `seq`. A column of places that is in such steps has the place of the first row of
+/// each in `i` and where they begin in `off`, which is a fraction of what all places take.
+fn Col.step(mut c: Col, n: u64, seq: u64) {
+    c.off.push(c.n.to_u32())
+    c.i.push(seq.to_i64())
+    c.n += n
+}
+/// A place for each row again. Rows in between may have gone elsewhere, so it can be a lower one than the row had, but it is higher than that of any row before.
+fn Col.unstep(c: Col) -> Col {
+    let out = Col { ty: c.ty.clone(), n: c.n, i: Vec.filled(c.n, 0) }
+    let to = out.i.slice_mut(0, c.n)
+    for k in 0..c.off.len() {
+        let from = c.off[k].to_u64()
+        let end = if k + 1 < c.off.len() { c.off[k + 1].to_u64() } else { c.n }
+        let less = c.i[k] - from.to_i64()
+        for j in from..end { to[j] = less + j.to_i64() }
+    }
+    out
+}
+/// The rows of partition `p` that are in memory, as columns that say all there is to them.
+fn Shelf.opened(s: Shelf, p: u64) -> Chunk {
+    let cols = s.open[p].clone()
+    for k in 0..cols.len() { if cols[k].dict && s.texts[k].on { cols[k].worded(s.words(k)) } }
+    if s.stepped { if (try cols.pop()) is .Ok(x) { cols.push(x.unstep()) } }
+    Chunk { n: cols[0].n, cols }
+}
+/// Appends the numbers of the texts of the rows `sel`.
+fn Col.append_told(mut c: Col, x: Col, sel: [u32], to: [u32]) {
+    if x.ok.len() > 0 || c.ok.len() > 0 {
+        if c.ok.len() == 0 { c.ok = Vec.filled(c.n, 1) }
+        if x.konst { for _ in sel { c.ok.push(if x.is_ok(0) { 1 } else { 0 }) } } else if x.ok.len() == 0 { for _ in sel { c.ok.push(1) } } else { push_sel(x.ok, sel, mut c.ok) }
+    }
+    c.codes.reserve(sel.len)
+    if to.len == 0 { for _ in sel { c.codes.push(0) } } else if x.konst { for _ in sel { c.codes.push(to[0]) } } else if x.dict {
+        let codes: [u32] = x.codes
+        let last = to.len - 1
+        for i in sel { c.codes.push(to[codes[i.to_u64()].to_u64().min_with(last)]) }
+    } else { push_sel(to, sel, mut c.codes) }
+    c.n += sel.len
+}
+
+/// What a shelf keeps of the places its rows came from: nothing, enough to tell which of a partition's came first, or each one.
+@derive(Copy, Eq) enum PlaceKept { None, Steps, Each }
+fn Shelf.keeping(types: Vec<Type>, how: PlaceKept) -> Shelf { if how == .Steps { Shelf.in_steps(types) } else { Shelf.placed(types, how == .Each) } }
+/// A shelf for rows of `types`, the last of which is their place. Those who read it back get an empty column for that if it is not `wanted`.
+fn Shelf.placed(types: Vec<Type>, wanted: bool) -> Shelf {
+    if wanted { return Shelf.new(types) }
+    let s = Shelf.new(types[0..types.len() - 1].to_vec())
+    s.unplaced = true
+    s
+}
+/// A shelf for rows of `types` whose places nobody compares but with those of the same partition.
+fn Shelf.in_steps(types: Vec<Type>) -> Shelf {
+    let s = Shelf.new(types)
+    s.stepped = true
+    s
+}
 fn Shelf.new(types: Vec<Type>) -> Shelf {
     let s = Shelf { types: types.clone(), open: [], size: Vec.filled(SPLIT, 0), away: [], full: Vec.filled(SPLIT, 0) }
     for _ in 0..SPLIT {
         s.open.push([])
         s.away.push([])
     }
+    for t in types {
+        let g = Groups { keys: [] }
+        if t.k == .Str {
+            g = Groups.new([t.clone()], [])
+            g.placed = false
+        }
+        s.texts.push(Wordlist { asked: t.k != .Str, g, had: Col.new(t) })
+    }
+    s.every = identity(types.len())
     s
+}
+/// An empty column with room for `n` rows.
+fn Col.with_room(ty: Type, n: u64) -> Col {
+    let c = Col.new(ty)
+    match ty.phys() {
+        .I => { c.i.reserve(n) }
+        .F => { c.f.reserve(n) }
+        .B => { c.b.reserve(n) }
+        .H | .V => {
+            c.i.reserve(n)
+            c.hi.reserve(n)
+        }
+        .S if c.off.len() > 0 => { c.off.reserve(n) }
+        _ => {}
+    }
+    c
 }
 fn Shelf.bytes(s: Shelf) -> u64 {
     let n: u64 = 0
@@ -36,31 +215,48 @@ fn Shelf.bytes(s: Shelf) -> u64 {
 }
 
 /// Which rows belong to each partition, in order: all of them side by side, and where each partition's begin.
-fn by_part(hs: [u64]) -> (Vec<u32>, Vec<u64>) {
-    let from: Vec<u64> = Vec.filled(SPLIT + 1, 0)
-    for h in hs { from[part_of(h) + 1] += 1 }
-    for p in 0..SPLIT { from[p + 1] += from[p] }
+fn by_part(hs: [u64]) -> (Vec<u32>, Vec<u64>) { by_parts(hs, 0) }
+/// The same where 2 to the power of `by` partitions are one.
+fn by_parts(hs: [u64], by: u64) -> (Vec<u32>, Vec<u64>) {
+    let n = SPLIT >> by
+    let from: Vec<u64> = Vec.filled(n + 1, 0)
+    for h in hs { from[(part_of(h) >> by) + 1] += 1 }
+    for p in 0..n { from[p + 1] += from[p] }
     let at = from.clone()
     let sel: Vec<u32> = Vec.filled(hs.len, 0)
     for i in 0..hs.len {
-        let p = part_of(hs[i])
+        let p = part_of(hs[i]) >> by
         sel[at[p]] = i.to_u32()
         at[p] += 1
     }
     (sel, from)
 }
 
-fn Shelf.add(mut s: Shelf, c: Chunk, hs: [u64]) {
+fn Shelf.add(mut s: Shelf, c: Chunk, hs: [u64]) { s.add_from(c, hs, 0) }
+/// The same where the first of the rows has the place `seq` and the shelf keeps those in steps.
+fn Shelf.add_from(mut s: Shelf, c: Chunk, hs: [u64], seq: u64) {
     let (sel, from) = by_part(hs)
     let all: [u32] = sel
+    let w = s.types.len() - (if s.stepped { 1 } else { 0 })
+    for k in 0..w { if s.texts[k].on || !s.texts[k].asked { if !Wordlist.take_in(mut s.texts[k], c.cols[k], c.n) && s.texts[k].on { s.untold(k) } } }
     for p in 0..SPLIT {
         if from[p] == from[p + 1] { continue }
-        if s.open[p].len() == 0 { for t in s.types { s.open[p].push(Col.new(t)) } }
+        if s.open[p].len() == 0 { for t in s.types { s.open[p].push(if s.last.len() > 0 && !(s.stepped && s.open[p].len() == w) { Col.with_room(t, s.last[p] + s.last[p] / 8) } else { Col.new(t) }) } }
         let mine = all[from[p]..from[p + 1]]
         let size: u64 = 0
-        for k in 0..c.cols.len() {
-            Col.append_sel(mut s.open[p][k], c.cols[k], mine)
+        for k in 0..w {
+            if s.texts[k].on {
+                if !s.open[p][k].dict {
+                    s.open[p][k].dict = true
+                    s.open[p][k].off = []
+                }
+                Col.append_told(mut s.open[p][k], c.cols[k], mine, s.texts[k].to)
+            } else { Col.append_sel(mut s.open[p][k], c.cols[k], mine) }
             size += s.open[p][k].bytes()
+        }
+        if s.stepped {
+            Col.step(mut s.open[p][w], mine.len, seq)
+            size += s.open[p][w].bytes()
         }
         s.all += size - s.size[p]
         s.full[p] += size - s.size[p]
@@ -70,27 +266,57 @@ fn Shelf.add(mut s: Shelf, c: Chunk, hs: [u64]) {
 }
 
 /// Whether what is held, with `more` on top, leaves too little room to go on without the temporary file.
-fn Run.tight(r: Run, more: u64) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && r.used.load(.Relaxed) + more > r.room() / 2 }
-/// The same where `more` has all there is to come.
-fn Run.crowded(r: Run, more: u64) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && r.used.load(.Relaxed) + more > r.room() / 4 * 3 }
+fn Run.tight(r: Run, more: u64) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && r.taken() + more > r.room() / 2 }
+/// Whether rows are too many to hold them all at once, whatever is worth having `at_hand`. What comes in the order of first rows goes by this
+/// one, so that it does not come in another one sooner than it has to.
+fn Run.too_many(r: Run, more: u64) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && r.used.load(.Relaxed) + more > r.all_room() / 2 }
+/// Whether so many bytes are better off in parts. Rows come in another order then, so this does not go by what depends on the number of threads.
+fn Run.large(r: Run, n: f64) -> bool { r.past(n, HAND_ALL) }
+fn Run.past(r: Run, n: f64, most: u64) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && r.taken().to_f64() + n > r.all_room().min_with(most).to_f64() / 2.0 }
+/// The same as `tight` where `more` has all there is to come. Finding rows by a key waits for memory once for each, which is less work than putting
+/// both sides of a join in parts: so a table stays whole as long as there is memory for it, and not only what is worth having `at_hand`.
+fn Run.crowded(r: Run, more: u64) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && r.used.load(.Relaxed) + more > r.all_room() / 4 * 3 }
 /// Whether so much is held that what is in memory had better stop growing.
-fn Run.crammed(r: Run) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && r.used.load(.Relaxed) > r.wide_room() / 8 * 5 }
+fn Run.crammed(r: Run) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && r.taken() > r.wide_room() / 8 * 5 }
 /// What finding a stored row by its key takes at most, in bytes.
 const INDEX: u64 = 26
 /// The memory that work goes by when it decides whether to use the temporary file. No more than 6 GB: a column's text has to
 /// stay below 4 GB, past which its positions do not fit.
-fn Run.room(r: Run) -> u64 {
+fn Run.room(r: Run) -> u64 { r.all_room().min_with(at_hand(r.threads)) }
+/// How much of that is held. While there is more than that, tables that joins look rows up in do not count, nor do rows that stay as they came and what
+/// steps that are done have left for the next ones: nobody goes back and forth in it.
+fn Run.taken(r: Run) -> u64 {
+    let now = r.used.load(.Relaxed)
+    now - (r.whole.load(.Relaxed) + r.kept).min_with(now).min_with(r.beyond_hand())
+}
+/// All there is.
+fn Run.all_room(r: Run) -> u64 {
     let n = r.ours().min_with(6442450944)
     n - r.hands.min_with(n / 3 * 2)
 }
 /// The same for work whose rows lie in many partitions or small chunks, so that no column gets to have all of the text.
 fn Run.wide_room(r: Run) -> u64 {
+    r.vast_room().min_with(at_hand(r.threads))
+}
+/// The same whatever is worth having `at_hand`, for what many rows are only put in and read from once.
+fn Run.vast_room(r: Run) -> u64 {
     let n = r.ours().min_with(34359738368)
     n - r.hands.min_with(n / 3 * 2)
 }
+/// What there is beyond that. Other queries of the same database end and begin meanwhile, so what they leave is asked for only once: of two
+/// answers the second may be the larger one.
+fn Run.beyond_hand(r: Run) -> u64 { r.vast_room().saturating_sub(at_hand(r.threads)) }
 /// Whether such work leaves too little room with `more` on top. `long` is the most text that may come together in a column.
-fn Run.short(r: Run, more: u64, long: u64) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && (r.used.load(.Relaxed) + more > r.wide_room() / 2 || long > LONGEST) }
+fn Run.short(r: Run, more: u64, long: u64) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && (r.taken() + more > r.wide_room() / 2 || long > LONGEST) }
 const LONGEST: u64 = 2147483648
+/// The same for rows that are only put down and looked at where they are, whatever is worth having `at_hand`.
+fn Run.piled(r: Run, more: u64, long: u64) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && (r.used.load(.Relaxed) + more > (r.vast_room() / 2).min_with(PILED) || long > LONGEST) }
+/// More rows are put in order faster in ranges that were cut before.
+const PILED: u64 = 2147483648
+/// Whether a worker puts away what is on its shelf, with `more` of it on top of what is held: when memory runs short, or a little before when it has its share.
+/// So every time about as many rows go, and the columns that come next get the room they need at once.
+fn Run.full_shelf(r: Run, s: Shelf, more: u64) -> bool { r.short(more, r.largest(s)) || r.has_share(s) }
+fn Run.has_share(r: Run, s: Shelf) -> bool { r.lim.temp != 0 && r.lim.memory > 0 && s.bytes() > r.wide_room() / (16 * r.threads) * 7 }
 /// What the largest partition would take if every worker had as much of it.
 fn Run.largest(r: Run, s: Shelf) -> u64 {
     let n: u64 = 0
@@ -99,6 +325,18 @@ fn Run.largest(r: Run, s: Shelf) -> u64 {
 }
 /// The part of the limit that other queries leave, and always a quarter of it.
 fn Run.ours(r: Run) -> u64 { r.lim.memory - r.others.load(.Relaxed).min_with(r.lim.memory / 4 * 3) }
+/// Whether other queries of the same database hold a good part of the limit.
+fn Run.in_company(r: Run) -> bool { r.others.load(.Relaxed) > r.lim.memory / 8 }
+/// The memory so many threads work in. With tables that are larger almost every row waits for memory that no cache has, which takes longer than
+/// putting the rows in parts that are small: one worker's then fits its cache. What else there is holds those parts, see `HERE` in `c/mem.c`.
+fn at_hand(threads: u64) -> u64 { (threads * HAND_EACH).max_with(HAND_ALL) }
+const HAND_EACH: u64 = 67108864
+const HAND_ALL: u64 = 536870912
+/// The same for windows. All threads work on rows in one piece, and each of them moves once, so parts pay only from twice as many on. They do so
+/// sooner where frames are looked for by a distance, and soonest where whole partitions get one value, whose rows nobody has to put in order.
+fn win_most(p: Plan) -> u64 { if whole_parts(p) { HAND_ALL / 2 } else if p.exprs.any({ e => e.x[0].lo_e.len() + e.x[0].hi_e.len() > 0 && !e.x[0].rows }) { HAND_ALL } else { HAND_ALL * 2 } }
+/// Rows that are in one piece already move once more for parts, a worker at a time: that pays only where nobody saw how many they would be.
+const WIN_LATE: u64 = 4294967296
 
 /// Moves partitions that are large enough to the temporary file.
 fn Run.put_away(r: Run, mut s: Shelf) needs { Store } fails { Err } { r.put_above(mut s, r.room() / (16 * SPLIT * r.threads))? }
@@ -106,10 +344,17 @@ fn Run.put_away(r: Run, mut s: Shelf) needs { Store } fails { Err } { r.put_abov
 /// the query, and what comes next needs memory too.
 fn Run.put_rest(r: Run, mut ss: Vec<Shelf>) needs { Store } fails { Err } {
     if r.lim.temp == 0 || r.lim.memory == 0 { return }
-    for s in mut ss { if r.used.load(.Relaxed) > r.wide_room() / 4 || r.largest(s) > LONGEST {
+    for s in mut ss { if r.taken() > r.wide_room() / 4 || r.largest(s) > LONGEST {
         let had = s.bytes()
         r.put_above(mut s, 1)?
         r.give_back(had - s.bytes())
+    } else { s.snug() } }
+}
+/// What stays keeps no more room than it has rows: partitions begin with as much as they had the last time.
+fn Shelf.snug(mut s: Shelf) {
+    if s.last.len() == 0 { return }
+    for p in 0..SPLIT { if s.open[p].len() > 0 && s.open[p][0].n * 2 < s.last[p] {
+        for k in 0..s.open[p].len() { s.open[p][k] = s.open[p][k].clone() }
     } }
 }
 fn Run.put_above(r: Run, mut s: Shelf, least: u64) needs { Store } fails { Err } {
@@ -117,6 +362,8 @@ fn Run.put_above(r: Run, mut s: Shelf, least: u64) needs { Store } fails { Err }
     let whose: Vec<u64> = []
     for p in 0..SPLIT {
         if s.size[p] == 0 || s.size[p] < least { continue }
+        if s.last.len() == 0 { s.last = Vec.filled(SPLIT, 0) }
+        s.last[p] = s.open[p][0].n
         sets.push(std.mem.take(mut s.open[p]))
         whose.push(p)
         s.size[p] = 0
@@ -134,8 +381,13 @@ fn Run.fetch(r: Run, a: Away, types: Vec<Type>) -> Chunk needs { Store } fails {
 /// How many pieces partition `p` has, and the `k`th of them.
 fn Shelf.pieces(s: Shelf, p: u64) -> u64 { s.away[p].len() + (if s.open[p].len() > 0 { 1 } else { 0 }) }
 fn Run.piece(r: Run, s: Shelf, p: u64, k: u64) -> Chunk needs { Store } fails { Err } {
-    if k < s.away[p].len() { return r.fetch(s.away[p][k], s.types)? }
-    Chunk { n: s.open[p][0].n, cols: s.open[p].clone() }
+    let c = if k < s.away[p].len() {
+        let x = r.fetch(s.away[p][k], s.types)?
+        s.reword(s.every, mut x.cols)
+        x
+    } else { s.opened(p) }
+    if s.unplaced { c.cols.push(Col { ty: t_big(), n: c.n }) }
+    c
 }
 /// All of partition `p` on every worker's shelf.
 fn Run.part(r: Run, ss: Vec<Shelf>, p: u64) -> Vec<Chunk> needs { Store } fails { Err } {
@@ -150,7 +402,7 @@ fn any_rows(ss: Vec<Shelf>) -> bool {
 
 /// Work that is left until somebody asks for its rows, a partition at a time. One of these is there, and holds `size` bytes.
 /// Rows that agree on the columns `whole`, if there are any, are all in one part. `more` windows are worked out as the rows go by.
-struct Late { agg: Vec<AggWork> = [], rows: Vec<RowsWork> = [], pair: Vec<PairWork> = [], sort: Vec<SortWork> = [], win: Vec<WinWork> = [], as_is: Vec<AsIs> = [], beside: Vec<InStep> = [], run: Vec<RunWork> = [], order: Vec<Ranged> = [], laid: Vec<Laid> = [], lone: Vec<Lone> = [], cut: Vec<WinCut> = [], known: Vec<WinGroups> = [], span: Vec<SpanWork> = [], size: u64 = 0, whole: Vec<u64> = [], more: u64 = 0, waits: Ledger = Ledger {}, counted: Ledger = Ledger {} }
+struct Late { agg: Vec<AggWork> = [], rows: Vec<RowsWork> = [], pair: Vec<PairWork> = [], staked: Vec<Staked> = [], win: Vec<WinWork> = [], as_is: Vec<AsIs> = [], beside: Vec<InStep> = [], run: Vec<RunWork> = [], order: Vec<Ranged> = [], laid: Vec<Laid> = [], lone: Vec<Lone> = [], cut: Vec<WinCut> = [], known: Vec<WinGroups> = [], span: Vec<SpanWork> = [], size: u64 = 0, whole: Vec<u64> = [], more: u64 = 0, waits: Ledger = Ledger {}, counted: Ledger = Ledger {} }
 
 // ---------------------------------------------------------------- room for a partition
 
@@ -164,14 +416,19 @@ fn Run.part_need(r: Run, w: Late, m: u64) -> u64 {
         for x in a.flat { if keeps_all(x) { twice = 2 } }
         for s in a.shelves { n += s.full[m] * twice }
         n += deck_rows(a.decks, m) * (a.flat.len() * 8 + a.keys.len() * 8 + 32)
-        n += held_by(a.nest[m])
         for i in 0..a.own.len() { if a.own[i].g.n > 0 { n += a.own[i].bytes() * (a.split[i].from[m + 1] - a.split[i].from[m]) / a.own[i].g.n } }
         return n
     }
     if w.rows.len() > 0 { return part_bytes(w.rows[0].shelves, m) * 2 + deck_rows(w.rows[0].decks, m) * (w.rows[0].types.len() * 8 + 32) }
+    if w.pair.len() > 0 { if in_files(w.pair[0].right) { return w.pair[0].right[0].file[0].need(m) * 2 } }
     if w.pair.len() > 0 { return part_bytes(w.pair[0].right, m) * 2 + (if w.pair[0].p.k == .SetOp { part_bytes(w.pair[0].left, m) * 2 } else { 0 }) }
     if w.win.len() > 0 { return part_bytes(w.win[0].shelves, m) * 3 }
-    if w.sort.len() > 0 { return w.sort[0].each * 2 }
+    if w.staked.len() > 0 {
+        let (s, from, to) = w.staked[0].of[m]
+        let n: u64 = 0
+        for p in from..to { n += part_bytes(w.staked[0].sets[s.to_u64()], p.to_u64()) }
+        return n * 2
+    }
     // The rows together, and then once more in order, with what their windows need.
     if w.order.len() > 0 { return w.order[0].part_bytes(m) * 2 }
     if w.laid.len() > 0 { return w.laid[0].part_rows(m) * (w.laid[0].each + 8) }
@@ -237,7 +494,10 @@ fn Run.wait_in(r: Run, n: u64) -> u64 needs { Store } fails { Err } {
 fn on_top(got: u64, n: u64) -> u64 { if n + 1 > got { n + 1 - got.max_with(1) } else { 0 } }
 /// Gives up what a worker had begun and will not finish.
 fn Run.let_go(r: Run, mut w: Walk) {
+    w.csv.next = 0
     if w.tells.len() > 0 { r.tell(mut w, false) }
+    for x in w.groups { r.give_back(x.held) }
+    w.groups.clear()
     for x in move std.mem.take(mut w.parked) {
         w.tells = move x.tells
         r.tell(mut w, false)
@@ -272,7 +532,7 @@ fn Run.make_part(r: Run, w: Late, m: u64, got: u64, mut took: Option<u64>) -> (C
         return out
     }
     if w.pair.len() > 0 { return (r.set_part(w.pair[0], m, got, mut took)?, []) }
-    if w.sort.len() > 0 { return (r.sort_part(w.sort[0], m, got)?, []) }
+    if w.staked.len() > 0 { return (r.staked_part(w.staked[0], m, got)?, []) }
     if w.win.len() > 0 { return (r.win_part(w.win[0], m, got)?, []) }
     if w.run.len() > 0 { return (r.range_part(w.run[0], m, got)?, []) }
     if w.span.len() > 0 { return (r.span_part(w.span[0], m, got)?, []) }
@@ -390,8 +650,7 @@ fn Run.all_parts(mut r: Run, types: Vec<Type>, move w: Late, pid: u64) -> Vec<Pi
 
 /// Groups made while there was room, and the rows of all others.
 struct AggWork {
-    /// By partition, and what workers still have to themselves with the order that puts it by partition.
-    nest: Vec<Vec<Latest>>
+    /// What workers made, for all or for themselves, with the order that puts it by partition.
     own: Vec<Latest>
     split: Vec<Scatter>
     shelves: Vec<Shelf>
@@ -485,7 +744,7 @@ fn Run.agg_part(r: Run, w: AggWork, m: u64, got: u64, mut took: Option<u64>, mut
         took = .Some(deck_rows(w.decks, m))
         return (c, if w.p.any_order { [] } else { at })
     } }
-    let b = if w.nest[m].len() > 0 { w.nest[m][0].clone() } else { Latest.of(Groups.new(w.keys, w.flat), wants_first(w.p)) }
+    let b = Latest.of(Groups.new(w.keys, w.flat), wants_first(w.p))
     Groups.heed(mut b.g, r.g.env.flag)
     let sum = b.g.n
     for i in 0..w.own.len() {
@@ -502,10 +761,13 @@ fn Run.agg_part(r: Run, w: AggWork, m: u64, got: u64, mut took: Option<u64>, mut
     sum += r.play(mut g, w.decks, m, vals, types[0..types.len() - 1], w.flat, w.timed)?
     let ids: Vec<u32> = []
     let held: u64 = r.grown(0, on_top(got, g.bytes()))?
+    let all = shelf_part_rows(w.shelves, m)
+    let grown = Growth { base: g.n }
     for s in w.shelves { for k in 0..s.pieces(m) {
         let c = r.piece(s, m, k)?
         sum += c.n
         g.take_flat(vals, c, w.flat, mut ids, r.g.env)?
+        if !grown.told { g.learn(mut grown, ids, all) }
         held = r.grown(held, on_top(got, g.bytes()))?
     } }
     let at = std.mem.take(mut g.first)
@@ -524,10 +786,8 @@ fn Groups.take_flat(mut g: Groups, vals: Vec<Val>, c: Chunk, flat: Vec<Expr>, mu
 
 // ---------------------------------------------------------------- whole rows
 
-/// Rows of which each key keeps one: the first, or the best by some order. `nest` and `own` are what was kept while there was
-/// room, by partition and by worker.
+/// Rows of which each key keeps one: the first, or the best by some order. `own` is what was kept while there was room.
 struct RowsWork {
-    nest: Vec<Vec<Latest>>
     own: Vec<Latest>
     split: Vec<Scatter>
     shelves: Vec<Shelf>
@@ -558,7 +818,7 @@ fn Latest.some(b: Latest, js: [u32]) -> Chunk {
 fn Run.rows_part(r: Run, w: RowsWork, m: u64, got: u64, mut took: Option<u64>) -> (Chunk, Vec<u64>) needs { Store } fails { Err } {
     if keys_only(w.p, w.types.len()) {
         // The keys are all there is, so a table of them will do.
-        let b = if w.nest[m].len() > 0 { w.nest[m][0].clone() } else { Latest.new(w.types, w.p) }
+        let b = Latest.new(w.types, w.p)
         let sum = b.g.n
         for i in 0..w.own.len() {
             let js = w.split[i].part(m)
@@ -572,10 +832,13 @@ fn Run.rows_part(r: Run, w: RowsWork, m: u64, got: u64, mut took: Option<u64>) -
         sum += r.play(mut b.g, w.decks, m, vals, w.types, [], false)?
         let ids: Vec<u32> = []
         let held = r.grown(0, on_top(got, b.g.bytes()))?
+        let all = shelf_part_rows(w.shelves, m)
+        let grown = Growth { base: b.g.n }
         for s in w.shelves { for k in 0..s.pieces(m) {
             let c = r.piece(s, m, k)?
             sum += c.n
             Groups.assign_at(mut b.g, vals, c, c.cols[c.cols.len() - 1].i, mut ids)
+            if !grown.told { b.g.learn(mut grown, ids, all) }
             held = r.grown(held, on_top(got, b.g.bytes()))?
         } }
         r.give_back(held)
@@ -583,7 +846,6 @@ fn Run.rows_part(r: Run, w: RowsWork, m: u64, got: u64, mut took: Option<u64>) -
         return b.done()
     }
     let cs = r.part(w.shelves, m)?
-    if w.nest[m].len() > 0 { cs.push(w.nest[m][0].some(identity32(w.nest[m][0].g.n))) }
     for i in 0..w.own.len() {
         let js = w.split[i].part(m)
         if js.len > 0 { cs.push(w.own[i].some(js)) }
@@ -676,8 +938,9 @@ fn with_place(move c: Chunk, seq0: u64) -> Chunk {
 // ---------------------------------------------------------------- everything a pipe has
 
 /// All rows of the pipes: as a table while there is room, or else, given `keys`, on shelves by their hash and with each
-/// row's place as one more column. `force` goes for the shelves at once. Every row of a table will need `later` more bytes.
-fn Run.gather(mut r: Run, ps: Vec<Pipe>, types: Vec<Type>, keys: Vec<Expr>, force: bool, later: u64) -> (Table, Vec<Shelf>) needs { Store, std.tasks.Tasks } fails { Err } {
+/// row's place as one more column, unless it is not `placed` as nobody can tell in which order they came. `force` goes for the shelves at once.
+/// Every row of a table will need `later` more bytes.
+fn Run.gather(mut r: Run, ps: Vec<Pipe>, types: Vec<Type>, keys: Vec<Expr>, force: bool, later: u64, how: PlaceKept) -> (Table, Vec<Shelf>) needs { Store, std.tasks.Tasks } fails { Err } {
     let n = total(ps)
     if !force { if r.apart(ps, r.no_more(n), true)? is .Some(cs) { return (table_in(types, move cs), []) } }
     let ftypes = types.clone()
@@ -687,7 +950,7 @@ fn Run.gather(mut r: Run, ps: Vec<Pipe>, types: Vec<Type>, keys: Vec<Expr>, forc
         at_work()
         let out: Vec<Part> = []
         let shelf: Vec<Shelf> = []
-        if force { shelf.push(Shelf.new(ftypes)) }
+        if force { shelf.push(Shelf.keeping(ftypes, how)) }
         let w = Walk.new()
         let held: u64 = 0
         let open: u64 = 0
@@ -714,13 +977,13 @@ fn Run.gather(mut r: Run, ps: Vec<Pipe>, types: Vec<Type>, keys: Vec<Expr>, forc
             }
             let size = open + (if shelf.len() > 0 { shelf[0].bytes() } else { 0 })
             let more = size - held.min_with(size)
-            if keys.len() > 0 && shelf.len() == 0 && (if later > 0 { r.crowded(more) } else { r.tight(more) }) {
-                shelf.push(Shelf.new(ftypes))
+            if keys.len() > 0 && shelf.len() == 0 && (if later > 0 { r.crowded(more) } else { r.too_many(more) }) {
+                shelf.push(Shelf.keeping(ftypes, how))
                 r.shelve_all(mut shelf[0], std.mem.take(mut out), keys)?
                 open = 0
                 size = shelf[0].bytes()
             }
-            if shelf.len() > 0 && r.short(size - held.min_with(size), r.largest(shelf[0])) {
+            if shelf.len() > 0 && r.full_shelf(shelf[0], size - held.min_with(size)) {
                 r.put_away(mut shelf[0])?
                 size = shelf[0].bytes()
             }
@@ -756,29 +1019,33 @@ fn Run.gather(mut r: Run, ps: Vec<Pipe>, types: Vec<Type>, keys: Vec<Expr>, forc
     balanced("what a step stores", more, t.n)?
     (t, [])
 }
-/// Everything a plan returns, from `gather`, to be found by its keys: `INDEX` for each row of a table is held already.
-fn Run.stored(mut r: Run, p: Plan, keys: Vec<Expr>, force: bool) -> (Table, Vec<Shelf>) needs { Store, std.tasks.Tasks } fails { Err } {
+/// Everything a plan returns, from `gather`, to be found by its keys: `INDEX` for each row of a table is held already. `soon` has it on shelves
+/// once it is `large`.
+fn Run.stored(mut r: Run, p: Plan, keys: Vec<Expr>, force: bool, soon: bool) -> (Table, Vec<Shelf>) needs { Store, std.tasks.Tasks } fails { Err } {
     let used = r.used.load(.Relaxed)
     let kept = r.kept
     let ps = r.pipes(p)?
     let none: Vec<Shelf> = []
     let later = if keys.len() > 0 { INDEX } else { 0 }
-    let (t, ss) = if r.own_table(ps) is .Some(_) && !force { (r.finished(ps, p.types())?, move none) } else { r.gather(ps, p.types(), keys, force, later)? }
+    let many = force || soon && keys.len() > 0 && r.large(r.est_bytes(p) + est(r.g, p) * INDEX.to_f64())
+    let (t, ss) = if r.own_table(ps) is .Some(_) && !many { (r.finished(ps, p.types())?, move none) } else { r.gather(ps, p.types(), keys, many, later, if p.any_order { .None } else { .Each })? }
     if later > 0 && ss.len() == 0 && t.n > MORSEL && t.bytes() + t.n * later > r.room() / 16 && {
         // Several of them may each be small enough alone.
         let own = r.used.load(.Relaxed) - used.min_with(r.used.load(.Relaxed))
-        r.crowded((t.bytes() + t.n * later) - own.min_with(t.bytes() + t.n * later))
-    } { ss = r.shelve_table(std.mem.replace(mut t, empty_table(p.types())), keys)? }
+        let more = (t.bytes() + t.n * later) - own.min_with(t.bytes() + t.n * later)
+        r.crowded(more) || soon && r.large(more.to_f64())
+    } { ss = r.shelve_table(std.mem.replace(mut t, empty_table(p.types())), keys, !p.any_order)? }
     // What is left of the work is the result and whatever was stored along the way.
     r.settle_at(used, kept)
     r.hold(t.bytes() + t.n * later + shelf_bytes(ss))?
+    if later > 0 && !soon { let _ = r.whole.fetch_add(t.bytes() + t.n * later, .Relaxed) }
     (t, ss)
 }
 fn Run.shelve(r: Run, mut s: Shelf, move c: Chunk, seq: u64, keys: Vec<Expr>) needs { Store } fails { Err } {
     let vals: Vec<Val> = []
     for e in keys { vals.push(eval(e, c, r.g.env)?) }
-    let hs = hashes(vals, c)
-    s.add(with_place(move c, seq), hs)
+    let hs: Vec<u64> = if r.stretch is .Some(by) { by.words(vals[0].col(c), c.n) } else { hashes(vals, c) }
+    if s.unplaced { s.add(c, hs) } else if s.stepped { s.add_from(c, hs, seq) } else { s.add(with_place(move c, seq), hs) }
 }
 fn Run.shelve_all(r: Run, mut s: Shelf, move parts: Vec<Part>, keys: Vec<Expr>) needs { Store } fails { Err } {
     for x in move parts {
@@ -787,10 +1054,10 @@ fn Run.shelve_all(r: Run, mut s: Shelf, move parts: Vec<Part>, keys: Vec<Expr>) 
         if r.short(s.bytes(), r.largest(s)) { r.put_away(mut s)? }
     }
 }
-fn Run.shelve_table(r: Run, move t: Table, keys: Vec<Expr>) -> Vec<Shelf> needs { Store } fails { Err } {
+fn Run.shelve_table(r: Run, move t: Table, keys: Vec<Expr>, placed: bool) -> Vec<Shelf> needs { Store } fails { Err } {
     let types = t.types.clone()
     types.push(t_big())
-    let s = Shelf.new(types)
+    let s = Shelf.placed(types, placed)
     let at: u64 = 0
     let parts: Vec<Part> = []
     for c in move t.chunks {
@@ -807,6 +1074,12 @@ fn Run.shelve_table(r: Run, move t: Table, keys: Vec<Expr>) -> Vec<Shelf> needs 
 fn Run.part_table(r: Run, ss: Vec<Shelf>, m: u64, types: Vec<Type>) -> Table needs { Store } fails { Err } {
     let cs = r.part(ss, m)?
     if cs.len() == 0 { return empty_table(types) }
+    if ss.all({ s => s.unplaced }) {
+        for c in mut cs { let _ = try c.cols.pop() }
+        let c = merged(move cs, types, r.g.env.flag)
+        r.g.env.check(0)?
+        return table_of(types, move c)
+    }
     let all = types.clone()
     all.push(t_big())
     let c = merged(move cs, all, r.g.env.flag)
@@ -846,6 +1119,8 @@ fn Run.set_part(r: Run, w: PairWork, m: u64, got: u64, mut took: Option<u64>) ->
     let sum: u64 = 0
     for s in w.right { for k in 0..s.pieces(m) {
         let c = r.piece(s, m, k)?
+        // Nobody counts where they came, and their places may not even be there.
+        let _ = try c.cols.pop()
         sum += c.n
         other.add(c, r.g.env)?
     } }
@@ -870,6 +1145,8 @@ struct PairAt {
     /// The next piece of the left side: whose it is, and which.
     shelf: u64 = 0
     piece: u64 = 0
+    /// Of a side that stays in its files what was read, backwards.
+    read: Vec<Chunk> = []
     /// The piece at hand, where to go on in it, and how many rows to take.
     c: Chunk = Chunk { n: 0, cols: [] }
     from: u64 = 0
@@ -882,9 +1159,10 @@ struct PairAt {
 /// Stores the right side of partition `m`. Nothing when the partition has no rows to give.
 fn Run.pair_open(r: Run, late: u64, m: u64, got: u64) -> Option<PairAt> needs { Store } fails { Err } {
     let w = r.late[late].pair[0]
-    let raw = part_bytes(w.right, m)
+    let there = in_files(w.right)
+    let raw = if there { w.right[0].file[0].need(m) } else { part_bytes(w.right, m) }
     let held = r.grown(0, on_top(got, raw))?
-    let b = r.part_table(w.right, m, w.p.kids[1].types())?
+    let b = if there { r.stretch_table(w.right[0].file[0], m, w.p.kids[1].types())? } else { r.part_table(w.right, m, w.p.kids[1].types())? }
     if b.n == 0 && !w.p.mark && (w.p.jk == .Inner || w.p.jk == .Semi || w.p.jk == .Right) {
         r.give_back(held)
         // Nobody needs to look at the others.
@@ -912,6 +1190,20 @@ fn Run.pair_next(r: Run, mut a: PairAt, bytes: u64) -> Option<Chunk> needs { Sto
             a.rows += n
             if x.n > 0 { return .Some(x) }
             continue
+        }
+        if in_files(w.left) {
+            let f = w.left[0].file[0]
+            while a.read.len() == 0 && a.piece < f.parts[a.m].len() {
+                r.read_stretch(f, a.m, a.piece, mut a.read)?
+                a.read.reverse()
+                a.piece += 1
+            }
+            a.shelf = if a.read.len() > 0 { 0 } else { 1 }
+            if a.read.try_pop() is .Some(c) {
+                a.c = move c
+                a.from = 0
+                continue
+            }
         }
         while a.shelf < w.left.len() && a.piece >= w.left[a.shelf].pieces(a.m) {
             a.shelf += 1
@@ -986,14 +1278,14 @@ fn Run.set_pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Task
         return r.distinct(ps, q)?
     }
     // Many rows go by their hash at once, for the threads to share, where the order of the answer is free.
-    let many = p.any_order && est(r.g, p.kids[0]) + est(r.g, p.kids[1]) > 500000.0
+    let many = p.any_order && est(r.g, p.kids[0]) + est(r.g, p.kids[1]) > 500000.0 || r.large(r.est_bytes(p.kids[0])) || r.large(r.est_bytes(p.kids[1]))
     let ps = r.pipes_once(p, 0, keys)?
-    let (a, sa) = r.gather(ps, types, keys, many, 0)?
+    let (a, sa) = r.gather(ps, types, keys, many, 0, if p.any_order { .None } else { .Each })?
     let ps = r.pipes_once(p, 1, keys)?
-    let (b, sb) = r.gather(ps, types, keys, sa.len() > 0, 0)?
+    let (b, sb) = r.gather(ps, types, keys, sa.len() > 0, 0, if p.any_order { .None } else { .Each })?
     // What comparing them takes: another copy of both, and a table of the different rows.
     let more = (a.bytes() + b.bytes()) * 2 + (a.n + b.n) * 32
-    if sa.len() == 0 && sb.len() == 0 && !r.tight(more) {
+    if sa.len() == 0 && sb.len() == 0 && !r.large(more.to_f64()) {
         // One thread gains only where the table of all rows is too large for the caches. For INTERSECT that is the right side's.
         let large: view Table = if a.n > b.n && p.setop != .Intersect { a } else { b }
         if a.n + b.n >= SIDES_FROM && large.n >= SIDES_FROM / 2 && many_differ(large, r.g.env)? { return r.tab(r.compare(a, b, p.setop, p.all)?) }
@@ -1001,8 +1293,8 @@ fn Run.set_pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Task
         for c in b.chunks { other.add(c, r.g.env)? }
         return r.tab(table_of(types, other.pick(a.whole(), p.setop, p.all, r.g.env)?))
     }
-    if sa.len() == 0 { sa = r.shelve_table(move a, keys)? }
-    if sb.len() == 0 { sb = r.shelve_table(move b, keys)? }
+    if sa.len() == 0 { sa = r.shelve_table(move a, keys, !p.any_order)? }
+    if sb.len() == 0 { sb = r.shelve_table(move b, keys, !p.any_order)? }
     r.pair(p, move sa, move sb)?
 }
 
@@ -1038,7 +1330,7 @@ fn Run.without(mut r: Run, p: Plan, i: u64, done: Vec<bool>, move builds: Vec<Ta
         } }
         if left == was { fail Err { kind: "Internal", msg: "join inputs depend on one another in a cycle" } }
     }
-    let first = Plan { k: .Star, fields: p.fields.clone(), id: p.id, outs: p.outs.clone(), pid: p.pid }
+    let first = Plan { k: .Star, fields: p.fields.clone(), id: p.id, outs: p.outs.clone(), pid: p.pid, any_order: p.any_order }
     first.kids.push(p.kids[0].clone())
     let k: u64 = 0
     let tables: Vec<u64> = Vec.filled(n, 0)
@@ -1081,7 +1373,7 @@ fn Run.without(mut r: Run, p: Plan, i: u64, done: Vec<bool>, move builds: Vec<Ta
         let t = p.steps[k]
         let rw = p.kids[k + 1].width()
         let right = if k == i { Plan { k: .CteScan, id: big_id, fields: p.kids[k + 1].fields.clone() } } else { kid_or_table(p, k, tables[k]) }
-        let j = Plan { k: .Join, exprs: t.keys.clone(), rkeys: t.rkeys.clone(), cond: t.cond.clone(), jk: t.jk, mark: t.mark, null_aware: t.null_aware, single: t.single, fields: p.fields.clone() }
+        let j = Plan { k: .Join, exprs: t.keys.clone(), rkeys: t.rkeys.clone(), cond: t.cond.clone(), jk: t.jk, mark: t.mark, null_aware: t.null_aware, single: t.single, fields: p.fields.clone(), any_order: p.any_order }
         // The condition reads this input's columns next to the others instead of in their slots.
         let m = identity(w)
         for s in 0..rw { m[t.at + s] = w + s }
@@ -1094,7 +1386,7 @@ fn Run.without(mut r: Run, p: Plan, i: u64, done: Vec<bool>, move builds: Vec<Ta
             at = move j
             continue
         }
-        let q = Plan { k: .Project, fields: p.fields.clone() }
+        let q = Plan { k: .Project, fields: p.fields.clone(), any_order: p.any_order }
         for s in 0..w {
             let src = if t.mark { if s == t.flag { w } else { s } } else if s >= t.at && s < t.at + rw { w + s - t.at } else { s }
             q.exprs.push(e_ref(src, p.fields[s].ty))
@@ -1122,172 +1414,6 @@ fn Run.take_shelved(mut r: Run, id: u64) -> Vec<Shelf> {
 
 // ---------------------------------------------------------------- sorting
 
-/// Rows one worker sorted and put away in blocks, with the first row of each and the last one of all: its keys, and its place among all rows.
-struct SortRun { blocks: Vec<Away> = [], first: Vec<Col> = [], place: Vec<i64> = [], last: Vec<Col> = [], end: i64 = 0 }
-
-/// Sorted runs, cut into stretches of keys that are each merged by themselves. A block starts in stretch `starts[run][block]`,
-/// and a stretch goes from its cut to the next one.
-struct SortWork {
-    runs: Vec<SortRun>
-    /// Of the rows as they were put away: the sort keys not among their columns come after those, and the place last.
-    types: Vec<Type>
-    /// Where the keys are, how they sort, and how many columns the rows really have.
-    at: Vec<u64>
-    sorts: Vec<Sort>
-    width: u64
-    cuts: Vec<Col>
-    cplace: Vec<i64>
-    starts: Vec<Vec<u64>>
-    /// The stretch each run ends in.
-    ends: Vec<u64> = []
-    /// About how many bytes a stretch has.
-    each: u64 = 0
-}
-
-fn cmp_place(ks: Vec<Col>, i: u64, p: i64, cs: Vec<Col>, j: u64, q: i64, sorts: Vec<Sort>) -> Ordering {
-    for s in 0..sorts.len() {
-        let o = cmp_sort(ks[s], i, cs[s], j, sorts[s].desc, sorts[s].nulls_first)
-        if o != .Equal { return o }
-    }
-    cmp_i(p, q)
-}
-
-/// The types of the rows as they are put away, and where each key is.
-fn sort_shape(types: Vec<Type>, sorts: Vec<Sort>) -> (Vec<Type>, Vec<u64>) {
-    let out = types.clone()
-    let at: Vec<u64> = []
-    for s in sorts {
-        if s.e.k == .Ref { at.push(s.e.idx) } else {
-            at.push(out.len())
-            out.push(s.e.ty.clone())
-        }
-    }
-    out.push(t_big())
-    (out, at)
-}
-
-/// Has rows that tie go by their place, which is in the last column.
-fn Keyed.then_place(mut k: Keyed) {
-    k.at.push(k.c.cols.len() - 1)
-    k.sorts.push(Sort { e: e_ref(0, t_big()) })
-}
-/// Sorts what a worker has so far and puts it away.
-fn Run.put_run(r: Run, move parts: Vec<Part>, types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>) -> SortRun needs { Store } fails { Err } {
-    let cs: Vec<Chunk> = []
-    for x in move parts {
-        let c = move x.c
-        let keys: Vec<Col> = []
-        for s in sorts { if s.e.k != .Ref { keys.push(eval_col(s.e, c, r.g.env)?) } }
-        for k in move keys { c.cols.push(move k) }
-        cs.push(with_place(move c, x.at))
-    }
-    let c = merged(move cs, types, r.g.env.flag)
-    r.g.env.check(0)?
-    let run = SortRun {}
-    r.add_sorted(mut run, move c, types, at, sorts, false)?
-    run
-}
-/// Sorts rows and puts them away at the end of a run, whose rows all come before them. Those that tie go by their place, in which
-/// they come unless they are `mixed`.
-fn Run.add_sorted(r: Run, mut run: SortRun, move c: Chunk, types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>, mixed: bool) needs { Store } fails { Err } {
-    if run.first.len() == 0 { for k in at { run.first.push(Col.new(types[k])) } }
-    if c.n == 0 { return }
-    // The keys are read where they are: with all threads at it, another copy of them would be past the limit.
-    let by = Keyed { c, at: at.clone(), sorts: sorts.clone(), flag: r.g.env.flag }
-    if mixed { by.then_place() }
-    let perm = by.order()
-    if by.c.n > 65536 { r.g.env.check(0)? }
-    let c = by.c
-    // Every column of a block is stored by itself, so blocks of wide rows are larger.
-    let step = ((c.cols.len() * 8192).max_with(131072) / (c.bytes() / c.n).max_with(1)).max_with(64).min_with(8192)
-    // Runs of the same rows look alike. If their blocks began at the same rows there would be no key between those to cut at, and a
-    // stretch would have a whole block of every run; so each run begins with a shorter one of its own.
-    let to = if run.blocks.len() > 0 { step } else { (step * (mix(0, c.cols[c.cols.len() - 1].i[perm[0].to_u64()].to_u64()) % 16 + 1) / 16).max_with(1) }
-    let from: u64 = 0
-    let all: [u32] = perm
-    while from < c.n {
-        to = to.min_with(c.n)
-        let some: Vec<Col> = []
-        for x in c.cols { some.push(x.take(all[from..to])) }
-        for a in move Store.keep(r.lim.temp, [move some])? { run.blocks.push(move a) }
-        let one = perm[from].to_u64()
-        for k in 0..at.len() { Col.push_from(mut run.first[k], c.cols[at[k]], one) }
-        run.place.push(c.cols[c.cols.len() - 1].i[one])
-        from = to
-        to += step
-    }
-    let one = perm[c.n - 1].to_u64()
-    run.last = []
-    for k in at { run.last.push(c.cols[k].slice(one, one + 1).flat()) }
-    run.end = c.cols[c.cols.len() - 1].i[one]
-}
-/// The blocks of these runs in the order of their first rows, as the run and the place there of each, and those rows' keys and places.
-struct ByFirst { marks: Vec<(u32, u32)>, firsts: Vec<Col>, places: Vec<i64> }
-fn by_first(runs: [SortRun], types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>) -> ByFirst {
-    let marks: Vec<(u32, u32)> = []
-    let firsts: Vec<Col> = []
-    for k in at { firsts.push(Col.new(types[k])) }
-    let places: Vec<i64> = []
-    for k in 0..runs.len {
-        for b in 0..runs[k].blocks.len() { marks.push((k.to_u32(), b.to_u32())) }
-        for q in 0..at.len() { Col.append(mut firsts[q], runs[k].first[q]) }
-        places.append_copy(runs[k].place)
-    }
-    let order: Vec<u32> = []
-    for i in 0..marks.len() { order.push(i.to_u32()) }
-    std.slice.sort_unstable_by(mut order, { a, b => cmp_place(firsts, a.to_u64(), places[a.to_u64()], firsts, b.to_u64(), places[b.to_u64()], sorts) })
-    let out = ByFirst { marks: [], firsts: [], places: take_i(places, order) }
-    for i in order { out.marks.push(marks[i.to_u64()]) }
-    for c in firsts { out.firsts.push(c.take(order)) }
-    out
-}
-/// How many blocks a worker reads at a time when it makes one run of several.
-const AT_A_TIME: u64 = 4
-/// One run of the rows of several, reading each of their blocks once.
-fn Run.one_run(r: Run, runs: [SortRun], types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>) -> SortRun needs { Store } fails { Err } {
-    let o = by_first(runs, types, at, sorts)
-    let cuts = SortWork { runs: [], types: types.clone(), at: at.clone(), sorts: sorts.clone(), width: 0, cuts: o.firsts, cplace: o.places, starts: [] }
-    let out = SortRun {}
-    // Blocks of which some rows are still to go on, from which row on. No more than one of each run is left each time.
-    let open: Vec<(Chunk, u64)> = []
-    let held: u64 = 0
-    let i: u64 = 0
-    while i < o.marks.len() {
-        r.check()?
-        let end = (i + AT_A_TIME).min_with(o.marks.len())
-        for q in i..end {
-            let (k, b) = o.marks[q]
-            open.push((r.fetch(runs[k.to_u64()].blocks[b.to_u64()], types)?, 0))
-        }
-        // All rows before the first one of the next block have been read.
-        let whole: Vec<Chunk> = []
-        let rest: Vec<(Chunk, u64)> = []
-        let size: u64 = 0
-        for (c, from) in move open {
-            size += c.bytes()
-            let to = if end < o.marks.len() { cuts.below(c, end) } else { c.n }
-            if to == c.n && from == 0 {
-                whole.push(move c)
-                continue
-            }
-            if to > from { whole.push(c.part(from, to)) }
-            if to < c.n { rest.push((move c, to.max_with(from))) }
-        }
-        open = move rest
-        let some: u64 = 0
-        for c in whole { some += c.bytes() }
-        held = r.grown(held, size + some)?
-        let c = merged(move whole, types, r.g.env.flag)
-        r.g.env.check(0)?
-        r.add_sorted(mut out, move c, types, at, sorts, true)?
-        i = end
-    }
-    r.give_back(held)
-    let all: u64 = 0
-    for x in runs { all += x.n() }
-    balanced("the runs of a sort", all, out.n())?
-    out
-}
 fn Chunk.part(c: Chunk, from: u64, to: u64) -> Chunk {
     let out = Chunk { n: to - from, cols: [] }
     for x in c.cols { out.cols.push(x.slice(from, to)) }
@@ -1299,10 +1425,10 @@ fn Chunk.part(c: Chunk, from: u64, to: u64) -> Chunk {
 fn Run.sort_pipes(mut r: Run, ps: Vec<Pipe>, p: Plan, once: bool, most: u64) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
     let types = p.types()
     let sorts = p.sorts.clone()
-    let (parts, runs, bytes) = r.sort_runs(ps, types, sorts, true)?
+    let (parts, shelves, _) = r.sort_parts(ps, types, sorts, true)?
     if once { r.used_up(ps) }
-    if runs.len() == 0 { return r.sort_held(move parts, types, sorts, p.pid, most)? }
-    r.merge_runs(move parts, move runs, bytes, types, sorts, p.pid)?
+    if shelves.len() == 0 { return r.sort_held(move parts, types, sorts, p.pid, most)? }
+    r.in_ranges([], move shelves, types, sorts, p.pid)?
 }
 /// The first `most` rows, all of which are in memory, in order. They come in the order they had.
 fn Run.sort_held(mut r: Run, move parts: Vec<Part>, types: Vec<Type>, sorts: Vec<Sort>, pid: u64, most: u64) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
@@ -1328,263 +1454,39 @@ fn Run.sort_held(mut r: Run, move parts: Vec<Part>, types: Vec<Type>, sorts: Vec
     let n = w.ranges()
     r.add_late(Late { order: [move w] }, n, size, pid)
 }
-/// What sorting rows as a table takes: the rows, those rows once more, their places and the order they go in.
-fn sort_cost(c: Chunk, sorts: Vec<Sort>) -> u64 { c.bytes() + c.n * (40 + sorts.len() * 8) }
-/// Sorts what the pipes return in runs, those in the temporary file. What still fits comes back as it came, in order; `loose`
-/// says that it is not going to be put in one table.
-fn Run.sort_runs(r: Run, ps: Vec<Pipe>, types: Vec<Type>, sorts: Vec<Sort>, loose: bool) -> (Vec<Part>, Vec<SortRun>, u64) needs { Store, std.tasks.Tasks } fails { Err } {
-    let n = total(ps)
-    // What a row takes beside itself: ranges are sorted a few at a time, a table all at once with places and order.
-    let beside: u64 = if loose { 12 } else { 40 + sorts.len() * 8 }
-    if r.apart(ps, r.no_more(n), true)? is .Some(cs) {
-        let parts: Vec<Part> = []
-        let bytes: u64 = 0
-        // No two rows may have the same place, or stretches that part ties lose some.
-        let rows: u64 = 0
-        for c in move cs {
-            bytes += c.bytes() + c.n * 8
-            r.hold(c.n * beside)?
-            let n = c.n
-            parts.push(Part { at: rows, c })
-            rows += n
-        }
-        return (parts, [], bytes)
-    }
-    let (stypes, at) = sort_shape(types, sorts)
-    let next = r.feed(ps, 0, n)
-    let got = par_map(r.crew(ps, n, effort_of(sorts)), { _ =>
-        at_work()
-        let mine: Vec<Part> = []
-        let runs: Vec<SortRun> = []
-        let w = Walk.new()
-        let held: u64 = 0
-        let size: u64 = 0
-        let bytes: u64 = 0
-        // The text in each column, all of which one range could get.
-        let texts: Vec<u64> = Vec.filled(types.len(), 0)
-        let bad = try { loop {
-            let .Some(c) = r.pull(ps, next, n, mut w)? else { break }
-            let long: u64 = 0
-            for k in 0..types.len() { if types[k].phys() != .I && types[k].phys() != .F {
-                texts[k] += c.cols[k].at_most()
-                long = long.max_with(texts[k])
-            } }
-            // Sorting takes the rows once more, their places and the order they go in.
-            size += c.bytes() + c.n * beside
-            bytes += c.bytes() + c.n * 8
-            mine.push(Part { at: w.seq, c })
-            let more = size - held.min_with(size)
-            if (if loose { r.short(more, long * r.threads) } else { r.tight(more) }) && size > r.room() / (16 * r.threads) {
-                // Each run takes its rows once more while it is sorted, so they go a part at a time.
-                let most = r.room() / (8 * r.threads)
-                let some: Vec<Part> = []
-                let sum: u64 = 0
-                for x in move std.mem.take(mut mine) {
-                    sum += sort_cost(x.c, sorts)
-                    some.push(move x)
-                    if sum > most {
-                        runs.push(r.put_run(std.mem.take(mut some), stypes, at, sorts)?)
-                        sum = 0
-                    }
-                }
-                if some.len() > 0 { runs.push(r.put_run(move some, stypes, at, sorts)?) }
-                size = 0
-                texts = Vec.filled(types.len(), 0)
-            }
-            held = r.grown(held, size)?
-        } }
-        r.let_go(mut w)
-        (mine, runs, bytes, bad)
-    })
-    let parts: Vec<Part> = []
-    let runs: Vec<SortRun> = []
-    let bytes: u64 = 0
-    for (mine, more, b, bad) in move got {
-        if bad is .Err(e) { fail e.clone() }
-        for x in move mine { parts.push(move x) }
-        for x in move more { runs.push(move x) }
-        bytes += b
-    }
-    let rows = parts_rows(parts)
-    for x in runs { rows += x.n() }
-    r.all_in(next, ps, "a sort", rows)?
-    std.slice.sort_by(mut parts, { a, b => cmp_i(a.at.to_i64(), b.at.to_i64()) })
-    (parts, runs, bytes)
-}
-/// The runs and what is left beside them as stretches in order, one to a morsel. Rows with the same keys may be in two of them,
-/// those that came first in the first one.
-fn Run.merge_runs(mut r: Run, move parts: Vec<Part>, move runs: Vec<SortRun>, bytes: u64, types: Vec<Type>, sorts: Vec<Sort>, pid: u64) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
-    let (stypes, at) = sort_shape(types, sorts)
-    let rows = parts_rows(parts)
-    for x in runs { rows += x.n() }
-    if parts.len() > 0 {
-        let gone: u64 = 0
-        // As many at a time as a worker had when it made a run.
-        let most = r.room() / (4 * r.threads)
-        let some: Vec<std.sync.Mutex<Vec<Part>>> = []
-        let mine: Vec<Part> = []
-        let size: u64 = 0
-        for x in move parts {
-            gone += x.c.bytes() + x.c.n * 12
-            size += sort_cost(x.c, sorts)
-            mine.push(move x)
-            if size > most {
-                some.push(std.sync.Mutex.new(std.mem.take(mut mine)))
-                size = 0
-            }
-        }
-        if mine.len() > 0 { some.push(std.sync.Mutex.new(move mine)) }
-        let made = par_map(identity(some.len()), { i => at_work(); try r.put_run(std.sync.Mutex.with(some[i], { mut x => std.mem.take(mut x) }), stypes, at, sorts) })
-        for x in move some { let _ = std.sync.Mutex.into_inner(move x) }
-        for x in move made { runs.push((move x)?) }
-        // They are not in memory any more.
-        r.give_back(gone)
-    }
-    let work = r.stretches(move runs, bytes, types.len(), stypes, at, sorts)
-    // A stretch reads a block of every run that goes on from the one before. Little memory makes many short runs and small stretches:
-    // those blocks are then most of what is read, over and over, and it is less work to make fewer, longer runs first.
-    while work.runs.len() > 2 && work.over() > REREAD {
-        let of = work.runs.len()
-        // A worker holds a block of each run and a few more while it sorts them. `add_sorted` says how large they are, unless single rows are.
-        let block = (stypes.len() * 8192).max_with(131072)
-        for x in work.runs { for y in x.blocks { block = block.max_with(y.len) } }
-        let room = r.room()
-        let fit = (room - r.used.load(.Relaxed).min_with(room / 4 * 3)) / block
-        if fit < 32 { break }
-        let crew = (fit / 32).min_with(r.threads)
-        let most = fit / crew / 2
-        let groups = (of + most - 1) / most
-        let old = move std.mem.take(mut work.runs)
-        let made = unlace(par_map(lanes(crew, groups), { gs =>
-            at_work()
-            let out: Vec<Result<SortRun, Err>> = []
-            for g in gs { out.push(try r.one_run(old[of * g / groups..of * (g + 1) / groups], stypes, at, sorts)) }
-            out
-        }))
-        runs = []
-        for x in move made { runs.push((move x)?) }
-        work = r.stretches(move runs, bytes, types.len(), stypes, at, sorts)
-    }
-    let m = work.cplace.len() + 1
-    let all: u64 = 0
-    for x in work.runs { all += x.n() }
-    balanced("the runs of a sort", rows, all)?
-    r.add_late(Late { sort: [move work] }, m, 0, pid)
-}
-
-/// Cuts runs into stretches of about the same size, at the first rows of blocks.
-fn Run.stretches(r: Run, move runs: Vec<SortRun>, bytes: u64, width: u64, types: Vec<Type>, at: Vec<u64>, sorts: Vec<Sort>) -> SortWork {
-    let o = by_first(runs, types, at, sorts)
-    let room = (r.room() / (r.threads * 12)).max_with(1048576)
-    let parts = (bytes / room + 1).min_with(o.marks.len()).max_with(1)
-    let every = ((o.marks.len() + parts - 1) / parts).max_with(1)
-    let starts: Vec<Vec<u64>> = []
-    for x in runs { starts.push(Vec.filled(x.blocks.len(), 0)) }
-    let cut: Vec<u32> = []
-    for i in 0..o.marks.len() {
-        if i % every == 0 && i > 0 { cut.push(i.to_u32()) }
-        let (k, b) = o.marks[i]
-        starts[k.to_u64()][b.to_u64()] = i / every
-    }
-    let cuts: Vec<Col> = []
-    for c in o.firsts { cuts.push(c.take(cut)) }
-    let w = SortWork { runs, types: types.clone(), at: at.clone(), sorts: sorts.clone(), width, cuts, cplace: take_i(o.places, cut), starts, each: bytes / (cut.len() + 1) }
-    let keys = identity(at.len())
-    for x in w.runs {
-        // The cuts that are not past the last row, if there is one.
-        let from: u64 = 0
-        let to = if x.last.len() > 0 { cut.len() } else { 0 }
-        while from < to {
-            let mid = (from + to) / 2
-            let o = w.beside(Chunk { n: 1, cols: x.last.clone() }, keys, 0, mid)
-            if o == .Less || o == .Equal && x.end < w.cplace[mid] { to = mid } else { from = mid + 1 }
-        }
-        w.ends.push(from)
-    }
-    w
-}
-/// How often each byte of the runs is read when every stretch is.
-const REREAD: f64 = 8.0
-fn SortWork.over(w: SortWork) -> f64 {
-    let all: u64 = 0
-    let read: u64 = 0
-    for k in 0..w.runs.len() {
-        let st = w.starts[k]
-        for b in 0..st.len() {
-            let n = w.runs[k].blocks[b].len
-            all += n
-            read += n * ((if b + 1 < st.len() { st[b + 1] } else { w.ends[k] }) - st[b] + 1)
-        }
-    }
-    read.to_f64() / all.max_with(1).to_f64()
-}
-
-/// The rows from cut `m - 1` up to cut `m`, in order.
-fn Run.sort_part(r: Run, w: SortWork, m: u64, got: u64) -> Chunk needs { Store } fails { Err } {
-    let cs: Vec<Chunk> = []
-    let size: u64 = 0
-    for k in 0..w.runs.len() {
-        let st = w.starts[k]
-        for b in 0..st.len() {
-            // A block reaches as far as the next one's first row.
-            let last = if b + 1 < st.len() { st[b + 1] } else { w.ends[k] }
-            if st[b] > m || last < m { continue }
-            let c = r.fetch(w.runs[k].blocks[b], w.types)?
-            let from: u64 = if st[b] < m { w.below(c, m - 1) } else { 0 }
-            let to: u64 = if last > m && m < w.cplace.len() { w.below(c, m) } else { c.n }
-            if from >= to { continue }
-            if from > 0 || to < c.n {
-                c = c.part(from, to)
-            }
-            size += c.bytes()
-            cs.push(move c)
-        }
-    }
-    if cs.len() == 0 { return Chunk { n: 0, cols: [] } }
-    let held = r.grown(0, on_top(got, size * 2))?
-    let c = merged(move cs, w.types, r.g.env.flag)
-    r.g.env.check(0)?
-    let by = Keyed { c, at: w.at.clone(), sorts: w.sorts.clone(), flag: r.g.env.flag }
-    by.then_place()
-    let perm = by.order()
-    if by.c.n > 65536 { r.g.env.check(0)? }
-    let c = by.c
-    let out: Vec<Col> = []
-    // Each column goes once its rows are in order, so that there are never two copies of all of them.
-    for k in 0..w.width { out.push(std.mem.replace(mut c.cols[k], Col.new(w.types[k])).pick(perm, r.g.env.flag)) }
-    r.g.env.check(0)?
-    r.give_back(held)
-    Chunk { n: c.n, cols: out }
-}
-/// How many of a sorted block's rows come before cut `k`.
-fn SortWork.below(w: SortWork, c: Chunk, k: u64) -> u64 {
-    let from: u64 = 0
-    let to = c.n
-    while from < to {
-        let mid = (from + to) / 2
-        let o = w.beside(c, w.at, mid, k)
-        if o == .Equal { o = cmp_i(c.cols[c.cols.len() - 1].i[mid], w.cplace[k]) }
-        if o == .Less { from = mid + 1 } else { to = mid }
-    }
-    from
-}
-/// How row `i`, whose keys are the columns `at`, sorts against cut `k`.
-fn SortWork.beside(w: SortWork, c: Chunk, at: Vec<u64>, i: u64, k: u64) -> Ordering {
-    for s in 0..at.len() {
-        let o = cmp_sort(c.cols[at[s]], i, w.cuts[s], k, w.sorts[s].desc, w.sorts[s].nulls_first)
-        if o != .Equal { return o }
-    }
-    .Equal
-}
-
 // ---------------------------------------------------------------- windows
 
 struct WinWork { p: Plan, shelves: Vec<Shelf> }
 fn Run.win_part(r: Run, w: WinWork, m: u64, got: u64) -> Chunk needs { Store } fails { Err } {
-    let c = r.part_table(w.shelves, m, w.p.kids[0].types())?.whole()
-    if c.n == 0 { return Chunk { n: 0, cols: [] } }
-    let held = r.grown(0, on_top(got, c.bytes() * 3))?
-    let out = windowed(move c, w.p, win_specs(w.p), false, r.g.env)?
+    if whole_parts(w.p) { return r.win_groups(w, m, got)? }
+    let specs = win_specs(w.p)
+    if specs.len() != 1 {
+        let c = r.part_table(w.shelves, m, w.p.kids[0].types())?.whole()
+        if c.n == 0 { return Chunk { n: 0, cols: [] } }
+        let held = r.grown(0, on_top(got, c.bytes() * 3))?
+        let out = windowed(move c, w.p, specs, false, r.g.env)?
+        r.give_back(held)
+        return out
+    }
+    // Every row goes where it belongs at once. Their places, the last column, settle ties as if the rows had been in that order before.
+    let cs = r.part(w.shelves, m)?
+    if cs.len() == 0 { return Chunk { n: 0, cols: [] } }
+    let types = w.p.kids[0].types()
+    let n = types.len()
+    types.push(t_big())
+    let c = merged(move cs, types, r.g.env.flag)
+    r.g.env.check(0)?
+    let held = r.grown(0, on_top(got, c.bytes() * 2))?
+    let sorts = win_sorts(w.p.exprs[specs[0]].x[0])
+    sorts.push(Sort { e: e_ref(n, t_big()) })
+    let at = Chunk.key_cols(mut c, sorts, r.g.env)?
+    let order = Chunk.order_by(mut c, move at, sorts, r.g.env)?
+    c.cols.truncate(n)
+    for k in 0..n {
+        c.cols[k] = c.cols[k].pick(order, r.g.env.flag)
+        r.g.env.check(0)?
+    }
+    let out = windowed(move c, w.p, specs, true, r.g.env)?
     r.give_back(held)
     out
 }
@@ -1774,9 +1676,13 @@ fn Run.win_pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Task
         return ps
     }
     let extra = 24 + p.exprs.len() * 9
+    // Where every row of a partition gets the same nobody asks which of them came first.
+    let placed = !p.any_order || !whole_parts(p) || p.exprs.any({ e => in_turn(e) })
     let steps: Vec<WinStep> = if keys.len() == 0 && r.lim.temp != 0 && r.lim.memory > 0 { steps_of(p) ?? [] } else { [] }
     let t = empty_table(types)
     let ss: Vec<Shelf> = []
+    // Workers that drop rows which cannot win leave more of them when they are many, and the order of the answer is not to hang on that.
+    let same = !ps.any({ q => q.ops.any({ id => r.ops[id] is .Top(_) }) })
     if steps.len() > 0 {
         let sorts = steps[0].sorts()
         let src: Vec<Pipe> = []
@@ -1784,7 +1690,7 @@ fn Run.win_pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Task
         if sorts.len() == 0 {
             src = if r.own_table(ps) is .Some(_) { move ps } else { r.stash(ps, types, p.pid)? }
             if r.own_table(src) is .Some(id) {
-                fits = r.used.load(.Relaxed) + r.tables[id].bytes() * 2 + r.tables[id].n * extra <= r.room()
+                fits = !r.large((r.tables[id].bytes() + r.tables[id].n * extra / 2).to_f64())
                 t = r.finished(src, types)?
                 if !fits {
                     // The table goes away, so that there is room to work.
@@ -1801,19 +1707,19 @@ fn Run.win_pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Task
         } else {
             // Ranges take no second copy of all rows, only their order and what the windows give.
             let few = pieces_of(p) is .Some(_)
-            let (parts, runs, bytes) = r.sort_runs(ps, types, sorts, few)?
+            let (parts, shelves, bytes) = r.sort_parts(ps, types, sorts, few)?
             r.used_up(ps)
             let n: u64 = 0
             for x in parts { n += x.c.n }
-            let more = r.used.load(.Relaxed) + n * (if few { extra - 16 } else { extra })
-            fits = runs.len() == 0 && (if few && n >= MANY { more <= r.wide_room() / 4 * 3 } else { more + bytes * 2 <= r.room() })
+            let more = r.taken() + n * (if few { extra - 16 } else { extra })
+            fits = shelves.len() == 0 && (if few && n >= MANY { more <= r.vast_room() / 4 * 3 } else { more + bytes * 2 <= r.all_room() })
             if fits {
                 for x in move parts {
                     t.n += x.c.n
                     t.chunks.push(move x.c)
                 }
                 balanced("a window", n, t.n)?
-            } else { src = r.merge_runs(move parts, move runs, bytes, types, sorts, 0)? }
+            } else { src = r.in_ranges(move parts, move shelves, types, sorts, 0)? }
         }
         if !fits {
             r.used.store(used, .Relaxed)
@@ -1821,12 +1727,13 @@ fn Run.win_pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Task
         }
         if t.n >= MANY && !whole_parts(p) { if pieces_of(p) is .Some((x, y)) { return r.win_ranges(move t, p, x, y)? } }
     } else {
-        let (a, b) = r.gather(ps, types, keys, false, 0)?
+        let (a, b) = r.gather(ps, types, keys, r.past(r.est_bytes(p.kids[0]), win_most(p)), 0, if placed { .Steps } else { .None })?
         t = move a
         ss = move b
     }
     // The rows take their room again when they become one piece, and so does the order of each window.
-    if ss.len() == 0 && keys.len() > 0 && r.lim.temp != 0 && r.lim.memory > 0 && r.used.load(.Relaxed) + t.bytes() * 2 + t.n * extra > r.room() { ss = r.shelve_table(std.mem.replace(mut t, empty_table(types)), keys)? }
+    let size = t.bytes() + t.n * extra / 2
+    if ss.len() == 0 && keys.len() > 0 && (if same { r.past(size.to_f64(), WIN_LATE) } else { r.too_many(size) }) { ss = r.shelve_table(std.mem.replace(mut t, empty_table(types)), keys, placed)? }
     if ss.len() > 0 {
         // Partitions that have no room as a whole are sorted instead. Whoever takes the rows may keep half of the room full of them.
         let gone: Vec<(u64, Away)> = []
@@ -1836,8 +1743,12 @@ fn Run.win_pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Task
             if steps.len() == 0 { steps = steps_of(p) ?? [] }
             if steps.len() == 0 { break }
             for s in mut ss {
-                for a in move std.mem.take(mut s.away[m]) { gone.push((gone.len(), move a)) }
-                if s.open[m].len() > 0 { r.put_parts([Part { at: gone.len(), c: Chunk { n: s.open[m][0].n, cols: std.mem.take(mut s.open[m]) } }], mut gone)? }
+                for a in move std.mem.take(mut s.away[m]) {
+                    a.words = s.all_words()
+                    gone.push((gone.len(), move a))
+                }
+                if s.open[m].len() > 0 { r.put_parts([Part { at: gone.len(), c: s.opened(m) }], mut gone)? }
+                s.open[m] = []
                 r.give_back(s.size[m])
                 s.size[m] = 0
                 s.full[m] = 0
@@ -1848,10 +1759,10 @@ fn Run.win_pipes(mut r: Run, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Task
         let out = r.add_late(Late { win: [WinWork { p: p.clone(), shelves: ss }], whole: plain_cols(keys) ?? [] }, SPLIT, bytes, p.pid)
         if gone.len() > 0 {
             // They come from several threads: the place of each row, which is beside it, says which of those that tie is first.
-            let placed = types.clone()
-            placed.push(t_big())
-            let src = r.laid_out(move gone, placed, p.pid)
-            for x in move r.win_steps(move src, false, placed, steps, p)? { out.push(move x) }
+            let all = types.clone()
+            if placed { all.push(t_big()) }
+            let src = r.laid_out(move gone, all, p.pid)
+            for x in move r.win_steps(move src, false, all, steps, p)? { out.push(move x) }
         }
         return out
     }
@@ -1998,13 +1909,20 @@ fn takes_apart(p: Plan) -> bool {
 struct Values { exprs: Vec<Expr>, types: Vec<Type>, over: Plan }
 
 /// Aggregates by first listing the different values of each group, for all aggregates over the same ones at once.
-fn Run.each_value(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
+fn Run.each_value(mut r: Run, ps: Vec<Pipe>, p: Plan, tally: Vec<Tally>) -> Vec<Pipe> needs { Store, std.tasks.Tasks } fails { Err } {
     let nk = p.exprs.len()
-    let keys: Vec<Expr> = []
+    // A list has the number of a group in place of its keys, which is one and the same for all workers. Telling values apart would
+    // otherwise mean comparing the keys of every row once for each list.
+    let (keys, one, types): (Vec<Expr>, Vec<Field>, Vec<Type>) = ([], [], [])
+    if nk > 0 {
+        keys.push(e_ref(0, t_big()))
+        one.push(anon(t_big()))
+        types.push(t_big())
+    }
+    let at = keys.len()
     let kf: Vec<Field> = []
     let ktypes: Vec<Type> = []
     for i in 0..nk {
-        keys.push(e_ref(i, p.exprs[i].ty))
         kf.push(p.fields[i].clone())
         ktypes.push(p.exprs[i].ty.clone())
     }
@@ -2019,7 +1937,7 @@ fn Run.each_value(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store
     for i in 0..p.aggs.len() {
         let a = p.aggs[i]
         if !a.distinct || from[i].0 > 0 { continue }
-        let v = Values { exprs: p.exprs.clone(), types: ktypes.clone(), over: Plan { k: .Agg, exprs: keys.clone(), fields: kf.clone(), pid: p.pid } }
+        let v = Values { exprs: keys.clone(), types: types.clone(), over: Plan { k: .Agg, exprs: keys.clone(), fields: one.clone(), pid: p.pid, any_order: true } }
         let some = a.x.len() > 0 && a.x[0].filter.len() > 0
         if some {
             let f = a.x[0].filter
@@ -2036,7 +1954,7 @@ fn Run.each_value(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store
             let c = b.clone()
             c.distinct = false
             c.kids[0] = e_ref(v.exprs.len() - 1, a.kids[0].ty)
-            if some { c.x[0].filter = [e_ref(nk, t_bool())] }
+            if some { c.x[0].filter = [e_ref(at, t_bool())] }
             from[k] = (lists.len() + 1, v.over.fields.len())
             v.over.aggs.push(move c)
             v.over.fields.push(p.fields[nk + k].clone())
@@ -2058,17 +1976,31 @@ fn Run.each_value(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store
         }
         plans.push(move q)
     }
+    let parted: Vec<bool> = []
+    for v in lists {
+        let by = p.exprs.clone()
+        by.push(v.exprs[v.exprs.len() - 1].clone())
+        parted.push(r.in_parts(ps, by))
+    }
+    let numbers = std.sync.Mutex.new(Groups.new(ktypes, []))
     let got = par_map(r.crew(ps, n, ENDLESS), { _ =>
         at_work()
+        // The number that all workers use for each group of this one.
+        let known: Vec<i64> = []
         let g = Groups.new(ktypes, plain)
         g.count_once()
         let us: Vec<Uniq> = []
         for i in 0..lists.len() { us.push(Uniq.new(lists[i].types, plans[i])) }
+        let here: Vec<ValuesAt> = []
+        for v in lists { here.push(ValuesAt.new(v, env)) }
+        let tallies: Vec<TallyOwn> = []
+        for k in 0..tally.len() { tallies.push(tally[k].own()) }
         let ids: Vec<u32> = []
         let held: u64 = 0
         let w = Walk.new()
         let bad = try { loop {
             let .Some(c) = r.pull(ps, next, n, mut w)? else { break }
+            if tally.len() > 0 { c = tally[0].add(mut tallies[0], move c, env)? }
             let kcols: Vec<Col> = []
             for e in p.exprs { kcols.push(eval_col(e, c, env)?) }
             if nk == 0 { g.n = 1 } else {
@@ -2076,38 +2008,71 @@ fn Run.each_value(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store
                 for k in kcols { vals.push(Val { own: [k.clone()] }) }
                 Groups.assign(mut g, vals, c, w.seq, mut ids)
             }
+            let number: Vec<Col> = []
+            if nk > 0 {
+                // Groups are numbered as they come.
+                let fresh: Vec<u32> = []
+                for i in 0..c.n { if ids[i].to_u64() == known.len() + fresh.len() { fresh.push(i.to_u32()) } }
+                if fresh.len() > 0 {
+                    let x = Chunk { n: fresh.len(), cols: [] }
+                    let vals: Vec<Val> = []
+                    for k in 0..nk {
+                        vals.push(Val { at: k })
+                        x.cols.push(kcols[k].take(fresh))
+                    }
+                    let all: Vec<u32> = []
+                    std.sync.Mutex.with(numbers, { mut q => Groups.assign(mut q, vals, x, 0, mut all) })
+                    for z in all { known.push(z.to_i64()) }
+                }
+                let z = Col { ty: t_big(), n: c.n, i: Vec.with_capacity(c.n) }
+                for id in ids { z.i.push(known[id.to_u64()]) }
+                number.push(move z)
+            }
             feed(mut g, plain, c, ids, w.seq, [], env)?
             for i in 0..lists.len() {
-                let x = Chunk { n: c.n, cols: kcols.clone() }
-                for k in nk..lists[i].exprs.len() { x.cols.push(eval_col(lists[i].exprs[k], c, env)?) }
-                Uniq.add(mut us[i], r, nests[i], move x, w.seq, w.share(n), plans[i])?
+                let x = Chunk { n: c.n, cols: number.clone() }
+                for k in at..lists[i].exprs.len() { x.cols.push(eval_col(lists[i].exprs[k], c, env)?) }
+                if parted[i] { ValuesAt.add(mut here[i], lists[i], x, w.morsel, env)? } else { Uniq.add(mut us[i], r, nests[i], move x, w.seq, w.share(n), plans[i])? }
             }
-            let size = g.bytes()
+            let own = g.bytes()
+            for s in here { own += s.bytes() }
+            let size = own
             for u in us { size += u.bytes() }
             let short = r.tight(size - held.min_with(size))
-            size = g.bytes()
+            size = own
             for i in 0..us.len() {
                 Uniq.ease(mut us[i], r, short)?
                 size += us[i].bytes()
             }
             held = r.grown(held, size)?
         }
+        for i in 0..lists.len() { ValuesAt.sum_up(mut here[i], lists[i], env)? }
         for u in mut us { r.put_rest(mut u.shelf)? } }
         for u in mut us { Dealer.deal(mut u.deal, u.b.g.placed) }
         r.let_go(mut w)
         g.settle_rows()
-        (Latest.of(move g, nk > 0), us, bad)
+        (Latest.of(move g, nk > 0), us, here, bad)
     })
+    let named = std.sync.Mutex.into_inner(move numbers)
     let gs: Vec<Latest> = []
     let parts: Vec<Vec<Uniq>> = []
-    for _ in lists { parts.push([]) }
+    let along: Vec<Vec<ValuesAt>> = []
+    for _ in lists {
+        parts.push([])
+        along.push([])
+    }
     let why: Option<Err> = .None
-    for (g, us, bad) in move got {
+    for (g, us, here, bad) in move got {
         if bad is .Err(e) { why = .Some(e.clone()) }
         if g.g.n > 0 { gs.push(move g) }
         let i: u64 = 0
         for u in move us {
             parts[i].push(move u)
+            i += 1
+        }
+        i = 0
+        for s in move here {
+            along[i].push(move s)
             i += 1
         }
     }
@@ -2119,7 +2084,7 @@ fn Run.each_value(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store
     let sum: u64 = 0
     for b in gs { sum += b.g.taken }
     balanced("the grouping", all, sum)?
-    for i in 0..lists.len() { balanced("the different values of a grouping", all, uniq_rows(parts[i], tables[i]))? }
+    for i in 0..lists.len() { balanced("the different values of a grouping", all, uniq_rows(parts[i], tables[i]) + rows_along(along[i]))? }
     r.read_out(ps)
     let first = Plan { k: .Agg, exprs: p.exprs.clone(), fields: kf.clone(), pid: p.pid }
     let ftypes = ktypes.clone()
@@ -2133,8 +2098,10 @@ fn Run.each_value(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store
     made.push(r.finished(r.in_order(move some, move at, ftypes, p.pid)?, ftypes)?)
     let k: u64 = 0
     for nest in move tables {
-        let vs = r.one_each(std.mem.take(mut parts[k]), move nest, plans[k], lists[k].types)?
-        made.push(r.aggregated(vs, lists[k].over)?)
+        if parted[k] { made.push(r.summed(std.mem.take(mut along[k]), lists[k].over)?) } else {
+            let vs = r.one_each(std.mem.take(mut parts[k]), move nest, plans[k], lists[k].types)?
+            made.push(r.aggregated(vs, lists[k].over)?)
+        }
         k += 1
     }
     // Groups are in the order of the first table, and every other has the same ones.
@@ -2143,17 +2110,23 @@ fn Run.each_value(mut r: Run, ps: Vec<Pipe>, p: Plan) -> Vec<Pipe> needs { Store
     for c in cs { balanced("the groups of count(DISTINCT)", cs[0].n, c.n)? }
     let out = Chunk { n: cs[0].n, cols: [] }
     for k in 0..nk { out.cols.push(cs[0].cols[k].clone()) }
-    let ids: Vec<Vec<u32>> = []
-    for c in cs {
-        let at: Vec<u32> = []
+    // Which row of each other table has the group of each row of the first.
+    let whose: Vec<u32> = []
+    if nk > 0 {
+        let vals: Vec<Val> = []
+        for k in 0..nk { vals.push(Val { at: k }) }
+        named.assign(vals, cs[0], 0, mut whose)
+    }
+    let ids: Vec<Vec<u32>> = [[]]
+    for t in 1..cs.len() {
+        let row: Vec<u32> = [0]
         if nk > 0 {
-            let g = Groups.new(ktypes, [])
-            let vals: Vec<Val> = []
-            for k in 0..nk { vals.push(Val { at: k }) }
-            Groups.assign(mut g, vals, c, 0, mut at)
-            Groups.assign(mut g, vals, cs[0], 0, mut at)
-        } else { at.push(0) }
-        ids.push(move at)
+            let place: Vec<u32> = Vec.filled(cs[t].n, 0)
+            for i in 0..cs[t].n { place[cs[t].cols[0].i[i].to_u64()] = i.to_u32() }
+            row.clear()
+            for z in whose { row.push(place[z.to_u64()]) }
+        }
+        ids.push(move row)
     }
     for i in 0..p.aggs.len() {
         let (t, c) = from[i]

@@ -82,10 +82,11 @@ fn rows_of_groups(gid: [u32], start: [u32], at: Seqs) -> Vec<u32> {
     for x in start { next.push(x) }
     let rows: Vec<u32> = Vec.filled(gid.len, 0)
     let pieces: Vec<(u32, u32)> = [(0, gid.len.to_u32())]
+    let few_in_order = false
     if at.low.len() > 0 {
         match at.pieces() {
             .Some(ps) => { pieces = ps }
-            .None => {
+            .None => if gid.len < (start.len - 1) * LONG_GROUP { few_in_order = true } else {
                 for r in order_of(at.all(), 0) {
                     let g = gid[r.to_u64()].to_u64()
                     rows[next[g].to_u64()] = r
@@ -100,7 +101,32 @@ fn rows_of_groups(gid: [u32], start: [u32], at: Seqs) -> Vec<u32> {
         rows[next[g].to_u64()] = r
         next[g] += 1
     } }
+    if few_in_order { order_few(mut rows, start, at.all()) }
     rows
+}
+/// From how many rows a group has on average all rows are sorted by their places before they are dealt out to the groups, not after.
+const LONG_GROUP: u64 = 256
+/// Sorts the rows of each group by their places. Most come in order, as there are only a few pieces that do not.
+fn order_few(mut rows: Vec<u32>, start: [u32], at: Vec<u64>) {
+    let ks: Vec<Key> = []
+    for g in 0..start.len - 1 {
+        let (a, b) = (start[g].to_u64(), start[g + 1].to_u64())
+        if b - a < 2 { continue }
+        ks.clear()
+        let last: u64 = 0
+        let bits: u64 = 0
+        let rise = true
+        for k in a..b {
+            let x = at[rows[k].to_u64()]
+            if x < last { rise = false }
+            last = x
+            bits |= x
+            ks.push(Key { k: x, i: rows[k] })
+        }
+        if rise { continue }
+        sort_pairs(mut ks, 64 - bits.leading_zeros(), 0)
+        for k in a..b { rows[k] = ks[k - a].i }
+    }
 }
 /// Sorts the rows of each group by the columns `keys`. Equal ones stay as they are.
 fn sort_within(mut rows: Vec<u32>, start: [u32], keys: [Col], o: [Sort], env: Env) fails { Err } {

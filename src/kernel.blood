@@ -400,6 +400,7 @@ pub fn cmp_col(op: str, a: Col, b: Col) -> Col {
         r.b = if b.konst { equals_text(a, b.str_at(0), op == "=") } else { equals_text(b, a.str_at(0), op == "=") }
         return finish(move r, a, b)
     }
+    if p == .V { if whole_spans(a) is .Some(x) { if whole_spans(b) is .Some(y) { return cmp_col(op, x, y) } } }
     r.b = Vec.with_capacity(m)
     if p == .S && (op == "=" || op == "<>") {
         let want = op == "="
@@ -410,6 +411,22 @@ pub fn cmp_col(op: str, a: Col, b: Col) -> Col {
     finish(move r, a, b)
 }
 
+/// Intervals as how many microseconds they are, which is what they compare by, or nothing if one may be too long for a word.
+@overflow(wrap)
+fn whole_spans(c: Col) -> Option<Col> {
+    let m = c.stored()
+    let out = Col { ty: t_big(), n: c.n, konst: c.konst, ok: c.ok.clone(), i: Vec.filled(m, 0) }
+    let to = out.i.slice_mut(0, m)
+    let (us, rest) = (c.i[0..m], c.hi[0..m])
+    let far: u64 = 0
+    for k in 0..m {
+        let days = (rest[k] >> 32) * 30 + rest[k].to_i32().to_i64()
+        // The same limits as in `Iv.key`.
+        far |= (if days < 40_000_000 && days > -40_000_000 { 0 } else { 1 }) | (if us[k] > -4_000_000_000_000_000_000 && us[k] < 4_000_000_000_000_000_000 { 0 } else { 1 })
+        to[k] = days * 86_400_000_000 + us[k]
+    }
+    if far == 0 { .Some(out) } else { .None }
+}
 /// `IS [NOT] DISTINCT FROM`: never null.
 pub fn same_col(a: Col, b: Col, want: bool) -> Col {
     let (m, _) = shape(a, b)

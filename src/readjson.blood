@@ -177,11 +177,15 @@ fn forms_of(xs: Vec<str>) -> Vec<Form> fails { Err } {
     out
 }
 
-/// The bytes of a file as far as they are read: all of them at once when it is packed or far away.
-struct JsonFile { path: str, how: str = "", size: u64 = 0, held: bool = false, all: Vec<u8> = [] }
-fn json_file(path: str, how: str) -> JsonFile needs { Store } fails { Err } {
+/// The bytes of a file as far as they are read: all of them at once when it is packed or far away. Somebody who only wants to see how a packed
+/// one begins has `zip` unpack no more than that, and `size` is `NO_END` until its end was seen.
+struct JsonFile { path: str, how: str = "", size: u64 = 0, held: bool = false, all: Vec<u8> = [], zip: Vec<Unpack> = [] }
+fn json_file(path: str, how: str, whole: bool) -> JsonFile needs { Store } fails { Err } {
     let f = JsonFile { path: path.clone(), how: how.clone() }
-    if how != "" || Store.far(path) {
+    if how != "" && !whole {
+        f.zip.push(Unpack.new(path, how, JSON_PIECE)?)
+        f.size = NO_END
+    } else if how != "" || Store.far(path) {
         f.all = unpacked(path, how)?
         f.size = f.all.len()
         f.held = true
@@ -190,6 +194,13 @@ fn json_file(path: str, how: str) -> JsonFile needs { Store } fails { Err } {
 }
 /// Reads on until `n` bytes are there, or all.
 fn JsonFile.want(mut f: JsonFile, n: u64) needs { Store } fails { Err } {
+    if f.zip.len() > 0 {
+        // One more, which tells whether that is all.
+        if !f.zip[0].over && f.all.len() <= n { f.zip[0].go_on(n + 1 - f.all.len(), mut f.all)? }
+        if f.zip[0].over { f.size = f.all.len() }
+        if f.all.len() >= 1u64 << 32 { fail json_too_long() }
+        return
+    }
     let to = n.min_with(f.size)
     if f.held || to <= f.all.len() { return }
     let from = f.all.len()
@@ -413,10 +424,15 @@ fn bind_read_json(mut cx: Cx, c: Expr) -> Plan needs { Store } fails { Err } {
         let all = Seen {}
         let env = Env.of_files()
         for i in 0..some {
-            let f = json_file(parts[i].path, json_packing(o, parts[i].path))?
-            if o.form == J_AUTO { forms[i] = f.look()?.0 }
+            let f = json_file(parts[i].path, json_packing(o, parts[i].path), false)?
             let one = Seen {}
-            let x = f.shape(o, forms[i], env)?
+            let got = try {
+                if o.form == J_AUTO { forms[i] = f.look()?.0 }
+                f.shape(o, forms[i], env)?
+            }
+            // That a file makes no sense is mostly because it is damaged.
+            if got is .Err(e) { if f.size == NO_END && e.kind != "INTERRUPT" && e.kind != "Out of Memory" { sound_pack(f.path, f.how)? } }
+            let x = got?
             if x.count > 0 && i == 0 { width = (f.all.len().min_with(f.size) / x.count).max_with(1) }
             one.merge(x, o.a.ci)
             if !o.auto { kinds[i] = if one.ty(o.a, 0).k == .Struct { J_ROWS } else { J_VALUES } }
@@ -762,7 +778,7 @@ fn JsonGive.of(e: Expr) -> JsonGive fails { Err } {
 /// The call with how the file is written, and where the pieces end that are read by themselves, if that is not known yet.
 fn json_ready(e0: Expr) -> (Expr, Vec<u8>) needs { Store } fails { Err } {
     let e = e0.clone()
-    let f = json_file(e.kids[0].lit[0].text(0), e.kids[1].lit[0].text(0))?
+    let f = json_file(e.kids[0].lit[0].text(0), e.kids[1].lit[0].text(0), true)?
     let set = e.kids[2].lit[0].kids[0].clone()
     if set.i[0] == 0 { set.i[0] = f.look()?.0.to_i64() }
     // Dates that can be written in several ways are read as the first of so many rows is.

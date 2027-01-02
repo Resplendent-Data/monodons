@@ -148,6 +148,27 @@ fn StarStep.keep(mut t: StarStep, a: Alike, weigh: bool) {
     if weigh { t.weight.push(move many) }
 }
 
+/// From how many rows of a stream on its first ones are asked how many are alike, and how many of them.
+const ALIKE_FROM: f64 = 1000000.0
+const ALIKE_AT: u64 = 65536
+/// How many different ones there may be among `all` rows of a pipe ahead of its last `tail` steps, going by the first.
+fn Run.alike_first(r: Run, p: Pipe, tail: u64, es: Vec<Expr>, all: f64) -> Option<f64> needs { Store } {
+    let q = p.clone()
+    q.ops.truncate(q.ops.len() - tail)
+    let .Some(c) = r.first_rows([q]) else { return .None }
+    let c = if c.n > ALIKE_AT { c.rows(0, ALIKE_AT) } else { c }
+    let types: Vec<Type> = []
+    for e in es { types.push(e.ty.clone()) }
+    let g = Groups.new(types, [])
+    g.placed = false
+    let vals: Vec<Val> = []
+    for e in es { if (try eval(e, c, r.g.env)) is .Ok(v) { vals.push(move v) } else { return .None } }
+    let ids: Vec<u32> = []
+    g.assign(vals, c, 0, mut ids)
+    let seen = Growth {}
+    seen.note(ids, g.n)
+    .Some(seen.among(all))
+}
 /// How many rows are made of so many, as far as known.
 fn Star.rows_made(s: Star, left: f64) -> f64 {
     let made = left
@@ -257,6 +278,9 @@ fn Run.weighed(mut r: Run, mut ps: Vec<Pipe>, p: Plan) -> Option<Weighed> needs 
         if loose(kid.fields[k].ty) { once = false } else if !many_of(r.g, kid, own[own.len() - 1], left).sure { sure = false }
     } } }
     if once && own.len() > 0 && sure && groups_of(r.g, kid, own, left) * 1.5 > left { once = false }
+    // Nobody knows how many are alike where a file does not say: telling a hundred million apart only to find that none are costs more
+    // than any join, so the first ones are looked at.
+    if once && own.len() > 0 && !sure && left >= ALIKE_FROM && r.alike_first(ps[0], tail.len(), own, left) is .Some(d) { if d * 1.5 > left { once = false } }
     if once { most = most * left * 4.0 }
     if kept.len() == 0 && !once || most > TOPMOST { return .None }
 

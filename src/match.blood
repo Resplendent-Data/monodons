@@ -58,7 +58,8 @@ fn pairs_same(a: Col, li: [u32], whole: bool, b: Col, ri: [u32]) -> bool {
             let ao: [u32] = a.off
             let bo: [u32] = b.off
             // Repeated dictionary entries usually meet the same row again.
-            let last: Vec<u32> = if a.dict { Vec.filled(ao.len, 0) } else { [] }
+            let again = a.dict && ao.len <= n * 4
+            let last: Vec<u32> = if again { Vec.filled(ao.len, 0) } else { [] }
             for k in 0..n {
                 let p = if whole { k } else { li[k].to_u64() }
                 if aok.len > 0 && aok[p] == 0 { continue }
@@ -66,11 +67,11 @@ fn pairs_same(a: Col, li: [u32], whole: bool, b: Col, ri: [u32]) -> bool {
                 let s = p
                 if a.dict {
                     s = a.codes[p].to_u64()
-                    if last[s] == ri[k] + 1 { continue }
+                    if again { if last[s] == ri[k] + 1 { continue } }
                 }
                 let t = if b.dict { b.codes[q].to_u64() } else { q }
                 if !same_text(ab, ao[s].to_u64(), ao[s + 1].to_u64(), bb, bo[t].to_u64(), bo[t + 1].to_u64()) { return false }
-                if a.dict { last[s] = ri[k] + 1 }
+                if again { last[s] = ri[k] + 1 }
             }
         }
         .T => {

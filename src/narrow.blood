@@ -407,7 +407,7 @@ fn Run.star_inputs(mut r: Run, mut p: Plan, ends: bool) -> (Vec<Pipe>, Vec<Table
     // A stream that is small beside what is still to be stored, or beside the work it takes to get that, is read whole, so that
     // its keys say what to store.
     let most = if few * 8.0 < hard { (rows / 3.0).max(few * 2.0) } else { rows / 3.0 }
-    let fits = r.lim.memory == 0 || heft(most, p.kids[0]) < r.room().to_f64() / 8.0
+    let fits = r.lim.memory == 0 || heft(most, p.kids[0]) < r.all_room().to_f64() / 8.0
     let first: i64 = if few < most && fits { most.min(MOST_KEYS.to_f64() * 4.0).max(2048.0).to_i64() } else { 2048 }
     let ps: Option<Vec<Pipe>> = .None
     // An error here only counts if the other inputs turn out to have rows; the stream runs again then.
@@ -497,9 +497,13 @@ fn Run.due_at(r: Run, p: Plan, i: u64, size: Vec<f64>, cost: Vec<f64>) -> f64 {
 fn Run.store_input(mut r: Run, p: Plan, i: u64, mut lean: Option<Lean>) -> (Table, Vec<Shelf>) needs { Store, std.tasks.Tasks } fails { Err } {
     let none: Vec<Expr> = []
     let keys: view Vec<Expr> = if p.steps[i].splits() { p.steps[i].rkeys } else { none }
+    if keys.len() > 0 && !p.steps[i].null_aware {
+        let there = r.stretched(p.kids[0], p.steps[i].keys, p.kids[i + 1], keys)?
+        if there.len() > 0 { return (empty_table([]), there) }
+    }
     if lean is .Some(x) {
         let own: view Vec<Expr> = if keys.len() > 0 { x.rkeys } else { none }
-        let (t, big) = r.stored(x.scan, own, false)?
+        let (t, big) = r.stored(x.scan, own, false, false)?
         if big.len() == 0 {
             spread_out(mut t, x.at, p.kids[i + 1].types())
             return (t, [])
@@ -508,7 +512,7 @@ fn Run.store_input(mut r: Run, p: Plan, i: u64, mut lean: Option<Lean>) -> (Tabl
         r.give_back(shelf_bytes(big))
     }
     lean = .None
-    r.stored(p.kids[i + 1], keys, false)?
+    r.stored(p.kids[i + 1], keys, false, false)?
 }
 fn Run.pack_input(r: Run, p: Plan, i: u64, move t: Table, lean: Option<Lean>) -> Table needs { std.tasks.Tasks } fails { Err } {
     let near = read_by(p, p.steps[i].at, p.kids[i + 1].width())
@@ -544,7 +548,7 @@ fn Run.sample_limit(r: Run, ps: Vec<Pipe>, plan: Plan) -> u64 {
     }
     if !grows { return std.u64.MAX }
     if !repeats(plan) || ps.any({ p => p.src is .Late(_) }) { return 0 }
-    r.used.load(.Relaxed) + if r.lim.memory == 0 { MADE_AT_ONCE } else { r.room() / 8 }
+    r.used.load(.Relaxed) + if r.lim.memory == 0 { MADE_AT_ONCE } else { r.all_room() / 8 }
 }
 /// About how many bytes the first rows of a plan would take: a morsel for each worker.
 fn Run.first_bytes(r: Run, p: Plan) -> f64 {

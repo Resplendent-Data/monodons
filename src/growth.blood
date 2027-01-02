@@ -8,6 +8,10 @@ struct Growth {
     /// How many of the first rows each group has, and how many rows those are.
     seen: Vec<u32> = []
     first: u64 = 0
+    /// How many groups there were before, of rows nobody knows the number of. They do not count.
+    base: u64 = 0
+    /// Whether it has done all it is for, see `Groups.learn`.
+    told: bool = false
 }
 /// Another `ids.len` rows came, whose groups are `ids`, and now there are `groups`.
 fn Growth.note(mut g: Growth, ids: [u32], groups: u64) {
@@ -17,9 +21,9 @@ fn Growth.note(mut g: Growth, ids: [u32], groups: u64) {
         // Groups are numbered as they come, so the first half of the rows says how many there were by then.
         let most: u32 = 0
         for k in ids[0..ids.len / 2] { most = if k > most { k } else { most } }
-        g.marks.push((ids.len / 2, most.to_u64() + 1))
+        g.marks.push((ids.len / 2, (most.to_u64() + 1).max_with(g.base) - g.base))
     }
-    g.marks.push((had + ids.len, groups))
+    g.marks.push((had + ids.len, groups - g.base))
     if g.first < 32768 {
         if g.seen.len() < groups { g.seen.append_copy(Vec.filled(groups - g.seen.len(), 0)) }
         for k in ids { g.seen[k.to_u64()] += 1 }
@@ -33,7 +37,7 @@ fn Growth.among(g: Growth, all: f64) -> f64 {
     let m = g.marks.len()
     if m == 0 { return all }
     let (n2, d2) = (g.marks[m - 1].0.to_f64(), g.marks[m - 1].1.to_f64())
-    if n2 >= all { return d2 }
+    if n2 >= all || d2 == 0.0 { return d2 }
     let k = m - 1
     while k > 0 && g.marks[k].0.to_f64() * 1.9 > n2 { k -= 1 }
     let (n1, d1) = (g.marks[k].0.to_f64(), g.marks[k].1.to_f64())
@@ -47,6 +51,15 @@ fn Growth.among(g: Growth, all: f64) -> f64 {
         if (1.0 - std.f64.pow(t, q)) / (1.0 - t) > seen { lo = t } else { hi = t }
     }
     d2 / (1.0 - lo) * (1.0 - std.f64.pow(lo, all / n2))
+}
+/// How many groups there are besides the ones that kept coming at the rate of the last rows: all of them once no new ones come, and where rows are
+/// in some order about as many as get rows at the same time.
+fn Growth.at_once(g: Growth) -> f64 {
+    let m = g.marks.len()
+    if m < 2 { return if m == 1 { g.marks[0].1.to_f64() } else { 0.0 } }
+    let (n1, d1) = (g.marks[m - 2].0.to_f64(), g.marks[m - 2].1.to_f64())
+    let (n2, d2) = (g.marks[m - 1].0.to_f64(), g.marks[m - 1].1.to_f64())
+    (d2 - (d2 - d1) * n2 / (n2 - n1)).max(0.0)
 }
 /// How many groups the next `n` rows add if they are like the last ones.
 fn Growth.line(g: Growth, n: u64) -> u64 {
@@ -95,6 +108,6 @@ fn Growth.likely(g: Growth, all: f64) -> f64 {
 }
 /// How many groups each table of the nest gets of so many: a little more than its share, since they differ.
 fn share_for(groups: f64) -> u64 {
-    let each = groups / SPLIT.to_f64()
+    let each = groups / NEST.to_f64()
     (each + 3.0 * each.sqrt()).min(1.0e6).to_u64()
 }

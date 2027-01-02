@@ -1,0 +1,281 @@
+namespace monodons
+
+// Rows joined with groups of their own table: `FROM sales JOIN (SELECT buyer, min(ts) AS first FROM sales GROUP BY buyer) USING (buyer)`, or those that
+// are the last ones of their customer, however that is asked. Each row finds the one group it is of, so what it gets is that of a window over its whole
+// partition. As long as the groups have room a join is the better way: nobody stores the rows. But where they have none it reads the table twice, puts
+// the groups on shelves by their keys and then the rows by the same keys. A window does the latter alone.
+
+/// The file or shared query that a plan reads and does nothing with but work out columns and drop rows: what its columns are made of, and its
+/// conditions, both over those of the source. Not where that says the same over and over: forty projections in each other that read each column twice
+/// would come to a million million times the first.
+struct Source { from: Plan, cols: Vec<Expr>, conds: Vec<Expr> }
+fn Source.of(p: Plan) -> Option<Source> {
+    if p.fail != "" { return .None }
+    match p.k {
+        .Scan | .CteScan => if p.skip.len() > 0 { .None } else { .Some(Source { from: p.clone(), cols: all_refs(p.types()), conds: [] }) },
+        .Filter => {
+            let .Some(s) = Source.of(p.kids[0]) else { return .None }
+            if p.exprs.find_index({ e => swells(e, s.cols) }) is .Some(_) { return .None }
+            for e in p.exprs {
+                let x = e.clone()
+                inline_refs(mut x, s.cols)
+                s.conds.push(move x)
+            }
+            .Some(s)
+        }
+        .Project => {
+            let .Some(s) = Source.of(p.kids[0]) else { return .None }
+            if p.exprs.find_index({ e => swells(e, s.cols) }) is .Some(_) { return .None }
+            let cols = p.exprs.clone()
+            for e in mut cols { inline_refs(mut e, s.cols) }
+            s.cols = move cols
+            .Some(s)
+        }
+        _ => .None,
+    }
+}
+/// A grouping below columns and conditions of its groups, all over the keys and then the aggregates.
+struct Grouped { agg: Plan, cols: Vec<Expr>, conds: Vec<Expr> }
+fn Grouped.of(p: Plan) -> Option<Grouped> {
+    if p.fail != "" { return .None }
+    match p.k {
+        .Agg => if p.sets.len() + p.cond.len() > 0 || p.exprs.len() == 0 || p.limit >= 0 { .None } else { .Some(Grouped { agg: p.clone(), cols: all_refs(p.types()), conds: [] }) },
+        .Filter => {
+            let .Some(s) = Grouped.of(p.kids[0]) else { return .None }
+            if p.exprs.find_index({ e => swells(e, s.cols) }) is .Some(_) { return .None }
+            for e in p.exprs {
+                let x = e.clone()
+                inline_refs(mut x, s.cols)
+                s.conds.push(move x)
+            }
+            .Some(s)
+        }
+        .Project => {
+            let .Some(s) = Grouped.of(p.kids[0]) else { return .None }
+            if p.exprs.find_index({ e => swells(e, s.cols) }) is .Some(_) { return .None }
+            let cols = p.exprs.clone()
+            for e in mut cols { inline_refs(mut e, s.cols) }
+            s.cols = move cols
+            .Some(s)
+        }
+        _ => .None,
+    }
+}
+/// Whether expressions give the same for a row whenever they are asked, and ask nobody else.
+fn on_their_own(es: Vec<Expr>) -> bool {
+    let f = facts_in(es)
+    !f.volatile && !f.sub && !f.unnest && f.outers.len() == 0
+}
+/// Source `a` with the columns of `b` too, if both read the same rows of the same table. Returns what the columns of each have become.
+fn one_source(a: Source, b: Source) -> Option<(Plan, Vec<u64>, Vec<u64>)> {
+    if a.from.k != b.from.k || a.conds.len() != b.conds.len() || a.from.exprs.len() != b.from.exprs.len() { return .None }
+    let out = a.from.clone()
+    let (ma, mb): (Vec<u64>, Vec<u64>) = ([], [])
+    if a.from.k == .CteScan {
+        if a.from.id != b.from.id || a.from.width() != b.from.width() { return .None }
+        ma = identity(a.from.width())
+        mb = identity(b.from.width())
+    } else {
+        if a.from.path != b.from.path { return .None }
+        // Columns that only conditions read come after those that the scan gives.
+        let (wa, wb) = (a.from.width(), b.from.width())
+        out.cols.truncate(wa)
+        for i in 0..wb { if !out.cols.contains(b.from.cols[i]) {
+            out.cols.push(b.from.cols[i])
+            out.fields.push(b.from.fields[i].clone())
+        } }
+        for c in a.from.cols { if !out.cols.contains(c) { out.cols.push(c) } }
+        for c in a.from.cols { ma.push(out.cols.find_index({ x => x == c }) ?? 0) }
+        for c in b.from.cols {
+            let .Some(k) = out.cols.find_index({ x => x == c }) else { return .None }
+            mb.push(k)
+        }
+        remap_all(mut out.exprs, ma)
+        let theirs = b.from.exprs.clone()
+        remap_all(mut theirs, mb)
+        for e in theirs { if !has_expr(out.exprs, e) { return .None } }
+        for e in out.exprs { if !has_expr(theirs, e) { return .None } }
+    }
+    let (ours, theirs) = (a.conds.clone(), b.conds.clone())
+    remap_all(mut ours, ma)
+    remap_all(mut theirs, mb)
+    for e in theirs { if !has_expr(ours, e) { return .None } }
+    for e in ours { if !has_expr(theirs, e) { return .None } }
+    out.keys = 0
+    out.often = false
+    .Some((move out, move ma, move mb))
+}
+fn not_null(e: Expr) -> Expr { typed(e_1("isnotnull", e.clone()), t_bool()) }
+/// The stream of star `p` with the columns of step `i` after its own, which are groups of the same rows, and their key if the files say
+/// where its values are.
+fn over_itself(p: Plan, i: u64) -> Option<(Plan, Expr)> {
+    let st = p.steps[i]
+    if st.mark || st.single && st.jk != .Left || st.null_aware || st.cond.len() > 0 || st.keys.len() == 0 || st.jk != .Inner && st.jk != .Semi && st.jk != .Left { return .None }
+    let .Some(g) = Grouped.of(p.kids[i + 1]) else { return .None }
+    let .Some(a) = Source.of(p.kids[0]) else { return .None }
+    let .Some(b) = Source.of(g.agg.kids[0]) else { return .None }
+    if !on_their_own(a.cols) || !on_their_own(a.conds) || !on_their_own(b.cols) || !on_their_own(b.conds) || !on_their_own(g.cols) || !on_their_own(g.conds) { return .None }
+    if !on_their_own(g.agg.exprs) || !on_their_own(g.agg.aggs) || !on_their_own(a.from.exprs) { return .None }
+    let .Some((from, ma, mb)) = one_source(a, b) else { return .None }
+    remap_all(mut a.cols, ma)
+    remap_all(mut a.conds, ma)
+    remap_all(mut b.cols, mb)
+    // What the groups' columns are, over the source's and then the windows.
+    let w = from.width()
+    let nk = g.agg.exprs.len()
+    let keys = g.agg.exprs.clone()
+    for e in mut keys { inline_refs(mut e, b.cols) }
+    let rows = keys.clone()
+    let win = Plan { k: .Window, fields: from.fields.clone(), pid: g.agg.pid, any_order: p.any_order }
+    for k in 0..g.agg.aggs.len() {
+        let e = g.agg.aggs[k].clone()
+        inline_refs(mut e, b.cols)
+        if e.x.len() == 0 { e.x.push(Ext {}) }
+        e.idx = 0
+        e.x[0].over = true
+        e.x[0].part = keys.clone()
+        if !whole_part(e) { return .None }
+        win.fields.push(g.agg.fields[nk + k].clone())
+        rows.push(e_ref(w + k, e.ty))
+        win.exprs.push(move e)
+    }
+    if win.exprs.len() == 0 { return .None }
+    let w0 = p.kids[0].width()
+    let met: Vec<bool> = Vec.filled(nk, false)
+    let conds = g.conds.clone()
+    for e in mut conds { inline_refs(mut e, rows) }
+    for k in 0..st.keys.len() {
+        if !on_their_own([st.keys[k].clone(), st.rkeys[k].clone()]) { return .None }
+        for x in facts(st.keys[k]).refs { if x < p.id || x >= p.id + w0 { return .None } }
+        let l = st.keys[k].clone()
+        let at: Vec<u64> = Vec.filled(p.id + w0, 0)
+        for z in 0..w0 { at[p.id + z] = z }
+        remap(mut l, at)
+        inline_refs(mut l, a.cols)
+        let r = st.rkeys[k].clone()
+        inline_refs(mut r, g.cols)
+        if !l.ty.same(r.ty) { return .None }
+        if r.k == .Ref && r.idx < nk && same_expr(l, keys[r.idx]) {
+            met[r.idx] = true
+            continue
+        }
+        inline_refs(mut r, rows)
+        conds.push(typed(e_2("=", move l, move r), t_bool()))
+    }
+    if met.contains(false) || st.jk == .Left && conds.len() > 0 { return .None }
+    let given: Vec<Expr> = []
+    if st.jk == .Left {
+        // A row without a key finds no group, though those come together as one.
+        for e in g.cols {
+            let x = e.clone()
+            inline_refs(mut x, rows)
+            let none = typed_null(x.ty)
+            for z in keys {
+                let .Ok(y) = (try bind_fn("if", [not_null(z), x.clone(), none.clone()])) else { return .None }
+                x = move y
+            }
+            if !x.ty.same(e.ty) { return .None }
+            given.push(move x)
+        }
+    } else {
+        for z in keys { if !has_expr(a.conds, not_null(z)) { a.conds.push(not_null(z)) } }
+        for e in g.cols {
+            let x = e.clone()
+            inline_refs(mut x, rows)
+            given.push(move x)
+        }
+    }
+    from.any_order = win.any_order && !win.exprs.any({ e => in_turn(e) })
+    let free = from.any_order
+    win.kids.push(with_filters(move from, move a.conds))
+    win.kids[0].any_order = free
+    let need: Vec<bool> = Vec.filled(win.width(), false)
+    mark_refs(a.cols, mut need)
+    mark_refs(given, mut need)
+    mark_refs(conds, mut need)
+    win.outs = move need
+    let key = keys[0].clone()
+    let out = Plan { k: .Project, pid: p.kids[0].pid, any_order: p.any_order }
+    for z in 0..w0 { out.fields.push(p.kids[0].fields[z].clone()) }
+    for f in p.kids[i + 1].fields { out.fields.push(f.clone()) }
+    out.exprs = move a.cols
+    for e in move given { out.exprs.push(move e) }
+    out.kids.push(with_filters(move win, move conds))
+    .Some((move out, move key))
+}
+/// Star `p` without step `i`, whose columns the stream `s` has after its own.
+fn without_step(p: Plan, i: u64, move s: Plan) -> Plan {
+    let (w0, w1) = (p.kids[0].width(), p.kids[i + 1].width())
+    let to: Vec<u64> = Vec.filled(p.width(), 0)
+    let q = p.clone()
+    q.kids = []
+    q.steps = []
+    q.id = 0
+    for z in 0..w0 { to[p.id + z] = z }
+    for z in 0..w1 { to[p.steps[i].at + z] = w0 + z }
+    let n = w0 + w1
+    q.fields = s.fields.clone()
+    q.kids.push(move s)
+    for d in 0..p.steps.len() {
+        if d == i { continue }
+        let t = p.steps[d].clone()
+        let w = p.kids[d + 1].width()
+        for z in 0..w {
+            to[t.at + z] = n + z
+            q.fields.push(p.fields[t.at + z].clone())
+        }
+        t.at = n
+        n += w
+        if t.mark {
+            to[t.flag] = n
+            q.fields.push(p.fields[t.flag].clone())
+            t.flag = n
+            n += 1
+        } else { t.flag = 0 }
+        q.steps.push(move t)
+        q.kids.push(p.kids[d + 1].clone())
+    }
+    for t in mut q.steps {
+        remap_all(mut t.keys, to)
+        remap_all(mut t.cond, to)
+    }
+    remap_all(mut q.exprs, to)
+    let read: Vec<bool> = Vec.filled(n, false)
+    for z in 0..p.width() { if p.outs.len() == 0 || p.outs[z] { read[to[z]] = true } }
+    q.outs = move read
+    let out = Plan { k: .Project, fields: p.fields.clone(), pid: p.pid, any_order: p.any_order, often: p.often }
+    for z in 0..p.width() { out.exprs.push(if p.outs.len() == 0 || p.outs[z] { e_ref(to[z], p.fields[z].ty) } else { typed_null(p.fields[z].ty) }) }
+    if q.steps.len() == 0 {
+        let es = std.mem.take(mut q.exprs)
+        out.kids.push(with_filters(kid(mut q), move es))
+    } else { out.kids.push(move q) }
+    out
+}
+/// Makes windows of the joins of a plan with groups of its own rows, where those have no room.
+fn Run.on_themselves(mut r: Run, mut p: Plan) needs { Store, std.tasks.Tasks } fails { Err } {
+    for k in 0..p.kids.len() { r.on_themselves(mut p.kids[k])? }
+    if p.k != .Star { return }
+    for i in 0..p.steps.len() {
+        if p.kids[i + 1].k != .Agg && p.kids[i + 1].k != .Project && p.kids[i + 1].k != .Filter { continue }
+        let .Some(g) = Grouped.of(p.kids[i + 1]) else { continue }
+        let n = est(r.g, g.agg)
+        if n < AGAIN_GROUPS || (r.est_bytes(g.agg) + n * INDEX.to_f64()) * 2.0 < r.room().to_f64() * AGAIN_OVER { continue }
+        let .Some((s, key)) = over_itself(p, i) else { continue }
+        // What comes in the order of the key is grouped and joined without being stored.
+        if key_column(key) is .Some(c) { if p.kids[0].k != .CteScan {
+            let from = s.kids[0].clone()
+            while from.k != .Scan && from.kids.len() > 0 { from = from.kids[0].clone() }
+            if from.k == .Scan && c < from.width() {
+                let ps = r.pipes(from)?
+                if r.in_file(ps, key, 8, .None, []) is .Some(_) { continue }
+            }
+        } }
+        let q = without_step(p, i, move s)
+        p = move q
+        r.on_themselves(mut p)?
+        return
+    }
+}
+/// From how many groups on, and how many times the room that they would have to take.
+const AGAIN_GROUPS: f64 = 10000.0
+const AGAIN_OVER: f64 = 1.0

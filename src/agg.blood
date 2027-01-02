@@ -56,6 +56,15 @@ pub struct Agg {
     counted: bool = false
     /// Different values are kept once, in a table by the number of their group and themselves. It becomes `gid` and `rows` at the end.
     set: Vec<Groups> = []
+    /// The texts whose numbers are in `set` along with those of their groups, where that is so.
+    spelt: Vec<Numbering> = []
+    /// Whether `set` may have a text of a group several times, which go when the rows are in order; see `Agg.add_loose`. `seen` has two words for each
+    /// group: a bit for each text there is, and the last place of its rows.
+    loose: bool = false
+    seen: Vec<u64> = []
+    unlike: u64 = 0
+    said: Vec<u8> = []
+    unspelt: bool = false
     /// The same for numbers that are only counted.
     pairs: Vec<Pairs> = []
     /// Quantiles keep values by group.
@@ -180,7 +189,7 @@ fn Agg.kept(st: Agg) -> u64 {
     if st.texts.len() > 0 { return st.texts[0].count() }
     if st.pairs.len() > 0 { st.pairs[0].xs.len() } else if st.set.len() > 0 { st.set[0].n } else { st.gid.len() }
 }
-fn Agg.kept_by(st: Agg, r: u64) -> u32 { if st.pairs.len() > 0 { st.pairs[0].gs[r] } else if st.set.len() > 0 { st.set[0].keys[0].i[r].to_u32() } else { st.gid[r] } }
+fn Agg.kept_by(st: Agg, r: u64) -> u32 { if st.pairs.len() > 0 { st.pairs[0].gs[r] } else if st.set.len() > 0 { (if st.spelt.len() > 0 { st.set[0].keys[0].i[r] >> WORD_BITS } else { st.set[0].keys[0].i[r] }).to_u32() } else { st.gid[r] } }
 /// Whether the order of its rows can change what an aggregate that keeps them says, past the last digits of a float.
 fn in_order(a: Expr) -> bool {
     match a.name {
@@ -1055,8 +1064,11 @@ fn Agg.keep_all(mut st: Agg, vals: Vec<Val>, c: Chunk, g: [u32], seq0: u64, seqs
 /// Adds rows to the different values, `of` naming their groups. `times` says how often each came, or once.
 fn Agg.add_values(mut st: Agg, vals: Vec<Val>, c: Chunk, move of: Col, seq0: u64, seqs: [i64], times: [i64]) {
     if st.heavy { return }
+    let args = st.set_args()
+    if st.spelt.len() == 0 && args.len() == 1 && st.may_spell(vals[args[0]].col(c)) { st.begin_spelling() }
+    if st.spelt.len() > 0 && (st.spelt[0].own.n > SPELL_WORDS || st.spelt[0].own.keys[0].b.len() > SPELL_BYTES || vals[args[0]].col(c).b.len() > SPELL_BYTES) { st.stop_spelling() }
     let z: u64 = 0
-    for k in st.set_args() {
+    if st.spelt.len() == 0 { for k in args {
         z += 1
         if st.set[0].keys[z].takes(vals[k].col(c)) { continue }
         // Most of them may be there already, so they are tried in halves.
@@ -1072,10 +1084,16 @@ fn Agg.add_values(mut st: Agg, vals: Vec<Val>, c: Chunk, move of: Col, seq0: u64
             st.add_values(refs, half, of.slice(a, b), seq0 + a, if seqs.len > 0 { seqs[a..b] } else { seqs }, if times.len > 0 { times[a..b] } else { times })
         }
         return
-    }
+    } }
     let keys: Vec<Val> = []
-    keys.push(Val { own: [move of] })
-    for k in st.set_args() { keys.push(vals[k].clone()) }
+    if st.spelt.len() > 0 {
+        let ks = st.spelt_keys(vals[args[0]].col(c), of)
+        if st.add_loose(ks, seq0, seqs) { return }
+        keys.push(Val { own: [move ks] })
+    } else {
+        keys.push(Val { own: [move of] })
+        for k in args { keys.push(vals[k].clone()) }
+    }
     let ids: Vec<u32> = []
     let before = st.set[0].n
     if st.timed && seqs.len > 0 { Groups.assign_at(mut st.set[0], keys, c, seqs, mut ids) } else { Groups.assign(mut st.set[0], keys, c, seq0, mut ids) }
@@ -1092,12 +1110,19 @@ fn Agg.add_values(mut st: Agg, vals: Vec<Val>, c: Chunk, move of: Col, seq0: u64
 fn Agg.count_constants(mut st: Agg) { for k in 0..st.rows.len() { if st.a.kids[k].k == .Const || st.rows[k].konst { st.rows[k].n = st.gid.len().max_with(1) } } }
 /// Turns the table of different values into plain rows.
 fn Agg.list_values(mut st: Agg) {
+    if st.set.len() == 0 { return }
+    let text: Vec<Col> = if st.spelt.len() > 0 { [st.spelt_out([], true)] } else { [] }
     let .Some(s) = st.set.try_pop() else { return }
-    for x in s.keys[0].i { st.gid.push(x.to_u32()) }
-    let at: u64 = 1
-    for k in st.set_args() {
-        st.rows[k] = std.mem.replace(mut s.keys[at], Col { ty: t_null() })
-        at += 1
+    let args = st.set_args()
+    if text.try_pop() is .Some(x) {
+        for y in s.keys[0].i { st.gid.push((y >> WORD_BITS).to_u32()) }
+        if st.loose { for y in s.keys[0].i { st.said.push((y & 63).to_u8()) } }
+        // A list takes them in another order first.
+        st.rows[args[0]] = if st.a.name == "list" { move x } else { x.undict() }
+        st.spelt.clear()
+    } else {
+        for x in s.keys[0].i { st.gid.push(x.to_u32()) }
+        for z in 0..args.len() { st.rows[args[z]] = std.mem.replace(mut s.keys[z + 1], Col { ty: t_null() }) }
     }
     if st.counted || !st.timed { st.seq = move s.first } else { for x in s.first { Seqs.push(mut st.places, x) } }
     st.count_constants()
@@ -1160,7 +1185,7 @@ pub fn Agg.merge(mut st: Agg, o: Agg, js: [u32], m: [u32], rows: [u32], whole: b
                 continue
             }
             // Values that are kept once are in the table.
-            if (try args.index_of(k)).ok() is .Some(z) { c.cols.push(if whole { o.set[0].keys[z + 1].clone() } else { o.set[0].keys[z + 1].take(rows) }) } else { c.cols.push(if whole || st.a.kids[k].k == .Const { o.rows[k].clone() } else { o.rows[k].take(rows) }) }
+            if (try args.index_of(k)).ok() is .Some(z) { c.cols.push(if o.spelt.len() > 0 { o.spelt_out(rows, whole) } else if whole { o.set[0].keys[z + 1].clone() } else { o.set[0].keys[z + 1].take(rows) }) } else { c.cols.push(if whole || st.a.kids[k].k == .Const { o.rows[k].clone() } else { o.rows[k].take(rows) }) }
         }
         let vals: Vec<Val> = []
         for k in 0..c.cols.len() { vals.push(Val { at: k }) }
@@ -1172,7 +1197,7 @@ pub fn Agg.merge(mut st: Agg, o: Agg, js: [u32], m: [u32], rows: [u32], whole: b
             let times: Vec<i64> = []
             for i in 0..n {
                 let j = if whole { i } else { rows[i].to_u64() }
-                of.i.push(to[s.keys[0].i[j].to_u64()].to_i64())
+                of.i.push(to[o.kept_by(j).to_u64()].to_i64())
                 if st.timed { seqs.push(s.first[j].to_i64()) }
                 if st.counted { times.push(o.cnt[j]) }
             }
@@ -1569,6 +1594,7 @@ fn Agg.finish_rows(mut st: Agg, n: u64, env: Env) -> Col fails { Err } {
         }
     }
     let rows = rows_of_groups(st.gid, start, st.places)
+    if st.loose { drop_repeated(mut rows, mut start, st.said) }
     if sorts > 0 { sort_within(mut rows, start, st.rows[own..own + sorts], st.a.x[0].order, env)? }
     if sorts > 0 && by_count(st.a) {
         // Now that the rows are in order, their number is their place.
@@ -1604,7 +1630,7 @@ fn Agg.finish_rows(mut st: Agg, n: u64, env: Env) -> Col fails { Err } {
     // Numbers that sort the way the values do.
     let words: Vec<u64> = if name.starts_with("quantile") && exact_key(x) { prefixes(x, false, false) } else { [] }
     if name == "list" {
-        r.kids[0] = x.take(rows)
+        r.kids[0] = x.take(rows).undict()
         for k in 0..n {
             r.off.push(start[k + 1])
             r.mark(start[k + 1] > start[k])

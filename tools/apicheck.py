@@ -230,6 +230,8 @@ for n in range(int(os.environ.get("FROM",0)),many):
             continue
         if ea and "ResourceInUse" in a or eb and ("Conflict on" in b or "aborted" in b or "already closed" in b) or "BETWEEN" in str(p[i]): count["known"]+=1; break
         if any(z[0]==p[i][0] and z[1]=="execute" and z[2] in("SELEC 1",) for z in p[:i]): count["known"]+=1; break
+        # A cursor whose own cursor was dropped is open in DuckDB after the first connection closed. Ours was closed with it, for Python frees what ran a statement only when it looks for cycles.
+        if p[i][1]=="description" and any(z[:2]==(0,"close") for z in p[:i]) and any(z[:2]==(p[i][0],"cursor") for z in p[:i]): count["known"]+=1; break
         k="refused" if eb else "lenient" if ea else "WRONG"; count[k]+=1
         shown[k+" "+str(p[i][1:3])[:60]].append((n,p[:i+1],a,b)); break
 for k,v in sorted(shown.items(),key=lambda z:(z[0][:5],-len(z[1]))):

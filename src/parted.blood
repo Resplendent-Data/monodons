@@ -1,0 +1,221 @@
+namespace monodons
+
+// Grouping rows that come together already. A join or a window that had no room for all of its rows does them a part at a time, and the
+// rows of a key are all in the same part. What is grouped by that key, whatever else it is grouped by, then has every group in one part. So each
+// worker groups the rows of its part by itself and hands the groups on once it is through with that: there is no table that all of them share,
+// and nothing goes to the temporary file once more. The groups come in the order they would have had.
+
+/// Groups the rows of a part, or keeps one of each key, as `p` says. `types` are those of the rows, if they are kept.
+struct GroupOn { p: Plan, aggs: Vec<Expr>, types: Vec<Type> }
+/// What a worker has of the part it is at, for operator `id`. Its groups go to step `op` of the pipe next.
+struct GroupsAt { id: u64, op: u64, b: Latest, ids: Vec<u32> = [], rows: u64 = 0, held: u64 = 0 }
+
+/// The column a key is, where it is one or another width of it: rows that agree on the column agree on the key.
+fn key_col(e: Expr) -> Option<u64> {
+    if e.k == .Ref { return .Some(e.idx) }
+    if e.k == .Cast && e.kids.len() == 1 && e.kids[0].k == .Ref && e.kids[0].ty.k == .Int && e.ty.k == .Int { return .Some(e.kids[0].idx) }
+    .None
+}
+/// Rows that agree on one column out of each of these lists are all in the same part. Without any nobody can say.
+fn Late.parted_by(w: Late) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for c in w.whole { out.push([c]) }
+    if w.pair.len() == 0 || w.pair[0].p.k != .Join { return out }
+    let p = w.pair[0].p
+    // A side that gets nulls next to what has no partner has those in every part.
+    let left = p.jk == .Inner || p.jk == .Left || p.jk == .Semi || p.jk == .Anti
+    let right = !p.mark && (p.jk == .Inner || p.jk == .Right)
+    let lw = p.kids[0].width()
+    let w = w.pair[0]
+    let cut = w.right.len() > 0 && w.right[0].cut.len() > 0
+    if cut {
+        // Rows without a key are in any part where their side stays in its files.
+        left = left && (p.jk == .Inner || !in_files(w.left) || !w.left[0].file[0].nulls)
+        right = right && (p.jk == .Inner || !in_files(w.right) || !w.right[0].file[0].nulls)
+    }
+    for k in 0..p.rkeys.len() {
+        // Stretches are those of one key.
+        if cut && k != w.right[0].cut[0].0 { continue }
+        let some: Vec<u64> = []
+        if left { if key_col(p.exprs[k]) is .Some(c) { some.push(c) } }
+        if right { if key_col(p.rkeys[k]) is .Some(c) { some.push(lw + c) } }
+        if some.len() == 0 { return [] }
+        out.push(move some)
+    }
+    out
+}
+/// The column of the source that column `at` is after the operators, however often its rows come.
+fn Run.column_from(r: Run, ops: Vec<u64>, at: u64) -> Option<u64> {
+    let k = at
+    for i in 0..ops.len() { match r.ops[ops[ops.len() - 1 - i]] {
+        .Filter(_) | .Top(_) => {}
+        .Project(es) => {
+            // What a grouping adds to its rows comes after all of them.
+            if k >= es.len() || es[k].k != .Ref { return .None }
+            k = es[k].idx
+        }
+        .More { w, es: _ } => { if k >= w { return .None } }
+        .Win(q) => { if k >= q.w { return .None } }
+        .Probe(j) => { if k >= j.p.limit.to_u64() { return .None } }
+        .Star(s) => {
+            if k < s.at || k >= s.at + s.w || s.from[k] != 0 { return .None }
+            k -= s.at
+        }
+        .Group(q) => {
+            if q.p.k != .Agg { continue }
+            if k >= q.p.exprs.len() || q.p.exprs[k].k != .Ref { return .None }
+            k = q.p.exprs[k].idx
+        }
+        _ => return .None,
+    } }
+    .Some(k)
+}
+/// Whether all rows that agree on `keys` come in one morsel.
+fn Run.in_parts(r: Run, ps: Vec<Pipe>, keys: Vec<Expr>) -> bool {
+    if ps.len() != 1 { return false }
+    let .Late(id) = ps[0].src else { return false }
+    let by = r.late[id].parted_by()
+    if by.len() == 0 { return false }
+    let have: Vec<u64> = []
+    for e in keys { if e.k == .Ref { if r.column_from(ps[0].ops, e.idx) is .Some(c) { have.push(c) } } }
+    by.all({ cs => cs.any({ c => have.contains(c) }) })
+}
+/// Groups rows as they go by if that can be done part by part.
+fn Run.group_along(mut r: Run, mut ps: Vec<Pipe>, p: Plan, aggs: Vec<Expr>) -> bool {
+    if r.at_once || p.sets.len() > 0 || p.cond.len() > 0 || p.exprs.len() == 0 || aggs.any({ a => no_state(a) }) || !r.in_parts(ps, p.exprs) { return false }
+    let types: Vec<Type> = if p.k == .Agg { [] } else { p.types() }
+    r.add_op(mut ps, p.pid, Op.Group(GroupOn { p: Plan { k: p.k, exprs: p.exprs.clone(), sorts: p.sorts.clone(), any_order: p.any_order }, aggs: aggs.clone(), types }))
+    true
+}
+/// Whether the rows of `out` are still made of those of `ps`.
+fn goes_on(ps: Vec<Pipe>, out: Vec<Pipe>) -> bool {
+    if ps.len() != 1 || out.len() != 1 { return false }
+    let .Late(a) = ps[0].src else { return false }
+    let .Late(b) = out[0].src else { return false }
+    a == b
+}
+/// A table without groups. About `n` will come, if that is not 0, and their keys have no places of their own.
+fn GroupOn.none(q: GroupOn, n: u64, env: Env) -> Latest {
+    let b = if q.p.k == .Agg {
+        let ts: Vec<Type> = []
+        for e in q.p.exprs { ts.push(e.ty.clone()) }
+        Latest.of(Groups.new(ts, q.aggs), wants_first(q.p))
+    } else { Latest.new(q.types, q.p) }
+    Groups.heed(mut b.g, env.flag)
+    if n > 0 {
+        b.g.near.off = true
+        Groups.expect(mut b.g, n)
+    }
+    b
+}
+/// Takes in some rows of a part for operator `id`, after which step `op` comes.
+fn Run.group_in(r: Run, q: GroupOn, id: u64, op: u64, c: Chunk, mut w: Walk) needs { Store } fails { Err } {
+    let env = r.g.env
+    let z: u64 = 0
+    while z < w.groups.len() && w.groups[z].id != id { z += 1 }
+    if z == w.groups.len() { w.groups.push(GroupsAt { id, op, b: q.none(0, env) }) }
+    let vals: Vec<Val> = []
+    for e in q.p.exprs { vals.push(eval(e, c, env)?) }
+    let at = w.groups[z].rows
+    if q.p.k == .Agg {
+        if !(vals.len() > 1 && Groups.assign_rising(mut w.groups[z].b.g, vals, c, at, mut w.groups[z].ids)) {
+            w.groups[z].b.g.rising = false
+            Groups.assign(mut w.groups[z].b.g, vals, c, at, mut w.groups[z].ids)
+        }
+        feed(mut w.groups[z].b.g, q.aggs, c, w.groups[z].ids, at, [], env)?
+    } else { let _ = Latest.add(mut w.groups[z].b, c, vals, at, q.p, env)? }
+    w.groups[z].rows += c.n
+    w.groups[z].held = r.grown(w.groups[z].held, w.groups[z].b.bytes())?
+}
+/// Hands on the groups of a part that the worker is through with, those of the first step that has any, and says whether there are any.
+fn Run.group_out(r: Run, ops: Vec<u64>, mut w: Walk) -> bool needs { Store } fails { Err } {
+    let z = w.groups.len()
+    for k in 0..w.groups.len() { if w.groups[k].rows > 0 && (z == w.groups.len() || w.groups[k].op < w.groups[z].op) { z = k } }
+    if z == w.groups.len() { return false }
+    let (id, op) = (w.groups[z].id, w.groups[z].op)
+    let .Group(q) = r.ops[id] else { return false }
+    let t0 = r.now()
+    let b = std.mem.replace(mut w.groups[z].b, q.none(if w.groups[z].b.g.near.on || w.groups[z].b.g.rising { 0 } else { w.groups[z].b.g.n }, r.g.env))
+    let rows = std.mem.replace(mut w.groups[z].rows, 0)
+    if b.g.counted() is .Some(k) { balanced("the grouping", rows, k)? }
+    let (c, at) = b.finish(q.p, q.aggs, identity(q.p.exprs.len()), r.g.env)?
+    // By the order of their keys some tables find groups faster.
+    if at.len() == c.n && !climbs(at) { c = c.take(order_of(at, 0)) }
+    w.groups[z].held = r.grown(w.groups[z].held, w.groups[z].b.bytes())?
+    r.note(r.pids[id], c.n, t0)
+    w.did_step(id, 0, c.n)
+    if c.n > 0 {
+        w.sends(if op < ops.len() { .Some(ops[op]) } else { .None }, c.n)
+        w.stack.push(Item { op, c })
+    }
+    true
+}
+
+/// The different values of a list that `each_value` makes, where all that are alike come in the same part: they are told apart there, and then only
+/// what is made of them stays.
+struct ValuesAt { set: Groups, aggs: Vec<Expr>, sums: Latest, part: u64 = 0, ids: Vec<u32> = [], rows: u64 = 0, gave: u64 = 0 }
+fn Values.empty(v: Values, n: u64, env: Env) -> Groups {
+    let g = Groups.new(v.types, [])
+    g.placed = false
+    Groups.heed(mut g, env.flag)
+    if n > 0 {
+        g.near.off = true
+        Groups.expect(mut g, n)
+    }
+    g
+}
+fn ValuesAt.new(v: Values, env: Env) -> ValuesAt {
+    let ts: Vec<Type> = []
+    for e in v.over.exprs { ts.push(e.ty.clone()) }
+    let aggs: Vec<Expr> = []
+    for a in v.over.aggs { aggs.push(agg_args(a)) }
+    let sums = Latest.of(Groups.new(ts, aggs), false)
+    Groups.heed(mut sums.g, env.flag)
+    if ts.len() == 0 { sums.g.n = 1 }
+    ValuesAt { set: v.empty(0, env), aggs, sums }
+}
+/// Takes in rows of a part.
+fn ValuesAt.add(mut s: ValuesAt, v: Values, x: Chunk, part: u64, env: Env) needs { Store } fails { Err } {
+    if part != s.part { s.sum_up(v, env)? }
+    s.part = part
+    let vals: Vec<Val> = []
+    for k in 0..v.types.len() { vals.push(Val { at: k }) }
+    Groups.assign(mut s.set, vals, x, 0, mut s.ids)
+    s.rows += x.n
+}
+/// The part is through.
+fn ValuesAt.sum_up(mut s: ValuesAt, v: Values, env: Env) needs { Store } fails { Err } {
+    let n = s.set.n
+    if n == 0 { return }
+    let g = std.mem.replace(mut s.set, v.empty(if s.set.near.on { 0 } else { n }, env))
+    let c = Chunk { n, cols: std.mem.take(mut g.keys) }
+    let vals: Vec<Val> = []
+    for e in v.over.exprs { vals.push(eval(e, c, env)?) }
+    if vals.len() > 0 { Groups.assign(mut s.sums.g, vals, c, s.gave, mut s.ids) } else { s.ids.clear() }
+    feed(mut s.sums.g, s.aggs, c, s.ids, s.gave, [], env)?
+    s.gave += n
+}
+fn ValuesAt.bytes(s: ValuesAt) -> u64 { s.set.bytes() + s.sums.bytes() }
+fn rows_along(ss: Vec<ValuesAt>) -> u64 {
+    let n: u64 = 0
+    for s in ss { n += s.rows }
+    n
+}
+/// What all workers made of their parts, as `p` says.
+fn Run.summed(mut r: Run, move ss: Vec<ValuesAt>, p: Plan) -> Table needs { Store, std.tasks.Tasks } fails { Err } {
+    let aggs: Vec<Expr> = []
+    for a in p.aggs { aggs.push(agg_args(a)) }
+    let gs: Vec<Latest> = []
+    let rows: u64 = 0
+    for s in move ss {
+        rows += s.gave
+        if s.sums.g.n > 0 { gs.push(move s.sums) }
+    }
+    if p.exprs.len() == 0 && gs.len() == 0 {
+        gs.push(Latest.of(Groups.new([], aggs), false))
+        gs[0].g.n = 1
+    }
+    let types = p.types()
+    let (made, at) = r.settle_nest([], move gs, false, p, aggs, identity(p.exprs.len()), rows)?
+    r.finished(r.in_order(move made, move at, types, p.pid)?, types)?
+}

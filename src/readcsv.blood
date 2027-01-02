@@ -284,39 +284,25 @@ fn Style.check(o: Style, a: CsvAsk) fails { Err } {
 }
 fn csv_clash(x: str, y: str) -> Err { bind_err("$x must not appear in the $y specification and vice versa") }
 
-/// All bytes of a file, unpacked if its name or the query says that it is packed.
+/// Whether a file's name or the query says that it is packed that way.
 fn CsvAsk.packed_as(a: CsvAsk, path: str, kind: str, end: str) -> bool {
     a.packed == kind || (a.packed == "auto" || a.packed == "auto_detect" || a.packed == "infer") && low(path.split("?")[0]).ends_with(end)
 }
 fn CsvAsk.packing(a: CsvAsk, path: str) -> str { if a.packed_as(path, "gzip", ".gz") { "gzip" } else if a.packed_as(path, "zstd", ".zst") { "zstd" } else { "" } }
+/// All bytes of a file, unpacked if `how` says that it is packed.
 fn unpacked(path: str, how: str) -> Vec<u8> needs { Store } fails { Err } {
     let size = Store.tail(path, 1)?.size
     let all: Vec<u8> = []
-    if size > 0 { all = Store.read(path, 0, size)? }
-    if how == "gzip" {
-        let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 1u64 << 32 })
-        // The end of a file says how long it is unpacked, which is never more than 1,032 times as long.
-        let most = 0u64
-        if size > 4 { for k in 1..5u64 { most = most * 256 + all[size - k].to_u64() } }
-        let out: Vec<u8> = Vec.with_capacity(most.min_with(size * 1032))
-        let done = try {
-            let at: u64 = 0
-            while at < all.len() && !Store.stopped() {
-                let (took, _) = d.push_bounded(all[at..all.len()], 1u64 << 24, mut out)?
-                at += took
-            }
-            let _ = d.finish(mut out)?
-        }
-        heard()?
-        if done is .Err(_) { fail Err { kind: "IO", msg: "\"${bare(path)}\" is no GZIP file, or a damaged one" } }
-        all = move out
-    } else if how == "zstd" {
-        let .Ok(out) = (try std.compress.zstd.decompress(all, 1u64 << 32)) else { fail Err { kind: "IO", msg: "\"${bare(path)}\" is no ZSTD file, or a damaged one" } }
-        all = move out
+    if how == "" { if size > 0 { all = Store.read(path, 0, size)? } } else {
+        let u = Unpack.new(path, how, std.u64.MAX)?
+        u.go_on(UNPACK_STEP, mut all)?
+        if !u.over { if u.said(all.len())? is .Some(n) { all.reserve(n - all.len()) } }
+        while !u.over && all.len() < 1u64 << 32 { u.go_on(UNPACK_STEP, mut all)? }
     }
-    if all.len() >= 1u64 << 32 { fail unsupported("CSV files of 4 GB and more") }
+    if all.len() >= 1u64 << 32 { fail json_too_long() }
     all
 }
+fn json_too_long() -> Err { unsupported("JSON files of 4 GB and more that are packed or far away") }
 
 /// Types that DuckDB makes directly of what stands in the file, so that there can be no escapes in it.
 fn is_direct(t: Type) -> bool {
@@ -350,7 +336,9 @@ fn csv_part(path: str, h: CsvHead, f: Sniffed, a: CsvAsk) -> Plan fails { Err } 
     let cuts = Col.new(t_list(t_big()))
     // What the end of a file looks like to DuckDB hangs on where its buffers end, but there are not to be too many pieces.
     let each = if a.buffer > 0 { a.buffer.max_with(h.size / 65536).max_with(1).min_with(CSV_PIECE) } else { CSV_PIECE }
-    for x in [lines_in(h.s, h.size).to_i64(), h.size.to_i64(), each.to_i64()] { cuts.kids[0].push_i(x) }
+    // How many pieces a packed file has is a guess, too. Workers share those, and one of them makes what comes after, so it is not to be too few.
+    let pieces = (if h.sure { h.size } else { h.size * 4 } + each - 1) / each
+    for x in [lines_in(h.s, h.size).to_i64(), h.size.to_i64(), each.to_i64(), pieces.to_i64()] { cuts.kids[0].push_i(x) }
     cuts.end_list()
     let width = f.names.len()
     let row = t_k(.Struct)
@@ -425,8 +413,9 @@ fn csv_uses(e: Expr, mut used: Vec<bool>) -> bool {
 struct CsvHead {
     s: Vec<u8>
     size: u64
-    /// How the file is packed. Then `size` is only about right until all is there.
+    /// How the file is packed. Then `size` is only about right until all is there, and a guess if it is not `sure`.
     how: str = ""
+    sure: bool = false
     part: bool = false
 }
 /// How much of a file to look at first.
@@ -446,38 +435,17 @@ fn CsvHead.of(path: str, a: CsvAsk) -> CsvHead needs { Store } fails { Err } {
 /// Unpacks a file until there are `want` bytes, or all.
 fn CsvHead.unpack(mut h: CsvHead, path: str, want: u64) needs { Store } fails { Err } {
     h.s = []
-    let size = Store.tail(path, 1)?.size
-    let gz = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 1u64 << 32 })
-    let zst = std.compress.zstd.Decoder.new()
-    let zip = h.how == "gzip"
-    let took: u64 = 0
-    let bad = false
-    while took < size && h.s.len() < want && !bad {
-        let raw = Store.read(path, took, (size - took).min_with((want / 4).max_with(CSV_HEAD)))?
-        let at: u64 = 0
-        while at < raw.len() && h.s.len() < want && !bad {
-            let some = raw[at..raw.len()]
-            if zip { match (try gz.push_bounded(some, 1u64 << 18, mut h.s)) {
-                .Ok(x) => at += x.0,
-                .Err(_) => bad = true,
-            } } else { match (try zst.push_bounded(some, 1u64 << 18, mut h.s)) {
-                .Ok(x) => at += x.0,
-                .Err(_) => bad = true,
-            } }
-        }
-        took += at
-    }
-    heard()?
-    h.part = took < size
-    // The other way has to say what is wrong, and unpacks what does not fit in here.
-    if !bad && !h.part {
-        if zip { if (try gz.finish(mut h.s)) is .Err(_) { bad = true } } else if (try zst.finish_reuse(mut h.s)) is .Err(_) { bad = true }
-    }
-    if bad {
-        h.s = unpacked(path, h.how)?
-        h.part = false
-    }
-    h.size = if h.part { h.s.len() + ((size - took).to_f64() * h.s.len().to_f64() / took.max_with(1).to_f64()).to_u64() + 1 } else { h.s.len() }
+    let u = Unpack.new(path, h.how, want)?
+    u.go_on(want, mut h.s)?
+    // All of it costs little where that is not much more.
+    if !u.over && u.guess(h.s.len()) <= UNPACK_STEP { u.go_on(UNPACK_STEP, mut h.s)? }
+    h.part = !u.over
+    h.size = u.guess(h.s.len())
+    h.sure = !h.part
+    if h.part { if u.said(h.s.len())? is .Some(n) {
+        h.size = n.max_with(h.s.len() + 1)
+        h.sure = true
+    } }
 }
 /// Reads on, about as far as `lines` lines go, and in any case some more.
 fn CsvHead.more(mut h: CsvHead, path: str, lines: u64) needs { Store } fails { Err } {
@@ -511,7 +479,11 @@ fn CsvHead.look(mut h: CsvHead, a: CsvAsk, first: Option<(Sniffed, Vec<Field>)>,
         let got = if first is .Some(x) { try csv_again(h.s, b, x.0, x.1, path) } else { try csv_look(h.s, b, path) }
         match move got {
             .Ok(f) => return f,
-            .Err(e) => { if e.kind != CSV_CUT || !b.o.part { fail move e } }
+            .Err(e) => { if e.kind != CSV_CUT || !b.o.part {
+                // That a file makes no sense is mostly because it is damaged.
+                if h.part && h.how != "" && e.kind != "INTERRUPT" && e.kind != "Out of Memory" { sound_pack(path, h.how)? }
+                fail move e
+            } }
         }
         h.more(path, (a.skip ?? 0).min_with(1u64 << 40) + 2048 * (a.sample.min_with(1u64 << 40) + 1))?
     }

@@ -155,7 +155,10 @@ fn Run.group_star(mut r: Run, ps: Vec<Pipe>, move x: Fewer) -> Vec<Pipe> needs {
     for k in 0..held.len() { held[k] = x.back.outs[k] }
     for t in x.back.steps { for k in t.kslots { if k < held.len() { held[k] = true } } }
     for t in x.back.steps { for e in t.j.p.rkeys { for k in facts(e).refs { held[t.at + k] = true } } }
-    let out = r.grouped(ps, x.p, held)?
+    r.at_once = true
+    let out = try r.grouped(ps, x.p, held)
+    r.at_once = false
+    let out = (move out)?
     if move std.mem.replace(mut r.ops[x.op], Op.Filter([])) is .Star(s) {
         let was = s.bytes()
         let back = move x.back

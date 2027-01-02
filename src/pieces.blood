@@ -37,7 +37,7 @@ fn Run.in_pieces(mut r: Run, mut ps: Vec<Pipe>) needs { Store, std.tasks.Tasks }
     let types = s.types[s.at..s.at + s.w].to_vec()
     let each = s.grows
     if s.more > 0 || each < OF_EACH || rows.to_f64() * each < (total(ps) * BATCH * 2).to_f64() { return }
-    if r.lim.memory > 0 && rows * types.len() * 32 > r.room() / 16 { return }
+    if r.lim.memory > 0 && rows * types.len() * 32 > r.all_room() / 16 { return }
     let t = r.collect(own, types, -1)?
     let step = (BATCH.to_f64() / each).to_u64().max_with(t.n / PIECES_MOST).max_with(1)
     let all: Vec<Chunk> = []

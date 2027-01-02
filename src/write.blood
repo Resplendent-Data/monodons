@@ -1089,15 +1089,7 @@ fn encode_groups(gs: Vec<Vec<Chunk>>, types: Vec<Type>, codec: i64, threads: u64
 fn put_groups(move gs: Vec<Vec<Chunk>>, types: Vec<Type>, codec: i64, threads: u64, mut groups: Vec<GroupOut>, mut at: u64, path: str, fd: std.os.Fd) needs { std.tasks.Tasks, std.sys.Fs } fails { Err } {
     for (rows, cols) in move encode_groups(gs, types, codec, threads) {
         let g = GroupOut { rows, at, cols: [] }
-        for o in move cols {
-            if o.bad is .Some(e) { fail e.clone() }
-            put(path, fd, o.bytes)?
-            at += o.bytes.len()
-            let len = o.bytes.len()
-            o.bytes = []
-            // From here on the size is all that is needed of the bytes.
-            g.cols.push(ColumnOut { bytes: [], plain_size: o.plain_size, data_at: o.data_at, dict: o.dict, rows: o.rows, size: len, nulls: o.nulls, lo: o.lo.clone(), hi: o.hi.clone(), bounds: o.bounds, codec })
-        }
+        for o in move cols { g.put(move o, mut at, path, fd)? }
         groups.push(move g)
     }
 }
@@ -1105,6 +1097,11 @@ fn put_groups(move gs: Vec<Vec<Chunk>>, types: Vec<Type>, codec: i64, threads: u
 fn write_all(mut q: Cursor, names: Vec<str>, types: Vec<Type>, opts: WriteOpts, path: str, fd: std.os.Fd) -> u64 needs { Store, std.tasks.Tasks, std.sys.Fs } fails { Err } {
     put(path, fd, "PAR1")?
     let at: u64 = 4
+    if q.can_press(opts) {
+        let (groups, all) = q.press(types, opts, path, fd, at)?
+        finish_file(names, types, groups, all, opts, path, fd)?
+        return all
+    }
     let groups: Vec<GroupOut> = []
     let wait: Vec<Chunk> = []
     let rows: u64 = 0
@@ -1166,12 +1163,15 @@ fn write_all(mut q: Cursor, names: Vec<str>, types: Vec<Type>, opts: WriteOpts, 
     let there: u64 = 0
     for g in groups { there += g.rows }
     balanced("COPY", came, there)?
-    let foot = footer(names, types, groups, all, opts)?
+    finish_file(names, types, groups, all, opts, path, fd)?
+    all
+}
+fn finish_file(names: Vec<str>, types: Vec<Type>, groups: Vec<GroupOut>, rows: u64, opts: WriteOpts, path: str, fd: std.os.Fd) needs { std.sys.Fs } fails { Err } {
+    let foot = footer(names, types, groups, rows, opts)?
     let n = foot.len().to_u32()
     foot.push_u32_le(n)
     foot.push_str("PAR1")
     put(path, fd, foot)?
-    all
 }
 
 fn footer(names: Vec<str>, types: Vec<Type>, groups: Vec<GroupOut>, rows: u64, opts: WriteOpts) -> Vec<u8> fails { Err } {
